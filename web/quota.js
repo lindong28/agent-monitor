@@ -893,6 +893,10 @@
         : failureGuidance?.key === "upstream_auth" ? "upstream-auth"
         : failureGuidance?.key === "read_error" ? "read-error"
         : "paused";
+      const loginEvidence = ({
+        confirmed_generation_changed: "路由桥已记录认证连接使用的出口确认已失效。",
+        prior_connections_only: "路由桥仅记录到此前的连接，轮询中断原因尚未确认。",
+      })[a.login_transport_evidence] || "";
       const copyText = {
         unknown: ["暂时无法确认恢复状态", "先更新状态。读取失败期间不能检查配额；下方技术详情可能是此前的记录。"],
         "unknown-outcome": ["本次检查结果尚未确认", "先更新状态核对本次检查的结果，暂不再次提交，避免重复检查。"],
@@ -909,9 +913,7 @@
         replacement: ["已检测到此账号的新凭据", "可以使用原来源的新凭据检查一次配额。取得并保存有效读数后，此账号的配额暂停会解除。"],
         "auth-unresolved": ["认证刷新未取得新凭据", "本次没有继续查询配额，暂停保留。官方接口未提供明确失败原因；先查看诊断，不要重复查询同一份凭据。"],
         "interrupted-login": ["设备授权轮询中断",
-          (a.login_transport_evidence === "confirmed_generation_changed" ? "路由桥已记录认证连接使用的出口确认已失效。"
-            : a.login_transport_evidence === "prior_connections_only" ? "路由桥仅记录到此前的连接，轮询中断原因尚未确认。" : "")
-          + "原设备码已停止使用。重新确认出站设备和路由后可领取新码，完成官方授权后继续原账号的配额查询。"],
+          loginEvidence + "原设备码已停止使用。重新确认出站设备和路由后可领取新码，完成官方授权后继续原账号的配额查询。"],
         "local-commit": ["配额已有候选结果，本地结清未完成", "暂停保留。先查看本地保存或发布错误及已有结果；不要重新授权或再次查询配额。"],
         paused: ["Codex 请求已暂停", "此前请求异常触发本机通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
       };
@@ -946,7 +948,9 @@
           guidance.textContent = "本次失败已隔离，其他独立账号可继续刷新。处理此账号后才恢复它的查询。";
         } else if (mode === "account-blocked" && value.shared_pause) {
           title.textContent = "账号与本机通道均已暂停";
-          guidance.textContent = "先由维护者核对并处理通道故障，再明确解除通道暂停；此账号的暂停继续保留。查看下方排查步骤。";
+          guidance.textContent = loginEvidence
+            ? `设备授权轮询中断。${loginEvidence}请维护者核对原出站设备和当前路由，再决定是否解除这笔共享暂停。`
+            : "先由维护者核对并处理通道故障，再明确解除通道暂停；此账号的暂停继续保留。查看下方排查步骤。";
         } else if (mode === "auth-unresolved" && externalLogin) {
           guidance.textContent = `请在 ${value.machine} 沿原有出口，用账号来源 ${profile} 登录 ${a.account_label}，然后点击“更新状态”。检测到同一账号的新凭据后，这里会提供配额检查。`;
         } else if (mode === "failed") {
@@ -1003,11 +1007,13 @@
       const list = make("ol");
       const host = value?.machine || "执行机器";
       const instructions = mode === "account-blocked" && layeredPause ? [
-        `先由维护者检查 ${host} 的本次通道失败记录，修复共享网络或服务故障。不要为了继续查询而直接清除保护。`,
+        loginEvidence
+          ? `在原出站设备核对认证和配额两个目标的当前出口，与 ${host} 原操作的设备及出口记录逐项比较。`
+          : `先由维护者检查 ${host} 的本次通道失败记录，修复共享网络或服务故障。不要为了继续查询而直接清除保护。`,
         sharedResumeCommand
           ? `确认通道故障已处理后，在 ${host} 本机运行：${sharedResumeCommand}。这是既有的人工确认命令，只解除该通道暂停，不查询上游、不解除账号暂停，也不证明上游已恢复。`
           : "通道暂停标识无法核实，先修复状态记录；不能直接解除保护。",
-        "处理后点击“更新状态”，再从账号卡片的“修复登录”继续此账号。其他限制和结果保留，不会自动查询或发送。"
+        "处理后点击“更新状态”，按此卡片显示的下一步继续原配额查询。如需官方设备授权，可在方便时领取设备码。"
       ] : mode === "local-commit" ? [
         "本次配额复验已有候选结果，但本地核验、保存或正常配额页发布尚未结清，暂停仍保留。",
         !commit.hidden ? "点击“保存已有配额结果”只继续本地保存。若仍失败，保留诊断交由维护者修复，不先重复授权或查询。" : `由维护者核对 ${host} 上本次本地保存/发布错误与原任务的候选观测，修复后利用已有结果处理，不先重复授权或查询。`,

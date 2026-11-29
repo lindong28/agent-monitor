@@ -166,6 +166,15 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   await action(panel, 'help').click();
   assert.match(panel.textContent, /先由维护者检查/);
   assert(panel.textContent.includes('agent-monitor upstream-holds resume codex --pause-id '+'f'.repeat(32)));
+  for (const [evidence, expected] of [['confirmed_generation_changed', /出口确认已失效/],
+    ['prior_connections_only', /轮询中断原因尚未确认/]]) {
+    value.account.login_transport_evidence = evidence;
+    await panel.refresh();
+    assert.match(panel.textContent, expected);
+    assert.equal(action(panel, 'reauthorize').hidden, true);
+    assert.equal(action(panel, 'probe').disabled, true);
+  }
+  delete value.account.login_transport_evidence;
   const postsBeforeHelp = calls.filter(call => call.options.method === 'POST').length;
   assert.equal(postsBeforeHelp, 2, 'guidance never acknowledges or queries automatically');
   value = {...value, pause:null, shared_pause:null, account:{...value.account, blocked_reason:null, account_quota_pause:null}};

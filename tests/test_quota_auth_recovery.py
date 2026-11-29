@@ -951,6 +951,17 @@ class ReauthorizationTests(unittest.TestCase):
         def binding(record=record, state=state):
             return self.manager.reauthorization_binding(record, state, pause_scope='account')
         self.assertIsNone(binding(), 'the shared hold is independently authoritative')
+        with (mock.patch.object(exporter, 'ROOT', self.root),
+              mock.patch('agent_monitor.hub_config.is_hub', return_value=True),
+              mock.patch.object(ca, 'manager', self.manager)):
+            def held_account():
+                return quota_recovery.local_status(profile='monitor-'+pid, pause_scope='account')['account']
+            before = held_account()
+            self.assertEqual(before.get('login_transport_evidence'), expected_evidence)
+            self.assertIsNone(before['login_recovery'])
+            self.manager.save(path.parent.parent, {**record, 'operation': {**op, 'id': 'unrelated'}})
+            self.assertNotIn('login_transport_evidence', held_account())
+            self.manager.save(path.parent.parent, record)
         self.manager.controls.resume('codex', shared['id'])
         current = binding()
         expected = {k:v for k,v in initial.items() if k!='pause_scope'}

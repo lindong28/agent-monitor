@@ -252,6 +252,8 @@ def main():
                             credential_recovery=dict(operation_id='retained-quota-operation', source_digest='a'*64,
                                 credential_digest='b'*64) if state.get('saved_login') else None,
                             source='managed', auth_recovery_available=not state['paused'] and not account.get('disabled'),
+                            **({'login_transport_evidence': 'confirmed_generation_changed'}
+                               if state['paused'] and account['id'] == '1' else {}),
                             account_quota_pause=account_pause(account['id']),
                             blocked_reason='此账号已停用' if account.get('disabled') else '共享通道已暂停' if state['paused'] else None),
                         last_recovery=state['scoped_receipts'].get(profile)))

@@ -209,6 +209,13 @@ def local_status(*, profile=None, pause_scope=None):
                         if binding:
                             binding["pause_scope"] = "account"
             operation = record.get("operation") or {}
+            if pause_scope == "account" and account and shared.get("pause") and operation.get("login_only") and operation.get("id"):
+                login_source = {"action": "login", "profile_id": profile[8:], "operation_id": operation["id"]}
+                account_pause = state.get("pause") or {}
+                if (account_pause.get("source") == shared["pause"].get("source") == login_source
+                        and account_pause.get("reason") == shared["pause"].get("reason") == "operationFailed"
+                        and operation.get("stage") == "failed"):
+                    login_transport_evidence = codex_quota.device_poll_transport_evidence(operation)
             auth_recovery_available = bool(account and not blocked_reason and authentication_quota_failure(failure)
                 and record.get("account_id") == account.account_id
                 and record.get("email", "").casefold() == (account.label or "").casefold()
