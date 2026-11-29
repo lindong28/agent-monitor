@@ -466,7 +466,18 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertNotIn("active", self.local.read("codex"))
 
     def test_shared_pause_blocks_scoped_reauthorization_before_rpc(self):
+        from agent_monitor.quota import quota_recovery
+        from agent_monitor.snapshots import exporter
+        # Use the normal service layout so the recovery card reads this same
+        # account and both admission scopes, without any real source discovery.
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = ca.Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
         account, binding = self.seed()
+        original_record = self.manager.read(self.manager.directory(account["id"]))
+        local_before = self.local.read("codex")
         lease = self.manager.controls.acquire("codex")
         lease.pause("fixture-shared")
         lease.close()
@@ -477,9 +488,19 @@ class ScopedReauthorizationTests(unittest.TestCase):
         result = self.wait(account["id"])
         self.assertEqual(result["operation"], original)
         self.assertFalse(result["quota_query_allowed"])
+        self.assertEqual(self.manager.read(self.manager.directory(account["id"])), original_record)
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.local.read("codex"), account_hold)
         self.assertEqual(self.manager.controls.read("codex"), before)
+        self.assertEqual(self.local.read("codex"), local_before)
+        self.assertEqual(self.manager.list()["upstream_pause"], before["pause"])
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch.object(ca, "manager", self.manager), \
+                mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+            status = quota_recovery.local_status(profile="monitor-" + account["id"], pause_scope="account")
+        self.assertEqual(status["shared_pause"], before["pause"])
+        self.assertEqual(status["pause"], local_before["pause"])
+        self.assertIn("共享通道仍有暂停", status["account"]["blocked_reason"])
+        self.assertIsNone(status["account"]["login_recovery"])
 
 
 class ScopedHttpTests(unittest.TestCase):

@@ -176,7 +176,13 @@ class ManagedTransportTests(unittest.TestCase):
                 seed_fresh(self.manager.directory(account["id"]) / "codex/auth.json")
                 bridge = mock.Mock(id="fixture-device", label="fixture", secret="fixture-secret")
                 bridge.server.server_port = 9
-                bridge.observe.return_value = {"generation": int(changed), "routes": routes}
+                observed_after_send = []
+                def observe(*args, **kwargs):
+                    call_log = self.manager.directory(account["id"]) / "calls.jsonl"
+                    sent = call_log.exists() and any(call["method"] == "turn/start" for call in self.calls(account))
+                    observed_after_send.append(sent)
+                    return {"generation": int(changed and sent), "routes": routes}
+                bridge.observe.side_effect = observe
                 route = ca.client_network.ConfirmedRoute(bridge, {"generation": 0, "routes": routes,
                     "post_send_reread": approved})
                 with mock.patch.object(ca.network_policy, "endpoint", return_value=route.endpoint):
@@ -185,6 +191,9 @@ class ManagedTransportTests(unittest.TestCase):
                 operations = self.calls(account)
                 methods = [call["method"] for call in operations]
                 self.assertEqual(methods.count("turn/start"), 1)
+                self.assertIs(observed_after_send[0], False, "startup must use the still-valid confirmation")
+                if changed:
+                    self.assertIn(True, observed_after_send, "route change must be observed after sending")
                 self.assertEqual(methods[methods.index("turn/start")+1:].count("account/rateLimits/read"), reads)
                 self.assertNotIn("account/login/start", methods)
                 self.assertFalse(any(call.get("params", {}).get("refreshToken") for call in operations))
@@ -206,6 +215,21 @@ class ManagedTransportTests(unittest.TestCase):
                     self.assertEqual(len(self.calls(account)), len(operations))
                 finally:
                     restarted.close()
+
+    def test_confirmation_changed_before_send_starts_no_rpc(self):
+        account = self.account()
+        bridge = mock.Mock(id="fixture-device", label="fixture", secret="fixture-secret")
+        bridge.server.server_port = 9
+        routes = {origin: "DIRECT" for origin in ca.client_network.PREVIEW_ORIGINS}
+        bridge.observe.return_value = {"generation": 1, "routes": routes}
+        route = ca.client_network.ConfirmedRoute(bridge, {"generation": 0, "routes": routes,
+            "post_send_reread": True})
+        self.manager.start_batch(None, [account["id"]], network_route=route)
+        result = self.wait(account["id"])
+        self.assertEqual(result["operation"]["failure"]["category"], "locallyPaused")
+        self.assertEqual(result["operation"]["message_status"], "not_sent")
+        self.assertEqual(self.spawned, [])
+        self.assertFalse((self.manager.directory(account["id"]) / "calls.jsonl").exists())
 
     def start_case(self, scenario, *, expires=4102444800):
         self.scenario = scenario
