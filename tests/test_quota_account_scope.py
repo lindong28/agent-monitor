@@ -471,10 +471,14 @@ class ScopedReauthorizationTests(unittest.TestCase):
         lease.pause("fixture-shared")
         lease.close()
         before = self.manager.controls.read("codex")
+        account_hold = self.local.read("codex")
+        original = self.manager.view(self.manager.directory(account["id"]))["operation"]
         self.manager.start_reauthorization(account["id"], binding, publication=lambda block: nullcontext())
         result = self.wait(account["id"])
-        self.assertEqual(result["operation"]["failure"]["category"], "locallyPaused")
+        self.assertEqual(result["operation"], original)
+        self.assertFalse(result["quota_query_allowed"])
         self.assertEqual(self.spawned, [])
+        self.assertEqual(self.local.read("codex"), account_hold)
         self.assertEqual(self.manager.controls.read("codex"), before)
 
 
