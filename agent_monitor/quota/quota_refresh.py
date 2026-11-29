@@ -123,7 +123,7 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
-                     post_send_operation_id=None, scheduled_records=None, replacement=None):
+                     post_send_operation_id=None, scheduled_records=None, replacement=None, network_route=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -144,6 +144,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             raise LocalUnavailable(reason)
     try:
         options = {} if probe_pause_id is None else {"probe_pause_id": probe_pause_id}
+        from agent_monitor.network.client_network import ConfirmedRoute, NetworkError
+        before_start = network_route.check_before_start if isinstance(network_route, ConfirmedRoute) else None
         if pause_scope == "account":
             if provider != "codex" or not probe_pause_id or not account_profile:
                 raise LocalUnavailable("账号恢复范围无效，未发出请求。")
@@ -157,12 +159,13 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                         or source_digest != codex_quota.recovery_source_digest(auth_path)):
                     raise LocalUnavailable("账号恢复来源已变化，未发出请求。")
             lease = account_holds.acquire(root / "state", account.account_id, account.label, pause_id=probe_pause_id,
-                                          replacement=bool(replacement))
+                                          replacement=bool(replacement), before_start=before_start)
         else:
-            lease = upstream_controls.Controls(root / "state/upstream_controls").acquire(provider, **options)
+            lease = upstream_controls.Controls(root / "state/upstream_controls").acquire(provider,
+                before_start=before_start, **options)
         if admitted_probe is not None and probe_pause_id is not None:
             admitted_probe.update(lease.state['pause']['probe_attempt'])
-    except (upstream_controls.Paused, upstream_controls.Busy) as exc:
+    except (upstream_controls.Paused, upstream_controls.Busy, NetworkError) as exc:
         failure = None
         if isinstance(exc, upstream_controls.Paused):
             state = upstream_controls.Controls(root / "state/upstream_controls").read(provider)

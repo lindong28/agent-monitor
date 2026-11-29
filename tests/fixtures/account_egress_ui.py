@@ -248,7 +248,9 @@ def main():
                         pause=account_pause(account['id']) if account['id'] not in state['cleared_scopes'] else None,
                         shared_pause=pause() if state['paused'] else None,
                         account=dict(account_id=account['account_id'], account_label='different@example.test' if state.get('wrong_identity') else account['email'], quota_profile=profile,
-                            replacement_credential_available=state.get('replacement') == profile,
+                            replacement_credential_available=state.get('replacement') == profile or bool(state.get('saved_login')),
+                            credential_recovery=dict(operation_id='retained-quota-operation', source_digest='a'*64,
+                                credential_digest='b'*64) if state.get('saved_login') else None,
                             source='managed', auth_recovery_available=not state['paused'] and not account.get('disabled'),
                             account_quota_pause=account_pause(account['id']),
                             blocked_reason='此账号已停用' if account.get('disabled') else '共享通道已暂停' if state['paused'] else None),
@@ -330,7 +332,7 @@ def main():
             elif self.path == '/fixture/config':
                 if 'disabled' in payload:
                     accounts[0]['disabled'] = payload['disabled']
-                for key in ('disclosure', 'quota_failure', 'mode', 'delay', 'paused', 'pair_mode', 'status_mode', 'pause_record', 'probe_used', 'recovery_mode', 'restricted', 'recovery_state', 'process_mode', 'account_scopes', 'wrong_identity', 'replacement'):
+                for key in ('disclosure', 'quota_failure', 'mode', 'delay', 'paused', 'pair_mode', 'status_mode', 'pause_record', 'probe_used', 'recovery_mode', 'restricted', 'recovery_state', 'process_mode', 'account_scopes', 'wrong_identity', 'replacement', 'saved_login'):
                     if key in payload:
                         state[key] = payload[key]
                 self.send(state)
@@ -339,9 +341,13 @@ def main():
                     scope = [payload['machine'], payload['account_id'], payload['account_label'], payload.get('profile') or 'native']
                     if payload.get('mode'):
                         scope.append(payload['mode'])
+                    if payload.get('operation_id'):
+                        scope.append(payload['operation_id'])
                     if payload.get('pause_scope'):
                         scope.append(payload['pause_scope'])
-                    recovery_approvals.consume(payload.get('confirmation'), 'quota-auth-recovery' if payload.get('mode') else 'quota-recovery', scope, payload['pause_id'])
+                    for key in ('source_digest', 'credential_digest'):
+                        if payload.get(key): scope.append(payload[key])
+                    recovery_approvals.consume(payload.get('confirmation'), 'quota-auth-recovery' if payload.get('mode') == 'renew_auth' else 'quota-recovery', scope, payload['pause_id'])
                 except client_network.NetworkError as exc:
                     self.send(dict(error=str(exc)), status=exc.status)
                     return

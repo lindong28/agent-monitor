@@ -579,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(recovery_request, dict):
                         raise codex_accounts.ActionError("请更新恢复状态，并确认原任务的设备网络。", 409)
                     value = quota_recovery.validate_request({k: recovery_request[k] for k in
-                        ("machine", "account_id", "account_label", "pause_id", "profile", "mode", "operation_id", "pause_scope", "source_digest")
+                        ("machine", "account_id", "account_label", "pause_id", "profile", "mode", "operation_id", "pause_scope", "source_digest", "credential_digest")
                         if k in recovery_request})
                     machine = sync.load_machine_config().by_name.get(value["machine"])
                     if not machine or not machine.is_self or not hub.is_hub():
@@ -751,6 +751,7 @@ class Handler(BaseHTTPRequestHandler):
                         publication=publication, **({"pause_scope": "account"} if options else {}))
             elif path == "/api/codex-accounts/resume":
                 result = manager.resume(payload.get("id"), payload.get("operation_id"), payload.get("pause_id"))
+
             elif path == "/api/codex-accounts/cancel":
                 result = manager.cancel(payload.get("id"))
             elif path == "/api/codex-accounts/forget-login":
@@ -818,7 +819,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = json.loads(self.rfile.read(length))
             if not isinstance(raw, dict):
                 raise ValueError()
-            value = quota_recovery.validate_request({k: raw[k] for k in ("machine", "account_id", "account_label", "pause_id", "profile", "mode", "operation_id", "pause_scope", "source_digest") if k in raw})
+            value = quota_recovery.validate_request({k: raw[k] for k in ("machine", "account_id", "account_label", "pause_id", "profile", "mode", "operation_id", "pause_scope", "source_digest", "credential_digest") if k in raw})
             machine = sync.load_machine_config().by_name.get(value["machine"])
             if machine is None:
                 raise ValueError()
@@ -853,7 +854,8 @@ class Handler(BaseHTTPRequestHandler):
                 if route:
                     codex_accounts.manager.bind_recovery_network(value["profile"][8:], value["operation_id"], value["pause_id"],
                         context, route, pause_scope=value.get("pause_scope"), mode=value.get("mode"))
-                if value.get("mode") == "reauthorize":
+                if value.get("mode") in {"reauthorize", "verify_login"}:
+                    verify_saved = value["mode"] == "verify_login"
                     if not machine.is_self or not hub.is_hub():
                         self._send_json({"error": "此异步重新授权入口只支持账号所在 Hub 本机。"}, status=409)
                         return
@@ -861,17 +863,20 @@ class Handler(BaseHTTPRequestHandler):
                         current = QUOTA_REFRESH.recovery_status(machine, **({"profile": value["profile"], "pause_scope": "account"}
                             if value.get("pause_scope") == "account" else {}))
                         binding = {k: value[k] for k in ("pause_id", "operation_id", "account_id", "account_label")}
+                        if verify_saved:
+                            binding.update({k: value[k] for k in ("source_digest", "credential_digest")})
                         binding["account_label"] = binding["account_label"].casefold()
                         if value.get("pause_scope") == "account":
                             binding["pause_scope"] = "account"
-                        if ((current.get("account") or {}).get("login_recovery") != binding
+                        if ((current.get("account") or {}).get("credential_recovery" if verify_saved else "login_recovery") != binding
                                 or (current.get("account") or {}).get("quota_profile") != value["profile"]):
                             raise codex_accounts.ActionError("重新授权的当前来源或账号绑定已变化。", 409)
                         def publication(block):
                             return QUOTA_REFRESH.managed_recovery_publication(machine, value["profile"], block,
                                 expected_source=current["source_host_identity"])
                         account = codex_accounts.manager.start_reauthorization(value["profile"][len("monitor-"):],
-                            binding, publication=publication, **({"network_route": route} if route else {}))
+                            binding, publication=publication, **({"network_route": route} if route else {}),
+                            **({"verify_saved": True} if verify_saved else {}))
                     except (codex_accounts.ActionError, ValueError) as exc:
                         self._send_json({"error": str(exc)}, status=getattr(exc, "status", 409))
                         return

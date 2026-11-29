@@ -330,6 +330,31 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaises(client_network.NetworkError):
             confirmed.require()
 
+    def test_preflight_uses_live_connector_before_any_provider_request(self):
+        connector, route, seen = self.connector(b'device-A')
+        preview = self.device_preview(route)
+        old = route.consume(route.issue(['one'], None, preview=preview), ['one'], None)
+        before = len(seen)
+        old.check_before_start()
+        self.assertEqual(len(seen), before)
+        self.change_fixture(connector, invalidate=True)
+        with self.assertRaises(client_network.ConfirmationChanged):
+            old.check_before_start()
+        self.assertEqual(len(seen), before)
+        # Advance only the synthetic cache deadline; production cooldown remains.
+        route.egress_cache = {host:(0, *entry[1:]) for host, entry in route.egress_cache.items()}
+        fresh_preview = self.device_preview(route)
+        fresh = route.consume(route.issue(['two'], None, preview=fresh_preview), ['two'], None)
+        before = len(seen)
+        fresh.check_before_start()
+        with self.assertRaises(client_network.ConfirmationChanged):
+            old.check_before_start()
+        self.assertEqual(len(seen), before)
+        with mock.patch.object(route, 'observe', side_effect=client_network.NetworkError('fixture unavailable')):
+            with self.assertRaises(client_network.NetworkError) as caught:
+                fresh.check_before_start()
+            self.assertNotIsInstance(caught.exception, client_network.ConfirmationChanged)
+
     def test_observation_without_reply_is_bounded_and_cleans_queued_task(self):
         route = self.hub.register('fixture', [client_network.OBSERVATION_CAPABILITY])
         with mock.patch.object(client_network, 'CONNECT_SECONDS', .01):

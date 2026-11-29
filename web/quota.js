@@ -728,7 +728,9 @@
     add(receipt.ok ? "本次配额读取成功；当前暂停状态以重新读取的结果为准。" : f.stage === "recovery_commit" ? "配额复验已有候选结果，本地保存或发布未完成；请先核对已有结果，不要重复授权或查询。" : "本次配额读取未完成；原因尚未确认，错误码本身不能证明网络故障或登录失效。");
     if (receipt.observed_at) add(`记录时间：${receipt.observed_at}`);
     if (receipt.request) add(`本次对象：${receipt.request.machine} · ${receipt.request.account_label} · 工作区 ${receipt.request.account_id}；原暂停 ${receipt.request.pause_id}`);
-    if (receipt.previous_recovery?.authentication_recovery?.outcome === "no_new_credentials") add("此前官方刷新未确认取得新凭据，之后才执行本次重新授权；此前恢复记录仍保留。 ");
+    if (receipt.previous_recovery?.authentication_recovery?.outcome === "no_new_credentials") add(receipt.request?.mode === "verify_login"
+      ? "此前官方刷新未确认取得新凭据；本次使用已保存的同账号凭据复验，没有重新申请授权。此前恢复记录仍保留。"
+      : "此前官方刷新未确认取得新凭据，之后才执行本次重新授权；此前恢复记录仍保留。");
     if (httpStatus) add(`Monitor HTTP：${httpStatus}（本地接口结果，不是供应商 HTTP 状态）`);
     add(`停止阶段：${f.stage === "quota_read" ? "读取配额" : f.stage === "device_login" ? "设备授权" : f.stage === "recovery_commit" ? "本地保存与发布" : f.stage || "未记录"}；Codex RPC：${f.rpc_code ?? "未取得"}；上游 HTTP：${f.http_status ?? "未取得"}`);
     if (f.error_type) add(`错误类别：${f.error_type}${f.errno != null ? ` · errno ${f.errno}` : ""}`);
@@ -967,7 +969,9 @@
         ? `最近检查：${when(last.observed_at)} · ${checkedTarget} · ${last.ok ? "当次成功" : "未成功"}。当前状态以本卡片为准。`
         : `暂停记录：${when(pause?.at ? pause.at * 1000 : null)}。`) : "";
       if (last?.ok && last.authentication_recovery?.outcome === "quota_confirmed") {
-        result.textContent += " 该次认证刷新已取得同账号的新凭据，配额读数已保存。";
+        result.textContent += last.request?.mode === "verify_login"
+          ? " 已使用保存的同账号凭据复验并保存配额，本次没有重新申请授权。"
+          : " 该次认证刷新已取得同账号的新凭据，配额读数已保存。";
       }
       if (last && pause?.at && Date.parse(last.observed_at) < pause.at * 1000) result.textContent += " 该检查早于本次暂停，不能证明本次故障已恢复。";
       if (value && !pause && !last) result.textContent = `状态更新：${when(value.observed_at)}。`;
@@ -1137,6 +1141,11 @@
       if (state.pause_scope === "account") request.pause_scope = discoveredProfile ? "profile" : "account";
       if (canRenewAuth(state)) request.mode = "renew_auth";
       if (request.mode === "renew_auth" && state.account.source_digest) request.source_digest = state.account.source_digest;
+      if (!reauthorize && state.account.credential_recovery) {
+        const saved = state.account.credential_recovery;
+        Object.assign(request, {mode: "verify_login", operation_id: saved.operation_id,
+          source_digest: saved.source_digest, credential_digest: saved.credential_digest});
+      }
       if (reauthorize) {
         request.mode = "reauthorize";
         delete request.source_digest;
@@ -1152,13 +1161,13 @@
       try {
         if (!discoveredProfile && request.profile.startsWith("monitor-")) {
           request.network_context = state.network_context;
-          request.operation_id = state.network_context?.operation_id || request.operation_id;
+          request.operation_id ||= state.network_context?.operation_id;
           request.connection = await (getConnection ? getConnection() : window.AgentMonitor.requireRecoveryDevice?.(controller.signal));
           if (!request.connection) throw new Error("请先连接本次恢复要使用的网络设备；未发出上游请求。");
         }
         const approval = await window.AgentMonitor.previewUpstream?.(
           [{email: request.account_label, account_id: request.account_id}],
-          {...(request.connection ? {connection: request.connection, recovery_request: request} : {}), approval_action: request.mode === "reauthorize" ? "quota-login-recovery" : request.mode ? "quota-auth-recovery" : "quota-recovery", approval_scope: [request.machine, request.account_id, request.account_label, request.profile || "native", ...(request.mode ? [request.mode] : []), ...(request.operation_id ? [request.operation_id] : []), ...(request.pause_scope ? [request.pause_scope] : []), ...(request.source_digest ? [request.source_digest] : [])], approval_expected: request.pause_id, approval_machine: request.machine},
+          {...(request.connection ? {connection: request.connection, recovery_request: request} : {}), approval_action: request.mode === "reauthorize" ? "quota-login-recovery" : request.mode === "renew_auth" ? "quota-auth-recovery" : "quota-recovery", approval_scope: [request.machine, request.account_id, request.account_label, request.profile || "native", ...(request.mode ? [request.mode] : []), ...(request.operation_id ? [request.operation_id] : []), ...(request.pause_scope ? [request.pause_scope] : []), ...(request.source_digest ? [request.source_digest] : []), ...(request.credential_digest ? [request.credential_digest] : [])], approval_expected: request.pause_id, approval_machine: request.machine},
           controller.signal);
         if (!approval) throw new Error("已取消检查；未发出上游请求。");
         attempted = true;

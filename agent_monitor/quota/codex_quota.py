@@ -288,11 +288,11 @@ def device_poll_transport_evidence(op):
     return None
 
 
-def interrupted_login_binding(record, state, shared, auth_path):
-    """Bind a closed device poll to its original quota task after explicit shared acknowledgement."""
+def interrupted_login_context(record, state, shared):
+    """Identify the retained task; this alone is not permission to authenticate."""
     pause, op = state.get("pause") or {}, record.get("operation") or {}
     source = {"profile_id": record.get("id"), "operation_id": op.get("id"), "action": "login"}
-    acknowledged = shared.get("last_pause") or {}
+    acknowledged = (shared.get("acknowledgements") or {}).get(record.get("id")) or shared.get("last_pause") or {}
     if (shared.get("pause") or shared.get("active") or state.get("active") or not op.get("id")
             or op.get("stage") != "failed" or op.get("login_only") is not True
             or op.get("refresh_only") is not False or op.get("message_status") != "not_sent"
@@ -300,7 +300,8 @@ def interrupted_login_binding(record, state, shared, auth_path):
             or op.get("failure") != {"stage": "login", "category": "unknown"}
             or pause.get("reason") != "operationFailed" or pause.get("source") != source
             or not pause.get("id") or pause.get("probe_attempt")
-            or acknowledged.get("reason") != "operationFailed" or acknowledged.get("source") != source):
+            or acknowledged.get("reason") != "operationFailed" or acknowledged.get("source") != source
+            or pause.get("shared_pause_id") and pause["shared_pause_id"] != acknowledged.get("id")):
         return None
     if not device_poll_transport_evidence(op):
         return None
@@ -317,9 +318,41 @@ def interrupted_login_binding(record, state, shared, auth_path):
         {"pause": previous.get("original_pause"), "last_recovery": previous})
     if not original_binding:
         return None
-    if not matches_rejected_login(auth_path, record.get("account_id"), record["email"], state):
-        return None
     return {**original_binding, "pause_id": pause["id"]}
+
+
+def interrupted_login_binding(record, state, shared, auth_path):
+    """Require both task acknowledgement and the original rejected credential."""
+    binding = interrupted_login_context(record, state, shared)
+    if binding and matches_rejected_login(auth_path, record.get("account_id"), record["email"], state):
+        return binding
+    return None
+
+
+def saved_login_binding(record, state, shared, auth_path):
+    """A new local access generation, never an authorization to obtain one."""
+    binding = interrupted_login_context(record, state, shared)
+    if not binding:
+        return None
+    try:
+        digest = identity_credential_digest(auth_path, record["account_id"], record["email"])
+        rejected = state.get("rejected_credentials") or {}
+        if not digest or not rejected or digest in rejected:
+            return None
+        return {**binding, "source_digest": recovery_source_digest(auth_path), "credential_digest": digest}
+    except (OSError, ValueError):
+        return None
+
+
+def identity_credential_digest(auth_path, account_id, label):
+    """Bind identity and access generation from one credential file snapshot."""
+    auth = json.loads(Path(auth_path).read_text())
+    current = codex_account_from_payload(auth)
+    digest = _access_digest(_access_token(auth))
+    if (current is None or current.account_id != account_id or not digest
+            or (current.label or "").casefold() != label.casefold()):
+        raise ReadingError("已保存凭据的身份或访问凭据无效。")
+    return digest
 
 
 def local_commit_context(record, state):

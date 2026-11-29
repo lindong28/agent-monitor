@@ -328,6 +328,12 @@ class RecoveryApprovalTests(unittest.TestCase):
                     self.assertEqual(post({**request, 'confirmation': valid}), 409)
 
     def test_reauthorization_has_distinct_confirmation_and_original_task_scope(self):
+        self.assert_async_confirmation('reauthorize')
+
+    def test_saved_credential_confirmation_binds_generation_and_cannot_replay(self):
+        self.assert_async_confirmation('verify_login')
+
+    def assert_async_confirmation(self, mode):
         import http.client
         import threading
         from types import SimpleNamespace
@@ -337,12 +343,17 @@ class RecoveryApprovalTests(unittest.TestCase):
         machine=SimpleNamespace(name='fixture-owner',is_self=True)
         request={'machine':'fixture-owner','account_id':'workspace','account_label':'One@Example.test',
             'profile':'monitor-11111111-1111-4111-8111-111111111111','pause_id':'f'*32,
-            'mode':'reauthorize','operation_id':'22222222-2222-4222-8222-222222222222'}
+            'mode':mode,'operation_id':'22222222-2222-4222-8222-222222222222'}
+        if mode == 'verify_login':
+            request.update(pause_scope='account', source_digest='a'*64, credential_digest='b'*64)
         binding={k:request[k] for k in ('pause_id','operation_id','account_id','account_label')}
+        if mode == 'verify_login':
+            binding.update({k:request[k] for k in ('pause_scope','source_digest','credential_digest')})
         binding['account_label']=binding['account_label'].casefold()
         quota_manager=mock.MagicMock()
         quota_manager.recovery_scope.return_value.__enter__.return_value=True
-        quota_manager.recovery_status.return_value={'source_host_identity':'fixture-host','account':{'login_recovery':binding,'quota_profile':request['profile']}}
+        key = 'credential_recovery' if mode == 'verify_login' else 'login_recovery'
+        quota_manager.recovery_status.return_value={'source_host_identity':'fixture-host','account':{key:binding,'quota_profile':request['profile']}}
         manager=mock.Mock();manager.start_reauthorization.return_value={'operation':{'stage':'queued'}}
         approvals=ApprovalStore();scope=quota_recovery.approval_scope(request)
         context={"operation_id":request["operation_id"],"device":None,"quota_batch_id":None,"preview":None}
@@ -370,14 +381,19 @@ class RecoveryApprovalTests(unittest.TestCase):
             try:
                 old=approvals.issue('quota-auth-recovery',scope,request['pause_id'])
                 self.assertEqual(post(old)[0],409)
-                wrong=route.issue([*scope[:-1],'wrong-operation'],expected,'quota-login-recovery')
+                action = quota_recovery.approval_action(request)
+                wrong=route.issue([*scope[:-1],'wrong-operation-or-generation'],expected,action)
                 self.assertEqual(post(wrong)[0],409)
                 manager.start_reauthorization.assert_not_called()
-                valid=route.issue(scope,expected,'quota-login-recovery')
+                if mode == 'verify_login':
+                    previous = route.issue(scope, expected, 'quota-login-recovery')
+                    self.assertEqual(post(previous)[0], 409)
+                valid=route.issue(scope,expected,action)
                 status,receipt=post(valid)
                 self.assertEqual(status,202);self.assertTrue(receipt['login_pending'])
                 self.assertEqual(post(valid)[0],409)
-                manager.start_reauthorization.assert_called_once_with('11111111-1111-4111-8111-111111111111',binding,publication=mock.ANY,network_route=mock.ANY)
+                manager.start_reauthorization.assert_called_once_with('11111111-1111-4111-8111-111111111111',binding,publication=mock.ANY,network_route=mock.ANY,
+                    **({'verify_saved':True} if mode == 'verify_login' else {}))
                 quota_manager.recover.assert_not_called()
             finally:
                 httpd.shutdown();httpd.server_close();thread.join(3)
@@ -730,8 +746,9 @@ class ReauthorizationTests(unittest.TestCase):
         confirmed = client_network.ConfirmedRoute(device, {"generation":3,
             "routes":{origin:"DIRECT" for origin in client_network.PREVIEW_ORIGINS}})
         origin = "https://auth.openai.com"
-        device.observe.return_value = {"generation":4, "events":[
-            {"target":origin, "result":"confirmed_generation_changed", "generation":4, "route":"DIRECT"}]}
+        device.observe.side_effect = [{"generation":3, "routes":confirmed.approval_context['routes']},
+            {"generation":4, "events":[
+            {"target":origin, "result":"confirmed_generation_changed", "generation":4, "route":"DIRECT"}]}]
         def cached(child):
             scope = urlsplit(child).username.partition(".")[2]
             return {"coverage":"recent_connections_only", "generation":3, "events":[
@@ -769,13 +786,121 @@ class ReauthorizationTests(unittest.TestCase):
                 op['diagnostics']['network'] = {'coverage':'recent_connections_only','events':events,'generation':4}
                 self.assertEqual(quota.device_poll_transport_evidence(op), expected)
 
+    def test_started_poll_failure_with_socket_closure_keeps_shared_protection(self):
+        import time
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.network import client_network
+        account = self.account()
+        directory = self.manager.directory(account['id'])
+        (directory / 'codex/auth.json').unlink()
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device.server.server_port = 9
+        routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
+        route = client_network.ConfirmedRoute(device, {'generation':3,'routes':routes,'observed_at':time.time()})
+        device.observe.side_effect = [{'generation':3,'routes':routes}, {'generation':4,'routes':routes,'events':[
+            {'target':'https://auth.openai.com','result':'confirmed_generation_changed','generation':4}]}]
+        self.scenario = 'login_poll_transport'
+        with mock.patch.object(ca.network_policy, 'endpoint', return_value=route.endpoint):
+            self.manager.start(account['id'], login_only=True, network_route=route)
+            failed = self.wait(account['id'])
+        state = self.manager.controls.read('codex')
+        self.assertEqual(state['pause']['source']['operation_id'], failed['operation']['id'])
+        self.assertEqual(quota.device_poll_transport_evidence(failed['operation']), 'confirmed_generation_changed')
+        before = len(self.spawned)
+        other = self.account('other@example.test', 'other-workspace')
+        fresh = client_network.ConfirmedRoute(device, {'generation':4,'routes':routes,'observed_at':time.time()})
+        device.observe.side_effect = None
+        device.observe.return_value = {'generation':4,'routes':routes}
+        self.manager.start(other['id'], refresh_only=True, network_route=fresh)
+        self.assertEqual(self.wait(other['id'])['operation']['failure']['category'], 'locallyPaused')
+        self.assertEqual(len(self.spawned), before)
+        self.manager.controls.resume('codex', state['pause']['id'])
+        self.assertEqual(len(self.spawned), before, 'release never starts a new device code or query')
+
+    def test_first_reauthorization_rejected_before_start_retains_original_task(self):
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.network import client_network
+        account, binding = self.seed()
+        directory = self.manager.directory(account['id'])
+        original = self.manager.read(directory)
+        state = self.manager.controls.read('codex')
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device.server.server_port = 9
+        routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
+        old = client_network.ConfirmedRoute(device, {'generation':3, 'routes':routes})
+        for observation in ({'generation':4, 'routes':routes}, {}):
+            with self.subTest(observation=observation):
+                with mock.patch.object(self.manager, 'launch') as launch:
+                    self.manager.start_reauthorization(account['id'], binding,
+                        publication=self.publication, network_route=old)
+                device.observe.return_value = observation
+                self.manager.launch(launch.call_args.args[0])
+                self.wait(account['id'])
+                self.assertEqual(self.manager.read(directory), original)
+                self.assertEqual(self.manager.controls.read('codex'), state)
+                self.assertEqual(self.spawned, [])
+                self.assertEqual(self.manager.reauthorization_binding(self.manager.read(directory),
+                    self.manager.controls.read('codex')), binding)
+        fresh = client_network.ConfirmedRoute(device, {'generation':4, 'routes':routes})
+        device.observe.return_value = {'generation':4, 'routes':routes}
+        with mock.patch.object(ca.network_policy, 'endpoint', side_effect=lambda: ca.network_policy._selected_route.get()):
+            self.manager.start_reauthorization(account['id'], binding,
+                publication=self.publication, network_route=fresh)
+            result = self.wait(account['id'])
+        self.assertEqual(result['operation']['id'], self.original_id)
+        self.assertEqual(result['operation']['stage'], 'succeeded')
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_queued_stale_confirmation_starts_no_rpc_and_new_confirmation_is_independent(self):
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.network import client_network
+        a, b = self.account(), self.account('independent@example.test', 'independent-workspace')
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device.server.server_port = 9
+        routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
+        old = client_network.ConfirmedRoute(device, {'generation':3, 'routes':routes})
+        with mock.patch.object(self.manager, 'launch') as launch:
+            self.manager.start(a['id'], refresh_only=True, network_route=old)
+        device.observe.return_value = {'generation':4,'routes':routes}
+        self.manager.launch(launch.call_args.args[0])
+        failed = self.wait(a['id'])
+        self.assertEqual(failed['operation']['stage'], 'failed')
+        self.assertEqual(failed['operation']['failure']['category'], 'locallyPaused')
+        self.assertEqual(self.spawned, [])
+        self.assertIsNone(self.manager.controls.read('codex').get('pause'))
+        fresh = client_network.ConfirmedRoute(device, {'generation':4,'routes':routes})
+        with mock.patch.object(ca.network_policy, 'endpoint', side_effect=lambda: ca.network_policy._selected_route.get()):
+            self.manager.start(b['id'], refresh_only=True, network_route=fresh)
+            self.assertEqual(self.wait(b['id'])['operation']['stage'], 'succeeded')
+        self.manager.start(a['id'], refresh_only=True, network_route=old)
+        self.assertEqual(self.wait(a['id'])['operation']['stage'], 'failed')
+        self.assertEqual(len(self.spawned), 1)
+        device.observe.side_effect = client_network.NetworkError('fixture observation unavailable')
+        self.manager.start(a['id'], refresh_only=True, network_route=fresh)
+        unavailable = self.wait(a['id'])
+        self.assertEqual(unavailable['operation']['failure']['category'], 'locallyPaused')
+        self.assertNotIn('确认已失效', unavailable['operation']['detail'])
+        self.assertEqual(len(self.spawned), 1)
+
     def test_interrupted_device_poll_reauthorizes_only_after_matching_shared_ack(self):
         self.run_interrupted_device_poll("confirmed_generation_changed")
 
     def test_device_poll_transport_failure_with_only_prior_connections(self):
         self.run_interrupted_device_poll("prior_connections_only")
 
-    def run_interrupted_device_poll(self, expected_evidence):
+    def test_saved_same_identity_credential_restores_interrupted_task_without_device_code(self):
+        self.run_interrupted_device_poll("confirmed_generation_changed", verify_saved=True)
+
+    def test_saved_login_changed_after_read_does_not_publish_or_clear_pause(self):
+        self.run_interrupted_device_poll("confirmed_generation_changed", verify_saved=True, verification_outcome='changed_after_read')
+
+    def test_saved_login_quota_failure_retains_task_without_login_or_retry(self):
+        self.run_interrupted_device_poll("confirmed_generation_changed", verify_saved=True, verification_outcome='prequota_failure')
+
+    def test_saved_login_local_commit_resumes_without_repeating_provider_work(self):
+        self.run_interrupted_device_poll("confirmed_generation_changed", verify_saved=True, verification_outcome='save_failure')
+
+    def run_interrupted_device_poll(self, expected_evidence, *, verify_saved=False, verification_outcome=None):
         import copy
         from agent_monitor.accounts import account_holds, codex_accounts as ca
         from agent_monitor.snapshots import exporter
@@ -831,6 +956,23 @@ class ReauthorizationTests(unittest.TestCase):
         expected = {k:v for k,v in initial.items() if k!='pause_scope'}
         self.assertEqual(current, {**expected, 'pause_id':state['pause']['id']})
         self.assertEqual(current['operation_id'], self.original_id)
+        legacy_shared = self.manager.controls.read('codex')
+        legacy_shared.pop('acknowledgements', None)
+        self.manager.controls._save('codex', legacy_shared)
+        legacy_local = copy.deepcopy(state)
+        legacy_local['pause'].pop('shared_pause_id', None)
+        self.assertEqual(self.manager.reauthorization_binding(record, legacy_local, pause_scope='account'), current)
+        # Another account's ordinary pause/resume must not consume this
+        # account's explicit acknowledgement or its original task binding.
+        import uuid
+        other = self.manager.controls.acquire('codex')
+        other.pause('operationFailed', source={'profile_id': str(uuid.uuid4()),
+            'operation_id': str(uuid.uuid4()), 'action': 'login'})
+        other.close()
+        self.assertIsNone(binding(), 'an active shared risk still blocks A')
+        other_pause = self.manager.controls.read('codex')['pause']
+        self.manager.controls.resume('codex', other_pause['id'])
+        self.assertEqual(binding(), current, 'B must not erase the acknowledged A task')
         with self.assertRaises(ca.ActionError):
             self.start(account, {**current, 'pause_scope':'account'})
         old_auth = path.read_text()
@@ -838,13 +980,20 @@ class ReauthorizationTests(unittest.TestCase):
         changed_auth["tokens"]["access_token"] = "replaced-fixture"
         path.write_text(json.dumps(changed_auth))
         self.assertIsNone(binding(), 'a changed credential needs its own verification')
+        with mock.patch.object(exporter, 'ROOT', self.root), mock.patch('agent_monitor.hub_config.is_hub', return_value=True), mock.patch.object(ca, 'manager', self.manager):
+            changed_status = quota_recovery.local_status(profile='monitor-'+pid, pause_scope='account')
+            self.assertIsNone(changed_status['account']['login_recovery'])
+            self.assertTrue(changed_status['account']['replacement_credential_available'])
+            self.assertEqual(changed_status['account']['credential_recovery']['operation_id'], self.original_id)
+            self.assertEqual(changed_status['account']['credential_recovery']['credential_digest'], quota.credential_digest(path))
         path.write_text(old_auth)
         for name in ('spent', 'foreign-scope', 'provider-error', 'no-auth-target', 'changed-identity',
-                     'wrong-parent', 'later-connection', 'mixed-generation', 'message-sent'):
+                     'wrong-parent', 'later-connection', 'mixed-generation', 'message-sent', 'other-pause-generation'):
             with self.subTest(name=name):
                 r, held = copy.deepcopy(record), copy.deepcopy(state)
                 action = r['operation']
                 if name == 'spent': held['pause']['probe_attempt'] = {'id':'used'}
+                if name == 'other-pause-generation': held['pause']['shared_pause_id'] = 'f'*32
                 if name == 'foreign-scope': action['diagnostics']['network']['events'][0]['scope']='b'*32
                 if name == 'provider-error': action['diagnostics']['login_completion']['detail']='unspecified failure'
                 observed = action['diagnostics']['network']['events']
@@ -876,20 +1025,32 @@ class ReauthorizationTests(unittest.TestCase):
                 diagnostics['network_at_failure'] = unusable
                 self.assertIsNone(binding(), 'old connections cannot override a newer unusable observation')
             del diagnostics['network_at_failure']
-        with mock.patch.object(exporter, 'ROOT', self.root), mock.patch('agent_monitor.hub_config.is_hub', return_value=True), mock.patch.object(ca, 'manager', self.manager):
+        if verify_saved:
+            path.write_text(json.dumps(changed_auth))
+            old_auth = path.read_text()
+            current = self.manager.reauthorization_binding(record, state, pause_scope='account', verify_saved=True)
+        mode = 'verify_login' if verify_saved else 'reauthorize'
+        key = 'credential_recovery' if verify_saved else 'login_recovery'
+        from agent_monitor.network import client_network
+        import time
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device.server.server_port = 9
+        routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
+        route = client_network.ConfirmedRoute(device, {'generation':4, 'routes':routes, 'observed_at':time.time()})
+        device.observe.return_value = {'generation':4, 'routes':routes}
+        with mock.patch.object(exporter, 'ROOT', self.root), mock.patch('agent_monitor.hub_config.is_hub', return_value=True), mock.patch.object(ca, 'manager', self.manager), mock.patch.object(ca.network_policy, 'endpoint', side_effect=lambda: ca.network_policy._selected_route.get()):
             profile = 'monitor-'+pid
             status = quota_recovery.local_status(profile=profile, pause_scope='account')
-            self.assertEqual(status['account']['login_recovery'], {**current, 'pause_scope':'account'})
-            self.assertEqual(status['account']['login_transport_evidence'], expected_evidence)
-            args = {**status['account']['login_recovery'], 'mode':'reauthorize', 'profile':profile}
+            self.assertEqual(status['account'][key], {**current, 'pause_scope':'account'})
+            if not verify_saved:
+                self.assertEqual(status['account']['login_transport_evidence'], expected_evidence)
+            args = {**status['account'][key], 'mode':mode, 'profile':profile}
             context = status['network_context']
             self.assertEqual(context, quota_recovery.managed_network_context(args, context))
             with self.assertRaises(ca.ActionError):
                 quota_recovery.managed_network_context({**args, 'mode':'renew_auth'}, context)
-            route = mock.Mock(id='fixture-device', label='laptop', approval_context={'generation':4},
-                endpoint='http://agent-monitor:fixture@127.0.0.1:9')
             self.manager.bind_recovery_network(pid, self.original_id, current['pause_id'], context, route,
-                mode='reauthorize', pause_scope='account')
+                mode=mode, pause_scope='account')
             # Change the file after the worker owns both admission locks, before
             # the account probe may be consumed. The queued job must roll back.
             previous_view = self.manager.view(path.parent.parent)
@@ -897,6 +1058,42 @@ class ReauthorizationTests(unittest.TestCase):
             previous_shared = self.manager.controls.read('codex')
             previous_calls = self.calls(account)
             peers = len(self.spawned)
+            if verify_saved and verification_outcome is None:
+                # Route.consume preceded this queue. A later mismatch or unknown
+                # observation must leave A's original task and probe untouched.
+                for observation in ({'generation':5, 'routes':routes}, {},
+                                    client_network.NetworkError('fixture observation unavailable')):
+                    with self.subTest(queued_route=type(observation).__name__):
+                        with mock.patch.object(self.manager, 'launch') as launch:
+                            self.manager.start_reauthorization(pid, status['account'][key],
+                                publication=self.publication, network_route=route, verify_saved=True)
+                        device.observe.side_effect = observation if isinstance(observation, Exception) else None
+                        device.observe.return_value = observation
+                        self.manager.launch(launch.call_args.args[0])
+                        restored = self.wait(pid)
+                        self.assertEqual(restored['operation'], previous_view['operation'])
+                        self.assertEqual(local.read('codex'), previous_state)
+                        self.assertEqual(len(self.spawned), peers)
+                        self.assertIsNone(self.manager.controls.read('codex').get('pause'))
+                device.observe.side_effect = None
+                device.observe.return_value = {'generation':5, 'routes':routes}
+                fresh = client_network.ConfirmedRoute(device, {'generation':5,'routes':routes,'observed_at':time.time()})
+                other = self.account('independent@example.test', 'independent-workspace')
+                self.scenario = 'success'
+                self.manager.start(other['id'], refresh_only=True, network_route=fresh)
+                self.assertEqual(self.wait(other['id'])['operation']['stage'], 'succeeded')
+                self.assertEqual(len(self.spawned), peers+1)
+                self.assertEqual(local.read('codex'), previous_state)
+                with mock.patch.object(self.manager, 'launch') as launch:
+                    self.manager.start_reauthorization(pid, status['account'][key],
+                        publication=self.publication, network_route=route, verify_saved=True)
+                self.manager.launch(launch.call_args.args[0])
+                self.assertEqual(self.wait(pid)['operation'], previous_view['operation'])
+                self.assertEqual(len(self.spawned), peers+1, 'B success cannot revalidate A old confirmation')
+                self.assertEqual(local.read('codex'), previous_state)
+                peers += 1
+                # Subsequent cases use a new independently observed confirmation.
+                route = client_network.ConfirmedRoute(device, {'generation':5,'routes':routes,'observed_at':time.time()})
             lock = ca.Controls._lock
             for change in ('same_account_new_access', 'different_workspace', 'removed_file'):
                 with self.subTest(queued_credential=change):
@@ -917,7 +1114,7 @@ class ReauthorizationTests(unittest.TestCase):
                         return handle
                     with mock.patch.object(self.manager, 'launch') as launch:
                         queued = self.manager.start_reauthorization(
-                            pid, status['account']['login_recovery'], publication=self.publication, network_route=route)
+                            pid, status['account'][key], publication=self.publication, network_route=route, verify_saved=verify_saved)
                     with mock.patch.object(ca.Controls, '_lock', acquire_lock):
                         self.manager.launch(launch.call_args.args[0])
                         restored = self.wait(pid)
@@ -934,19 +1131,50 @@ class ReauthorizationTests(unittest.TestCase):
                     self.assertEqual(self.calls(account), previous_calls)
                     self.assertEqual(len(self.spawned), peers)
                     path.write_text(old_auth)
-            self.scenario='success'
-            self.manager.start_reauthorization(
-                pid, status['account']['login_recovery'], publication=self.publication, network_route=route)
-            success = self.wait(pid)
+            self.scenario='prequota_failure' if verification_outcome == 'prequota_failure' else 'success'
+            from contextlib import ExitStack
+            from agent_monitor.quota import quota_service
+            with ExitStack() as faults:
+                if verification_outcome == 'changed_after_read':
+                    original_read = quota.read_bound
+                    def change_after_read(*args, **kwargs):
+                        result = original_read(*args, **kwargs)
+                        changed = json.loads(path.read_text())
+                        changed['tokens']['access_token'] = 'unapproved-later-generation'
+                        path.write_text(json.dumps(changed))
+                        return result
+                    faults.enter_context(mock.patch.object(quota, 'read_bound', side_effect=change_after_read))
+                if verification_outcome == 'save_failure':
+                    faults.enter_context(mock.patch.object(quota_service, 'record_codex_reading', side_effect=OSError('fixture save failure')))
+                self.manager.start_reauthorization(
+                    pid, status['account'][key], publication=self.publication, network_route=route, verify_saved=verify_saved)
+                success = self.wait(pid)
+            if verification_outcome:
+                self.assertEqual(success['operation']['stage'], 'failed')
+                self.assertEqual(success['operation']['recovery']['original_operation']['id'], self.original_id)
+                self.assertIsNotNone(local.read('codex').get('pause'))
+                methods = [c.get('method') for c in self.calls(account)]
+                self.assertEqual(methods.count('account/login/start'), 1)
+                self.assertEqual(methods.count('account/rateLimits/read'), 1)
+                self.assertNotIn('turn/start', methods)
+                if verification_outcome != 'save_failure':
+                    self.assertIsNone(success['operation'].get('candidate_quota'))
+                    return
+                before_commit = self.calls(account)
+                self.manager.commit_saved_recovery(pid, success['operation']['id'], local.read('codex')['pause']['id'],
+                    publication=self.publication, pause_scope='account')
+                success = self.manager.view(path.parent.parent)
+                self.assertEqual(self.calls(account), before_commit)
         self.assertEqual(success['operation']['stage'], 'succeeded', success['operation'].get('detail'))
         self.assertEqual(success['operation']['id'], self.original_id)
         self.assertEqual(success['operation']['recovery']['interrupted_login']['id'], failed['id'])
         self.assertNotIn('recovery', success['operation']['recovery']['interrupted_login'])
         self.assertEqual(success['operation']['network_context']['preview']['generation'], 3)
-        self.assertEqual(local.read('codex')['last_recovery']['network_context']['preview']['generation'], 4)
+        self.assertEqual(local.read('codex')['last_recovery']['network_context']['preview']['generation'], route.approval_context['generation'])
         self.assertIsNone(local.read('codex').get('pause'))
+        self.assertEqual(local.read('codex')['last_recovery']['request']['mode'], mode)
         methods = [c.get('method') for c in self.calls(account)]
-        self.assertEqual(methods.count('account/login/start'), 2)
+        self.assertEqual(methods.count('account/login/start'), 1 if verify_saved else 2)
         self.assertEqual(methods.count('account/rateLimits/read'), 1)
         self.assertNotIn('turn/start', methods)
 
@@ -981,6 +1209,7 @@ class ReauthorizationTests(unittest.TestCase):
 
     def test_changed_pause_before_admission_starts_no_peer(self):
         account,binding=self.seed()
+        original=self.manager.read(self.manager.directory(account['id']))
         with mock.patch.object(self.manager,'launch') as launch:
             self.start(account,binding)
             prepared=launch.call_args.args[0]
@@ -988,7 +1217,8 @@ class ReauthorizationTests(unittest.TestCase):
         self.manager.controls._save('codex',state)
         self.manager.launch(prepared)
         result=self.wait(account['id'])
-        self.assertEqual(result['operation']['failure']['category'],'locallyPaused')
+        self.assertEqual(result['operation'],original['operation'])
+        self.assertEqual(self.manager.controls.read('codex'),state)
         self.assertEqual(self.spawned,[])
 
     def test_cancel_and_manager_restart_retain_original_quota_binding(self):

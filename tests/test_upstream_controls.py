@@ -82,6 +82,47 @@ class UpstreamControlsTests(unittest.TestCase):
                 with self.assertRaises(Paused):
                     self.controls.resume("codex", "unreadable")
 
+    def test_acknowledgements_survive_another_account_and_bind_pause_generation(self):
+        import uuid
+        sources = [dict(profile_id=str(uuid.uuid4()), operation_id=str(uuid.uuid4()), action="login")
+                   for _ in range(2)]
+        pauses = []
+        for source in sources:
+            lease = self.controls.acquire("codex")
+            lease.pause("operationFailed", source=source)
+            lease.close()
+            pause = self.controls.read("codex")["pause"]
+            pauses.append(pause)
+            self.controls.resume("codex", pause["id"])
+        state = Controls(self.root).read("codex")
+        for source, pause in zip(sources, pauses):
+            receipt = state.get("acknowledgements", {}).get(source["profile_id"])
+            self.assertIsNotNone(receipt)
+            self.assertEqual(receipt["id"], pause["id"])
+            self.assertEqual(receipt["source"], source)
+        with self.assertRaises(Paused):
+            self.controls.resume("codex", pauses[0]["id"])
+
+    def test_preflight_runs_under_lock_before_probe_and_never_clears_existing_protection(self):
+        lease = self.controls.acquire("codex")
+        lease.pause("operationFailed")
+        lease.close()
+        original = self.controls.read("codex")
+        calls = []
+        def refuse():
+            calls.append(True)
+            with self.assertRaises(Busy):
+                self.controls.acquire("codex")
+            self.assertEqual(self.controls.read("codex"), original)
+            raise ValueError("fixture local preflight rejection")
+        with self.assertRaises(Paused):
+            self.controls.acquire("codex", before_start=refuse)
+        self.assertEqual(calls, [])
+        with self.assertRaises(ValueError):
+            self.controls.acquire("codex", probe_pause_id=original["pause"]["id"], before_start=refuse)
+        self.assertEqual(calls, [True])
+        self.assertEqual(self.controls.read("codex"), original)
+
     def test_recovery_retains_original_failure_after_a_later_pause(self):
         lease = self.controls.acquire("codex")
         lease.pause("quotaRefreshFailed", failure={"stage": "quota_read", "rpc_code": -32603,

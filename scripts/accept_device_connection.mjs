@@ -361,6 +361,27 @@ try {
     assert.equal((await stats()).recoveries.length,1,'layered guidance issues no automatic request or acknowledgement');
     await bt('screenshot',path.join(root,'account-scopes.png'));
     console.log('PASS: two account targets switch safely; one confirmed recovery clears only its target; reload retains the other hold; independent account remains usable. Synthetic API fixture only.');
+    await configure({paused:false,saved_login:true});
+    await bt('open',url);
+    await until('saved login recovery target',()=>read(`!!document.querySelector('${repair('1')}')`));
+    await click(repair('1'),`document.querySelector('${panel} h3')?.textContent==='已检测到此账号的新凭据'`);
+    assert.equal(await read(`document.querySelector('${panel} [data-recovery-action=reauthorize]').hidden`),true);
+    await click(probe,"!!document.querySelector('dialog.account-egress-dialog[open]')");
+    await click('dialog[open] button:not(.btn-primary)',`document.querySelector('${panel} [role=status]').textContent.includes('已取消检查')`);
+    assert.equal((await stats()).recoveries.length,1);
+    await click(probe,"!!document.querySelector('dialog.account-egress-dialog[open]')");
+    await until('saved credential preview ready',()=>read("!document.querySelector('dialog.account-egress-dialog .btn-primary').disabled"));
+    await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${panel} h3')?.textContent==='此账号当前没有配额暂停'`);
+    const verified=(await stats()).recoveries;
+    assert.equal(verified.length,2);
+    assert.equal(verified[1].mode,'verify_login');
+    assert.equal(verified[1].operation_id,'retained-quota-operation');
+    assert.equal(verified[1].credential_digest,'b'.repeat(64));
+    assert.equal(verified[1].source_digest,'a'.repeat(64));
+    await bt('open',url);
+    await until('both account holds cleared after explicit actions',()=>read("document.querySelectorAll('[data-reader-state$=\":repair-login\"]').length===0"));
+    assert.equal((await stats()).recoveries.length,2,'reload never repeats the verification');
+    console.log('PASS: saved-login action preserves original operation and credential binding; preview cancellation sends nothing; one confirmed verification and reload retain the result. Synthetic API fixture only.');
   } else if (args['automatic-egress-only']) {
     await until('retained quota and local statistics',()=>read("document.querySelector('#today-cost').textContent.includes('12') && document.body.innerText.includes('alpha@example.test')"));
     // Follow the visible disclosure into the two account outcomes, without a recovery action.

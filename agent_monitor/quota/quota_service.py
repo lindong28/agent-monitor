@@ -799,7 +799,7 @@ def resolve_recovery_source(failure, root=None, *, discovered=False):
     return None, auth, None, "ambiguous" if candidates else reason
 
 
-def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None):
+def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None):
     """One operator-approved probe; retain the pause until its reading is saved."""
     root = Path(root) if root is not None else ROOT
     from agent_monitor.accounts.upstream_controls import Controls
@@ -828,6 +828,8 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
             (failure.get("account_fingerprint") and failure["account_fingerprint"] != fingerprint)):
         raise quota_refresh.LocalUnavailable("暂停来源或账号已变化；未开始探测，请更新状态。")
     options = {} if admitted_probe is None else {"admitted_probe": admitted_probe}
+    if network_route is not None:
+        options["network_route"] = network_route
     bound_source = None
     if pause_scope == "account":
         if not profile:

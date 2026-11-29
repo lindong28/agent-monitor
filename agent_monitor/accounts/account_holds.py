@@ -55,12 +55,12 @@ def remember_rejection(state_root, account_id, label, digest):
         lease.close()
 
 
-def acquire(state_root, account_id, label, *, pause_id, replacement=False, before_probe=None, **options):
+def acquire(state_root, account_id, label, *, pause_id, replacement=False, before_probe=None, before_start=None, **options):
     """Keep the shared lane authoritative while probing one account pause."""
     shared = Controls(Path(state_root) / "upstream_controls").acquire("codex", **options)
     try:
         local = controls(state_root, account_id, label).acquire("codex", probe_pause_id=pause_id,
-            replacement=replacement, before_probe=before_probe, **options)
+            replacement=replacement, before_probe=before_probe, before_start=before_start, **options)
     except BaseException:
         shared.close()
         raise
@@ -75,7 +75,9 @@ class ScopedLease:
     def pause(self, reason="unknown", *, failure=None, source=None):
         self.local.pause(reason, failure=failure, source=source)
         if reason != "localRecoveryCommitFailed":
-            self.shared.pause(reason, failure=failure, source=source)
+            shared = self.shared.pause(reason, failure=failure, source=source)
+            self.local.state["pause"]["shared_pause_id"] = shared["id"]
+            self.local.controls._save("codex", self.local.state)
 
     def pause_local(self, reason, *, failure=None, source=None):
         self.local.pause(reason, failure=failure, source=source)

@@ -2,6 +2,14 @@
 
 Reader: Agent. These source observations are outside the 2026-10-28 recovery guidance change; they are not evidence of the incident's root cause.
 
+## ISSUE-LOGIN-20261129-f3b9 — Device polling interruption and scoped recovery
+
+Status: product continuation repaired locally; device/provider cause remains unconfirmed. Owner: agent-monitor account/network maintenance. Continue investigation when a newly authorized login reproduces the failure or existing connector evidence can distinguish its cause; do not contact the provider solely to close this observation.
+
+The retained incident has an exact device-token transport error and a failed login, with no message or quota read. Connector evidence can establish invalidation of an operation's confirmed generation, or only earlier successful connections. Neither identifies the configuration-change trigger nor proves provider acceptance. Keep those conclusions separate. The previous shared `last_pause` slot could lose account A's acknowledged recovery after account B was paused and released. The acknowledgement map now preserves each account's operation and pause generation, including compatible legacy state. Started polling failures retain shared protection even when a tunnel closure is recorded. Only a preflight on an unused confirmation, before any RPC child exists, can establish a local admission refusal; unavailable preflight evidence also blocks startup. Failure handling collects the connector evidence before retaining the applicable shared pause.
+
+The backend also lacked an original-task continuation when the interrupted account already contained new same-identity credentials. A replacement-only UI indication was insufficient: the old managed quota entry rejected the retained login operation. `verify_login` now binds the saved credential generation to a one-time confirmation and returns one valid quota read to the original task; device-code issuance remains a separate human action. See [operations](../operations/services.md#paused-codex-quota-queries) for release, recovery and downgrade steps, and the two linked decisions for authority boundaries. The isolated service/HTTP/connector/UI regressions do not establish current live-provider recovery. Real release acceptance belongs to the deploying operator.
+
 ## Hub forwarding loop detection through the HTTP bridge
 
 Owner: Hub forwarding maintenance. The existing adapter test observes the hop marker before the HTTP bridge. Verify end-to-end loop detection across the supported forwarding path when maintaining this boundary. The observed overview connection timeout occurred before forwarding and has a [separate recovery path](../adr/20261125-7c58-hub-read-timeout.md).

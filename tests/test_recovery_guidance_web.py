@@ -256,7 +256,7 @@ async function render(changes={}, error=false) {
       fetch:async(url,options)=>{
         if(options?.method==='POST') {
           submitted=JSON.parse(options.body);
-          if(submitted.mode==='reauthorize') {
+          if(submitted.mode==='reauthorize'||submitted.mode==='verify_login') {
             current={...current,active:{id:'pending-login'}};
             return {ok:true,status:202,json:async()=>({ok:true,login_pending:true})};
           }
@@ -301,8 +301,8 @@ async function render(changes={}, error=false) {
     await action(canLogin,'reauthorize').click();
     assert.equal(preview.approval_action,'quota-login-recovery');
     assert.equal(submitted.mode,'reauthorize');
-    assert.equal(submitted.operation_id,'fixture-operation');
-    assert.deepEqual(preview.approval_scope.slice(-2),['reauthorize','fixture-operation']);
+    assert.equal(submitted.operation_id,'original-operation');
+    assert.deepEqual(preview.approval_scope.slice(-2),['reauthorize','original-operation']);
     assert.doesNotMatch(canLogin.textContent,/本次配额读取成功/,'queued login is not a successful quota observation');
     current={...current,active:null,pause:{id:'route-interrupted',source:{action:'login'}},
       account:{...current.account,login_recovery:{...current.account.login_recovery,pause_id:'route-interrupted'}}};
@@ -318,6 +318,19 @@ async function render(changes={}, error=false) {
     assert.match(visibleText(confirmedChange),/认证连接.*出口确认已失效/);
     assert.equal(action(interrupted,'probe').hidden,true);
     assert.equal(action(interrupted,'reauthorize').hidden,false);
+    current={...current,account:{...current.account,login_recovery:null,replacement_credential_available:true,
+      credential_recovery:{pause_id:current.pause.id,operation_id:'original-operation',source_digest:'a'.repeat(64),credential_digest:'b'.repeat(64)}}};
+    const savedLogin=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
+    assert.equal(action(savedLogin,'reauthorize').hidden,true);
+    assert.equal(action(savedLogin,'probe').hidden,false);
+    await action(savedLogin,'probe').click();
+    assert.equal(preview.approval_action,'quota-recovery');
+    assert.equal(submitted.mode,'verify_login');
+    assert.equal(submitted.operation_id,'original-operation');
+    assert.equal(submitted.credential_digest,'b'.repeat(64));
+    assert.deepEqual(preview.approval_scope.slice(-2),['a'.repeat(64),'b'.repeat(64)]);
+    assert.doesNotMatch(savedLogin.textContent,/本次配额读取成功/);
+    current={...current,active:null,account:{...current.account,credential_recovery:null,replacement_credential_available:false}};
     current={...current,active:null,pause:{id:'local-commit-pause',failure:{stage:'recovery_commit',kind:'exception',error_type:'OSError'}}};
     const localCommit=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'});await settle();
     assert.match(visibleText(localCommit),/本地结清未完成/);

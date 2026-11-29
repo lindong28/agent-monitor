@@ -27,21 +27,26 @@ def validate_exclusions(value):
 
 def validate_request(value):
     fields = {"machine", "account_id", "account_label", "pause_id"}
-    if (not isinstance(value, dict) or set(value) - {"profile", "mode", "operation_id", "pause_scope", "source_digest"} != fields
+    if (not isinstance(value, dict) or set(value) - {"profile", "mode", "operation_id", "pause_scope", "source_digest", "credential_digest"} != fields
             or any(not isinstance(value[k], str) or not value[k] or len(value[k]) > 256 for k in fields)
             or not re.fullmatch(r"[0-9a-f]{32}", value["pause_id"])):
         raise ValueError("请指定机器、完整账号身份和当前暂停标识。")
     if "profile" in value and (not isinstance(value["profile"], str) or (value["profile"] and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", value["profile"]))):
         raise ValueError("账号来源无效。")
-    if "mode" in value and (not isinstance(value["mode"], str) or value["mode"] not in {"renew_auth", "reauthorize"}
-            or value["mode"] == "reauthorize" and not is_monitor_recovery(value.get("profile"), value.get("pause_scope"))):
+    if "mode" in value and (not isinstance(value["mode"], str) or value["mode"] not in {"renew_auth", "reauthorize", "verify_login"}
+            or value["mode"] in {"reauthorize", "verify_login"} and not is_monitor_recovery(value.get("profile"), value.get("pause_scope"))):
         raise ValueError("认证修复模式或账号来源无效。")
-    if "source_digest" in value and (value.get("mode") != "renew_auth" or not isinstance(value["source_digest"], str)
+    if "source_digest" in value and (value.get("mode") not in {"renew_auth", "verify_login"} or not isinstance(value["source_digest"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", value["source_digest"])):
         raise ValueError("认证来源标识无效。")
+    if ("credential_digest" in value and value.get("mode") != "verify_login"
+            or value.get("mode") == "verify_login" and (value.get("pause_scope") != "account"
+                or not value.get("source_digest") or not isinstance(value.get("credential_digest"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", value["credential_digest"]))):
+        raise ValueError("复验必须绑定已保存凭据的来源与代次。")
     if value.get("mode") == "renew_auth" and not is_monitor_recovery(value.get("profile"), value.get("pause_scope")) and not value.get("source_digest"):
         raise ValueError("认证修复必须绑定原凭据来源，请更新状态。")
-    if value.get("mode") == "reauthorize" or "operation_id" in value and is_monitor_recovery(value.get("profile"), value.get("pause_scope")):
+    if value.get("mode") in {"reauthorize", "verify_login"} or "operation_id" in value and is_monitor_recovery(value.get("profile"), value.get("pause_scope")):
         try:
             if str(uuid.UUID(value["operation_id"])) != value["operation_id"]:
                 raise ValueError()
@@ -76,7 +81,8 @@ def approval_scope(value):
     scope = scope + [value["mode"]] if "mode" in value else scope
     scope = scope + [value["operation_id"]] if "operation_id" in value else scope
     scope = scope + [value["pause_scope"]] if value.get("pause_scope") else scope
-    return scope + [value["source_digest"]] if "source_digest" in value else scope
+    scope = scope + [value["source_digest"]] if "source_digest" in value else scope
+    return scope + [value["credential_digest"]] if "credential_digest" in value else scope
 
 
 def managed_network_context(value, supplied):
@@ -92,6 +98,10 @@ def managed_network_context(value, supplied):
     controls = (account_holds.controls(manager.root.parent, record.get("account_id"), record["email"])
                 if value.get("pause_scope") == "account" else manager.controls)
     state = controls.read("codex")
+    if value.get("mode") == "verify_login":
+        binding = manager.reauthorization_binding(record, state, pause_scope=value.get("pause_scope"), verify_saved=True)
+        if not binding or any(binding.get(key) != value.get(key) for key in ("source_digest", "credential_digest")):
+            raise codex_accounts.ActionError("已保存凭据的来源或代次已变化，请更新状态后重新确认。", 409)
     if (record.get("account_id") != value["account_id"] or record.get("email", "").casefold() != value["account_label"].casefold()
             or supplied != context or not manager.matches_recovery_task(record, state, value.get("operation_id"),
                 mode=value.get("mode"), pause_scope=value.get("pause_scope"))
@@ -174,6 +184,7 @@ def local_status(*, profile=None, pause_scope=None):
     auth_recovery_available = False
     source_digest = None
     login_recovery = None
+    credential_recovery = None
     login_transport_evidence = None
     local_commit = None
     from agent_monitor.quota import codex_quota
@@ -188,10 +199,13 @@ def local_status(*, profile=None, pause_scope=None):
                     login_recovery = codex_quota.interrupted_login_binding(record, state, shared, auth)
                     if login_recovery:
                         login_transport_evidence = codex_quota.device_poll_transport_evidence(record["operation"])
+                    else:
+                        credential_recovery = codex_quota.saved_login_binding(record, state, shared, auth)
+                        replacement_available = bool(credential_recovery)
                 from agent_monitor.quota.codex_quota import local_commit_context
                 local_commit = local_commit_context(record, state)
                 if pause_scope == "account":
-                    for binding in (login_recovery, local_commit):
+                    for binding in (login_recovery, credential_recovery, local_commit):
                         if binding:
                             binding["pause_scope"] = "account"
             operation = record.get("operation") or {}
@@ -229,6 +243,7 @@ def local_status(*, profile=None, pause_scope=None):
                         "replacement_credential_available": replacement_available and not blocked_reason,
                         "source_digest": source_digest,
                         "login_recovery": login_recovery,
+                        "credential_recovery": credential_recovery,
                         **({"login_transport_evidence": login_transport_evidence} if login_transport_evidence else {}),
                         "local_commit": local_commit,
                         "account_quota_pause": (account_holds.controls(exporter.ROOT / "state", account.account_id,
@@ -292,7 +307,7 @@ def local_recovery(value, *, network_route=None):
     from agent_monitor.quota import quota_refresh
     from agent_monitor.accounts.upstream_controls import Controls
     validate_request(value)
-    if value.get("mode") == "reauthorize":
+    if value.get("mode") in {"reauthorize", "verify_login"}:
         raise ValueError("重新授权需要账号主机的异步 Web 入口；未发出请求。")
     # Establish the implementation identity before the irreversible provider read.
     commit = exporter.exporter_version()
@@ -315,6 +330,8 @@ def local_recovery(value, *, network_route=None):
             route = network_policy.child_environment(os.environ, scope=uuid.uuid4().hex)[network_policy.INTERNAL]
         with network_policy.using_route(route):
             options = {"renew_auth": True} if value.get("mode") == "renew_auth" else {}
+            if network_route:
+                options["network_route"] = network_route
             if network_route and value.get("operation_id") and not value.get("mode"):
                 options["confirmed_operation_id"] = value["operation_id"]
             if "source_digest" in value:

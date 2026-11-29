@@ -42,6 +42,11 @@ class Controls:
             value = json.loads(path.read_text())
             if not isinstance(value, dict) or value.get("version") != 1:
                 raise ValueError()
+            for key in ("acknowledgements",):
+                items = value.get(key, {})
+                if (not isinstance(items, dict) or any(not isinstance(item, dict)
+                        or not isinstance(item.get("id"), str) for item in items.values())):
+                    raise ValueError()
             for key in ("active", "pause"):
                 item = value.get(key)
                 if item is not None and (not isinstance(item, dict) or not isinstance(item.get("id"), str)):
@@ -89,7 +94,7 @@ class Controls:
             raise
 
     def acquire(self, provider, *, cancelled=None, timeout=0, interval=0, probe_pause_id=None, replacement=False,
-                before_probe=None):
+                before_probe=None, before_start=None):
         cancelled = cancelled or threading.Event()
         handle = self._lock(provider, cancelled, timeout)
         try:
@@ -110,6 +115,8 @@ class Controls:
             delay = max(0, state.get("released_at", 0) + interval - time.time())
             if cancelled.wait(min(delay, interval)):
                 raise Busy("操作已取消，未开始新的上游请求。")
+            if before_start is not None:
+                before_start()
             if probe_pause_id is not None:
                 if before_probe is not None:
                     before_probe(state)
@@ -131,6 +138,12 @@ class Controls:
                 raise Paused("暂停状态已变化，请刷新页面后重新核对。")
             if pause["id"] == "unreadable":
                 raise Paused("保护状态无法读取，请修复本机状态文件；不能直接解除。")
+            # Preserve a legacy explicitly released source before another
+            # account replaces the compatibility last_pause slot.
+            legacy = state.get("last_pause") or {}
+            if ((legacy.get("source") or {}).get("profile_id") not in state.get("acknowledgements", {})):
+                _remember_acknowledgement(state, legacy)
+            _remember_acknowledgement(state, pause)
             state["last_pause"] = pause
             state.pop("pause", None)
             state.pop("active", None)
@@ -156,6 +169,13 @@ class Controls:
             self._save("codex", state)
         finally:
             handle.close()
+
+
+def _remember_acknowledgement(state, pause):
+    source = (pause or {}).get("source") or {}
+    if source.get("profile_id") and source.get("operation_id"):
+        state.setdefault("acknowledgements", {})[source["profile_id"]] = {
+            "id": pause["id"], "reason": pause.get("reason"), "source": dict(source)}
 
 
 def _pause_snapshot(pause):
@@ -188,16 +208,18 @@ class Lease:
         # Only fixed internal categories belong here; never upstream bodies/tokens.
         if self.state.get("pause"):
             self.state["last_pause"] = self.state["pause"]
-        self.state["pause"] = {"id": uuid.uuid4().hex, "reason": reason, "at": time.time()}
+        pause = {"id": uuid.uuid4().hex, "reason": reason, "at": time.time()}
         if failure:
-            self.state["pause"]["failure"] = diagnostics.safe_failure(failure)
+            pause["failure"] = diagnostics.safe_failure(failure)
         if source:
-            self.state["pause"]["source"] = {
+            pause["source"] = {
                 "profile_id": str(uuid.UUID(source["profile_id"])),
                 "operation_id": str(uuid.UUID(source["operation_id"])),
                 "action": source["action"] if source["action"] in ("quota", "login", "send") else "unknown",
             }
+        self.state["pause"] = pause
         self.controls._save(self.provider, self.state)
+        return pause
 
     def close(self, *, completed=True):
         if self.handle.closed:

@@ -37,6 +37,10 @@ class NetworkError(Exception):
         self.status = status
 
 
+class ConfirmationChanged(NetworkError):
+    """The owning connector positively rejected an unused route confirmation."""
+
+
 def confirmation(value):
     """Only route continuity goes into the transport capability; never account data."""
     if not isinstance(value, dict):
@@ -65,6 +69,12 @@ class ConfirmedRoute:
 
     def require(self):
         self._route.require()
+
+    def check_before_start(self):
+        """Local admission only; callers run this before creating any RPC peer."""
+        observed = confirmation(self._route.observe(deadline=time.monotonic() + 2))
+        if observed != self._confirmation:
+            raise ConfirmationChanged("设备出口确认已失效；本次未启动上游请求，请重新预览并确认。")
 
     def _child_scope(self, child_route):
         address = urlsplit(child_route)
