@@ -88,15 +88,13 @@ def managed_network_context(value, supplied):
         raise ValueError("此网络选择只适用于 Monitor 账号。")
     profile_id = profile[8:]
     record = manager.read(manager.directory(profile_id))
-    operation = record.get("operation") or {}
     context = manager.recovery_network_context(profile_id)
     controls = (account_holds.controls(manager.root.parent, record.get("account_id"), record["email"])
                 if value.get("pause_scope") == "account" else manager.controls)
     state = controls.read("codex")
     if (record.get("account_id") != value["account_id"] or record.get("email", "").casefold() != value["account_label"].casefold()
-            or operation.get("id") != value.get("operation_id") or supplied != context
-            or not codex_accounts.recoverable_quota_operation(record, state.get("pause"),
-                allow_post_send=not value.get("mode") and not value.get("pause_scope"))
+            or supplied != context or not manager.matches_recovery_task(record, state, value.get("operation_id"),
+                mode=value.get("mode"), pause_scope=value.get("pause_scope"))
             or state.get("active") or (state.get("pause") or {}).get("id") != value["pause_id"]
             or (state.get("pause") or {}).get("probe_attempt")):
         raise codex_accounts.ActionError("原配额任务、暂停或网络上下文已变化，请更新状态后重新确认。", 409)
@@ -183,9 +181,10 @@ def local_status(*, profile=None, pause_scope=None):
         try:
             record = json.loads((home.parent / "profile.json").read_text())
             from agent_monitor import hub_config
-            from agent_monitor.quota.codex_quota import reauthorization_context
             if account and not blocked_reason and hub_config.is_hub():
-                login_recovery = reauthorization_context(record, state)
+                login_recovery = codex_quota.reauthorization_context(record, state)
+                if not login_recovery and pause_scope == "account" and (record.get("operation") or {}).get("login_only"):
+                    login_recovery = codex_quota.interrupted_login_binding(record, state, shared, auth)
                 from agent_monitor.quota.codex_quota import local_commit_context
                 local_commit = local_commit_context(record, state)
                 if pause_scope == "account":

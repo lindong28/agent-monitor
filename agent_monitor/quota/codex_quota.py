@@ -7,7 +7,7 @@ import base64
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from parsers.accounts import codex_account, quota_identity
+from parsers.accounts import codex_account, codex_account_from_payload, quota_identity
 from parsers.codex import select_codex_rate_limit
 from agent_monitor import diagnostics
 from agent_monitor.quota import reset_credits
@@ -167,10 +167,33 @@ def authentication_quota_transport(error, method, *, official_only=False):
 def credential_digest(auth_path):
     """Only a non-reversible generation identifier may leave credential memory."""
     try:
-        token = (json.loads(Path(auth_path).read_text()).get("tokens") or {}).get("access_token")
-    except (OSError, ValueError, AttributeError):
+        auth = json.loads(Path(auth_path).read_text())
+    except (OSError, ValueError):
         return None
+    return _access_digest(_access_token(auth))
+
+
+def _access_token(auth):
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    return tokens.get("access_token") if isinstance(tokens, dict) else None
+
+
+def _access_digest(token):
     return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
+
+
+def matches_rejected_login(auth_path, account_id, label, state, *, previous_access=None):
+    """Verify identity and rejected access generation against the same file read."""
+    try:
+        auth = json.loads(Path(auth_path).read_text())
+    except (OSError, ValueError):
+        return False
+    identity = codex_account_from_payload(auth)
+    token = _access_token(auth)
+    digest = _access_digest(token)
+    return bool(identity and identity.account_id == account_id and (identity.label or "").casefold() == label.casefold()
+                and digest and digest in (state.get("rejected_credentials") or {})
+                and (previous_access is None or token == previous_access))
 
 
 def safe_auth_recovery(value):
@@ -209,6 +232,54 @@ def reauthorization_context(record, state):
         return None
     return {"pause_id": pause["id"], "operation_id": op["id"],
             "account_id": record["account_id"], "account_label": record["email"].casefold()}
+
+
+def interrupted_login_binding(record, state, shared, auth_path):
+    """Recognize a closed device poll rejected locally by its own confirmed bridge."""
+    pause, op = state.get("pause") or {}, record.get("operation") or {}
+    source = {"profile_id": record.get("id"), "operation_id": op.get("id"), "action": "login"}
+    acknowledged = shared.get("last_pause") or {}
+    if (shared.get("pause") or shared.get("active") or state.get("active") or not op.get("id")
+            or op.get("stage") != "failed" or op.get("login_only") is not True
+            or op.get("refresh_only") is not False or op.get("message_status") != "not_sent"
+            or op.get("quota_status") != "not_read" or op.get("candidate_quota")
+            or op.get("failure") != {"stage": "login", "category": "unknown"}
+            or pause.get("reason") != "operationFailed" or pause.get("source") != source
+            or not pause.get("id") or pause.get("probe_attempt")
+            or acknowledged.get("reason") != "operationFailed" or acknowledged.get("source") != source):
+        return None
+    diag = op.get("diagnostics") or {}
+    completion = diag.get("login_completion") or {}
+    net = diag.get("network") or {}
+    events = net.get("events") or []
+    expected_error = "error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)"
+    if (completion.get("success") is not False or completion.get("detail") != expected_error
+            or net.get("coverage") != "recent_connections_only" or not isinstance(events, list) or not events):
+        return None
+    last = events[-1]
+    generation = ((op.get("network_context") or {}).get("preview") or {}).get("generation")
+    if (not isinstance(last, dict) or last.get("target") != "https://auth.openai.com"
+            or last.get("result") != "confirmed_generation_changed"
+            or type(generation) is not int or type(last.get("generation")) is not int
+            or generation == last["generation"] or not re.fullmatch(r"[a-f0-9]{32}", str(last.get("scope", "")))
+            or any(not isinstance(event, dict) or event.get("scope") != last["scope"] for event in events)):
+        return None
+    rec = op.get("recovery") or {}
+    original, previous = rec.get("original_operation") or {}, rec.get("previous_recovery") or {}
+    last_pause = state.get("last_pause") or {}
+    if (rec.get("pause_scope") != "account" or not rec.get("pause_id")
+            or rec["pause_id"] != last_pause.get("id") or not last_pause.get("probe_attempt")
+            or not original.get("id") or original["id"] != rec.get("operation_id")
+            or rec.get("account_id") != record.get("account_id") or rec.get("account_label") != record["email"].casefold()
+            or previous != state.get("last_recovery") or (previous.get("request") or {}).get("operation_id") != original["id"]):
+        return None
+    original_binding = reauthorization_context({**record, "operation": original},
+        {"pause": previous.get("original_pause"), "last_recovery": previous})
+    if not original_binding:
+        return None
+    if not matches_rejected_login(auth_path, record.get("account_id"), record["email"], state):
+        return None
+    return {**original_binding, "pause_id": pause["id"]}
 
 
 def local_commit_context(record, state):

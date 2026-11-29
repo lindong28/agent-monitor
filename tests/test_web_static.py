@@ -879,6 +879,26 @@ window.sessionStorage.removeItem = () => {throw Error("all storage mutations blo
 nodes["#codex-account-search"].listeners.input();
 assert(nodes["#codex-account-draft-status"].textContent.includes("旧草稿仍可能恢复"));
 
+// A shortcut may outlive its pause. Resolve it against the newly loaded snapshot.
+Node.prototype.scrollIntoView = function() {};
+Node.prototype.focus = function() {};
+nodes["#codex-recovery-body"] = new Node();
+nodes["#codex-recovery-body"].appendChild = node => nodes["#codex-recovery-body"].append(node);
+const openedPanels = [];
+window.AgentMonitor.createRecoveryPanel = (machine, options) => {
+  openedPanels.push([machine, options.profile, options.pauseScope]);
+  return new Node();
+};
+window.location = {pathname:"/accounts", search:"?profile=b&task=quota-recovery"};
+values[1] = {...values[1], account_quota_pause:{id:"pause-b"}};
+reload();
+assert.deepEqual(openedPanels, [["self", "monitor-b", "account"]]);
+values[1] = {...values[1], account_quota_pause:null};
+reload();
+assert.equal(openedPanels.length, 1, "a cleared pause must not open another recovery");
+assert(nodes["#codex-account-notice"].textContent.includes("当前没有配额暂停"));
+
+
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)

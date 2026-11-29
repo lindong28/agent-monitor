@@ -795,7 +795,21 @@ class Manager:
                 "device": {"id": route.id, "label": route.label},
                 "preview": copy.deepcopy(preview) if isinstance(preview, dict) else None}
 
-    def bind_recovery_network(self, profile_id, operation_id, pause_id, expected, route, *, pause_scope=None):
+    def reauthorization_binding(self, record, state, *, pause_scope=None):
+        binding = codex_quota.reauthorization_context(record, state)
+        if not binding and pause_scope == "account" and (record.get("operation") or {}).get("login_only"):
+            binding = codex_quota.interrupted_login_binding(record, state, self.controls.read("codex"),
+                self.directory(record["id"]) / "codex/auth.json")
+        return binding
+
+    def matches_recovery_task(self, record, state, operation_id, *, mode=None, pause_scope=None):
+        if mode == "reauthorize" and (record.get("operation") or {}).get("login_only"):
+            binding = self.reauthorization_binding(record, state, pause_scope=pause_scope)
+            return bool(binding and binding["operation_id"] == operation_id)
+        return ((record.get("operation") or {}).get("id") == operation_id
+                and recoverable_quota_operation(record, state.get("pause"), allow_post_send=not mode and not pause_scope))
+
+    def bind_recovery_network(self, profile_id, operation_id, pause_id, expected, route, *, pause_scope=None, mode=None):
         """CAS the previewed task context; no credentials or capability is stored."""
         with self.guard:
             directory = self.directory(profile_id)
@@ -806,15 +820,15 @@ class Manager:
                 controls = (account_holds.controls(self.root.parent, record.get("account_id"), record["email"])
                             if pause_scope == "account" else self.controls)
                 state = controls.read("codex")
-                if (operation.get("id") != operation_id or current != expected
-                        or not recoverable_quota_operation(record, state.get("pause"), allow_post_send=pause_scope is None)
+                if (current != expected or not self.matches_recovery_task(record, state, operation_id,
+                        mode=mode, pause_scope=pause_scope)
                         or state.get("active") or (state.get("pause") or {}).get("id") != pause_id
                         or (state.get("pause") or {}).get("probe_attempt")):
                     raise ActionError("原配额任务、暂停或网络选择已变化，请更新状态后重新确认。", 409)
                 route.require()
-                if post_send_quota_pending(record, state.get("pause")):
-                    # The sent turn keeps its original device. The one-time
-                    # route and recovery receipt own this probe's selection.
+                if operation.get("login_only") or post_send_quota_pending(record, state.get("pause")):
+                    # Retain the completed send or interrupted login and its route
+                    # evidence. The new operation owns the fresh confirmation.
                     return self.selected_network(route, operation)
                 operation["previous_network_context"] = current
                 operation["network_context"] = self.selected_network(route, operation)
@@ -865,15 +879,20 @@ class Manager:
                 selected_controls = (account_holds.controls(self.root.parent, record.get("account_id"), record["email"])
                                      if login_recovery.get("pause_scope") == "account" else self.controls)
                 state = selected_controls.read("codex")
-                binding = codex_quota.reauthorization_context(record, state)
+                binding = self.reauthorization_binding(record, state, pause_scope=login_recovery.get("pause_scope"))
                 if binding and login_recovery.get("pause_scope") == "account":
                     binding["pause_scope"] = "account"
                 if (not login_only or not binding or binding != login_recovery
                         or state.get("active") or (state.get("pause") or {}).get("probe_attempt")):
                     raise ActionError("重新授权的账号、原配额任务或暂停已变化，未发出请求。", 409)
                 codex_quota.check_identity(directory / "codex/auth.json", record["account_id"], record["email"])
-                recovery = {**binding, "original_operation": copy.deepcopy(record["operation"]),
+                previous_op = record["operation"]
+                interrupted = previous_op.get("login_only")
+                original = previous_op["recovery"]["original_operation"] if interrupted else previous_op
+                recovery = {**binding, "original_operation": copy.deepcopy(original),
                             "previous_recovery": copy.deepcopy(state["last_recovery"])}
+                if interrupted:
+                    recovery["interrupted_login"] = {k: copy.deepcopy(v) for k, v in previous_op.items() if k != "recovery"}
                 before_access = json.loads((directory / "codex/auth.json").read_text()).get("tokens", {}).get("access_token")
                 before_access = before_access if isinstance(before_access, str) else None
             retain_quota(record)
@@ -958,10 +977,13 @@ class Manager:
             raise ActionError("缺少正常配额页面的发布通道，未开始重新授权。", 409)
         with self.guard:
             with lock_file(self.root / ".catalog.lock"):
+                if network_route is None and (self.read(self.directory(profile_id)).get("operation") or {}).get("login_only"):
+                    raise ActionError("继续设备授权前须重新确认出站设备和路由。", 409)
+                if network_route:
+                    network_route.require()
                 prepared = self.prepare(profile_id, login_only=True, login_recovery=binding)
                 prepared[2]["quota_publication"] = publication
                 if network_route:
-                    network_route.require()
                     prepared[2]["network_route"] = network_route
                     prepared[1]["operation"]["network_context"] = self.selected_network(network_route, prepared[1]["operation"])
                     self.save(prepared[0], prepared[1])
@@ -1017,8 +1039,8 @@ class Manager:
             "network": copy.deepcopy((record["operation"].get("diagnostics") or {}).get("network")
                                      or {"coverage": "unavailable", "events": []}),
             "previous_recovery": previous,
-            **({"network_context": copy.deepcopy(candidate["operation"]["network_context"])}
-               if candidate["operation"].get("network_context") else {}),
+            **({"network_context": copy.deepcopy(record["operation"]["network_context"])}
+               if record["operation"].get("network_context") else {}),
             "authentication_recovery": {"outcome": "quota_confirmed",
                 "initial_failure": previous["authentication_recovery"]["initial_failure"]}}
         committed["last_pause"] = committed.pop("pause")
@@ -1462,9 +1484,12 @@ class Manager:
                 "account_fingerprint": account_fingerprint("codex", Account(record["account_id"], record["email"], None))},
                 source={"profile_id": record["id"], "operation_id": op["id"], "action": "quota"})
             return
-        lease.pause(reason, failure={"stage": "account_check" if op["stage"] == "checking" else "quota_read",
+        failure = {"stage": "account_check" if op["stage"] == "checking" else "quota_read",
             "rpc_code": facts.get("rpc_error_code"), "upstream_code": facts.get("rpc_error_reason"),
-            "kind": "rpc_error", **facts.get("rpc_failure", {}),
+            "kind": "rpc_error", **facts.get("rpc_failure", {})}
+        if op["stage"] == "login" and (facts.get("login_completion") or {}).get("success") is False:
+            failure = {"stage": "device_login", "kind": "invalid_result"}
+        lease.pause(reason, failure={**failure,
             "account_profile": "monitor-" + record["id"],
             "account_fingerprint": account_fingerprint("codex", Account(record["account_id"], record["email"], None))},
             source={"profile_id": record["id"], "operation_id": op["id"],
@@ -1515,6 +1540,12 @@ class Manager:
                     allow_rejected_login=bool(record["operation"].get("login_only") and not recovery))
                 if reason:
                     raise ActionError(reason, 409, "locallyPaused")
+            def check_interrupted_login(state):
+                check_account_hold()
+                before = job["login_access_before"]
+                if not before or not codex_quota.matches_rejected_login(directory / "codex/auth.json",
+                        record["account_id"], record["email"], state, previous_access=before):
+                    raise ActionError("登录身份或凭据已变化，请先核对已保存的登录结果。", 409, "locallyPaused")
             check_account_hold()
             force_login = bool(record["operation"].get("login_only") and
                 account_holds.rejected_credential(self.root.parent, directory / "codex/auth.json"))
@@ -1539,7 +1570,8 @@ class Manager:
                 options = {"probe_pause_id": job["login_recovery"]["pause_id"]} if job.get("login_recovery") else {}
                 if recovery.get("pause_scope") == "account":
                     lease = account_holds.acquire(self.root.parent, record["account_id"], record["email"],
-                        pause_id=recovery["pause_id"], cancelled=job["cancelled"], timeout=0, interval=self.start_interval)
+                        pause_id=recovery["pause_id"], cancelled=job["cancelled"], timeout=0, interval=self.start_interval,
+                        before_probe=check_interrupted_login if recovery.get("interrupted_login") else None)
                 else:
                     lease = self.controls.acquire("codex", cancelled=job["cancelled"], timeout=0,
                                                   interval=self.start_interval, **options)
@@ -1547,7 +1579,8 @@ class Manager:
                 if job["cancelled"].is_set():
                     raise Cancelled("操作已取消。") from None
                 raise ActionError(str(exc), 409, "locallyPaused") from None
-            check_account_hold()
+            if not recovery.get("interrupted_login"):
+                check_account_hold()
             self.update(directory, record, stage="checking", detail="正在检查登录状态。")
             original_digest = codex_quota.credential_digest(directory / "codex/auth.json")
             rpc = self.open_rpc(directory, job)
@@ -1750,6 +1783,12 @@ class Manager:
                 record["last_failure"] = copy.deepcopy(record["operation"])
                 self.save(directory, record)
         except Exception as exc:
+            if ((job.get("login_recovery") or {}).get("interrupted_login") and lease is None
+                    and isinstance(exc, ActionError) and exc.category == "locallyPaused"):
+                # No probe was consumed. Restore the failed login, its original
+                # quota task and last failure while still owning the profile lock.
+                write_record(directory / "profile.json", job["original_record"])
+                return
             if isinstance(exc, LoginRateLimited):
                 with self.guard:
                     self.login_generation += 1

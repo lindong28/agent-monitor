@@ -312,7 +312,11 @@ export function init({ autoLoad = true } = {}) {
       if (locatePending) {
         const id = locatePending; locatePending = null;
         if (!openAccount(id)) notice.textContent = '该账号已不在当前托管列表中；未执行任何操作。';
-        else if (new URLSearchParams(window.location?.search || "").get('task') === 'refresh') {
+        else if (new URLSearchParams(window.location?.search || "").get('task') === 'quota-recovery') {
+          const account = accounts.find(item => item.id === id);
+          if (account?.account_quota_pause) openRecovery(true, account);
+          else notice.textContent = '此账号当前没有配额暂停，请查看账号的最新状态。';
+        } else if (new URLSearchParams(window.location?.search || "").get('task') === 'refresh') {
           const card = Array.from(list.children).find(node => node.dataset.id === id);
           const refresh = card?.querySelector('[data-reader-state$=":refresh"]');
           if (refresh && !refresh.disabled) refresh.focus();

@@ -88,7 +88,7 @@
       activity.message = message;
     }
     const signature = (profiles) => JSON.stringify(profiles.map((account) => [
-      account.id, account.account_id, account.email.toLowerCase(), Boolean(account.disabled), account.quota_query_allowed, typeof account.quota_query_allowed === "boolean" ? Boolean(account.busy) : null, account.restrictions, latestCodexQuotaReading(account),
+      account.id, account.account_id, account.email.toLowerCase(), Boolean(account.disabled), account.quota_query_allowed, account.account_quota_pause?.id, typeof account.quota_query_allowed === "boolean" ? Boolean(account.busy) : null, account.restrictions, latestCodexQuotaReading(account),
     ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
     const changed = signature(accounts) !== signature(codexQuotaReadings);
     codexQuotaReadings = accounts;
@@ -730,7 +730,7 @@
     if (receipt.request) add(`本次对象：${receipt.request.machine} · ${receipt.request.account_label} · 工作区 ${receipt.request.account_id}；原暂停 ${receipt.request.pause_id}`);
     if (receipt.previous_recovery?.authentication_recovery?.outcome === "no_new_credentials") add("此前官方刷新未确认取得新凭据，之后才执行本次重新授权；此前恢复记录仍保留。 ");
     if (httpStatus) add(`Monitor HTTP：${httpStatus}（本地接口结果，不是供应商 HTTP 状态）`);
-    add(`停止阶段：${f.stage === "quota_read" ? "读取配额" : f.stage === "recovery_commit" ? "本地保存与发布" : f.stage || "未记录"}；Codex RPC：${f.rpc_code ?? "未取得"}；上游 HTTP：${f.http_status ?? "未取得"}`);
+    add(`停止阶段：${f.stage === "quota_read" ? "读取配额" : f.stage === "device_login" ? "设备授权" : f.stage === "recovery_commit" ? "本地保存与发布" : f.stage || "未记录"}；Codex RPC：${f.rpc_code ?? "未取得"}；上游 HTTP：${f.http_status ?? "未取得"}`);
     if (f.error_type) add(`错误类别：${f.error_type}${f.errno != null ? ` · errno ${f.errno}` : ""}`);
     if (f.detail) add(`已记录的错误摘要：${f.detail}`);
     if (f.rpc_message && f.rpc_message !== f.detail) add(`RPC message（已脱敏${f.rpc_message_truncated ? "并截断" : ""}）：${f.rpc_message}`);
@@ -882,6 +882,7 @@
         : a.blocked_reason || value.shared_pause ? "account-blocked"
         : !a.account_id || !a.account_label ? "identity"
         : failure?.stage === "recovery_commit" ? "local-commit"
+        : a.login_recovery?.pause_id === pause.id && pause.source?.action === "login" ? "interrupted-login"
         : replacementAvailable ? "replacement"
         : unchangedAfterRenewal ? "auth-unresolved"
         : lastMatchesPause ? "failed"
@@ -905,6 +906,7 @@
         failed: ["配额检查未成功，发送仍暂停", "具体原因尚未确认。先查看排查步骤，处理后可再次检查；已有发送结果和账号选择保留。"],
         replacement: ["已检测到此账号的新凭据", "可以使用原来源的新凭据检查一次配额。取得并保存有效读数后，此账号的配额暂停会解除。"],
         "auth-unresolved": ["认证刷新未取得新凭据", "本次没有继续查询配额，暂停保留。官方接口未提供明确失败原因；先查看诊断，不要重复查询同一份凭据。"],
+        "interrupted-login": ["设备授权因出口确认失效而中止", "原设备码已停止使用。重新确认出站设备和路由后可领取新码，完成官方授权后继续原账号的配额查询。"],
         "local-commit": ["配额已有候选结果，本地结清未完成", "暂停保留。先查看本地保存或发布错误及已有结果；不要重新授权或再次查询配额。"],
         paused: ["Codex 请求已暂停", "此前请求异常触发本机通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
       };
@@ -972,7 +974,7 @@
       probe.textContent = mode === "failed" ? "处理后再次检查配额" : "确认出口并检查配额";
       effect.textContent = probe.hidden ? "更新状态只读取已有记录，不查询上游。" : "检查只查询一次配额，使用本次确认的出站路径；不会发送消息。";
       const renewAuth = canRenewAuth(value) && !probe.hidden;
-      relogin.hidden = discoveredProfile || mode !== "auth-unresolved" || !a.login_recovery
+      relogin.hidden = discoveredProfile || !["auth-unresolved", "interrupted-login"].includes(mode) || !a.login_recovery
         || a.login_recovery.pause_id !== pause?.id;
       relogin.disabled = busy || relogin.hidden;
       commit.hidden = discoveredProfile || mode !== "local-commit" || !a.local_commit || a.local_commit.pause_id !== pause?.id;
@@ -1798,16 +1800,29 @@
     if (profiles.length === 1 && typeof profiles[0].id === "string" && profiles[0].id) {
       const refresh = document.createElement('button');
       refresh.type = 'button'; refresh.className = 'btn'; refresh.textContent = '刷新配额';
-      const permission = codexQueryPermission(profiles[0]);
-      const activity = accountRefreshes.get(profiles[0].id);
+      const profile = profiles[0];
+      const permission = codexQueryPermission(profile);
+      const activity = accountRefreshes.get(profile.id);
       refresh.disabled = permission !== true || Boolean(activity?.pending);
       refresh.setAttribute('aria-label', `${quotaAccountName(account)}（${account.account_id}）的配额刷新`);
-      refresh.addEventListener('click', () => refreshQuotaAccount(profiles[0]));
-      if (!quotaAccountDisabled(provider, account)) actions.appendChild(refresh);
+      refresh.addEventListener('click', () => refreshQuotaAccount(profile));
+      const held = permission === false && Boolean(profile.account_quota_pause);
+      if (!profile.disabled) {
+        actions.appendChild(refresh);
+        if (held) {
+          const recover = document.createElement("button");
+          recover.type = "button";
+          recover.className = "btn";
+          recover.textContent = "恢复此账号的额度查询";
+          recover.addEventListener("click", () => window.AgentMonitor.openCodexAccount(profile.id, "quota-recovery"));
+          actions.appendChild(recover);
+        }
+      }
       const status = document.createElement("span");
       status.className = "quota-scope";
       status.setAttribute('role', 'status');
-      status.textContent = activity?.message || (permission === null ? "查询权限未核实" : "");
+      status.textContent = permission === null ? "查询权限未核实"
+        : held ? "此账号配额查询已暂停。" : activity?.message || "";
       if (status.textContent) wrap.appendChild(status);
     }
 

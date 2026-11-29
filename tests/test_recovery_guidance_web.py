@@ -304,6 +304,12 @@ async function render(changes={}, error=false) {
     assert.equal(submitted.operation_id,'fixture-operation');
     assert.deepEqual(preview.approval_scope.slice(-2),['reauthorize','fixture-operation']);
     assert.doesNotMatch(canLogin.textContent,/本次配额读取成功/,'queued login is not a successful quota observation');
+    current={...current,active:null,pause:{id:'route-interrupted',source:{action:'login'}},
+      account:{...current.account,login_recovery:{...current.account.login_recovery,pause_id:'route-interrupted'}}};
+    const interrupted=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
+    assert.match(visibleText(interrupted),/设备授权因出口确认失效而中止/);
+    assert.equal(action(interrupted,'probe').hidden,true);
+    assert.equal(action(interrupted,'reauthorize').hidden,false);
     current={...current,active:null,pause:{id:'local-commit-pause',failure:{stage:'recovery_commit',kind:'exception',error_type:'OSError'}}};
     const localCommit=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'});await settle();
     assert.match(visibleText(localCommit),/本地结清未完成/);

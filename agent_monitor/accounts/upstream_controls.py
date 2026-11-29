@@ -88,7 +88,8 @@ class Controls:
             handle.close()
             raise
 
-    def acquire(self, provider, *, cancelled=None, timeout=0, interval=0, probe_pause_id=None, replacement=False):
+    def acquire(self, provider, *, cancelled=None, timeout=0, interval=0, probe_pause_id=None, replacement=False,
+                before_probe=None):
         cancelled = cancelled or threading.Event()
         handle = self._lock(provider, cancelled, timeout)
         try:
@@ -103,14 +104,17 @@ class Controls:
                     raise Paused("暂停状态已变化或无法读取，未开始探测。")
                 if "probe_attempt" in pause or state.get("active") or (replacement and pause.get("replacement_attempt")):
                     raise Paused("该暂停的探测机会已使用或有未闭合操作，未开始新的请求。")
-                # Consumed in the same durable write as active, before any child.
-                pause["probe_attempt"] = {"id": uuid.uuid4().hex, "at": time.time()}
             elif state.get("pause"):
                 raise Paused("本机已暂停该服务的自动请求；%s。请先核对原始失败并明确解除本地暂停。" %
                              pause_summary(state["pause"]))
             delay = max(0, state.get("released_at", 0) + interval - time.time())
             if cancelled.wait(min(delay, interval)):
                 raise Busy("操作已取消，未开始新的上游请求。")
+            if probe_pause_id is not None:
+                if before_probe is not None:
+                    before_probe(state)
+                # Consumed in the same durable write as active, before any child.
+                pause["probe_attempt"] = {"id": uuid.uuid4().hex, "at": time.time()}
             state["active"] = {"id": uuid.uuid4().hex, "at": time.time()}
             self._save(provider, state)
             return Lease(self, provider, handle, state)

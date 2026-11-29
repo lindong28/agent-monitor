@@ -45,7 +45,11 @@ def quota_identity(provider, account_id, label=None):
 
 def codex_account(auth_path=None):
     """Signed-in Codex account, or None when signed out or unreadable."""
-    payload = _read_json(auth_path or CODEX_AUTH)
+    return codex_account_from_payload(_read_json(auth_path or CODEX_AUTH))
+
+
+def codex_account_from_payload(payload):
+    """Resolve the account from a single already-read auth.json snapshot."""
     if not isinstance(payload, dict):
         return None
     # rust-v0.162.1 AuthDotJson.resolved_mode: explicit mode wins; otherwise

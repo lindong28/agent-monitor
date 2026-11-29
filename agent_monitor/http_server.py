@@ -852,7 +852,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if route:
                     codex_accounts.manager.bind_recovery_network(value["profile"][8:], value["operation_id"], value["pause_id"],
-                        context, route, pause_scope=value.get("pause_scope"))
+                        context, route, pause_scope=value.get("pause_scope"), mode=value.get("mode"))
                 if value.get("mode") == "reauthorize":
                     if not machine.is_self or not hub.is_hub():
                         self._send_json({"error": "此异步重新授权入口只支持账号所在 Hub 本机。"}, status=409)
