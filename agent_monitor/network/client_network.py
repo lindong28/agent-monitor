@@ -66,12 +66,26 @@ class ConfirmedRoute:
     def require(self):
         self._route.require()
 
-    def check_reread_route(self, child_route, deadline, cancelled):
+    def _child_scope(self, child_route):
         address = urlsplit(child_route)
         if (address.hostname != "127.0.0.1" or address.port != self._route.server.server_port
                 or not re.fullmatch(r"agent-monitor\.[a-f0-9]{32}", address.username or "")
                 or not secrets.compare_digest(address.password or "", self._password)):
             raise NetworkError("无法核实原子进程使用的设备连接")
+        return address.username.partition(".")[2]
+
+    def failure_observations(self, child_route, *, deadline):
+        from agent_monitor import diagnostics
+        scope = self._child_scope(child_route)
+        observed = self._route.observe(scope, deadline=deadline)
+        facts = diagnostics.safe_network({"coverage": "recent_connections_only", "events": observed["events"]})
+        facts["generation"] = observed["generation"]
+        for event in facts["events"]:
+            event["scope"] = scope
+        return facts
+
+    def check_reread_route(self, child_route, deadline, cancelled):
+        self._child_scope(child_route)
         observed = self._route.observe(deadline=deadline, cancelled=cancelled)
         if confirmation(observed) != self._confirmation:
             raise NetworkError("设备网络配置或目标域名的代理路径已变化")

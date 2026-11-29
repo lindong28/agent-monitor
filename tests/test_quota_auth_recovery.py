@@ -719,7 +719,63 @@ class ReauthorizationTests(unittest.TestCase):
         self.manager.controls._save('codex',state)
         return account, quota.reauthorization_context(record,state)
 
+    def test_failed_device_poll_retains_hub_and_confirmed_child_observations(self):
+        from urllib.parse import urlsplit
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.network import client_network
+
+        account, binding = self.seed()
+        device = mock.Mock(id="fixture-device", label="laptop", secret="fixture-secret")
+        device.server.server_port = 9
+        confirmed = client_network.ConfirmedRoute(device, {"generation":3,
+            "routes":{origin:"DIRECT" for origin in client_network.PREVIEW_ORIGINS}})
+        origin = "https://auth.openai.com"
+        device.observe.return_value = {"generation":4, "events":[
+            {"target":origin, "result":"confirmed_generation_changed", "generation":4, "route":"DIRECT"}]}
+        def cached(child):
+            scope = urlsplit(child).username.partition(".")[2]
+            return {"coverage":"recent_connections_only", "generation":3, "events":[
+                {"scope":scope, "target":origin, "result":"connected", "generation":3}]}
+        self.scenario = "login_poll_transport"
+        with mock.patch.object(ca.network_policy, "endpoint", return_value=confirmed.endpoint), \
+                mock.patch.object(ca.network_policy, "observations", side_effect=cached):
+            self.manager.start_reauthorization(account['id'], binding, publication=self.publication, network_route=confirmed)
+            operation = self.wait(account['id'])['operation']
+        self.assertEqual(operation['stage'], 'failed')
+        diagnostics = operation['diagnostics']
+        self.assertIs(diagnostics['login_completion']['success'], False)
+        self.assertEqual(diagnostics['network']['events'][0]['result'], 'connected')
+        fresh = diagnostics['network_at_failure']
+        self.assertEqual(fresh['events'][0]['result'], 'confirmed_generation_changed')
+        scope = diagnostics['network']['events'][0]['scope']
+        self.assertRegex(scope, r'^[a-f0-9]{32}$')
+        self.assertEqual(fresh['events'][0]['scope'], scope)
+        self.assertEqual(device.observe.call_args.args, (scope,))
+        self.assertEqual(quota.device_poll_transport_evidence(operation), 'confirmed_generation_changed')
+        self.assertNotIn('account/rateLimits/read', [c.get('method') for c in self.calls(account)])
+
+    def test_cached_device_poll_reports_can_overlap_without_replaying_a_connection(self):
+        scope = 'a' * 32
+        connected = {'scope':scope, 'target':'https://auth.openai.com', 'result':'connected', 'generation':3,
+                     'at':'2026-11-29T12:47:00Z'}
+        denied = {**connected, 'result':'confirmed_generation_changed', 'generation':4, 'at':'2026-11-29T12:48:00Z'}
+        final = {**denied, 'at':'2026-11-29T12:48:01Z'}
+        op = {'network_context':{'preview':{'generation':3}}, 'diagnostics':{'login_completion':{'success':False,
+              'detail':'error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)'}}}
+        for events, expected in (([connected,denied,final], 'confirmed_generation_changed'),
+                ([connected,denied,connected,denied,final], 'confirmed_generation_changed'),
+                ([connected,denied,{**connected, 'at':'2026-11-29T12:48:02Z'},final], None)):
+            with self.subTest(events=len(events)):
+                op['diagnostics']['network'] = {'coverage':'recent_connections_only','events':events,'generation':4}
+                self.assertEqual(quota.device_poll_transport_evidence(op), expected)
+
     def test_interrupted_device_poll_reauthorizes_only_after_matching_shared_ack(self):
+        self.run_interrupted_device_poll("confirmed_generation_changed")
+
+    def test_device_poll_transport_failure_with_only_prior_connections(self):
+        self.run_interrupted_device_poll("prior_connections_only")
+
+    def run_interrupted_device_poll(self, expected_evidence):
         import copy
         from agent_monitor.accounts import account_holds, codex_accounts as ca
         from agent_monitor.snapshots import exporter
@@ -758,9 +814,13 @@ class ReauthorizationTests(unittest.TestCase):
         op['diagnostics']['login_completion'] = {'success':False, 'detail':
             'error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)'}
         scope = 'a' * 32
-        op['diagnostics']['network'] = {'coverage':'recent_connections_only', 'events':[
-            {'result':'connected','target':'https://auth.openai.com','scope':scope,'generation':3},
-            {'result':'confirmed_generation_changed','target':'https://auth.openai.com','scope':scope,'generation':4}]}
+        auth_origin, business_origin = 'https://auth.openai.com', 'https://chatgpt.com'
+        events = [{'result':'connected', 'target':origin, 'scope':scope, 'generation':3}
+                  for origin in [auth_origin, business_origin] * 18]
+        if expected_evidence == 'confirmed_generation_changed':
+            events.extend({'result':expected_evidence, 'target':origin, 'scope':scope, 'generation':4}
+                          for origin in (auth_origin, business_origin))
+        op['diagnostics']['network'] = {'coverage':'recent_connections_only', 'events':events}
         self.manager.save(path.parent.parent, record)
         state = local.read('codex')
         def binding(record=record, state=state):
@@ -779,21 +839,48 @@ class ReauthorizationTests(unittest.TestCase):
         path.write_text(json.dumps(changed_auth))
         self.assertIsNone(binding(), 'a changed credential needs its own verification')
         path.write_text(old_auth)
-        for name in ('spent', 'foreign-scope', 'provider-error', 'wrong-target', 'changed-identity', 'wrong-parent'):
+        for name in ('spent', 'foreign-scope', 'provider-error', 'no-auth-target', 'changed-identity',
+                     'wrong-parent', 'later-connection', 'mixed-generation', 'message-sent'):
             with self.subTest(name=name):
                 r, held = copy.deepcopy(record), copy.deepcopy(state)
                 action = r['operation']
                 if name == 'spent': held['pause']['probe_attempt'] = {'id':'used'}
                 if name == 'foreign-scope': action['diagnostics']['network']['events'][0]['scope']='b'*32
                 if name == 'provider-error': action['diagnostics']['login_completion']['detail']='unspecified failure'
-                if name == 'wrong-target': action['diagnostics']['network']['events'][-1]['target']='https://chatgpt.com'
+                observed = action['diagnostics']['network']['events']
+                if name == 'no-auth-target':
+                    for event in observed: event['target'] = business_origin
+                if name == 'mixed-generation': observed[-1]['generation'] = 5
+                if name == 'later-connection':
+                    observed.append({'result':'connected','target':auth_origin,'scope':scope,'generation':4})
+                if name == 'message-sent': action['message_status'] = 'succeeded'
                 if name == 'changed-identity': r['email']='unrelated@example.test'
                 if name == 'wrong-parent': action['recovery']['operation_id']='unrelated'
                 self.assertIsNone(self.manager.reauthorization_binding(r, held, pause_scope='account'))
+        if expected_evidence == 'prior_connections_only':
+            diagnostics = op['diagnostics']
+            latest = copy.deepcopy(diagnostics['network'])
+            diagnostics['network_at_failure'] = {**latest, 'generation':5}
+            self.assertEqual(quota.device_poll_transport_evidence(op), 'prior_connections_only')
+            self.assertEqual(binding(), current)
+            latest['generation'] = 4
+            latest['events'].extend({'result':'confirmed_generation_changed', 'target':origin, 'scope':scope,
+                                     'generation':4} for origin in (auth_origin, business_origin))
+            diagnostics['network_at_failure'] = latest
+            self.assertEqual(quota.device_poll_transport_evidence(op), 'confirmed_generation_changed')
+            self.assertEqual(binding(), current)
+            diagnostics['network_at_failure'] = {**latest, 'generation':5}
+            self.assertEqual(binding(), current, 'a later global generation does not undo a recorded tunnel closure')
+            for unusable in (None, {}, {'coverage':'recent_connections_only','events':[]},
+                             {**latest, 'generation':3}, {**latest, 'events':[events[0], {'scope':'b'*32}]}):
+                diagnostics['network_at_failure'] = unusable
+                self.assertIsNone(binding(), 'old connections cannot override a newer unusable observation')
+            del diagnostics['network_at_failure']
         with mock.patch.object(exporter, 'ROOT', self.root), mock.patch('agent_monitor.hub_config.is_hub', return_value=True), mock.patch.object(ca, 'manager', self.manager):
             profile = 'monitor-'+pid
             status = quota_recovery.local_status(profile=profile, pause_scope='account')
             self.assertEqual(status['account']['login_recovery'], {**current, 'pause_scope':'account'})
+            self.assertEqual(status['account']['login_transport_evidence'], expected_evidence)
             args = {**status['account']['login_recovery'], 'mode':'reauthorize', 'profile':profile}
             context = status['network_context']
             self.assertEqual(context, quota_recovery.managed_network_context(args, context))

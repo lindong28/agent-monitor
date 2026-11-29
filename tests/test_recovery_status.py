@@ -101,6 +101,12 @@ class RecoveryStatusTests(unittest.TestCase):
         self.assertEqual(value['events'][0]['generation'], 2)
         self.assertNotIn('secret', str(value))
         self.assertNotIn('password', str(value))
+        for target, origin in [('https://auth.openai.com:8443/private','https://auth.openai.com:8443'),
+                               ('https://auth.openai.com:443/path','https://auth.openai.com'),
+                               ('http://[::1]:8080/path','http://[::1]:8080')]:
+            with self.subTest(target=target):
+                facts = diagnostics.safe_network({'coverage':'recent_connections_only','events':[{**event, 'target':target}]})
+                self.assertEqual(facts['events'][0]['target'], origin)
         self.assertEqual(diagnostics.safe_network(None)['coverage'], 'unavailable')
 
     def test_receipt_requires_consumed_matching_probe_and_cannot_change_pause(self):

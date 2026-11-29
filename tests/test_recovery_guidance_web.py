@@ -307,7 +307,15 @@ async function render(changes={}, error=false) {
     current={...current,active:null,pause:{id:'route-interrupted',source:{action:'login'}},
       account:{...current.account,login_recovery:{...current.account.login_recovery,pause_id:'route-interrupted'}}};
     const interrupted=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
-    assert.match(visibleText(interrupted),/设备授权因出口确认失效而中止/);
+    assert.match(visibleText(interrupted),/设备授权轮询中断/);
+    assert.doesNotMatch(visibleText(interrupted),/出口确认已失效/);
+    current.account.login_transport_evidence='prior_connections_only';
+    const priorConnections=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
+    assert.match(visibleText(priorConnections),/仅记录到此前的连接.*中断原因尚未确认/);
+    assert.equal(action(priorConnections,'reauthorize').hidden,false);
+    current.account.login_transport_evidence='confirmed_generation_changed';
+    const confirmedChange=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
+    assert.match(visibleText(confirmedChange),/认证连接.*出口确认已失效/);
     assert.equal(action(interrupted,'probe').hidden,true);
     assert.equal(action(interrupted,'reauthorize').hidden,false);
     current={...current,active:null,pause:{id:'local-commit-pause',failure:{stage:'recovery_commit',kind:'exception',error_type:'OSError'}}};

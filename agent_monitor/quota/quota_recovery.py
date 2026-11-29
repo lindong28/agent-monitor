@@ -174,6 +174,7 @@ def local_status(*, profile=None, pause_scope=None):
     auth_recovery_available = False
     source_digest = None
     login_recovery = None
+    login_transport_evidence = None
     local_commit = None
     from agent_monitor.quota import codex_quota
     if source == "managed" and is_monitor_recovery(profile, pause_scope):
@@ -185,6 +186,8 @@ def local_status(*, profile=None, pause_scope=None):
                 login_recovery = codex_quota.reauthorization_context(record, state)
                 if not login_recovery and pause_scope == "account" and (record.get("operation") or {}).get("login_only"):
                     login_recovery = codex_quota.interrupted_login_binding(record, state, shared, auth)
+                    if login_recovery:
+                        login_transport_evidence = codex_quota.device_poll_transport_evidence(record["operation"])
                 from agent_monitor.quota.codex_quota import local_commit_context
                 local_commit = local_commit_context(record, state)
                 if pause_scope == "account":
@@ -226,6 +229,7 @@ def local_status(*, profile=None, pause_scope=None):
                         "replacement_credential_available": replacement_available and not blocked_reason,
                         "source_digest": source_digest,
                         "login_recovery": login_recovery,
+                        **({"login_transport_evidence": login_transport_evidence} if login_transport_evidence else {}),
                         "local_commit": local_commit,
                         "account_quota_pause": (account_holds.controls(exporter.ROOT / "state", account.account_id,
                             account.label).read("codex").get("pause") if account else None),

@@ -142,7 +142,12 @@ def safe_network(value):
             target = urlsplit(str(row.get("target", "")))
             if target.scheme not in ("http", "https") or not target.hostname:
                 continue
-            origin = target.scheme + "://" + target.hostname
+            host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+            port = target.port
+            default_port = 443 if target.scheme == "https" else 80
+            origin = f"{target.scheme}://{host}"
+            if port is not None and port != default_port:
+                origin += f":{port}"
         except ValueError:
             continue
         route = str(row.get("route", ""))

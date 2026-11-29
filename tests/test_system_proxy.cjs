@@ -160,6 +160,13 @@ test('confirmed active tunnels close on generation changes; malformed constraint
   const result = await tunnel(proxy.port, 'chatgpt.com:443', undefined, confirmation);
   assert.match(result.response, /^HTTP\/1.1 200/);
   const closed = once(result.socket, 'close'); proxy.router.invalidate(); await closed;
+  const {events} = JSON.parse((await get(proxy.port, '/status')).body);
+  assert.deepEqual(events.map(row => [row.target, row.result, row.generation]), [
+    ['https://chatgpt.com', 'connected', 0],
+    ['https://chatgpt.com', 'confirmed_generation_changed', 1],
+  ]);
+  proxy.router.invalidate();
+  assert.equal(JSON.parse((await get(proxy.port, '/status')).body).events.length, 2);
   assert.equal(reached, 1);
 });
 

@@ -300,6 +300,15 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaises(client_network.NetworkError):
             client_connector.connect_via(scoped, 'chatgpt.com:443', scope='d' * 32)
         self.assertEqual(len(seen), before)
+        self.change_fixture(connector, invalidate=True)
+        facts = confirmed.failure_observations(scoped, deadline=time.monotonic() + 2)
+        self.assertEqual(facts['coverage'], 'recent_connections_only')
+        self.assertTrue(facts['events'])
+        self.assertTrue(all(row['scope'] == 'c'*32 for row in facts['events']))
+        self.assertGreater(facts['generation'], preview['generation'])
+        with self.assertRaises(client_network.NetworkError):
+            confirmed.failure_observations(forged, deadline=time.monotonic() + 2)
+        self.assertEqual(len(seen), before)
         with self.assertRaises(client_network.NetworkError):
             account_egress.preview(route)
         self.assertEqual(len(seen), before, 'cache change must not trigger another public probe')

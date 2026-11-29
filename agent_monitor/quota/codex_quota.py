@@ -234,8 +234,62 @@ def reauthorization_context(record, state):
             "account_id": record["account_id"], "account_label": record["email"].casefold()}
 
 
+def device_poll_transport_evidence(op):
+    """Explain the bounded bridge evidence for an explicit device-token transport failure."""
+    diagnostics = op.get("diagnostics") or {}
+    completion = diagnostics.get("login_completion") or {}
+    # Older profiles have only Hub observations. Once the device was asked for
+    # its own failure-time observations, its result also owns incomplete cases.
+    network = diagnostics.get("network_at_failure", diagnostics.get("network"))
+    if not isinstance(network, dict):
+        return None
+    events = network.get("events")
+    context = op.get("network_context") or {}
+    generation = (context.get("preview") or {}).get("generation")
+    error = "error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)"
+    if (completion.get("success") is not False or completion.get("detail") != error
+            or network.get("coverage") != "recent_connections_only" or not isinstance(events, list)
+            or not 1 <= len(events) <= 64 or not isinstance(events[0], dict) or type(generation) is not int or generation < 0):
+        return None
+    scope = events[0].get("scope")
+    if not isinstance(scope, str) or not re.fullmatch(r"[a-f0-9]{32}", scope):
+        return None
+    changed_generation = None
+    auth_connected = auth_invalidated = False
+    connections_only = True
+    cached = "network_at_failure" not in diagnostics
+    for index, event in enumerate(events):
+        if not isinstance(event, dict) or event.get("scope") != scope:
+            return None
+        # The Hub appends overlapping recent tails. Only collapse an exact, timestamped repeat.
+        if cached and isinstance(event.get("at"), str) and event["at"] and event in events[:index]:
+            continue
+        observed = event.get("generation")
+        if type(observed) is not int or observed < 0:
+            return None
+        outcome = event.get("result")
+        auth = event.get("target") == "https://auth.openai.com"
+        if changed_generation is None and observed == generation:
+            connections_only = connections_only and outcome == "connected"
+            auth_connected = auth_connected or (auth and outcome == "connected")
+        elif (observed > generation and outcome == "confirmed_generation_changed"
+              and (changed_generation is None or changed_generation == observed)):
+            changed_generation = observed
+            auth_invalidated = auth_invalidated or auth
+        else:
+            return None
+    reported = network.get("generation", observed)
+    if type(reported) is not int or reported < observed:
+        return None
+    if auth_invalidated:
+        return "confirmed_generation_changed"
+    if changed_generation is None and connections_only and auth_connected and context.get("operation_id") == op.get("id"):
+        return "prior_connections_only"
+    return None
+
+
 def interrupted_login_binding(record, state, shared, auth_path):
-    """Recognize a closed device poll rejected locally by its own confirmed bridge."""
+    """Bind a closed device poll to its original quota task after explicit shared acknowledgement."""
     pause, op = state.get("pause") or {}, record.get("operation") or {}
     source = {"profile_id": record.get("id"), "operation_id": op.get("id"), "action": "login"}
     acknowledged = shared.get("last_pause") or {}
@@ -248,21 +302,7 @@ def interrupted_login_binding(record, state, shared, auth_path):
             or not pause.get("id") or pause.get("probe_attempt")
             or acknowledged.get("reason") != "operationFailed" or acknowledged.get("source") != source):
         return None
-    diag = op.get("diagnostics") or {}
-    completion = diag.get("login_completion") or {}
-    net = diag.get("network") or {}
-    events = net.get("events") or []
-    expected_error = "error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)"
-    if (completion.get("success") is not False or completion.get("detail") != expected_error
-            or net.get("coverage") != "recent_connections_only" or not isinstance(events, list) or not events):
-        return None
-    last = events[-1]
-    generation = ((op.get("network_context") or {}).get("preview") or {}).get("generation")
-    if (not isinstance(last, dict) or last.get("target") != "https://auth.openai.com"
-            or last.get("result") != "confirmed_generation_changed"
-            or type(generation) is not int or type(last.get("generation")) is not int
-            or generation == last["generation"] or not re.fullmatch(r"[a-f0-9]{32}", str(last.get("scope", "")))
-            or any(not isinstance(event, dict) or event.get("scope") != last["scope"] for event in events)):
+    if not device_poll_transport_evidence(op):
         return None
     rec = op.get("recovery") or {}
     original, previous = rec.get("original_operation") or {}, rec.get("previous_recovery") or {}

@@ -201,12 +201,16 @@ class Router {
     this.resolve = resolve; this.timeout = timeout; this.now = now;
     this.bad = new Map(); this.generation = 0; this.sockets = new Set(); this.events = [];
     this.automatic = new Map();
-    this.confirmedSockets = new Set();
+    this.confirmedSockets = new Map();
   }
   invalidate() {
     this.bad.clear(); this.generation++;
     for (const scope of this.automatic.keys()) this.deny(scope, 'automatic_route_changed');
-    for (const socket of this.confirmedSockets) socket.destroy();
+    for (const [socket, {target, route, scope}] of this.confirmedSockets) {
+      if (!socket.destroyed) this.record(target, route, 'confirmed_generation_changed', scope);
+      socket.destroy();
+    }
+    this.confirmedSockets.clear();
   }
   admit(scope, generation, routes, seconds, origins = null) {
     // Automatic scope names remain fail-closed even after their record expires.
@@ -343,7 +347,7 @@ class Router {
         this.require(scope, target, route);
         this.requireConfirmation(confirmation, target, route);
         if (confirmation) {
-          this.confirmedSockets.add(socket); socket.once('close', () => this.confirmedSockets.delete(socket));
+          this.confirmedSockets.set(socket, {target, route, scope}); socket.once('close', () => this.confirmedSockets.delete(socket));
         }
         const admission = this.automatic.get(scope);
         if (admission) {

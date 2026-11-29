@@ -1838,6 +1838,15 @@ class Manager:
             route = getattr(rpc, "network_route", None)
             if isinstance(route, str):
                 diagnostics["network"] = network_policy.observations(route)
+                selected = job.get("network_route")
+                if (record["operation"].get("recovery") and record["operation"]["stage"] == "login"
+                        and (diagnostics.get("login_completion") or {}).get("success") is False
+                        and isinstance(selected, client_network.ConfirmedRoute)):
+                    # The relay's last asynchronous report can predate the closure of an active tunnel.
+                    try:
+                        diagnostics["network_at_failure"] = selected.failure_observations(route, deadline=time.monotonic() + 2)
+                    except client_network.NetworkError:
+                        pass  # The cached, scoped report above remains available.
             rejections = rpc.rejections(thread_id, turn_id) if rpc else []
             for rejection in rejections:
                 self.restrict(directory, record, rejection)
