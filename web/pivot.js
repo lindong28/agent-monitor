@@ -36,7 +36,7 @@
           const message = "读取失败，请重新加载页面以重试。";
           AgentMonitor.qs("#pivot-status").textContent = message;
           if (AgentMonitor.qs("#pivot-panel").hidden && AgentMonitor.qs("#ranking-panel").hidden) {
-            AgentMonitor.qs("#query-summary").textContent = AgentMonitor.qs("#metric").selectedOptions[0].textContent + " · " + message;
+            setQueryFeedback(message);
           }
         }
         throw error;
@@ -167,8 +167,7 @@
       AgentMonitor.qs("#pivot-panel").hidden = true;
       AgentMonitor.qs("#ranking-panel").hidden = true;
       AgentMonitor.qs("#pivot-status").textContent = "未加载 · 日期无效";
-      const summary = AgentMonitor.qs("#query-summary");
-      if (summary) summary.textContent = AgentMonitor.qs("#metric").selectedOptions[0].textContent + " · " + error;
+      setQueryFeedback(error);
     }
     return !error;
   }
@@ -264,7 +263,12 @@
     renderPresetState();
     AgentMonitor.qs("#pivot-panel").hidden = true;
     AgentMonitor.qs("#ranking-panel").hidden = true;
-    AgentMonitor.qs("#query-summary").textContent = AgentMonitor.qs("#metric").selectedOptions[0].textContent + " · 正在读取所选数据…";
+    setQueryFeedback("正在读取所选数据…");
+  }
+
+  function setQueryFeedback(message) {
+    const summary = AgentMonitor.qs("#query-summary");
+    if (summary) summary.textContent = AgentMonitor.qs("#metric").selectedOptions[0].textContent + " · " + message;
   }
 
   function renderPresetState() {
