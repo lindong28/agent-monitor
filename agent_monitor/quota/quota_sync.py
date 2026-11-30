@@ -162,21 +162,24 @@ class Manager:
         """Admit and persist one recovery receipt while recovery_scope is held."""
         from agent_monitor.snapshots import generation
         from agent_monitor.quota import quota_recovery
-        with generation.generation_admission_snapshot() as admission:
-            current = next((item for item in admission.admitted if item.host == machine.name), None)
-            if current is None:
-                return {"error": "目标机器尚未通过来源确认。"}, 409
-            meta = dict(current.meta)
-            limits = self.merge(current, machine)
-        status = self.recovery_status(machine, **({"profile": value.get("profile"), "pause_scope": value.get("pause_scope")}
-            if value.get("pause_scope") else {}))
+        try:
+            with generation.generation_admission_snapshot() as admission:
+                current = next((item for item in admission.admitted if item.host == machine.name), None)
+                if current is None:
+                    return {"ok": False, "error": "目标机器尚未通过来源确认。"}, 409
+                meta = dict(current.meta)
+                limits = self.merge(current, machine)
+            status = self.recovery_status(machine, **({"profile": value.get("profile"), "pause_scope": value.get("pause_scope")}
+                if value.get("pause_scope") else {}))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return {"ok": False, "error": "本次检查未启动，未能核实目标机器的账号和暂停状态。请先更新状态。"}, 503
         before = status.get("account") or {}
         if (value.get("profile", "") != before.get("quota_profile", "") or
                 (before.get("account_id"), before.get("account_label")) != (value["account_id"], value["account_label"])):
-            return {"error": "页面账号已变化，请重新核对。"}, 409
+            return {"ok": False, "error": "页面账号已变化，请重新核对。"}, 409
         if (before.get("blocked_reason") or status.get("active") or (status.get("pause") or {}).get("probe_attempt")
                 or (status.get("pause") or {}).get("id") != value["pause_id"]):
-            return {"error": "暂停状态已变化或仍有操作，请重新读取状态。"}, 409
+            return {"ok": False, "error": before.get("blocked_reason") or "暂停状态已变化或仍有操作，请重新读取状态。"}, 409
         receipt = quota_recovery.run(machine, value, **({"network_route": network_route} if network_route else {}))
         if receipt.get("ok"):
             block = receipt.get("block") or {}

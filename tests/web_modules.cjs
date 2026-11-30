@@ -100,6 +100,7 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   const calls = [], approvals = [];
   let saved = 0;
   let events = 0;
+  let immediateRefusal, loseReply = false;
   const profile = 'monitor-00000000-0000-4000-8000-000000000001';
   let value = {machine: 'self', observed_at: '2026-11-07T00:00:00Z', active: null,
     pause_scope: 'account', pause: {id: 'pause-a', failure: {
@@ -113,6 +114,10 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
     }}},
     fetch: async (url, options = {}) => {
       calls.push({url, options});
+      if (options.method === 'POST' && loseReply) throw new Error('reply lost');
+      if (options.method === 'POST' && immediateRefusal) {
+        return {ok: false, status: 409, json: async () => ({ok: false, error: immediateRefusal})};
+      }
       return {ok: true, status: 200, json: async () => options.method === 'POST' ? {ok: true} : value};
     },
   }, formatDate: String});
@@ -156,6 +161,39 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
     assert.deepEqual(approvals.at(-1).options.approval_scope,
       ['self', 'native-workspace', 'native@example.test', 'native', 'renew_auth', 'a'.repeat(64)]);
   }
+  immediateRefusal = '设备网络已变化，出口确认失效；请重新查看出口并确认。';
+  value = {...managedState, pause:{id:'pause-a', failure:{stage:'quota_read', kind:'rpc_error',
+    http_status:401, upstream_code:'token_revoked'}},
+    account:{...managedState.account, local_commit:null, auth_recovery_available:true}};
+  await panel.refresh();
+  await action(panel, 'probe').click();
+  assert.match(panel.textContent, /Monitor HTTP 409/);
+  assert(panel.textContent.includes(immediateRefusal));
+  immediateRefusal = undefined;
+  value = {...managedState, last_recovery_refusal: {observed_at: "2026-01-01T10:00:00Z",
+    detail: "设备出口确认已失效，请重新预览并确认。"}};
+  await panel.refresh();
+  assert.match(panel.textContent, /最近一次恢复未启动/);
+  assert.match(panel.textContent, /设备出口确认已失效/);
+  assert.equal(saved, 2, "a local refusal never reports a new saved result");
+  value = {...managedState, pause:{id:'pause-a', source:{action:'login'}}, account:{...managedState.account,
+    local_commit:null, login_recovery:{operation_id:'original', pause_id:'pause-a'}},
+    last_recovery_refusal:{request_id:'older', detail:'先前的本地拒绝'}};
+  await panel.refresh();
+  assert.equal(action(panel, 'reauthorize').hidden, false);
+  loseReply = true;
+  await action(panel, 'reauthorize').click();
+  loseReply = false;
+  const requestId = JSON.parse(calls.findLast(call => call.options.method === 'POST').options.body).request_id;
+  assert.match(requestId, /^[a-f0-9]{32}$/);
+  assert.match(panel.textContent, /本次检查结果尚未确认/);
+  assert.match(panel.textContent, /当前提交仍待核对/);
+  assert.equal(action(panel, 'reauthorize').hidden, true);
+  value.last_recovery_refusal = {request_id:requestId, detail:'本次的本地拒绝'};
+  await panel.refresh();
+  assert.doesNotMatch(panel.textContent, /本次检查结果尚未确认/);
+  assert.equal(action(panel, 'reauthorize').hidden, false);
+  assert.match(panel.textContent, /本次的本地拒绝/);
   value = managedState;
   calls.splice(0, calls.length, ...managedCalls);
   value = {...value, pause: {id:'local-pause'}, shared_pause: {id:'f'.repeat(32)},

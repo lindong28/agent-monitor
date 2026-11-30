@@ -2,6 +2,7 @@
 
 import atexit
 import copy
+from contextlib import ExitStack
 import fcntl
 import json
 import math
@@ -43,6 +44,10 @@ class ActionError(Exception):
         super().__init__(message)
         self.status = status
         self.category = category
+
+
+class RecoveryNotStarted(ActionError):
+    """A local refusal before the asynchronous worker has started."""
 
 
 class Cancelled(ActionError):
@@ -871,6 +876,7 @@ class Manager:
         try:
             record = self.read(directory)
             original_record = copy.deepcopy(record)
+            record.pop("last_recovery_refusal", None)
             recovery = None
             local = account_holds.controls(self.root.parent, record.get("account_id"), record["email"]).read("codex")
             local_pause = local.get("pause")
@@ -954,6 +960,9 @@ class Manager:
         except Exception:
             self.jobs.pop(profile_id, None)
             try:
+                if job.get("login_recovery"):
+                    write_record(directory / "profile.json", job["original_record"])
+                    raise RecoveryNotStarted("本机恢复任务未能启动，原任务和暂停已保留。", 503)
                 self.update(directory, record, stage="failed", detail="未能启动操作；消息未发送，可重试。")
             finally:
                 lock.close()
@@ -977,12 +986,14 @@ class Manager:
                 self.launch(prepared)
                 return self.view(directory)
 
-    def start_reauthorization(self, profile_id, binding, *, publication, network_route=None, verify_saved=False):
+    def start_reauthorization(self, profile_id, binding, *, publication, network_route=None, verify_saved=False, request_id=None):
         """Explicit same-task recovery using the confirmed device when selected."""
         if not callable(publication):
-            raise ActionError("缺少正常配额页面的发布通道，未开始重新授权。", 409)
-        with self.guard:
-            with lock_file(self.root / ".catalog.lock"):
+            raise RecoveryNotStarted("缺少正常配额页面的发布通道，未开始重新授权。", 409)
+        with self.guard, ExitStack() as locks:
+            prepared = None
+            try:
+                locks.enter_context(lock_file(self.root / ".catalog.lock"))
                 if network_route is None and (self.read(self.directory(profile_id)).get("operation") or {}).get("login_only"):
                     raise ActionError("继续设备授权前须重新确认出站设备和路由。", 409)
                 if network_route:
@@ -990,13 +1001,22 @@ class Manager:
                 if verify_saved and not isinstance(network_route, client_network.ConfirmedRoute):
                     raise ActionError("复验已保存凭据需要本次确认的设备出口。", 409)
                 prepared = self.prepare(profile_id, login_only=True, login_recovery=binding, verify_saved=verify_saved)
-                prepared[2]["quota_publication"] = publication
+                directory, record, job, _ = prepared
+                job["quota_publication"] = publication
+                if request_id:
+                    job["login_recovery"]["request_id"] = request_id
                 if network_route:
-                    prepared[2]["network_route"] = network_route
-                    prepared[1]["operation"]["network_context"] = self.selected_network(network_route, prepared[1]["operation"])
-                    self.save(prepared[0], prepared[1])
-                self.launch(prepared)
-                return self.view(prepared[0])
+                    job["network_route"] = network_route
+                    record["operation"]["network_context"] = self.selected_network(network_route, record["operation"])
+                if request_id or network_route:
+                    self.save(directory, record)
+            except (ActionError, client_network.NetworkError, ValueError, OSError) as exc:
+                if prepared:
+                    self.rollback_prepared([prepared])
+                detail = "本机未能准备恢复操作，请检查本机状态。" if isinstance(exc, OSError) else str(exc)
+                raise RecoveryNotStarted(detail, getattr(exc, "status", 409)) from exc
+            self.launch(prepared)
+            return self.view(directory)
 
     def finish_reauthorization(self, directory, record, job, lease, reading):
         # Caller owns the profile lock and provider lease. Do not re-enter either
@@ -1045,6 +1065,7 @@ class Manager:
         committed["last_recovery"] = {"ok": True, "observed_at": now(),
             "request": {**previous["request"], "pause_id": recovery["pause_id"], "mode": "verify_login" if verify_saved else "reauthorize",
                         "operation_id": recovery["operation_id"],
+                        **({"request_id": recovery["request_id"]} if recovery.get("request_id") else {}),
                         **({k: recovery[k] for k in ("source_digest", "credential_digest")} if verify_saved else {})},
             "reauthorization_operation_id": login_operation_id,
             "network": copy.deepcopy((record["operation"].get("diagnostics") or {}).get("network")
@@ -1825,9 +1846,14 @@ class Manager:
         except Exception as exc:
             if (job.get("login_recovery") and lease is None
                     and isinstance(exc, ActionError) and exc.category == "locallyPaused"):
-                # No probe was consumed. Preserve the original recovery task
-                # and last failure while still owning the profile lock.
-                write_record(directory / "profile.json", job["original_record"])
+                # Restore the resumable task and its failure atomically with
+                # the outcome of this later, locally refused attempt.
+                original = job["original_record"]
+                refusal = {"operation_id": original["operation"]["id"],
+                           "pause_id": job["login_recovery"]["pause_id"], "observed_at": now(),
+                           "detail": diagnostic_evidence.safe_upstream_detail(str(exc)),
+                           **({"request_id": job["login_recovery"]["request_id"]} if job["login_recovery"].get("request_id") else {})}
+                write_record(directory / "profile.json", {**original, "last_recovery_refusal": refusal})
                 return
             if isinstance(exc, LoginRateLimited):
                 with self.guard:

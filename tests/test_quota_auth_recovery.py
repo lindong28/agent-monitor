@@ -383,11 +383,27 @@ class RecoveryApprovalTests(unittest.TestCase):
                 self.assertEqual(post(old)[0],409)
                 action = quota_recovery.approval_action(request)
                 wrong=route.issue([*scope[:-1],'wrong-operation-or-generation'],expected,action)
-                self.assertEqual(post(wrong)[0],409)
+                refused_code, refused = post(wrong)
+                self.assertEqual(refused_code, 409)
+                self.assertIs(refused.get('ok'), False, 'admission refused before a job began')
+                self.assertTrue(refused['error'])
                 manager.start_reauthorization.assert_not_called()
                 if mode == 'verify_login':
                     previous = route.issue(scope, expected, 'quota-login-recovery')
                     self.assertEqual(post(previous)[0], 409)
+                with mock.patch.object(manager, 'bind_recovery_network', side_effect=ca.ActionError('source changed', 409)):
+                    self.assertEqual(post(route.issue(scope, expected, action)), (409, {'ok': False, 'error': 'source changed'}))
+                with mock.patch.object(quota_manager, 'recovery_status', return_value={'account': {}}):
+                    code, unavailable = post(route.issue(scope, expected, action))
+                self.assertEqual(code, 409)
+                self.assertIs(unavailable.get('ok'), False)
+                manager.start_reauthorization.assert_not_called()
+                for error, known in ((ca.RecoveryNotStarted('worker not started', 409), True),
+                                     (ca.ActionError('outcome unavailable', 409), False)):
+                    with mock.patch.object(manager, 'start_reauthorization', side_effect=error):
+                        code, refused = post(route.issue(scope, expected, action))
+                    self.assertEqual(code, 409)
+                    self.assertEqual('ok' in refused, known)
                 valid=route.issue(scope,expected,action)
                 status,receipt=post(valid)
                 self.assertEqual(status,202);self.assertTrue(receipt['login_pending'])
@@ -832,11 +848,17 @@ class ReauthorizationTests(unittest.TestCase):
             with self.subTest(observation=observation):
                 with mock.patch.object(self.manager, 'launch') as launch:
                     self.manager.start_reauthorization(account['id'], binding,
-                        publication=self.publication, network_route=old)
+                        publication=self.publication, network_route=old, request_id='e'*32)
                 device.observe.return_value = observation
                 self.manager.launch(launch.call_args.args[0])
                 self.wait(account['id'])
-                self.assertEqual(self.manager.read(directory), original)
+                restored = self.manager.read(directory)
+                refusal = restored.pop("last_recovery_refusal")
+                self.assertEqual(restored, original)
+                self.assertEqual(refusal["request_id"], 'e'*32)
+                self.assertEqual(refusal["operation_id"], original["operation"]["id"])
+                self.assertEqual(refusal["pause_id"], binding["pause_id"])
+                self.assertIn("确认已失效" if observation else "无法核实", refusal["detail"])
                 self.assertEqual(self.manager.controls.read('codex'), state)
                 self.assertEqual(self.spawned, [])
                 self.assertEqual(self.manager.reauthorization_binding(self.manager.read(directory),
@@ -845,11 +867,25 @@ class ReauthorizationTests(unittest.TestCase):
         device.observe.return_value = {'generation':4, 'routes':routes}
         with mock.patch.object(ca.network_policy, 'endpoint', side_effect=lambda: ca.network_policy._selected_route.get()):
             self.manager.start_reauthorization(account['id'], binding,
-                publication=self.publication, network_route=fresh)
+                publication=self.publication, network_route=fresh, request_id='f'*32)
             result = self.wait(account['id'])
         self.assertEqual(result['operation']['id'], self.original_id)
         self.assertEqual(result['operation']['stage'], 'succeeded')
+        self.assertEqual(self.manager.controls.read('codex')['last_recovery']['request']['request_id'], 'f'*32)
+        self.assertNotIn('last_recovery_refusal', self.manager.read(directory))
         self.assertEqual(len(self.spawned), 1)
+
+    def test_reauthorization_worker_cannot_launch_retains_original_task(self):
+        from agent_monitor.accounts import codex_accounts as ca
+        account, binding = self.seed()
+        directory = self.manager.directory(account["id"])
+        original = self.manager.read(directory)
+        with mock.patch.object(ca.threading.Thread, "start", side_effect=RuntimeError("worker unavailable")):
+            with self.assertRaises(ca.RecoveryNotStarted):
+                self.start(account, binding)
+        self.assertEqual(self.manager.read(directory), original)
+        self.assertNotIn(account["id"], self.manager.jobs)
+        self.assertEqual(self.spawned, [])
 
     def test_queued_stale_confirmation_starts_no_rpc_and_new_confirmation_is_independent(self):
         from agent_monitor.accounts import codex_accounts as ca

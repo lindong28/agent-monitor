@@ -488,7 +488,10 @@ class ScopedReauthorizationTests(unittest.TestCase):
         result = self.wait(account["id"])
         self.assertEqual(result["operation"], original)
         self.assertFalse(result["quota_query_allowed"])
-        self.assertEqual(self.manager.read(self.manager.directory(account["id"])), original_record)
+        restored = self.manager.read(self.manager.directory(account["id"]))
+        refusal = restored.pop("last_recovery_refusal")
+        self.assertEqual(restored, original_record)
+        self.assertEqual(refusal["operation_id"], original["id"])
         self.assertEqual(self.spawned, [])
         self.assertEqual(self.local.read("codex"), account_hold)
         self.assertEqual(self.manager.controls.read("codex"), before)
@@ -496,7 +499,16 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertEqual(self.manager.list()["upstream_pause"], before["pause"])
         with mock.patch.object(exporter, "ROOT", service_root), mock.patch.object(ca, "manager", self.manager), \
                 mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
-            status = quota_recovery.local_status(profile="monitor-" + account["id"], pause_scope="account")
+            def read_card():
+                return quota_recovery.local_status(profile="monitor-" + account["id"], pause_scope="account")
+            status = read_card()
+            for key in ("operation_id", "pause_id"):
+                with self.subTest(changed=key):
+                    stale = {**refusal, key: "different-event"}
+                    ca.write_record(self.manager.directory(account["id"]) / "profile.json",
+                        {**restored, "last_recovery_refusal": stale})
+                    self.assertNotIn("last_recovery_refusal", read_card())
+        self.assertEqual(status["last_recovery_refusal"], refusal)
         self.assertEqual(status["shared_pause"], before["pause"])
         self.assertEqual(status["pause"], local_before["pause"])
         self.assertIn("共享通道仍有暂停", status["account"]["blocked_reason"])

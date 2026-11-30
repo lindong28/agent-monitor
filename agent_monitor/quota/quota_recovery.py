@@ -186,6 +186,8 @@ def local_status(*, profile=None, pause_scope=None):
     login_recovery = None
     credential_recovery = None
     login_transport_evidence = None
+    last_refusal = None
+    finished_request = None
     local_commit = None
     from agent_monitor.quota import codex_quota
     if source == "managed" and is_monitor_recovery(profile, pause_scope):
@@ -209,6 +211,12 @@ def local_status(*, profile=None, pause_scope=None):
                         if binding:
                             binding["pause_scope"] = "account"
             operation = record.get("operation") or {}
+            if operation.get("stage") in {"failed", "interrupted", "cancelled", "succeeded"}:
+                finished_request = (operation.get("recovery") or {}).get("request_id")
+            refusal = record.get("last_recovery_refusal")
+            if (isinstance(refusal, dict) and operation.get("id") and (state.get("pause") or {}).get("id")
+                    and refusal.get("operation_id") == operation["id"] and refusal.get("pause_id") == state["pause"]["id"]):
+                last_refusal = refusal
             if pause_scope == "account" and account and shared.get("pause") and operation.get("login_only") and operation.get("id"):
                 login_source = {"action": "login", "profile_id": profile[8:], "operation_id": operation["id"]}
                 account_pause = state.get("pause") or {}
@@ -239,7 +247,9 @@ def local_status(*, profile=None, pause_scope=None):
             context["network_context"] = codex_accounts.manager.recovery_network_context(profile[8:])
         except (codex_accounts.ActionError, OSError, ValueError):
             context["network_context"] = None
-    return {**context, **({"pause_scope": "account", "shared_pause": shared.get("pause")} if pause_scope else {}),
+    return {**context, **({"finished_recovery_request_id": finished_request} if finished_request else {}),
+            **({"last_recovery_refusal": last_refusal} if last_refusal else {}),
+            **({"pause_scope": "account", "shared_pause": shared.get("pause")} if pause_scope else {}),
             "source_host_identity": generation.self_certified_host_identity(),
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "pause": state.get("pause"), "active": state.get("active"),

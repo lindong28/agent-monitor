@@ -238,6 +238,32 @@ class EvidenceTests(unittest.TestCase):
 
 
 class RecoveryHttpTests(unittest.TestCase):
+    def test_sync_refusal_reports_no_start_but_submitted_read_keeps_unknown(self):
+        from contextlib import nullcontext
+        from agent_monitor.snapshots import generation
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = quota_sync.Manager(Path(tmp) / "receipts.json")
+            machine = SimpleNamespace(name="fixture")
+            origin = SimpleNamespace(host="fixture", meta={"source_host_identity": "host"})
+            account = {"account_id": "fixture-account", "account_label": "owner@example.test"}
+            request = {**account, "machine": machine.name, "pause_id": "a"*32}
+            allowed = {"account": account, "pause": {"id": request["pause_id"]}}
+            with mock.patch.object(generation, "generation_admission_snapshot",
+                    side_effect=lambda: nullcontext(SimpleNamespace(admitted=[origin]))), \
+                 mock.patch.object(manager, "merge", return_value={}), \
+                 mock.patch.object(quota_recovery, "run", side_effect=TimeoutError) as submit:
+                for current, expected_code in (({**allowed, "account": {**account, "blocked_reason":"shared pause"}}, 409),
+                        ({**allowed, "account": {}}, 409), (ValueError("unavailable"), 503)):
+                    with self.subTest(current=current), mock.patch.object(manager, "recovery_status", side_effect=[current]):
+                        receipt, code = manager.recover(machine, request)
+                    self.assertEqual(code, expected_code)
+                    self.assertIs(receipt.get("ok"), False)
+                submit.assert_not_called()
+                with mock.patch.object(manager, "recovery_status", return_value=allowed):
+                    with self.assertRaises(TimeoutError):
+                        manager.recover(machine, request)
+                submit.assert_called_once()
+
     def test_origin_identity_busy_and_success_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             manager = quota_sync.Manager(Path(tmp) / "receipts.json")

@@ -833,7 +833,7 @@
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
     panel.append(title, guidance, target, result, actions, effect, notice, networkReading, steps, technical);
-    let state = null, busy = false, pendingPauseId = null, unrecordedOutcome = false, refreshPending = false;
+    let state = null, busy = false, pendingRequest = null, unrecordedOutcome = false, refreshPending = false;
     let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
     const controller = new AbortController();
     panel.dispose = () => controller.abort();
@@ -885,7 +885,7 @@
         ? `页面汇总显示“${sourceGuidance.summary}”，目标机器状态显示“${failureGuidance.summary}”`
         : "";
       const mode = !value ? "unknown" : value.active ? "active"
-        : pendingPauseId ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
+        : pendingRequest ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
         : pause.id === "unreadable" ? "unreadable" : pause.probe_attempt ? "used"
         : a.blocked_reason || value.shared_pause ? "account-blocked"
         : !a.account_id || !a.account_label ? "identity"
@@ -991,6 +991,11 @@
       if (last && pause?.at && Date.parse(last.observed_at) < pause.at * 1000) result.textContent += " 该检查早于本次暂停，不能证明本次故障已恢复。";
       if (value && !pause && !last) result.textContent = `状态更新：${when(value.observed_at)}。`;
       if (value && unrecordedOutcome) result.textContent = "最近检查：未取得该次结果记录。当前是否暂停以上方状态为准。";
+      if (value?.last_recovery_refusal) {
+        const refusal = value.last_recovery_refusal;
+        const label = pendingRequest ? "已记录一笔未启动的恢复，当前提交仍待核对" : "最近一次恢复未启动";
+        result.textContent += ` ${label}（${when(refusal.observed_at)}），未查询上游。${refusal.detail || ""}`;
+      }
       probe.hidden = !["replacement", "paused", "failed", "source-mismatch", "upstream-auth", "read-error"].includes(mode);
       probe.disabled = busy || probe.hidden;
       probe.textContent = mode === "failed" ? "处理后再次检查配额" : "确认出口并检查配额";
@@ -1118,9 +1123,15 @@
         if (controller.signal.aborted) return;
         state = value;
         if (!scoped) updateQuotaMachineState(machine, value, readVersion);
-        if (pendingPauseId && value.last_recovery?.request?.pause_id === pendingPauseId) pendingPauseId = null;
-        if (pendingPauseId && !value.active && !value.pause) {
-          pendingPauseId = null;
+        if (pendingRequest) {
+          const lastRequest = value.last_recovery?.request;
+          const matched = pendingRequest.id
+            ? [value.last_recovery_refusal?.request_id, value.finished_recovery_request_id, lastRequest?.request_id].includes(pendingRequest.id)
+            : lastRequest?.pause_id === pendingRequest.pause;
+          if (matched) pendingRequest = null;
+        }
+        if (pendingRequest && !value.active && !value.pause) {
+          pendingRequest = null;
           unrecordedOutcome = true;
         }
         busy = false; render(value);
@@ -1226,13 +1237,19 @@
           {...(request.connection ? {connection: request.connection, recovery_request: request} : {}), approval_action: request.mode === "reauthorize" ? "quota-login-recovery" : request.mode === "renew_auth" ? "quota-auth-recovery" : "quota-recovery", approval_scope: [request.machine, request.account_id, request.account_label, request.profile || "native", ...(request.mode ? [request.mode] : []), ...(request.operation_id ? [request.operation_id] : []), ...(request.pause_scope ? [request.pause_scope] : []), ...(request.source_digest ? [request.source_digest] : []), ...(request.credential_digest ? [request.credential_digest] : [])], approval_expected: request.pause_id, approval_machine: request.machine},
           controller.signal);
         if (!approval) throw new Error("已取消检查；未发出上游请求。");
+        // Correlate a lost POST reply with this attempt's local outcome. The
+        // one-use egress confirmation independently authorizes the operation.
+        if (["reauthorize", "verify_login"].includes(request.mode) && globalThis.crypto?.getRandomValues) {
+          request.request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+        }
         attempted = true;
         const {response, value} = await requestJSON("/api/quota-recovery", {method:"POST",headers:{"Content-Type":"application/json","X-Agent-Monitor":"action"},body:JSON.stringify({...request, confirmation: approval})},90000);
         code = response.status; receipt = value;
       } catch (error) {
         if (!attempted) previewError = error?.message || "出口确认未完成，未发出检查请求。";
       }
-      pendingPauseId = attempted && (!receipt || (typeof receipt.ok !== "boolean" && !receipt.failure)) ? request.pause_id : null;
+      pendingRequest = attempted && (!receipt || (typeof receipt.ok !== "boolean" && !receipt.failure))
+        ? {pause: request.pause_id, id: request.request_id} : null;
       busy = false;
       await refresh();
       if (previewError) notice.textContent = [previewError, notice.textContent].filter(Boolean).join(" ");
@@ -1241,7 +1258,9 @@
         const diagnostic = recoveryDiagnostics({...receipt,request}, code);
         diagnostic.open = true; details.replaceChildren(diagnostic);
       }
-      if (code && !receipt?.ok && !receipt?.failure) notice.textContent = `检查请求未完成（Monitor HTTP ${code}）。请先更新状态；详情见诊断。`;
+      if (code && !receipt?.ok && !receipt?.failure) {
+        notice.textContent = `检查请求未完成（Monitor HTTP ${code}）。${receipt?.error || "请先更新状态，核对此次操作的结果。"}`;
+      }
     }
     probe.addEventListener("click", () => requestRecovery());
     relogin.addEventListener("click", () => requestRecovery(true));
