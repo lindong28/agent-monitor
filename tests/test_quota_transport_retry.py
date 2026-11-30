@@ -1,5 +1,6 @@
 """Finite quota-only reread policy; only owned synthetic credential files."""
 import base64
+from contextlib import closing
 import json
 import tempfile
 import time
@@ -318,10 +319,8 @@ class ManagedTransportTests(unittest.TestCase):
 class NativeTransportTests(unittest.TestCase):
     setUp = native.ProviderTests.setUp
 
-    def run_native(self, scenario, *, recovery=False):
-        from agent_monitor.quota import quota_refresh
-        import base64
-        home = self.root / "fixture-home"
+    def install_peer(self, scenario):
+        home = self.root
         auth = home / ".codex/auth.json"
         auth.parent.mkdir(parents=True, exist_ok=True)
         claims = {"email": "fixture@example.test", "https://api.openai.com/auth": {"chatgpt_account_id": "fixture-workspace"}}
@@ -331,52 +330,87 @@ class NativeTransportTests(unittest.TestCase):
         shim = home / ".local/libexec/agent-shims/codex"
         shim.parent.mkdir(parents=True, exist_ok=True)
         peer = Path(__file__).parent / "fixtures/codex_account_server.py"
-        shim.write_text("#!" + sys.executable + "\nimport os,sys,json,runpy,pathlib\n" +
-            "pathlib.Path(os.environ['HOME'],'launch.json').write_text(json.dumps({'file_store': 'cli_auth_credentials_store=\"file\"' in sys.argv, 'alternate_auth': 'OPENAI_API_KEY' in os.environ}))\n" +
-            "os.environ.update(FAKE_SCENARIO=" + repr(scenario) + ",FAKE_EMAIL='fixture@example.test',FAKE_ACCOUNT='fixture-workspace')\n" +
-            "runpy.run_path(" + repr(str(peer)) + ",run_name='__main__')\n")
+        shim.write_text(f"""#!{sys.executable}
+import json, os, pathlib, runpy, sys
+
+launch = {{
+    "file_store": 'cli_auth_credentials_store="file"' in sys.argv,
+    "alternate_auth": "OPENAI_API_KEY" in os.environ,
+    "automatic": os.environ.get("HTTPS_PROXY", "").startswith("http://agent-monitor.auto-"),
+}}
+pathlib.Path(os.environ["HOME"], "launch.json").write_text(json.dumps(launch))
+os.environ.update(FAKE_SCENARIO={scenario!r}, FAKE_EMAIL="fixture@example.test", FAKE_ACCOUNT="fixture-workspace")
+runpy.run_path({str(peer)!r}, run_name="__main__")
+""")
         shim.chmod(0o700)
+
+    def quota_reads(self):
+        calls = (self.root / "calls.jsonl").read_text().splitlines()
+        return sum(json.loads(line)["method"] == "account/rateLimits/read" for line in calls)
+
+    def scheduled_collection(self):
+        from agent_monitor.network import automatic_egress, network_policy
+        from agent_monitor.quota import quota_service
+
+        # Keep the Codex collection and subprocess path real. Supply synthetic
+        # route evidence and skip the unrelated Claude reader.
+        origin = "https://chatgpt.com"
+        bridge = {"generation": 1, "coverage": "recent_connections_only",
+                  "events": [{"target": origin, "route": "DIRECT", "result": "connected"}]}
+        with mock.patch.object(automatic_egress, "_evidence", return_value=(1, {origin: "DIRECT"}, [], None)), \
+             mock.patch.object(network_policy, "admit_automatic"), \
+             mock.patch.object(network_policy, "observations", return_value=bridge), \
+             mock.patch.object(quota_service.accounts, "claude_account", return_value=None), \
+             mock.patch.object(quota_service.claude_status, "load_rate_limits", return_value=None), \
+             mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-alternate-auth"}):
+            return quota_service.rate_limits(refresh=True, root=self.root, scheduled=True, automatic=True)["codex"]
+
+    def test_scheduled_native_reread_persists_active_reading(self):
+        self.install_peer("bounded_once")
+        block = self.scheduled_collection()
+        self.assertEqual(self.quota_reads(), 2)
+        launch = json.loads((self.root / "launch.json").read_text())
+        self.assertEqual(launch, {"file_store": True, "alternate_auth": False, "automatic": True})
+        self.assertEqual(block["query_state"], "succeeded")
+        stored = json.loads((self.root / "state/quota_snapshot.json").read_text())["codex"]
+        self.assertEqual(stored["account_id"], "fixture-workspace")
+        self.assertEqual(stored["account_label"], "fixture@example.test")
+        self.assertEqual(stored["seven_day_pct"], 0)
+        self.assertEqual(stored["query_state"], "succeeded")
+        self.assertEqual(stored["quota_observation"]["source"], "active_query")
+        self.assertEqual(stored["quota_observation"]["quota_retry"]["outcome"], "quota_confirmed")
+        state = Controls(self.root / "state/upstream_controls").read("codex")
+        self.assertEqual(state["last_quota_retry"]["first_failure"]["rpc_code"], -32603)
+        self.assertIsNone(state.get("pause"))
+
+    def test_scheduled_native_persistent_failure_and_next_cycle_keep_same_pause(self):
+        self.install_peer("bounded_persistent")
+        first = self.scheduled_collection()
         controls = Controls(self.root / "state/upstream_controls")
-        options = {}
-        if recovery:
-            lease = controls.acquire("codex")
-            lease.pause("quotaRefreshFailed")
-            options["probe_pause_id"] = lease.state["pause"]["id"]
-            lease.close()
-        account = Account("fixture-workspace", "fixture@example.test")
-        with mock.patch.dict(os.environ, {"HOME": str(home), "CODEX_HOME": str(auth.parent), "OPENAI_API_KEY": "synthetic-alternate-auth"}):
-            try:
-                result = quota_refresh.load_rate_limits("codex", account, root=self.root, codex_home=auth.parent, **options)
-            except quota_refresh.RefreshError:
-                result = None
-        calls = [json.loads(line) for line in (home / "calls.jsonl").read_text().splitlines()]
-        launch = json.loads((home / "launch.json").read_text())
-        self.assertEqual(launch, {"file_store": True, "alternate_auth": False})
-        return result, calls, controls
-
-    def test_normal_native_child_recovers_through_owning_controls_and_cache_carrier(self):
-        result, calls, controls = self.run_native("bounded_once")
-        self.assertIsNotNone(result)
-        self.assertEqual([c["method"] for c in calls].count("account/rateLimits/read"), 2)
-        self.assertEqual(result.quota_observation["quota_retry"]["outcome"], "quota_confirmed")
-        self.assertEqual(controls.read("codex")["last_quota_retry"]["first_failure"]["rpc_code"], -32603)
-        self.assertIsNone(controls.read("codex").get("pause"))
-
-    def test_native_persistent_failure_and_later_collection_keep_the_same_pause(self):
-        first, calls, controls = self.run_native("bounded_persistent")
-        self.assertIsNone(first)
-        self.assertEqual([c["method"] for c in calls].count("account/rateLimits/read"), 2)
-        original = controls.read("codex")["pause"]
-        self.assertEqual(original["failure"]["quota_retry"]["quota_rpc_budget_used"], 2)
-        second, calls, controls = self.run_native("bounded_persistent")
-        self.assertIsNone(second)
-        self.assertEqual([c["method"] for c in calls].count("account/rateLimits/read"), 2)
-        self.assertEqual(controls.read("codex")["pause"]["id"], original["id"])
+        pause = controls.read("codex")["pause"]
+        self.assertEqual(pause["failure"]["quota_retry"]["quota_rpc_budget_used"], 2)
+        network = pause["failure"]["network"]
+        self.assertEqual(network.get("scope"), "automatic_batch")
+        self.assertEqual(network["events"][0]["result"], "connected")
+        self.assertEqual(first["refresh_pause"]["id"], pause["id"])
+        self.assertEqual(self.quota_reads(), 2)
+        second = self.scheduled_collection()
+        self.assertEqual(second["query_state"], "paused")
+        self.assertEqual(controls.read("codex")["pause"]["id"], pause["id"])
+        self.assertEqual(self.quota_reads(), 2)
 
     def test_explicit_recovery_keeps_its_single_probe(self):
-        result, calls, controls = self.run_native("bounded_once", recovery=True)
-        self.assertIsNone(result)
-        self.assertEqual([c["method"] for c in calls].count("account/rateLimits/read"), 1)
+        from agent_monitor.quota import quota_refresh
+        self.install_peer("bounded_once")
+        controls = Controls(self.root / "state/upstream_controls")
+        with closing(controls.acquire("codex")) as lease:
+            lease.pause("quotaRefreshFailed")
+            pause_id = lease.state["pause"]["id"]
+        account = Account("fixture-workspace", "fixture@example.test")
+        with self.assertRaises(quota_refresh.RefreshError):
+            quota_refresh.load_rate_limits("codex", account, root=self.root, codex_home=self.root / ".codex",
+                                          probe_pause_id=pause_id)
+        self.assertEqual(self.quota_reads(), 1)
         self.assertIsNotNone(controls.read("codex").get("pause"))
 
 
