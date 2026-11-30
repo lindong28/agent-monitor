@@ -268,6 +268,7 @@ class _Listener:
         self.stopped = threading.Event()
         self.guard = threading.Lock()
         self.expires = time.monotonic() + LIFETIME_SECONDS
+        self.receiver = threading.Thread(target=self.run, daemon=True)
 
     def bind(self):
         # Both the official redirect and its local success page use IPv4.
@@ -347,6 +348,10 @@ class _Listener:
             for process in self.children:
                 _stop(process)
             self.children.clear()
+        # select() on another thread may retain the listening socket after
+        # close(fd). Revoke only once the receiver releases that reference.
+        if self.receiver.ident is not None and self.receiver is not threading.current_thread():
+            self.receiver.join()
 
 
 class CallbackForwards:
@@ -393,7 +398,7 @@ class CallbackForwards:
                     return "identity"
                 if not _sdk_reachable(alias, command["callback_port"]):
                     return "identity"
-                threading.Thread(target=listener.run, daemon=True).start()
+                listener.receiver.start()
                 self.active = listener
                 return "ready"
             except (OSError, ValueError, TypeError, http.client.HTTPException):

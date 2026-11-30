@@ -250,6 +250,42 @@ class CallbackTests(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", self.port), timeout=1)
 
+    def test_revoke_releases_a_listener_still_referenced_by_select(self):
+        # Linux may keep the listening socket alive until another thread's
+        # pending select() returns. Hold that kernel reference deterministically.
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        def selecting(sockets, *_):
+            with sockets[0].dup():
+                entered.set()
+                release.wait(3)
+            return [], [], []
+        self.patch(callback.select, "select", side_effect=selecting)
+        self.patch(callback, "configured_ssh_target", return_value="fixture-hub")
+        self.patch(callback, "CALLBACK_PORTS", new=(self.port,))
+        self.patch(callback, "_control", return_value="ready")
+        self.patch(callback, "_sdk_reachable", return_value=True)
+        device = callback.CallbackForwards("http://fixture.invalid")
+        self.addCleanup(device.close)
+        rid = secrets.token_hex(16)
+        self.assertEqual(device.command(dict(self.p, action="open", sequence=1), rid), "ready")
+        self.assertTrue(entered.wait(2))
+        listener = device.active
+        def revoke():
+            device.command(dict(self.p, action="close", sequence=2), rid)
+            closed.set()
+        thread = threading.Thread(target=revoke)
+        thread.start()
+        try:
+            self.assertTrue(listener.stopped.wait(2))
+            self.assertFalse(closed.wait(.05), "revocation acknowledged with a listening reference outstanding")
+        finally:
+            release.set()
+            thread.join(3)
+        self.assertTrue(closed.is_set())
+        with self.assertRaises(ConnectionRefusedError):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=1):
+                pass
+
     def test_only_documented_ports_and_bound_origin(self):
         route = mock.Mock(capabilities=[])
         with self.assertRaises(client_network.NetworkError):
