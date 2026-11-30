@@ -289,10 +289,7 @@
     }
     const costLink = qs("#cost-over-time-link");
     if (costLink) {
-      const url = new URL("/explore", window.location.origin);
-      url.searchParams.set("range", selectedRange || getRange());
-      url.searchParams.set("x", costGranularity);
-      url.searchParams.set("group", "agent");
+      const url = new URL(costLink.href, window.location.origin);
       url.searchParams.set("metric", trendMetric);
       costLink.textContent = tokens ? "按来源分析 Token" : "按来源分析成本";
       costLink.href = url.pathname + url.search;

@@ -75,6 +75,7 @@ function fixture() {
       for (const attr of match[2].matchAll(/data-([\w-]+)="([^"]*)"/g)) {
         node.dataset[attr[1].replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = attr[2];
       }
+      if (/\bdata-preserve-range\b/.test(match[2])) node.dataset.preserveRange = '';
       node.parentElement = main;
       nodes.set('#' + node.id, node);
     }
@@ -99,6 +100,7 @@ function fixture() {
     querySelector: selector => selector === 'main' ? active.main : active.nodes.get(selector) || null,
     querySelectorAll: selector => selector === '[data-filter-control]'
       ? [...active.nodes.values()].filter(node => node.dataset.filterControl)
+      : selector === '[data-preserve-range]' ? [...active.nodes.values()].filter(node => Object.hasOwn(node.dataset, 'preserveRange'))
       : selector === '[data-trend-metric]' ? [...active.nodes.values()].filter(node => node.dataset.trendMetric) : [],
   };
   const window = {
@@ -217,7 +219,14 @@ async function checkPivotBehavior(env, ui, enter) {
   await enter('/explore?group_by=day,project&metric=total');
   const previous = env.window.ttWebCharts.pivot;
   env.payloads['/api/pivot'] = {dimensions: ['day', 'project'], rows: []};
-  await ui.qs('#metric').listeners.change();
+  ui.qs('#metric').value = 'cache_read';
+  ui.qs('#metric').selectedOptions = [{textContent: '缓存读取'}];
+  const changingMetric = ui.qs('#metric').listeners.change();
+  assert.equal(ui.qs('#ranking-panel').hidden, true, 'old drill-down must disappear before the next request resolves');
+  assert.equal(ui.qs('#pivot-panel').hidden, true, 'old chart belongs to the previous selection');
+  assert(ui.qs('#query-summary').textContent.includes('缓存读取'));
+  await changingMetric;
+  assert.equal(ui.qs('#ranking-panel').hidden, false);
   assert.equal(previous.destroyed, 1);
   assert.equal(env.window.ttWebCharts.pivot, undefined);
   const canvas = ui.qs('#pivot-chart'), empty = canvas.closest('.chart-box').querySelector('#pivot-chart-empty');
@@ -325,6 +334,15 @@ async function run() {
   assert.equal(ui.qs('#trend-metric-total')['aria-pressed'], 'true');
   assert.equal(ui.qs('#trend-metric-total').disabled, false);
   assert.equal(env.window.ttWebCharts.dailyCost.config.data.datasets[0].data[0], 3200);
+  const rangeControl = ui.qs('#range');
+  rangeControl.value = 'all';
+  rangeControl.listeners.change();
+  const trendUrl = () => new URL(ui.qs('#cost-over-time-link').href, env.window.location);
+  assert.equal(trendUrl().searchParams.get('range'), 'all', 'drill down must follow the new selection immediately');
+  ui.qs('#trend-metric-cost').listeners.click();
+  assert.equal(trendUrl().searchParams.get('range'), 'all', 'rendering the last chart must not restore its old range');
+  assert.equal(trendUrl().searchParams.get('metric'), 'cost');
+  assert.equal(ui.autoTimeDim(trendUrl().searchParams.get('range')), 'month');
   assert.equal(env.intervals.size, 1, 'Back must establish one fresh watcher');
   assert(env.charts.length > firstCharts.length, 'Back recreates chart instances');
   assert.equal(env.windowEvents.get('focus').size, 1);

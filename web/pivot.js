@@ -28,10 +28,23 @@
     async function load(force, background = false) {
       if (background && activeLoads) return;
       activeLoads += 1;
-      try { await loadView(force); } finally { activeLoads -= 1; }
-    }
-    async function loadView(force) {
       const generation = ++loadGeneration;
+      try {
+        await loadView(force, generation);
+      } catch (error) {
+        if (isCurrentLoad(generation)) {
+          const message = "读取失败，请重新加载页面以重试。";
+          AgentMonitor.qs("#pivot-status").textContent = message;
+          if (AgentMonitor.qs("#pivot-panel").hidden && AgentMonitor.qs("#ranking-panel").hidden) {
+            AgentMonitor.qs("#query-summary").textContent = AgentMonitor.qs("#metric").selectedOptions[0].textContent + " · " + message;
+          }
+        }
+        throw error;
+      } finally {
+        activeLoads -= 1;
+      }
+    }
+    async function loadView(force, generation) {
       if (!validDates()) return;
       AgentMonitor.qs("#pivot-status").textContent = "加载中…";
       if (force === true) {
@@ -249,6 +262,9 @@
     AgentMonitor.setParam("end", dates.end || null);
     syncFilterQuery();
     renderPresetState();
+    AgentMonitor.qs("#pivot-panel").hidden = true;
+    AgentMonitor.qs("#ranking-panel").hidden = true;
+    AgentMonitor.qs("#query-summary").textContent = AgentMonitor.qs("#metric").selectedOptions[0].textContent + " · 正在读取所选数据…";
   }
 
   function renderPresetState() {
