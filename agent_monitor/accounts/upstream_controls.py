@@ -15,6 +15,10 @@ from pathlib import Path
 from agent_monitor import diagnostics
 
 
+# Status reconciliation holds this guard only for local metadata reads and writes.
+LOCAL_RECONCILE_TIMEOUT = 5
+
+
 class Paused(RuntimeError):
     pass
 
@@ -74,8 +78,17 @@ class Controls:
             temporary.unlink(missing_ok=True)
 
     def _lock(self, provider, cancelled, timeout):
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self._path(provider).with_suffix(".lock")
+        if timeout == 0 and provider == "codex" and self.root.name == "upstream_controls":
+            # Status repair owns the guard exclusively. Admissions may reach the
+            # provider lock together and still refuse a genuine operation immediately.
+            with self._file_lock(path.with_suffix(".reconcile.lock"), cancelled, LOCAL_RECONCILE_TIMEOUT,
+                                 mode=fcntl.LOCK_SH):
+                return self._file_lock(path, cancelled, 0)
+        return self._file_lock(path, cancelled, timeout)
+
+    def _file_lock(self, path, cancelled, timeout, *, mode=fcntl.LOCK_EX):
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         handle = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+")
         deadline = time.monotonic() + timeout
         try:
@@ -83,10 +96,12 @@ class Controls:
                 if cancelled.is_set():
                     raise Busy("操作已取消，未开始新的上游请求。")
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(handle, mode | fcntl.LOCK_NB)
                     return handle
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
+                        if mode == fcntl.LOCK_SH:
+                            raise Busy("本机仍在整理上次请求的状态，本次未发出请求。")
                         raise Busy("同一服务已有操作，本次未发出请求。")
                     cancelled.wait(min(.1, max(0, deadline - time.monotonic())))
         except BaseException:
@@ -98,14 +113,15 @@ class Controls:
         state = self.read(provider)
         if not self._can_reassess(provider, state):
             return state
+        path = self._path(provider).with_suffix(".lock")
+        cancelled = threading.Event()
         try:
-            handle = self._lock(provider, threading.Event(), 0)
+            with self._file_lock(path.with_suffix(".reconcile.lock"), cancelled, 0), self._file_lock(path, cancelled, 0):
+                state = self.read(provider)
+                self._reassess_locked(provider, state)
         except Busy:
-            return state
-        with handle:
-            state = self.read(provider)
-            self._reassess_locked(provider, state)
-            return state
+            pass
+        return state
 
     def _can_reassess(self, provider, state):
         if provider != "codex" or self.root.name != "upstream_controls":

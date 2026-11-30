@@ -39,12 +39,13 @@ class UpstreamControlsTests(unittest.TestCase):
     def test_cross_process_lock_owns_whole_operation(self):
         context = multiprocessing.get_context("fork")
         ready, finish = context.Event(), context.Event()
-        child = context.Process(target=hold, args=(self.root, ready, finish))
+        shared = Controls(self.root / "upstream_controls")
+        child = context.Process(target=hold, args=(shared.root, ready, finish))
         child.start()
         try:
             self.assertTrue(ready.wait(3))
             with self.assertRaises(Busy):
-                self.controls.acquire("codex")
+                shared.acquire("codex")
         finally:
             finish.set()
             child.join(5)
@@ -52,7 +53,7 @@ class UpstreamControlsTests(unittest.TestCase):
                 child.kill()
                 child.join()
         self.assertEqual(child.exitcode, 0)
-        self.controls.acquire("codex").close()
+        shared.acquire("codex").close()
 
     def test_pause_survives_new_instance_and_compare_and_swap_resume(self):
         lease = self.controls.acquire("codex")

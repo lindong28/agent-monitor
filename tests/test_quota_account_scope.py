@@ -1,9 +1,12 @@
 """Account-scope admission exercised through the real isolated stdio peer."""
 import json
 import copy
+import fcntl
+import threading
 import subprocess
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from contextlib import nullcontext, contextmanager
 import test_codex_accounts
@@ -579,14 +582,19 @@ class ScopedReauthorizationTests(unittest.TestCase):
         pending = self.manager.controls.read("codex")
         self.assertIn("active", pending)
         self.assertEqual(self.manager.read(self.manager.directory(a["id"]))["operation"], original)
-        self.manager.start(b["id"], refresh_only=True)
+        if dispatched:
+            self.manager.start(b["id"], refresh_only=True)
+        else:
+            # An accounts page can poll while the independent task is being admitted.
+            self.start_while_status_repairs(b["id"])
         completed_b = self.wait(b["id"])
         if dispatched:
             self.assertEqual(completed_b["operation"]["failure"]["category"], "locallyPaused")
             self.assertEqual(self.manager.controls.read("codex")["pause"]["reason"], "interrupted")
             self.assertFalse(self.spawned)
             return
-        self.assertEqual(completed_b["operation"]["stage"], "succeeded")
+        self.assertEqual(completed_b["operation"]["stage"], "succeeded",
+                         (completed_b["operation"].get("failure") or {}).get("category"))
         self.assertEqual([r["method"] for r in self.calls(b)].count("account/rateLimits/read"), 1)
         self.assertEqual(self.manager.controls.read("codex")["last_undispatched"]["id"], pending["active"]["id"])
         self.assertNotIn("probe_attempt", self.local.read("codex")["pause"])
@@ -601,6 +609,31 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertEqual((settled["operation"]["id"], settled["operation"]["stage"]), (self.original_id, "succeeded"))
         self.assertEqual([r["method"] for r in self.calls(a)].count("account/rateLimits/read"), 1)
         self.assertEqual(self.manager.view(self.manager.directory(a["id"]))["last_quota"], settled["operation"]["after"])
+
+    def start_while_status_repairs(self, profile_id):
+        observer = ca.Controls(self.manager.controls.root)
+        saving, contended = threading.Event(), threading.Event()
+        save, flock = observer._save, fcntl.flock
+
+        def save_after_admission_starts(provider, state):
+            saving.set()
+            if not contended.wait(3):
+                raise AssertionError("The account task never reached admission during status repair")
+            save(provider, state)
+
+        def observe_contention(handle, flags):
+            try:
+                return flock(handle, flags)
+            except BlockingIOError:
+                contended.set()
+                raise
+
+        with mock.patch.object(observer, "_save", save_after_admission_starts), \
+                mock.patch.object(fcntl, "flock", observe_contention), ThreadPoolExecutor(1) as pool:
+            result = pool.submit(observer.current, "codex")
+            self.assertTrue(saving.wait(3))
+            self.manager.start(profile_id, refresh_only=True)
+            result.result(timeout=3)
 
     def test_crash_before_account_probe_preserves_both_tasks(self):
         self.check_preflight_exit("before-local-probe", dispatched=False)
