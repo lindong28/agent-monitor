@@ -29,6 +29,7 @@ CONTROL_SECONDS = CONNECT_SECONDS + POLL_SECONDS
 LEASE_SECONDS = CONTROL_SECONDS + 5
 OBSERVATION_CAPABILITY = "confirmed-route-v1"
 CONFIGURATION_CAPABILITY = "configuration-age-v1"
+BROWSER_CALLBACK_CAPABILITY = "codex-browser-callback-v1"
 RECOVERY_DEBUG_CAPABILITY = "manual-recovery-debug-v1"
 RECOVERY_ACTIONS = frozenset(("quota-recovery", "quota-auth-recovery", "quota-login-recovery"))
 PREVIEW_ORIGINS = ("https://chatgpt.com", "https://auth.openai.com")
@@ -242,6 +243,8 @@ class Route:
         self.last_seen = time.monotonic()
         self.pending = {}
         self.queue = queue.Queue(maxsize=16)
+        self.callback_sequence = 0
+        self.callback_revocations = {}
         self.sockets = set()
         self.receipts = {}
         self.egress_cache, self.egress_lock = {}, threading.Lock()
@@ -389,9 +392,50 @@ class Route:
         finally:
             self.finish(item, None)
 
+    def callback_command(self, command):
+        if BROWSER_CALLBACK_CAPABILITY not in self.capabilities:
+            raise NetworkError("当前设备连接端不支持浏览器授权回程。")
+        with self.guard:
+            self.callback_sequence += 1
+            message = dict(command, sequence=self.callback_sequence)
+            if command["action"] == "close":
+                # Revocation must survive saturation of the business queue and
+                # loss of its first receipt. next() retries until acknowledged.
+                self.require()
+                item = next((pending for pending in self.callback_revocations.values()
+                             if pending.confirmation["operation_id"] == command["operation_id"]
+                             and pending.confirmation["gate_proof"] == command["gate_proof"]), None)
+                if item is None:
+                    item = Pending(None, None, kind="browser_callback", confirmed=message)
+                    item.retry_after = 0
+                    item.expires = time.monotonic() + 610
+                    self.callback_revocations[item.id] = item
+            else:
+                item = self.enqueue(None, None, kind="browser_callback", confirmed=message)
+        if command["action"] == "close":
+            return "closed" if item.ready.wait(3) and item.observation == "closed" else "pending"
+        try:
+            if not item.ready.wait(20) or not item.observation:
+                raise NetworkError("未能确认已配对设备的浏览器授权回程。")
+            return item.observation
+        finally:
+            self.finish(item, None)
+
     def observed(self, channel, value):
         with self.guard:
+            revoked = self.callback_revocations.get(channel)
+            if revoked is not None:
+                if value == "closed":
+                    self.callback_revocations.pop(channel, None)
+                    revoked.observation = "closed"
+                    revoked.ready.set()
+                return
             item = self.pending.get(channel)
+            if item and item.kind == "browser_callback" and not item.done.is_set():
+                if isinstance(value, str) and value in {"ready", "busy", "unavailable", "identity", "closed"}:
+                    item.observation = value
+                item.ready.set()
+                return
             if not item or item.kind not in {"observe", "configuration"} or item.done.is_set():
                 raise NetworkError("设备观察请求已失效。", 410)
             if item.kind == "configuration":
@@ -425,12 +469,22 @@ class Route:
         self.last_seen = time.monotonic()
         deadline = time.monotonic() + POLL_SECONDS
         while not self.stopped.is_set() and time.monotonic() < deadline:
+            with self.guard:
+                now = time.monotonic()
+                for channel, revoked in list(self.callback_revocations.items()):
+                    if now >= revoked.expires:
+                        self.callback_revocations.pop(channel)
+                    elif now >= revoked.retry_after:
+                        revoked.retry_after = now + 1
+                        return {"type": revoked.kind, "channel": channel, "callback": revoked.confirmation}
             try:
                 item = self.queue.get(timeout=.5)
             except queue.Empty:
                 continue
             if not item.done.is_set():
                 value = {"channel": item.id, "target": item.target, "scope": item.scope}
+                if item.kind == "browser_callback":
+                    return {"type": item.kind, "channel": item.id, "callback": item.confirmation}
                 if item.kind in {"observe", "configuration"}:
                     value["type"] = item.kind
                 if item.confirmation:
@@ -492,9 +546,10 @@ class Route:
             for sock in self.sockets:
                 close_socket(sock)
             self.sockets.clear()
-            for item in self.pending.values():
+            for item in (*self.pending.values(), *self.callback_revocations.values()):
                 item.ready.set()
                 item.done.set()
+            self.callback_revocations.clear()
             self.receipts.clear()
         self.server.shutdown()
         self.server.server_close()

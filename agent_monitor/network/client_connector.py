@@ -19,7 +19,7 @@ import uuid
 from urllib.parse import parse_qs, urlsplit
 import urllib.request
 
-from agent_monitor.network import client_network
+from agent_monitor.network import browser_callback_transport, client_network
 from agent_monitor.network import network_policy
 from agent_monitor.runtime import service_runtime
 from agent_monitor.runtime.connector_service import RECOVERY_DEBUG_OPTION, connector_signature
@@ -86,6 +86,8 @@ class Connector:
         self.sockets, self.workers = set(), set()
         self.reports = queue.Queue(maxsize=16)
         self.registration = None
+        self.browser_callbacks = browser_callback_transport.CallbackForwards(self.server)
+        callback_supported = browser_callback_transport.configured_ssh_target(self.server) is not None
         try:
             self.pair_server = ThreadingHTTPServer(("127.0.0.1", pair_port), self.pair_handler())
         except OSError as exc:
@@ -94,6 +96,7 @@ class Connector:
         try:
             self.registration = self.request("register", {"label": label,
                 "capabilities": [client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
+                                 *([client_network.BROWSER_CALLBACK_CAPABILITY] if callback_supported else []),
                                  *([client_network.RECOVERY_DEBUG_CAPABILITY] if recovery_debug else [])]})
         except BaseException:
             self.pair_server.server_close()
@@ -325,6 +328,10 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
     def forward(self, task):
         upstream = tunnel = None
         try:
+            if task.get("type") == "browser_callback":
+                result = self.browser_callbacks.command(task.get("callback"), self.registration["id"])
+                self.request("observed", {"channel": task["channel"], "observation": result})
+                return
             if task.get("type") == "configuration":
                 facts = network_policy.observations(self.local_route)
                 reading = {key: facts.get(key) for key in ("generation", "generation_age_seconds")}
@@ -417,6 +424,7 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
 
     def close(self):
         self.stopped.set()
+        self.browser_callbacks.close()
         with self.guard:
             for sock in self.sockets:
                 client_network.close_socket(sock)
