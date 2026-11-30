@@ -884,9 +884,11 @@
       const mismatchEvidence = sourceMismatch
         ? `页面汇总显示“${sourceGuidance.summary}”，目标机器状态显示“${failureGuidance.summary}”`
         : "";
-      const mode = !value ? "unknown" : value.active ? "active"
+      const mode = !value ? "unknown" : value.active || a.saving_quota ? "active"
         : pendingRequest ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
-        : pause.id === "unreadable" ? "unreadable" : pause.probe_attempt ? "used"
+        : pause.id === "unreadable" ? "unreadable"
+        : a.local_commit?.pause_id && a.local_commit.pause_id === pause.id && !a.blocked_reason && !value.shared_pause ? "local-commit"
+        : pause.probe_attempt ? "used"
         : a.blocked_reason || value.shared_pause ? "account-blocked"
         : !a.account_id || !a.account_label ? "identity"
         : failure?.stage === "recovery_commit" ? "local-commit"
@@ -906,7 +908,7 @@
       if (lastNetworkCheck?.pauseId !== pause?.id || checkNetwork.hidden) lastNetworkCheck = null;
       const loginEvidence = ({
         confirmed_generation_changed: "路由桥已记录认证连接使用的出口确认已失效。请先核对原出站设备的网络是否稳定。即使前后预览的公网 IP 相同，网络配置变化也可能中断授权。",
-        prior_connections_only: "路由桥仅记录到此前的连接，轮询中断原因尚未确认。",
+        prior_connections_only: "路由桥仅记录到此前的连接，轮询中断原因尚未确认。由维护者核对原出站设备和 Hub 的连接记录；需要重新授权时，由账号本人完成官方授权。",
       })[a.login_transport_evidence] || "";
       const copyText = {
         unknown: ["暂时无法确认恢复状态", "先更新状态。读取失败期间不能检查配额；下方技术详情可能是此前的记录。"],
@@ -925,7 +927,7 @@
         "auth-unresolved": ["认证刷新未取得新凭据", "本次没有继续查询配额，暂停保留。官方接口未提供明确失败原因；先查看诊断，不要重复查询同一份凭据。"],
         "interrupted-login": ["设备授权轮询中断",
           loginEvidence + "原设备码已停止使用。重新确认出站设备和路由后可领取新码，完成官方授权后继续原账号的配额查询。"],
-        "local-commit": ["配额已有候选结果，本地结清未完成", "暂停保留。先查看本地保存或发布错误及已有结果；不要重新授权或再次查询配额。"],
+        "local-commit": ["配额已有候选结果，本地结清未完成", "暂停保留。先查看已有结果和本地发布状态；不要重新授权或再次查询配额。"],
         paused: ["Codex 请求已暂停", "此前请求异常触发本机通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
       };
       [title.textContent, guidance.textContent] = copyText[mode];

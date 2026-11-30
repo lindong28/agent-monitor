@@ -42,7 +42,7 @@ class Controls:
             value = json.loads(path.read_text())
             if not isinstance(value, dict) or value.get("version") != 1:
                 raise ValueError()
-            for key in ("acknowledgements",):
+            for key in ("acknowledgements", "profile_commits"):
                 items = value.get(key, {})
                 if (not isinstance(items, dict) or any(not isinstance(item, dict)
                         or not isinstance(item.get("id"), str) for item in items.values())):
@@ -94,13 +94,20 @@ class Controls:
             raise
 
     def acquire(self, provider, *, cancelled=None, timeout=0, interval=0, probe_pause_id=None, replacement=False,
-                before_probe=None, before_start=None):
+                before_probe=None, before_start=None, recovery_profile=None):
         cancelled = cancelled or threading.Event()
         handle = self._lock(provider, cancelled, timeout)
         try:
             state = self.read(provider)
             if state.get("active") and not state.get("pause"):
-                state["pause"] = {"id": uuid.uuid4().hex, "reason": "interrupted", "at": time.time()}
+                phase = None
+                if provider == "codex" and state["active"].get("recovery_profile"):
+                    from agent_monitor.accounts.codex_accounts import shared_request_phase
+                    phase = shared_request_phase(self, state)
+                if phase == "cleanup":
+                    raise Busy("已有配额读数，尚未确认原请求进程已退出；请稍后更新状态。")
+                if phase != "finished":
+                    state["pause"] = {"id": uuid.uuid4().hex, "reason": "interrupted", "at": time.time()}
                 state.pop("active", None)
                 self._save(provider, state)
             if probe_pause_id is not None:
@@ -123,6 +130,8 @@ class Controls:
                 # Consumed in the same durable write as active, before any child.
                 pause["probe_attempt"] = {"id": uuid.uuid4().hex, "at": time.time()}
             state["active"] = {"id": uuid.uuid4().hex, "at": time.time()}
+            if recovery_profile:
+                state["active"]["recovery_profile"] = recovery_profile
             self._save(provider, state)
             return Lease(self, provider, handle, state)
         except BaseException:
@@ -203,6 +212,20 @@ def recovery_receipt(state):
 class Lease:
     def __init__(self, controls, provider, handle, state):
         self.controls, self.provider, self.handle, self.state = controls, provider, handle, state
+
+    def finish_request(self, *, local_commit=None):
+        """End this confirmed upstream attempt while still owning the provider lock."""
+        if self.handle.closed or not self.state.get("active") or self.controls.read(self.provider) != self.state:
+            raise Busy("请求记录已变化，保留保护状态。")
+        completed = dict(self.state)
+        if local_commit:
+            pause = completed["pause"]
+            completed["pause"] = {**pause, "local_commit": {**local_commit, "probe_id": pause["probe_attempt"]["id"]}}
+        completed.pop("active")
+        completed["released_at"] = time.time()
+        self.controls._save(self.provider, completed)
+        self.state.clear()
+        self.state.update(completed)
 
     def pause(self, reason="unknown", *, failure=None, source=None):
         # Only fixed internal categories belong here; never upstream bodies/tokens.

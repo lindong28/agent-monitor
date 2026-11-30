@@ -359,26 +359,29 @@ def identity_credential_digest(auth_path, account_id, label):
 
 
 def local_commit_context(record, state):
-    """A saved successful reading whose local commit, not provider work, failed."""
+    """A saved and verified reading whose local publication can be resumed."""
     from agent_monitor.quota import quota_applicability
     pause, op = state.get("pause") or {}, record.get("operation") or {}
     failure, source = pause.get("failure") or {}, pause.get("source") or {}
     recovery, reading = op.get("recovery") or {}, op.get("candidate_quota") or {}
     original = recovery.get("original_operation") or {}
     fingerprint = hashlib.sha256(quota_identity("codex", record.get("account_id"), record.get("email")).encode()).hexdigest()
-    if (pause.get("reason") != "localRecoveryCommitFailed" or not pause.get("id")
-            or failure.get("stage") != "recovery_commit"
-            or failure.get("account_profile") != "monitor-" + record.get("id", "")
-            or failure.get("account_fingerprint") != fingerprint
-            or source.get("profile_id") != record.get("id") or source.get("operation_id") != op.get("id")
-            or source.get("action") != "quota" or state.get("active") or pause.get("probe_attempt")
+    failed_commit = (pause.get("reason") == "localRecoveryCommitFailed" and not pause.get("probe_attempt")
+        and failure.get("stage") == "recovery_commit" and failure.get("account_profile") == "monitor-" + record.get("id", "")
+        and failure.get("account_fingerprint") == fingerprint and source.get("profile_id") == record.get("id")
+        and source.get("operation_id") == op.get("id") and source.get("action") == "quota"
+        and (op.get("diagnostics") or {}).get("local_commit", {}).get("stage") == "recovery_commit")
+    probe_id = (pause.get("probe_attempt") or {}).get("id")
+    interrupted_commit = (probe_id and pause.get("id") == recovery.get("pause_id")
+        and pause.get("local_commit") == {"profile_id": record.get("id"), "operation_id": op.get("id"),
+                                        "observed_at": reading.get("observed_at"), "probe_id": probe_id})
+    if (not (failed_commit or interrupted_commit) or not pause.get("id") or state.get("active")
             or op.get("stage") not in {"failed", "interrupted"} or not op.get("login_only")
             or op.get("message_status") != "not_sent" or not recovery.get("previous_recovery")
             or not original.get("refresh_only") or original.get("message_status") != "not_sent"
             or recovery.get("operation_id") != original.get("id")
             or recovery.get("account_id") != record.get("account_id")
             or str(recovery.get("account_label", "")).casefold() != str(record.get("email", "")).casefold()
-            or (op.get("diagnostics") or {}).get("local_commit", {}).get("stage") != "recovery_commit"
             or not quota_applicability.current_window(reading)):
         return None
     return {"pause_id": pause["id"], "operation_id": op["id"],

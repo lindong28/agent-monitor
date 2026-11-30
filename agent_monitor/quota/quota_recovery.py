@@ -176,9 +176,25 @@ def local_status(*, profile=None, pause_scope=None):
     source = "default" if home == Path.home() / ".codex" else "configured"
     if (home.parent / "profile.json").is_file() and home.name == "codex":
         source = "managed"
+    record = None
+    managed_monitor = source == "managed" and is_monitor_recovery(profile, pause_scope)
+    if managed_monitor:
+        from agent_monitor.accounts import codex_accounts
+        reader = codex_accounts.manager if codex_accounts.manager.root == home.parent.parent else codex_accounts.Manager(home.parent.parent)
+        try:
+            record = reader.current_record(home.parent)
+            if (record.get("operation") or {}).get("stage") == "interrupted":
+                state = codex_accounts.local_commit_state(record, state)
+                if (pause_scope and (shared.get("active") or {}).get("recovery_profile") == record["id"] and not shared.get("pause")
+                        and codex_accounts.shared_request_phase(reader.controls, shared) == "finished"):
+                    shared = {k: v for k, v in shared.items() if k != "active"}
+        except (OSError, ValueError, codex_accounts.ActionError):
+            pass
     from agent_monitor.accounts import account_holds
     blocked_reason = account_holds.blocked(exporter.ROOT / "state", account.account_id, account.label, auth_path=auth,
         probe_pause_id=(state.get("pause") or {}).get("id") if pause_scope else None) if account else None
+    if managed_monitor and record is None:
+        blocked_reason = "未能核验原账号的操作记录，请由维护者检查并恢复本机状态目录。"
     if pause_scope and (shared.get("pause") or shared.get("active")):
         blocked_reason = "本机共享通道仍有暂停或在办操作，请先核对共享保护。"
     auth_recovery_available = False
@@ -190,10 +206,9 @@ def local_status(*, profile=None, pause_scope=None):
     finished_request = None
     local_commit = None
     from agent_monitor.quota import codex_quota
-    if source == "managed" and is_monitor_recovery(profile, pause_scope):
+    if record:
         from agent_monitor.quota.codex_quota import authentication_quota_failure
         try:
-            record = json.loads((home.parent / "profile.json").read_text())
             from agent_monitor import hub_config
             if account and not blocked_reason and hub_config.is_hub():
                 login_recovery = codex_quota.reauthorization_context(record, state)
@@ -231,7 +246,7 @@ def local_status(*, profile=None, pause_scope=None):
                 and not operation.get("login_only") and operation.get("message_status") == "not_sent")
         except (OSError, ValueError, AttributeError):
             pass  # A capability cannot be granted from unreadable local state.
-    elif (account and not blocked_reason and not resolution_reason
+    elif (not managed_monitor and account and not blocked_reason and not resolution_reason
             and codex_quota.authentication_quota_failure(failure)
             and failure.get("account_fingerprint") == quota_refresh.account_fingerprint("codex", account)):
         try:
@@ -241,7 +256,7 @@ def local_status(*, profile=None, pause_scope=None):
         except codex_quota.ReadingError:
             pass
     context = {}
-    if source == "managed" and is_monitor_recovery(profile, pause_scope):
+    if managed_monitor:
         from agent_monitor.accounts import codex_accounts
         try:
             context["network_context"] = codex_accounts.manager.recovery_network_context(profile[8:])
@@ -261,6 +276,8 @@ def local_status(*, profile=None, pause_scope=None):
                         "source_digest": source_digest,
                         "login_recovery": login_recovery,
                         "credential_recovery": credential_recovery,
+                        **({"saving_quota": True} if record and (record.get("operation") or {}).get("stage") == "saving"
+                           and record["operation"].get("login_only") and record["operation"].get("candidate_quota") else {}),
                         **({"login_transport_evidence": login_transport_evidence} if login_transport_evidence else {}),
                         "local_commit": local_commit,
                         "account_quota_pause": (account_holds.controls(exporter.ROOT / "state", account.account_id,

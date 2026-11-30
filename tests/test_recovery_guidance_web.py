@@ -312,10 +312,13 @@ async function render(changes={}, error=false) {
     current.account.login_transport_evidence='prior_connections_only';
     const priorConnections=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
     assert.match(visibleText(priorConnections),/仅记录到此前的连接.*中断原因尚未确认/);
+    assert.match(visibleText(priorConnections),/维护者核对原出站设备和 Hub 的连接记录.*账号本人完成官方授权/);
+    assert.doesNotMatch(visibleText(priorConnections),/出口确认已失效/);
     assert.equal(action(priorConnections,'reauthorize').hidden,false);
     current.account.login_transport_evidence='confirmed_generation_changed';
     const confirmedChange=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
     assert.match(visibleText(confirmedChange),/认证连接.*出口确认已失效/);
+    assert.doesNotMatch(visibleText(confirmedChange),/轮询中断原因尚未确认/);
     assert.equal(action(interrupted,'probe').hidden,true);
     assert.equal(action(interrupted,'reauthorize').hidden,false);
     current={...current,account:{...current.account,login_recovery:null,replacement_credential_available:true,
@@ -337,7 +340,13 @@ async function render(changes={}, error=false) {
     assert.equal(action(localCommit,'probe').hidden,true);
     assert.equal(action(localCommit,'reauthorize').hidden,true);
     assert.match(localCommit.textContent,/错误类别：OSError/);
-    current={...current,account:{...current.account,local_commit:{pause_id:current.pause.id,operation_id:'failed-local-operation'}}};
+    current={...current,pause:{...current.pause,probe_attempt:{id:'completed-upstream-attempt'}},
+      account:{...current.account,local_commit:{pause_id:current.pause.id,operation_id:'failed-local-operation'}}};
+    current.account.saving_quota=true;
+    const saving=repair.createRecoveryPanel('fixture-host',{});await settle();
+    assert.match(visibleText(saving),/已有操作正在进行/);
+    assert.equal(action(saving,'commit').hidden,true);
+    delete current.account.saving_quota;
     let saved=0;
     const resumable=repair.createRecoveryPanel('fixture-host',{onSaved:()=>saved++});await settle();
     assert.equal(action(resumable,'commit').hidden,false);

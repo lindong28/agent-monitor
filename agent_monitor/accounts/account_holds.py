@@ -55,9 +55,10 @@ def remember_rejection(state_root, account_id, label, digest):
         lease.close()
 
 
-def acquire(state_root, account_id, label, *, pause_id, replacement=False, before_probe=None, before_start=None, **options):
+def acquire(state_root, account_id, label, *, pause_id, replacement=False, before_probe=None, before_start=None,
+            recovery_profile=None, **options):
     """Keep the shared lane authoritative while probing one account pause."""
-    shared = Controls(Path(state_root) / "upstream_controls").acquire("codex", **options)
+    shared = Controls(Path(state_root) / "upstream_controls").acquire("codex", recovery_profile=recovery_profile, **options)
     try:
         local = controls(state_root, account_id, label).acquire("codex", probe_pause_id=pause_id,
             replacement=replacement, before_probe=before_probe, before_start=before_start, **options)

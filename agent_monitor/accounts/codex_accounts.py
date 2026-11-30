@@ -556,6 +556,71 @@ def recoverable_quota_operation(record, pause, *, allow_post_send):
             or (allow_post_send and post_send_quota_pending(record, pause)))
 
 
+def quota_admission(record):
+    op = record.get("operation") or {}
+    proof = op.get("recovery_admission") or {}
+    recovery = op.get("recovery") or {}
+    reading = op.get("candidate_quota") or {}
+    if (op.get("login_only") and op.get("stage") in {"saving", "interrupted"}
+            and op.get("id") and proof.get("operation_id") == op["id"]
+            and proof.get("pause_id") == recovery.get("pause_id") and proof.get("active_id") and proof.get("probe_id")
+            and reading.get("observed_at") and proof.get("observed_at") == reading["observed_at"]
+            and recovery.get("account_id") == record.get("account_id")
+            and recovery.get("account_label", "").casefold() == record["email"].casefold()
+            and recovery.get("operation_id") == (recovery.get("original_operation") or {}).get("id")):
+        return proof
+    return None
+
+
+def peer_finished(proof):
+    if proof.get("peer_closed") is True:
+        return True
+    # A PID that is still live or has been reused cannot prove cleanup.
+    pid = proof.get("peer_pid")
+    if type(pid) is int and pid > 1:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OverflowError):
+            pass
+    return False
+
+
+def local_commit_state(record, state):
+    """Project only an interrupted, positively completed upstream lease as local work."""
+    proof = quota_admission(record)
+    pause = state.get("pause") or {}
+    if (not proof or record["operation"]["stage"] != "interrupted" or not peer_finished(proof)
+            or (state.get("active") or {}).get("id") != proof["active_id"]
+            or pause.get("id") != proof["pause_id"] or (pause.get("probe_attempt") or {}).get("id") != proof["probe_id"]):
+        return state
+    checkpoint = {"profile_id": record["id"], "operation_id": proof["operation_id"],
+                  "observed_at": proof["observed_at"], "probe_id": proof["probe_id"]}
+    projected = {**state, "pause": {**pause, "local_commit": checkpoint}}
+    projected.pop("active")
+    return projected
+
+
+def shared_request_phase(controls, state):
+    """Distinguish a known read awaiting cleanup from an unconfirmed upstream result."""
+    active = state.get("active") or {}
+    owner = active.get("recovery_profile")
+    try:
+        if str(uuid.UUID(owner)) != owner:
+            return None
+        directory = controls.root.parent / "codex-accounts" / owner
+        if directory.is_symlink():
+            return None
+        record = json.loads((directory / "profile.json").read_text())
+        proof = quota_admission(record)
+        if record["id"] == owner and proof and proof.get("shared_active_id") == active["id"]:
+            return "finished" if peer_finished(proof) else "cleanup"
+        return None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None
+
+
 class Manager:
     def __init__(self, root, rpc_factory=Rpc):
         self.root = Path(root)
@@ -604,11 +669,19 @@ class Manager:
                 "category": failure["category"], "created_at": now()})
             self.save(directory, record)
 
-    def observe_permission(self, directory, record, reading, *, explicit=False):
+    @staticmethod
+    def apply_quota_permission(record, reading, *, explicit=False, observed_at=None):
         if quota_denied(reading):
-            self.restrict(directory, record, {"category": "usageLimitExceeded"})
+            record.setdefault("restrictions", {}).setdefault("quota", {
+                "category": "usageLimitExceeded", "created_at": observed_at or now()})
         elif explicit and reading.get("codex_quota_available") and reading.get("ordinary_usage_allowed") is True:
             record.get("restrictions", {}).pop("quota", None)
+        else:
+            return False
+        return True
+
+    def observe_permission(self, directory, record, reading, *, explicit=False):
+        if self.apply_quota_permission(record, reading, explicit=explicit):
             self.save(directory, record)
 
     @staticmethod
@@ -633,15 +706,47 @@ class Manager:
 
     def read(self, directory):
         try:
-            return json.loads((directory / "profile.json").read_text())
+            record = json.loads((directory / "profile.json").read_text())
         except (OSError, ValueError):
             raise ActionError("账号记录无法读取，请检查服务主机的状态目录。", 500)
 
-    def save(self, directory, record):
+        # The controls receipt commits publication. If the process stopped before
+        # the profile rename, reconstruct that projection from its saved candidate.
+        op = record.get("operation") or {}
+        recovery = op.get("recovery") or {}
+        if op.get("login_only") and op.get("candidate_quota") and recovery.get("original_operation"):
+            controls = (account_holds.controls(self.root.parent, record.get("account_id"), record["email"])
+                        if recovery.get("pause_scope") == "account" else self.controls)
+            marker = (controls.read("codex").get("profile_commits") or {}).get(record["id"]) or {}
+            if (marker.get("id") == op["id"] and marker.get("operation_id") == recovery["original_operation"]["id"]
+                    and marker.get("observed_at") == op["candidate_quota"].get("observed_at") and marker.get("pause_id")
+                    and recovery.get("account_id") == record.get("account_id")
+                    and recovery.get("account_label", "").casefold() == record["email"].casefold()):
+                candidate = self.completed_reauthorization(record, {**recovery, "pause_id": marker["pause_id"]},
+                                                           op["candidate_quota"])
+                try:
+                    with lock_file(directory / ".lock"):
+                        latest = json.loads((directory / "profile.json").read_text())
+                        if latest != record:
+                            return latest
+                        write_record(directory / "profile.json", candidate)
+                except ActionError as exc:
+                    if exc.status != 409:
+                        raise
+                except OSError as exc:
+                    diagnostic_evidence.monitor.record_failure("recovery_commit", exc)
+                return candidate
+        return record
+
+    @staticmethod
+    def prepare_saved_record(record):
         retain_quota(record)
         operation = record.get("operation")
         if operation and operation.get("quota_batch_id"):
             record["quota_batch_result"] = copy.deepcopy(operation)
+
+    def save(self, directory, record):
+        self.prepare_saved_record(record)
         write_record(directory / "profile.json", record)
 
     def add(self, email, account_id=None):
@@ -671,7 +776,7 @@ class Manager:
                 self.save(directory, {"id": profile_id, "email": email, "account_id": account_id, "operation": None})
                 return self.view(directory)
 
-    def view(self, directory):
+    def current_record(self, directory):
         record = self.read(directory)
         operation = record.get("operation")
         job = self.jobs.get(record["id"])
@@ -687,6 +792,12 @@ class Manager:
             except ActionError as exc:
                 if exc.status != 409:
                     raise
+        return record
+
+    def view(self, directory):
+        record = self.current_record(directory)
+        operation = record.get("operation")
+        job = self.jobs.get(record["id"])
         result = copy.deepcopy(record)
         result["restriction_messages"] = {key: text for key, text in RESTRICTION_DETAILS.items()
                                           if key in record.get("restrictions", {})}
@@ -1018,17 +1129,33 @@ class Manager:
             self.launch(prepared)
             return self.view(directory)
 
-    def finish_reauthorization(self, directory, record, job, lease, reading):
-        # Caller owns the profile lock and provider lease. Do not re-enter either
-        # lock, and update this lease's state so close cannot resurrect the pause.
+    def completed_reauthorization(self, record, recovery, reading):
+        verify_saved = recovery.get("mode") == "verify_login"
+        login_operation_id = record["operation"]["id"]
+        candidate = copy.deepcopy(record)
+        candidate["last_failure"] = copy.deepcopy(recovery["original_operation"])
+        candidate["operation"] = copy.deepcopy(recovery["original_operation"])
+        candidate["operation"].update(stage="succeeded", after=reading, quota_status="observed",
+            recovery_pause_id=recovery["pause_id"], reauthorization_operation_id=login_operation_id,
+            recovery=copy.deepcopy(recovery),
+            detail=("已使用保存的同账号凭据复验并保存配额，本次未重新授权或发送消息。" if verify_saved
+                    else "官方重新授权后已取得新配额，本次未发送消息。"))
+        candidate["operation"].pop("failure", None)
+        candidate["operation"].pop("diagnostics", None)
+        self.apply_quota_permission(candidate, reading, explicit=True, observed_at=reading["observed_at"])
+        self.prepare_saved_record(candidate)
+        return candidate
+
+    def finish_reauthorization(self, directory, record, job, controls, locked_state, reading):
+        # Caller owns the profile and provider locks through publication.
         recovery = job["login_recovery"]
         verify_saved = recovery.get("mode") == "verify_login"
-        state = lease.controls.read("codex")
+        state = controls.read("codex")
         if job["cancelled"].is_set():
             raise Cancelled("操作已取消，暂停保留。")
         if ((state.get("pause") or {}).get("id") != recovery["pause_id"]
-                or state.get("active") != lease.state.get("active")
-                or (state.get("pause") or {}).get("probe_attempt") != lease.state["pause"].get("probe_attempt")):
+                or state.get("active") != locked_state.get("active")
+                or (state.get("pause") or {}).get("probe_attempt") != locked_state["pause"].get("probe_attempt")):
             raise ActionError("恢复状态已变化，配额结果未结清暂停。", 409)
         self.check_restrictions(record)
         from agent_monitor.quota import quota_service, quota_applicability
@@ -1048,20 +1175,9 @@ class Manager:
         if fresh is None:
             raise ActionError("新配额尚未保存到本账号的已登记读数，暂停保留。", 502)
         login_operation_id = record["operation"]["id"]
-        candidate = copy.deepcopy(record)
-        candidate["last_failure"] = copy.deepcopy(recovery["original_operation"])
-        candidate["operation"] = copy.deepcopy(recovery["original_operation"])
-        candidate["operation"].update(stage="succeeded", after=reading, quota_status="observed",
-            recovery_pause_id=recovery["pause_id"], reauthorization_operation_id=login_operation_id,
-            recovery=copy.deepcopy(recovery),
-            detail=("已使用保存的同账号凭据复验并保存配额，本次未重新授权或发送消息。" if verify_saved
-                    else "官方重新授权后已取得新配额，本次未发送消息。"))
-        candidate["operation"].pop("failure", None)
-        candidate["operation"].pop("diagnostics", None)
-        self.observe_permission(directory, candidate, reading, explicit=True)
-        self.save(directory, candidate)
+        candidate = self.completed_reauthorization(record, recovery, reading)
         previous = recovery["previous_recovery"]
-        committed = copy.deepcopy(lease.state)
+        committed = copy.deepcopy(locked_state)
         committed["last_recovery"] = {"ok": True, "observed_at": now(),
             "request": {**previous["request"], "pause_id": recovery["pause_id"], "mode": "verify_login" if verify_saved else "reauthorize",
                         "operation_id": recovery["operation_id"],
@@ -1076,24 +1192,28 @@ class Manager:
             "authentication_recovery": {"outcome": "quota_confirmed",
                 "initial_failure": previous["authentication_recovery"]["initial_failure"]}}
         committed["last_pause"] = committed.pop("pause")
+        # last_recovery can be replaced by a different account before this one
+        # is read again. Keep only the latest completion identity per profile.
+        committed.setdefault("profile_commits", {})[record["id"]] = {
+            "id": login_operation_id, "operation_id": recovery["operation_id"],
+            "pause_id": recovery["pause_id"], "observed_at": reading["observed_at"]}
         committed.pop("active", None)
         committed["released_at"] = time.time()
-        try:
-            with job["quota_publication"](fresh):
-                with self.guard:
-                    if job["cancelled"].is_set():
-                        raise Cancelled("操作已取消，暂停保留。")
-                    lease.controls._save("codex", committed)
-                    record.clear()
-                    record.update(candidate)
-                    lease.state.clear()
-                    lease.state.update(committed)
-                    job["recovery_committed"] = True
-        except Exception:
-            # Keep the authorization operation and its durable original chain;
-            # the normal failure path must not run on the candidate success.
-            self.save(directory, record)
-            raise
+        with job["quota_publication"](fresh), self.guard:
+            if job["cancelled"].is_set():
+                raise Cancelled("操作已取消，暂停保留。")
+            controls._save("codex", committed)
+            try:
+                write_record(directory / "profile.json", candidate)
+            except OSError as exc:
+                # Both publication and settlement are durable. The marker
+                # and candidate still serve this profile through read().
+                diagnostic_evidence.monitor.record_failure("recovery_commit", exc)
+            record.clear()
+            record.update(candidate)
+            locked_state.clear()
+            locked_state.update(committed)
+            job["recovery_committed"] = True
 
     def commit_saved_recovery(self, profile_id, operation_id, pause_id, *, publication, pause_scope=None):
         """Complete retained local work; never create an RPC or provider job."""
@@ -1103,12 +1223,27 @@ class Manager:
             if self.stopping or profile_id in self.jobs:
                 raise ActionError("账号服务仍有操作，请等待结束。", 409)
             directory = self.directory(profile_id)
-            with lock_file(directory / ".lock"):
+            with lock_file(directory / ".lock"), ExitStack() as locks:
                 record = self.read(directory)
                 selected_controls = (account_holds.controls(self.root.parent, record.get("account_id"), record["email"])
                                      if pause_scope == "account" else self.controls)
+                # This is a local commit, so serialize with the same admission
+                # locks without recording an upstream attempt that could outlive us.
+                try:
+                    locks.enter_context(self.controls._lock("codex", threading.Event(), 0))
+                    if pause_scope == "account":
+                        shared_state = self.controls.read("codex")
+                        if ((shared_state.get("active") or {}).get("recovery_profile") == profile_id and not shared_state.get("pause")
+                                and shared_request_phase(self.controls, shared_state) == "finished"):
+                            shared_state.pop("active")
+                            self.controls._save("codex", shared_state)
+                        if shared_state.get("pause") or shared_state.get("active"):
+                            raise ActionError("本机共享通道仍有暂停或在办操作，请先核对共享保护。", 409)
+                        locks.enter_context(selected_controls._lock("codex", threading.Event(), 0))
+                except Busy as exc:
+                    raise ActionError(str(exc), 409) from None
                 state = selected_controls.read("codex")
-                binding = codex_quota.local_commit_context(record, state)
+                binding = codex_quota.local_commit_context(record, local_commit_state(record, state))
                 if not binding or binding["operation_id"] != operation_id or binding["pause_id"] != pause_id:
                     raise ActionError("已有结果、账号或暂停已变化，请更新状态。", 409)
                 self.check_restrictions(record)
@@ -1117,37 +1252,17 @@ class Manager:
                 recovery["pause_id"] = pause_id
                 job = {"cancelled": threading.Event(), "login_recovery": recovery,
                        "quota_publication": publication}
+                previous_stage = record["operation"]["stage"]
                 try:
-                    lease = (account_holds.acquire(self.root.parent, record["account_id"], record["email"], pause_id=pause_id)
-                             if pause_scope == "account" else self.controls.acquire("codex", probe_pause_id=pause_id))
-                except (Paused, Busy) as exc:
-                    raise ActionError(str(exc), 409) from None
-                try:
-                    self.finish_reauthorization(directory, record, job, lease, record["operation"]["candidate_quota"])
+                    self.update(directory, record, stage="saving", detail="正在保存已有读数并结清原配额任务。")
+                    self.finish_reauthorization(directory, record, job, selected_controls, state, record["operation"]["candidate_quota"])
                 except Exception as exc:
+                    record["operation"]["stage"] = previous_stage
                     record["operation"].setdefault("diagnostics", {})["local_commit"] = diagnostic_evidence.failure_details(
                         exc, stage="recovery_commit", detail="本地保存未完成，已有配额结果与暂停保留。")
                     record["operation"]["detail"] = "本地保存未完成；保留已有配额结果，不需要重新授权或查询。"
                     self.save(directory, record)
                     raise ActionError(record["operation"]["detail"], 503) from None
-                finally:
-                    try:
-                        if not job.get("recovery_committed"):
-                            current = selected_controls.read("codex")
-                            if (current.get("active") == lease.state.get("active")
-                                    and (current.get("pause") or {}).get("id") == pause_id
-                                    and (current.get("pause") or {}).get("probe_attempt")
-                                    == (lease.state.get("pause") or {}).get("probe_attempt")):
-                                # This local attempt started without a probe. Remove
-                                # only its own marker; no provider budget is reset.
-                                current["pause"].pop("probe_attempt", None)
-                                current.pop("active", None)
-                                current["released_at"] = time.time()
-                                selected_controls._save("codex", current)
-                                lease.state.clear()
-                                lease.state.update(current)
-                    finally:
-                        lease.close(completed=False)
                 return self.view(directory)
 
     def start_refresh_batch(self, profile_ids, *, network_route=None, retry_revision=None, expected_revision=...):
@@ -1622,6 +1737,7 @@ class Manager:
                 if recovery.get("pause_scope") == "account":
                     lease = account_holds.acquire(self.root.parent, record["account_id"], record["email"],
                         pause_id=recovery["pause_id"], cancelled=job["cancelled"], timeout=0, interval=self.start_interval,
+                        recovery_profile=record["id"],
                         before_probe=check_interrupted_login if recovery.get("interrupted_login") else None,
                         before_start=check_route_before_start)
                 else:
@@ -1721,13 +1837,28 @@ class Manager:
                         "detail": "复验未返回当前有效配额窗口，暂停保留。"}
                     raise ActionError("复验未返回当前有效配额窗口，暂停保留。", 502)
                 rpc.diagnostics["network"] = network_policy.observations(rpc.network_route)
-                self.update(directory, record, stage="saving", candidate_quota=after,
+                proof = {"operation_id": record["operation"]["id"], "pause_id": recovery["pause_id"],
+                    "active_id": lease.state["active"]["id"], "probe_id": lease.state["pause"]["probe_attempt"]["id"],
+                    "observed_at": after["observed_at"], "peer_pid": getattr(getattr(rpc, "process", None), "pid", None)}
+                if isinstance(lease, account_holds.ScopedLease):
+                    proof["shared_active_id"] = lease.shared.state["active"]["id"]
+                self.update(directory, record, stage="saving", candidate_quota=after, recovery_admission=proof,
                             diagnostics=copy.deepcopy(rpc.diagnostics),
                             detail="已取得配额，正在核验有效窗口并保存、发布与结清原任务。")
                 rpc.close()
                 rpc = None
                 try:
-                    self.finish_reauthorization(directory, record, job, lease, after)
+                    # This peer is closed and its verified reading is already on
+                    # disk. Release only its admission markers, retaining locks
+                    # through publication. A spent probe cannot reach upstream again.
+                    local_lease = lease
+                    self.update(directory, record, recovery_admission={**proof, "peer_closed": True})
+                    if isinstance(lease, account_holds.ScopedLease):
+                        lease.shared.finish_request()
+                        local_lease = lease.local
+                    local_lease.finish_request(local_commit={"profile_id": record["id"],
+                        "operation_id": record["operation"]["id"], "observed_at": after["observed_at"]})
+                    self.finish_reauthorization(directory, record, job, lease.controls, lease.state, after)
                 except Cancelled:
                     raise
                 except Exception as exc:

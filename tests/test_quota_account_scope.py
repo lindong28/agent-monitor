@@ -1,6 +1,8 @@
 """Account-scope admission exercised through the real isolated stdio peer."""
 import json
 import copy
+import subprocess
+import sys
 import unittest
 from unittest import mock
 from contextlib import nullcontext, contextmanager
@@ -464,6 +466,89 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertEqual(len(self.spawned), count)
         self.assertNotIn("active", self.manager.controls.read("codex"))
         self.assertNotIn("active", self.local.read("codex"))
+
+    def check_initial_recovery_crash(self, at):
+        from agent_monitor.quota import quota_recovery
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = ca.Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, binding = self.seed()
+        other = self.account("independent@example.test", "other-workspace")
+        pid = account["id"]
+        test_quota_auth_recovery.run_commit_until_exit(self, pid, binding["operation_id"], binding["pause_id"],
+                                                       "reauthorize", at)
+        # A different account can use normal admission before A is even read.
+        self.manager.start(other["id"], refresh_only=True)
+        self.assertEqual(self.wait(other["id"])["operation"]["stage"], "succeeded")
+        self.assertNotIn("pause", self.manager.controls.read("codex"))
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+            card = quota_recovery.local_status(profile="monitor-" + pid, pause_scope="account")
+        directory = self.manager.directory(pid)
+        if at != "after-settlement":
+            operation = self.manager.read(directory)["operation"]
+            self.assertEqual(operation["stage"], "interrupted")
+            self.assertEqual(operation["candidate_quota"]["observed_at"], card["pause"]["local_commit"]["observed_at"])
+            resume = card["account"]["local_commit"]
+            self.assertEqual(resume["operation_id"], operation["id"])
+            changed = copy.deepcopy(self.local.read("codex"))
+            changed["pause"]["probe_attempt"]["id"] = "unrelated"
+            self.assertIsNone(test_quota_auth_recovery.quota.local_commit_context(self.manager.read(directory), changed))
+            with mock.patch.object(self.manager, "open_rpc") as rpc:
+                self.manager.commit_saved_recovery(pid, resume["operation_id"], resume["pause_id"],
+                    pause_scope="account", publication=lambda block: nullcontext())
+                rpc.assert_not_called()
+        else:
+            self.assertIsNone(card["pause"])
+        row = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+        self.assertEqual((row["operation"]["id"], row["operation"]["stage"]), (self.original_id, "succeeded"))
+        self.assertEqual(row["last_quota"], row["operation"]["after"])
+        self.assertEqual(row["quota_batch_result"]["id"], self.original_id)
+        self.assertEqual(row["quota_batch_result"]["stage"], "succeeded")
+        calls = [item.get("method") for item in self.calls(account)]
+        self.assertEqual(calls.count("account/rateLimits/read"), 1)
+        self.assertEqual(calls.count("account/login/start"), 1)
+        self.assertNotIn("turn/start", calls)
+
+    def test_initial_recovery_crash_before_publish_keeps_local_card_action(self):
+        self.check_initial_recovery_crash("before-publication")
+
+    def test_crash_after_upstream_peer_closed_before_shared_release(self):
+        self.check_initial_recovery_crash("before-shared-release")
+
+    def test_crash_after_shared_release_before_account_release(self):
+        self.check_initial_recovery_crash("before-account-release")
+
+    def test_pending_peer_does_not_lose_its_shared_lease_when_another_account_attempts_refresh(self):
+        account, binding = self.seed()
+        other = self.account("other@example.test", "other-workspace")
+        test_quota_auth_recovery.run_commit_until_exit(self, account["id"], binding["operation_id"],
+            binding["pause_id"], "reauthorize", "after-peer-close")
+        directory = self.manager.directory(account["id"])
+        record = self.manager.read(directory)
+        with self.real_popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE) as peer:
+            try:
+                record["operation"]["recovery_admission"]["peer_pid"] = peer.pid
+                self.manager.save(directory, record)
+                before = self.manager.controls.read("codex")
+                self.manager.start(other["id"], refresh_only=True)
+                self.assertEqual(self.wait(other["id"])["operation"]["failure"]["category"], "locallyPaused")
+                self.assertEqual(self.manager.controls.read("codex"), before)
+            finally:
+                peer.stdin.close()
+                peer.wait(timeout=5)
+        self.manager.start(other["id"], refresh_only=True)
+        self.assertEqual(self.wait(other["id"])["operation"]["stage"], "succeeded")
+        self.assertNotIn("pause", self.manager.controls.read("codex"))
+        from agent_monitor.quota import codex_quota
+        interrupted = self.manager.current_record(directory)
+        resume = codex_quota.local_commit_context(interrupted, ca.local_commit_state(interrupted, self.local.read("codex")))
+        self.assertEqual(resume["operation_id"], record["operation"]["id"])
+
+    def test_initial_recovery_crash_after_settlement_leaves_other_accounts_usable(self):
+        self.check_initial_recovery_crash("after-settlement")
 
     def test_shared_pause_blocks_scoped_reauthorization_before_rpc(self):
         from agent_monitor.quota import quota_recovery

@@ -13,6 +13,15 @@ from agent_monitor.quota import codex_quota as quota, quota_recovery
 from agent_monitor.quota.quota_refresh import RefreshError
 
 
+def run_commit_until_exit(case, profile, operation, pause, route, at):
+    command = [sys.executable, str(Path(__file__).parent / "fixtures/interrupt_quota_commit.py"),
+               str(case.manager.root), profile, operation, pause, route, at]
+    with mock.patch.object(subprocess, "Popen", case.real_popen):
+        result = subprocess.run(command, timeout=10, env={**os.environ, "TMPDIR": str(case.root)})
+    case.assertEqual(result.returncode, {"before-publication": 51, "after-settlement": 52,
+                                         "before-shared-release": 53, "before-account-release": 54, "after-peer-close": 55}[at])
+
+
 class AuthRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1482,6 +1491,65 @@ class ReauthorizationTests(unittest.TestCase):
         self.assertIsNotNone(quota.local_commit_context(result, self.manager.controls.read('codex')))
         return account, result, pause
 
+    def test_reauthorization_is_pending_until_publication_and_settlement(self):
+        from contextlib import contextmanager
+        from agent_monitor.accounts.codex_accounts import ActionError, Manager
+        from agent_monitor.snapshots import exporter
+
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
+
+        account, binding = self.seed()
+        pid = account["id"]
+        directory = self.manager.directory(pid)
+        prior = {"observed_at": "2023-01-01T00:00:00Z", "seven_day_used_pct": 29}
+        previous = self.manager.read(directory)
+        previous["last_quota"] = prior
+        self.manager.save(directory, previous)
+        seen = []
+        def observe():
+            row = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+            return (row["operation"]["stage"], row["operation"]["id"], row.get("last_quota"),
+                    (row.get("quota_batch_result") or {}).get("stage"))
+        def observe_card():
+            with mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+                card = quota_recovery.local_status()["account"]
+                self.assertTrue(card["saving_quota"])
+                self.assertIsNone(card["local_commit"])
+        @contextmanager
+        def refused(block):
+            seen.append(observe())
+            observe_card()
+            raise OSError("publication unavailable")
+            yield
+
+        self.publication = refused
+        self.start(account, binding)
+        failed = self.wait(pid)
+        self.assertEqual(failed["operation"]["stage"], "failed")
+        self.assertEqual(seen[0], ("saving", failed["operation"]["id"], prior, "failed"))
+        pause_id = self.manager.controls.read("codex")["pause"]["id"]
+        calls = len(self.spawned)
+        with self.assertRaises(ActionError):
+            self.manager.commit_saved_recovery(pid, failed["operation"]["id"], pause_id, publication=refused)
+        self.assertEqual(seen[-1], ("saving", failed["operation"]["id"], prior, "failed"))
+        self.assertEqual(observe(), ("failed", failed["operation"]["id"], prior, "failed"))
+
+        @contextmanager
+        def publish(block):
+            seen.append(observe())
+            observe_card()
+            yield
+        saved = self.manager.commit_saved_recovery(pid, failed["operation"]["id"], pause_id, publication=publish)
+        self.assertEqual(seen[-1], ("saving", failed["operation"]["id"], prior, "failed"))
+        self.assertEqual(len(self.spawned), calls)
+        self.assertEqual(saved["operation"]["id"], self.original_id)
+        self.assertEqual(observe(), ("succeeded", self.original_id, saved["operation"]["after"], "succeeded"))
+        self.assertNotIn("pause", self.manager.controls.read("codex"))
+
     def test_local_commit_uses_retained_result_and_rejects_replay(self):
         from contextlib import nullcontext
         from agent_monitor.accounts.codex_accounts import ActionError
@@ -1499,6 +1567,129 @@ class ReauthorizationTests(unittest.TestCase):
         self.assertEqual(state['last_pause']['id'], pause['id'])
         with self.assertRaises(ActionError):
             self.manager.commit_saved_recovery(account['id'], result['operation']['id'], pause['id'], publication=lambda block: nullcontext())
+
+    def interrupt_local_commit(self, at):
+        account, failed, pause = self.failed_commit()
+        pid = account["id"]
+        run_commit_until_exit(self, pid, failed["operation"]["id"], pause["id"], "saved", at)
+        return pid, failed, pause
+
+    def test_restart_before_local_publication_can_finish_saved_result(self):
+        from contextlib import nullcontext
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = ca.Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
+        pid, failed, pause = self.interrupt_local_commit("before-publication")
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+            binding = quota_recovery.local_status()["account"]["local_commit"]
+            self.assertEqual(binding["operation_id"], failed["operation"]["id"])
+        row = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+        self.assertEqual(row["operation"]["stage"], "interrupted")
+        self.assertEqual(row["operation"]["candidate_quota"], failed["operation"]["candidate_quota"])
+        state = self.manager.controls.read("codex")
+        self.assertEqual(state["pause"]["id"], pause["id"])
+        self.assertIsNotNone(quota.local_commit_context(row, state))
+        with mock.patch.object(self.manager, "open_rpc") as rpc:
+            saved = self.manager.commit_saved_recovery(pid, failed["operation"]["id"], pause["id"],
+                                                       publication=lambda _: nullcontext())
+            rpc.assert_not_called()
+        self.assertEqual(saved["operation"]["id"], self.original_id)
+        self.assertEqual(saved["operation"]["stage"], "succeeded")
+
+    def test_restart_after_settlement_preserves_exact_result_across_later_receipts(self):
+        pid, failed, _ = self.interrupt_local_commit("after-settlement")
+        directory = self.manager.directory(pid)
+        pending = json.loads((directory / "profile.json").read_text())
+        self.assertEqual(pending["operation"]["stage"], "saving")
+        state = self.manager.controls.read("codex")
+        self.assertNotIn("pause", state)
+        state["last_recovery"] = {"ok": False, "request": {"profile": "unrelated"}}
+        marker = state["profile_commits"][pid]
+        state["profile_commits"][pid] = {**marker, "id": "unrelated"}
+        self.manager.controls._save("codex", state)
+        self.assertEqual(self.manager.read(directory)["operation"]["stage"], "saving")
+        state["profile_commits"][pid] = marker
+        self.manager.controls._save("codex", state)
+        with mock.patch.object(self.manager, "open_rpc") as rpc:
+            saved = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+            rpc.assert_not_called()
+        self.assertEqual(saved["operation"]["id"], self.original_id)
+        self.assertEqual(saved["operation"]["stage"], "succeeded")
+        self.assertEqual(saved["quota_batch_result"]["stage"], "succeeded")
+        self.assertEqual(saved["last_quota"], failed["operation"]["candidate_quota"])
+        self.assertEqual(json.loads((directory / "profile.json").read_text())["operation"], saved["operation"])
+
+    def test_shared_recovery_after_child_exit_requires_its_own_closed_peer_and_probe(self):
+        from contextlib import nullcontext
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = ca.Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, binding = self.seed()
+        pid = account["id"]
+        run_commit_until_exit(self, pid, binding["operation_id"], binding["pause_id"], "shared-reauthorize", "after-peer-close")
+        directory = self.manager.directory(pid)
+        record = self.manager.read(directory)
+        original_pid = record["operation"]["recovery_admission"]["peer_pid"]
+        record["operation"]["recovery_admission"]["peer_pid"] = os.getpid()
+        self.manager.save(directory, record)
+        state = self.manager.controls.read("codex")
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+            unresolved = quota_recovery.local_status()
+            self.assertEqual(unresolved["active"], state["active"])
+            self.assertIsNone(unresolved["account"]["local_commit"])
+            record["operation"]["recovery_admission"]["peer_pid"] = original_pid
+            self.manager.save(directory, record)
+            card = quota_recovery.local_status()
+        resume = card["account"]["local_commit"]
+        self.assertIsNone(card["active"])
+        self.assertEqual(resume["operation_id"], record["operation"]["id"])
+        self.assertEqual(self.manager.controls.read("codex"), state)
+        with mock.patch.object(self.manager, "open_rpc") as rpc:
+            saved = self.manager.commit_saved_recovery(pid, resume["operation_id"], resume["pause_id"],
+                                                       publication=lambda _: nullcontext())
+            rpc.assert_not_called()
+        self.assertEqual(saved["operation"]["id"], self.original_id)
+        self.assertEqual(saved["quota_batch_result"]["stage"], "succeeded")
+
+    def test_failed_managed_recovery_read_does_not_offer_file_credential_recovery(self):
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = ca.Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, _ = self.seed()
+        directory = self.manager.directory(account["id"])
+        auth_path = directory / "codex/auth.json"
+        auth = json.loads(auth_path.read_text())
+        auth["auth_mode"] = "chatgpt"
+        auth["tokens"]["refresh_token"] = "synthetic-refresh"
+        auth_path.write_text(json.dumps(auth))
+        quota.file_auth_recovery_preflight(auth_path)
+        state = self.manager.controls.read("codex")
+        state["pause"]["failure"].update(stage="quota_read", kind="rpc_error", http_status=401, upstream_code="token_revoked")
+        self.manager.controls._save("codex", state)
+        record = self.manager.read(directory)
+        record["operation"].update(stage="checking", refresh_only=False, login_only=True)
+        self.manager.save(directory, record)
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch.object(ca, "manager", self.manager), \
+                mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+            with mock.patch.object(self.manager, "save", side_effect=PermissionError()):
+                failed = quota_recovery.local_status()["account"]
+            restored = quota_recovery.local_status()["account"]
+        self.assertIn("核验原账号", failed["blocked_reason"])
+        for row in (failed, restored):
+            self.assertFalse(row["auth_recovery_available"])
+            self.assertIsNone(row["source_digest"])
 
     def test_local_commit_failure_keeps_candidate_and_releases_only_own_probe(self):
         from contextlib import contextmanager
