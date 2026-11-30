@@ -34,13 +34,15 @@ input.once('line', async line => {
     tls.setDefaultCACertificates([...tls.getCACertificates('default'), ...tls.getCACertificates('system')]);
     const resolver = session.fromPartition('agent-monitor-system');
     await resolver.setProxy({mode: 'system'});
-    bridge = createBridge(async url => { await configuration; return resolver.resolveProxy(url); }, initial.token);
+    bridge = createBridge(async url => { await configuration; return resolver.resolveProxy(url); }, initial.token,
+      {recoveryDebug: process.platform === 'darwin' && initial.recoveryDebug === true});
     input.on('line', message => {
       try {
-        if (JSON.parse(message).op === 'invalidate') {
-          configuration = configuration.then(async () => {
-            await resolver.forceReloadProxyConfig(); bridge.router.invalidate();
-          });
+        const event = JSON.parse(message);
+        if (event.op === 'invalidate') {
+          // Reject old admissions and close affected sockets before async reload.
+          configuration = configuration.then(() => resolver.forceReloadProxyConfig());
+          bridge.router.invalidate(event.debugOnly === true, configuration);
         }
       } catch { close(); }
     });

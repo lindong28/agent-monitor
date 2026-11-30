@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 
 from proxy_runtime.install import executable
-from proxy_runtime.system_changes import SystemChanges
+from proxy_runtime.system_changes import SystemChanges, _verified_debug_schema_host
 
 from agent_monitor.paths import PROJECT_ROOT
 
@@ -53,7 +53,7 @@ def _validate_endpoint(value):
 
 
 class _Runtime:
-    def __init__(self):
+    def __init__(self, *, recovery_debug=False):
         self.process = None
         self.observer = None
         self.directory = tempfile.TemporaryDirectory(prefix="agent-monitor-proxy-")
@@ -70,7 +70,8 @@ class _Runtime:
             self.process = subprocess.Popen([str(binary), *flags, str(ROOT / "proxy_runtime/main.cjs")],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env=env, start_new_session=True)
-            self._write({"token": self.token})
+            self.recovery_debug = recovery_debug and platform.system() == "Darwin" and _verified_debug_schema_host()
+            self._write({"token": self.token, "recoveryDebug": self.recovery_debug})
             with selectors.DefaultSelector() as selector:
                 selector.register(self.process.stdout, selectors.EVENT_READ)
                 deadline = time.monotonic() + 10
@@ -88,7 +89,8 @@ class _Runtime:
                 raise NetworkPolicyError("runtime_protocol_failed")
             self.endpoint = _validate_endpoint(f"http://agent-monitor:{self.token}@127.0.0.1:{ready['port']}")
             self.versions = {key: ready[key] for key in ("electron", "chromium")}
-            self.observer = SystemChanges(lambda: self._write({"op": "invalidate"}), self._observer_failed)
+            self.observer = SystemChanges(self._invalidate, self._observer_failed,
+                debug_only=(lambda: self._invalidate(debug_only=True)) if self.recovery_debug else None)
         except NetworkPolicyError:
             self.close()
             raise
@@ -102,12 +104,17 @@ class _Runtime:
     def _write(self, value):
         with self.writes:
             if self.process is None or self.process.poll() is not None:
-                return
+                return False
             try:
                 self.process.stdin.write((json.dumps(value) + "\n").encode())
                 self.process.stdin.flush()
+                return True
             except (OSError, ValueError):
-                pass
+                return False
+
+    def _invalidate(self, *, debug_only=False):
+        if not self._write({"op": "invalidate", "debugOnly": debug_only}):
+            self._observer_failed()
 
     def _observer_failed(self):
         # Descendants already hold the capability: stop the bridge too, so they

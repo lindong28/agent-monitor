@@ -7,13 +7,13 @@ const bridge = createBridge(async url => {
   if (['controlled.test', 'chatgpt.com', 'auth.openai.com', 'login.openai.com'].includes(target.hostname)) return override || `PROXY 127.0.0.1:${process.argv[2]}`;
   if (target.hostname === '127.0.0.1') return 'DIRECT';
   throw new Error('fixture forbids external targets');
-}, 'fixture-local-capability');
+}, 'fixture-local-capability', {recoveryDebug: process.env.FIXTURE_RECOVERY_DEBUG === '1'});
 bridge.server.listen(0, '127.0.0.1', () => console.log(JSON.stringify({port: bridge.server.address().port})));
 process.stdin.resume();
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const command = JSON.parse(line);
   if (command.route) override = command.route;
-  if (command.invalidate) bridge.router.invalidate();
+  if (command.invalidate) bridge.router.invalidate(command.debugOnly === true);
   console.log(JSON.stringify({changed: true}));
 });
 process.stdin.on('end', () => { bridge.close(); process.exit(0); });

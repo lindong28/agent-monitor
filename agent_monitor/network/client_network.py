@@ -29,6 +29,8 @@ CONTROL_SECONDS = CONNECT_SECONDS + POLL_SECONDS
 LEASE_SECONDS = CONTROL_SECONDS + 5
 OBSERVATION_CAPABILITY = "confirmed-route-v1"
 CONFIGURATION_CAPABILITY = "configuration-age-v1"
+RECOVERY_DEBUG_CAPABILITY = "manual-recovery-debug-v1"
+RECOVERY_ACTIONS = frozenset(("quota-recovery", "quota-auth-recovery", "quota-login-recovery"))
 PREVIEW_ORIGINS = ("https://chatgpt.com", "https://auth.openai.com")
 
 
@@ -51,16 +53,39 @@ def confirmation(value):
             or set(routes) != set(PREVIEW_ORIGINS)
             or any(not isinstance(key, str) or not key or len(key) > 512 for key in routes.values())):
         raise NetworkError("无法核实设备当前出口，请更新连接端并重新查看出口。")
-    return {"generation": generation, "routes": dict(routes)}
+    result = {"generation": generation, "routes": dict(routes)}
+    if "recovery_generation" in value:
+        epoch = value["recovery_generation"]
+        if type(epoch) is not int or not 0 <= epoch < 2**53:
+            raise NetworkError("无法核实设备的恢复网络确认。")
+        result["recovery_generation"] = epoch
+    if "recovery_action" in value:
+        if (not isinstance(value["recovery_action"], str) or value["recovery_action"] not in RECOVERY_ACTIONS
+                or "recovery_generation" not in result):
+            raise NetworkError("设备的恢复网络确认范围无效。")
+        result["recovery_action"] = value["recovery_action"]
+    return result
+
+
+def confirmation_current(expected, observed):
+    current = confirmation(observed)
+    axis = "recovery_generation" if "recovery_action" in expected else "generation"
+    return current.get(axis) == expected[axis] and current["routes"] == expected["routes"]
 
 
 class ConfirmedRoute:
     """An operation's immutable route confirmation, independent of child scopes."""
 
-    def __init__(self, route, preview):
+    def __init__(self, route, preview, *, action=None):
         self._route = route
         self.id, self.label = route.id, route.label
         self._confirmation = confirmation(preview)
+        self._confirmation.pop("recovery_action", None)
+        if (action in RECOVERY_ACTIONS and RECOVERY_DEBUG_CAPABILITY in route.capabilities
+                and "recovery_generation" in self._confirmation):
+            self._confirmation["recovery_action"] = action
+        else:
+            self._confirmation.pop("recovery_generation", None)
         self.post_send_reread = preview.get("post_send_reread") is True
         self.approval_context = copy.deepcopy({key: preview[key] for key in
             ("generation", "routes", "targets", "checked_host", "observed_at") if key in preview})
@@ -74,7 +99,7 @@ class ConfirmedRoute:
     def check_before_start(self):
         """Local admission only; callers run this before creating any RPC peer."""
         observed = confirmation(self._route.observe(deadline=time.monotonic() + 2))
-        if observed != self._confirmation:
+        if not confirmation_current(self._confirmation, observed):
             raise ConfirmationChanged("设备出口确认已失效；本次未启动上游请求，请重新预览并确认。")
 
     def _child_scope(self, child_route):
@@ -98,7 +123,7 @@ class ConfirmedRoute:
     def check_reread_route(self, child_route, deadline, cancelled):
         self._child_scope(child_route)
         observed = self._route.observe(deadline=deadline, cancelled=cancelled)
-        if confirmation(observed) != self._confirmation:
+        if not confirmation_current(self._confirmation, observed):
             raise NetworkError("设备网络配置或目标域名的代理路径已变化")
 
     @property
@@ -454,9 +479,10 @@ class Route:
             preview = receipt[4] if len(receipt) > 4 else None
         if preview is None:
             return self
-        if confirmation(self.observe()) != confirmation(preview):
+        confirmed = ConfirmedRoute(self, preview, action=action)
+        if not confirmation_current(confirmed._confirmation, self.observe()):
             raise NetworkError("设备网络已变化，出口确认失效；请重新查看出口并确认。")
-        return ConfirmedRoute(self, preview)
+        return confirmed
 
     def close(self):
         if self.stopped.is_set():

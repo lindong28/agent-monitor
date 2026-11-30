@@ -59,7 +59,7 @@ class NetworkTests(unittest.TestCase):
         self.http = self.start_http(server.Handler)
         self.url = f'http://127.0.0.1:{self.http.server_port}'
 
-    def connector(self, marker, fallback_port=None):
+    def connector(self, marker, fallback_port=None, *, recovery_debug=False, electron=False):
         seen = []
         class Peer(BaseHTTPRequestHandler):
             def log_message(self, *_args): pass
@@ -81,9 +81,28 @@ class NetworkTests(unittest.TestCase):
                 except OSError:
                     pass
         peer = self.start_http(Peer)
+        if electron:
+            original = subprocess.Popen
+            def spawn(argv, **kwargs):
+                self.assertEqual(Path(argv[-1]), network_policy.ROOT / "proxy_runtime/main.cjs")
+                entry = Path(__file__).parent / "fixtures/recovery_electron.cjs"
+                kwargs["env"]["FIXTURE_RECOVERY_PROXY_PORT"] = str(peer.server_port)
+                return original([*argv[:-1], str(entry)], **kwargs)
+            # Exercise real Python-to-Electron notifications with no changes to
+            # the workstation's live dynamic store or other connected clients.
+            with mock.patch.object(network_policy.subprocess, 'Popen', side_effect=spawn), \
+                    mock.patch.object(network_policy, 'SystemChanges') as observer, \
+                    mock.patch.object(network_policy, '_verified_debug_schema_host', return_value=True):
+                runtime = network_policy._Runtime(recovery_debug=True)
+                strict, _ = observer.call_args.args
+                debug = observer.call_args.kwargs['debug_only']
+            self.addCleanup(runtime.close)
+            connector, remote, seen = self.attach(marker, runtime.endpoint, seen, True)
+            connector.fixture_event = lambda unrelated: (debug if unrelated else strict)()
+            return connector, remote, seen
         command = ['node', str(Path(__file__).parent / 'fixtures/client_network_bridge.cjs'), str(peer.server_port)]
         if fallback_port: command.append(str(fallback_port))
-        proc = subprocess.Popen(command,
+        proc = subprocess.Popen(command, env=dict(os.environ, FIXTURE_RECOVERY_DEBUG=str(int(recovery_debug))),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
             proc.stdin.close()
@@ -96,8 +115,12 @@ class NetworkTests(unittest.TestCase):
         self.assertTrue(select.select([proc.stdout], [], [], 4)[0], 'fixture bridge startup timed out')
         port = json.loads(proc.stdout.readline())['port']
         route = f'http://agent-monitor:fixture-local-capability@127.0.0.1:{port}'
-        connector = client_connector.Connector(self.url, marker.decode(), route, pair_port=0)
+        connector, remote, seen = self.attach(marker, route, seen, recovery_debug)
         connector.fixture_process = proc
+        return connector, remote, seen
+
+    def attach(self, marker, route, seen, recovery_debug):
+        connector = client_connector.Connector(self.url, marker.decode(), route, pair_port=0, recovery_debug=recovery_debug)
         failures = []
         def run():
             try: connector.run()
@@ -356,6 +379,59 @@ class NetworkTests(unittest.TestCase):
         route.close()
         with self.assertRaises(client_network.NetworkError):
             confirmed.require()
+
+    def test_only_verified_manual_recovery_survives_diagnostic_notification(self):
+        connector, route, _ = self.connector(b'device-A', recovery_debug=True)
+        preview = self.device_preview(route)
+        actions = sorted(client_network.RECOVERY_ACTIONS)
+        receipts = [route.issue(['one'], 'pause', action, preview=preview) for action in actions]
+        ordinary = route.consume(route.issue(['one'], None, preview=preview), ['one'], None)
+        first = route.consume(receipts[0], ['one'], 'pause', actions[0])
+        sock = client_connector.connect_via(first.endpoint, 'chatgpt.com:443')
+        self.addCleanup(sock.close)
+        sock.settimeout(4)
+        self.assertEqual(sock.recv(8), b'device-A')
+        self.change_fixture(connector, invalidate=True, debugOnly=True)
+        sock.sendall(b'1')
+        self.assertEqual(sock.recv(1), b'1')
+        with self.assertRaises(client_network.ConfirmationChanged):
+            ordinary.check_before_start()
+        active = [first] + [route.consume(token, ['one'], 'pause', action)
+                            for token, action in zip(receipts[1:], actions[1:])]
+        for confirmed in active:
+            confirmed.check_before_start()
+        self.change_fixture(connector, invalidate=True)
+        self.assertEqual(sock.recv(1), b'')
+        for confirmed in active:
+            with self.assertRaises(client_network.ConfirmationChanged):
+                confirmed.check_before_start()
+        with self.assertRaises(client_network.NetworkError):
+            route.consume(receipts[0], ['one'], 'pause', actions[0])
+
+    @unittest.skipUnless(os.uname().sysname == 'Darwin' and network_policy.executable().is_file(),
+                         'requires installed macOS Electron runtime')
+    def test_recovery_with_real_electron_connector(self):
+        connector, route, _ = self.connector(b'device-A', recovery_debug=True, electron=True)
+        preview = self.device_preview(route)
+        action = 'quota-login-recovery'
+        manual = route.consume(route.issue(['one'], 'pause', action, preview=preview), ['one'], 'pause', action)
+        ordinary = route.consume(route.issue(['one'], None, preview=preview), ['one'], None)
+        with client_connector.connect_via(manual.endpoint, 'chatgpt.com:443') as sock:
+            sock.settimeout(4)
+            self.assertEqual(sock.recv(8), b'device-A')
+            connector.fixture_event(True)
+            deadline = time.monotonic() + 4
+            while route.configuration()['generation'] == preview['generation']:
+                self.assertLess(time.monotonic(), deadline)
+            manual.check_before_start()
+            sock.sendall(b'X')
+            self.assertEqual(sock.recv(1), b'X')
+            with self.assertRaises(client_network.ConfirmationChanged):
+                ordinary.check_before_start()
+            connector.fixture_event(False)
+            self.assertEqual(sock.recv(1), b'')
+            with self.assertRaises(client_network.ConfirmationChanged):
+                manual.check_before_start()
 
     def test_preflight_uses_live_connector_before_any_provider_request(self):
         connector, route, seen = self.connector(b'device-A')

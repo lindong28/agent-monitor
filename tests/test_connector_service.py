@@ -61,8 +61,32 @@ class ServiceTests(unittest.TestCase):
             service.install('http://hub:39001')
         self.assertEqual([c.args[0] for c in launch.call_args_list], ['print', 'print'])
 
+    def test_maintenance_preserves_opt_in_and_explicit_disable_replaces_it(self):
+        server = 'http://hub:39001'
+        enabled = service.definition(server, self.state, recovery_debug=True)
+        self.save(enabled)
+        live = {'source_root': str(self.root), 'connected': True, 'server': server, 'label': 'fixture',
+                'deployment_signature': enabled['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE']}
+        live['device'] = live['label']
+        loaded = subprocess.CompletedProcess([], 0, 'arguments = {\n' + '\n'.join(enabled['ProgramArguments']) + '\n}\n', '')
+        with mock.patch.object(service, 'launch', return_value=loaded), mock.patch.object(service, 'health', return_value=live):
+            service.install(server)
+            self.assertEqual(service.main(['converge']), 0)
+            self.assertEqual(service.main(['restart']), 0)
+            self.assertEqual(service.owned_definition(self.plist), enabled)
+        with mock.patch.object(service, 'owned_loaded', side_effect=[True, False, True]), \
+                mock.patch.object(service, 'launch', return_value=self.result(0)) as launch:
+            service.install(server, recovery_debug=False)
+        self.assertEqual([c.args[0] for c in launch.call_args_list], ['bootout', 'bootstrap'])
+        disabled = service.owned_definition(self.plist)
+        self.assertEqual(disabled, service.definition(server, self.state))
+        self.assertNotEqual(disabled['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE'],
+                            enabled['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE'])
+
     def test_foreign_and_malformed_definitions_preserved(self):
-        for value in [{'Label': service.LABEL, 'ProgramArguments': ['foreign']}, {'Label': service.LABEL, 'ProgramArguments': 3}]:
+        for value in [{'Label': service.LABEL, 'ProgramArguments': ['foreign']}, {'Label': service.LABEL, 'ProgramArguments': 3},
+                      {**service.definition('http://hub:39001', self.state), 'ProgramArguments': [
+                          str(self.root / '.venv/bin/python'), '-m', 'agent_monitor.network.client_connector']}]:
             self.save(value)
             before = self.plist.read_bytes()
             with self.assertRaises(ValueError), mock.patch.object(service, 'launch') as launch:

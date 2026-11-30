@@ -8,9 +8,72 @@ import socket
 import threading
 
 
+def _verified_debug_schema_host():
+    # This producer-private dictionary was checked on the sealed 25E246 build.
+    try:
+        lib = ctypes.CDLL(None)
+        lib.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p,
+                                      ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        buffer = ctypes.create_string_buffer(64)
+        size = ctypes.c_size_t(len(buffer))
+        return (lib.sysctlbyname(b"kern.osversion", buffer, ctypes.byref(size), None, 0) == 0
+                and buffer.value == b"25E246")
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _debug_state_checker(cf, sc, string):
+    # Read exactly this one value, and only after checking the whole batch.
+    ptr = ctypes.c_void_p
+    for name, args, result in (
+        ("CFGetTypeID", [ptr], ctypes.c_ulong),
+        ("CFArrayGetTypeID", [], ctypes.c_ulong),
+        ("CFDictionaryGetTypeID", [], ctypes.c_ulong),
+        ("CFNumberGetTypeID", [], ctypes.c_ulong),
+        ("CFArrayGetCount", [ptr], ctypes.c_long),
+        ("CFArrayGetValueAtIndex", [ptr, ctypes.c_long], ptr),
+        ("CFDictionaryGetCount", [ptr], ctypes.c_long),
+        ("CFDictionaryGetValue", [ptr, ptr], ptr),
+        ("CFEqual", [ptr, ptr], ctypes.c_bool),
+        ("CFNumberIsFloatType", [ptr], ctypes.c_bool),
+        ("CFNumberGetValue", [ptr, ctypes.c_long, ptr], ctypes.c_bool),
+    ):
+        function = getattr(cf, name)
+        function.argtypes, function.restype = args, result
+    sc.SCDynamicStoreCopyValue.argtypes, sc.SCDynamicStoreCopyValue.restype = [ptr, ptr], ptr
+    key = string(b"State:/Network/mDNSResponder/DebugState")
+    fields = [string(name) for name in (b"McastLogging", b"McastTracing", b"PacketLogging", b"VerboseLogging")]
+    if not key or not all(fields):
+        raise RuntimeError("debug schema keys unavailable")
+
+    def matches(store, keys):
+        if not keys or cf.CFGetTypeID(keys) != cf.CFArrayGetTypeID() or cf.CFArrayGetCount(keys) != 1:
+            return False
+        changed = cf.CFArrayGetValueAtIndex(keys, 0)
+        if not changed or not cf.CFEqual(changed, key):
+            return False
+        value = sc.SCDynamicStoreCopyValue(store, key)
+        if not value:
+            return False
+        try:
+            if cf.CFGetTypeID(value) != cf.CFDictionaryGetTypeID() or cf.CFDictionaryGetCount(value) != len(fields):
+                return False
+            for field in fields:
+                member = cf.CFDictionaryGetValue(value, field)
+                number = ctypes.c_int64()
+                if (not member or cf.CFGetTypeID(member) != cf.CFNumberGetTypeID() or cf.CFNumberIsFloatType(member)
+                        or not cf.CFNumberGetValue(member, 4, ctypes.byref(number)) or number.value not in (0, 1)):
+                    return False
+            return True
+        finally:
+            cf.CFRelease(value)
+    return matches
+
+
 class SystemChanges:
-    def __init__(self, callback, failed=lambda: None):
+    def __init__(self, callback, failed=lambda: None, *, debug_only=None):
         self.callback = callback
+        self.debug_only = debug_only
         self.failed = failed
         self.stopping = threading.Event()
         self.ready = threading.Event()
@@ -29,6 +92,8 @@ class SystemChanges:
                 self._mac()
             else:
                 self._linux()
+            if not self.stopping.is_set():
+                raise RuntimeError("system proxy change observer exited")
         except Exception:
             self.error = True
             self.ready.set()
@@ -39,7 +104,14 @@ class SystemChanges:
         cf = self.cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
         sc = ctypes.CDLL("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration")
         callback_type = ctypes.CFUNCTYPE(None, ptr, ptr, ptr)
-        changed = callback_type(lambda *_: self.callback())
+        checker = None
+        def notify(store, keys, _context):
+            try:
+                unrelated = checker is not None and checker(store, keys)
+            except Exception:
+                unrelated = False
+            (self.debug_only if unrelated else self.callback)()
+        changed = callback_type(notify)
         cf.CFStringCreateWithCString.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32]
         cf.CFStringCreateWithCString.restype = ptr
         cf.CFArrayCreate.argtypes = [ptr, ctypes.POINTER(ptr), ctypes.c_long, ptr]
@@ -61,6 +133,8 @@ class SystemChanges:
             return result
         store = source = patterns = None
         try:
+            if self.debug_only is not None:
+                checker = _debug_state_checker(cf, sc, string)
             store = sc.SCDynamicStoreCreate(None, string(b"agent-monitor-system-proxy"), changed, None)
             entries = (ptr * 2)(string(b"State:/Network/.*"), string(b"Setup:/Network/.*"))
             patterns = cf.CFArrayCreate(None, entries, 2, None)

@@ -20,6 +20,14 @@ from agent_monitor.paths import PROJECT_ROOT
 
 ROOT = PROJECT_ROOT
 LABEL = "com.agent-monitor.connector"
+RECOVERY_DEBUG_OPTION = "--allow-recovery-debug-notifications"
+
+
+def connector_signature(source_signature, server, state_file, recovery_debug):
+    settings = [server, str(state_file)]
+    if recovery_debug:
+        settings.append(RECOVERY_DEBUG_OPTION)
+    return service_runtime.configured_signature(source_signature, settings)
 
 
 def paths():
@@ -86,16 +94,17 @@ def health():
     return None
 
 
-def definition(server, state_path):
+def definition(server, state_path, *, recovery_debug=False):
     return {"Label": LABEL,
             "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", "agent_monitor.network.client_connector",
+                                 *([RECOVERY_DEBUG_OPTION] if recovery_debug else []),
                                  "--server", origin(server), "--state-file", str(state_path)],
             "WorkingDirectory": str(ROOT), "RunAtLoad": True, "KeepAlive": True,
             "ThrottleInterval": 30, "LimitLoadToSessionType": "Aqua",
             "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null",
             "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                "AGENT_MONITOR_DEPLOYMENT_SIGNATURE": service_runtime.configured_signature(
-                    service_runtime.signature(ROOT), [origin(server), str(state_path)])}}
+                "AGENT_MONITOR_DEPLOYMENT_SIGNATURE": connector_signature(
+                    service_runtime.signature(ROOT), origin(server), state_path, recovery_debug)}}
 
 
 def launch(*args):
@@ -115,7 +124,9 @@ def owned_definition(path):
         if (isinstance(argv, list) and value.get("Label") == LABEL
                 and argv[:1] == [str(ROOT / ".venv/bin/python")]
                 and (argv[1:2] == [str(ROOT / "client_connector.py")] and len(argv) == 6
-                     or argv[1:3] == ["-m", "agent_monitor.network.client_connector"] and len(argv) == 7
+                     or argv[1:3] == ["-m", "agent_monitor.network.client_connector"]
+                     and len(argv) in (7, 8)
+                     and argv[3:-4] in ([], [RECOVERY_DEBUG_OPTION])
                      and value.get("WorkingDirectory") == str(ROOT))
                 and argv[-4] == "--server" and argv[-2] == "--state-file"):
             origin(argv[-3])
@@ -163,20 +174,25 @@ def show_status(value, as_json=False):
         print("按账号面板的连接帮助运行 agent-monitor connect install --server URL；保留原有服务地址。")
     print("登录自动启动：" + ("已启用" if value["installed"] else "未启用")
           + "；服务加载：" + ("已加载" if value["loaded"] else "未加载"))
+    if value.get("observation"):
+        print("手动恢复的已核实日志通知例外：" +
+              ("已启用" if value["observation"].get("recovery_debug") is True else "未启用"))
     previous = value["last_status"]
     if previous.get("last_failure"):
         print("最近失败诊断（历史记录，不代表当前仍失败）：" + json.dumps(previous["last_failure"], ensure_ascii=False))
     print("本次只检查内网连接；未检查上游账号或公网出口。")
 
 
-def install(server):
+def install(server, *, recovery_debug=None):
     plist, state_path = paths()
     if not (ROOT / ".venv/bin/python").is_file():
         raise ValueError("先在此安装目录运行 ./install.sh --no-services，再启用连接服务。")
     old = owned_definition(plist)
     if old:
         state_path = Path(old["ProgramArguments"][-1])
-    wanted = definition(server, state_path)
+    if recovery_debug is None:
+        recovery_debug = bool(old and RECOVERY_DEBUG_OPTION in old["ProgramArguments"])
+    wanted = definition(server, state_path, recovery_debug=recovery_debug)
     loaded = owned_loaded(old)
     expected = wanted["EnvironmentVariables"]["AGENT_MONITOR_DEPLOYMENT_SIGNATURE"]
     if loaded and old == wanted and service_runtime.matches(health(), ROOT, expected):
@@ -242,8 +258,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="管理浏览器设备的后台网络连接，不执行账号请求。")
     parser.add_argument("action", choices=("install", "converge", "status", "stop", "restart"))
     parser.add_argument("--server")
+    parser.add_argument(RECOVERY_DEBUG_OPTION, action=argparse.BooleanOptionalAction, default=None,
+                        help="仅在本机手动配额恢复中保留经核实的日志状态通知；默认关闭。")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.allow_recovery_debug_notifications is not None and args.action != "install":
+        parser.error("此选项仅用于 connect install")
     if args.json and args.action != "status":
         parser.error("--json is supported by status only")
     try:
@@ -254,7 +274,7 @@ def main(argv=None):
             if args.action == "install":
                 if not args.server:
                     parser.error("install requires --server")
-                show_status(install(args.server), args.json)
+                show_status(install(args.server, recovery_debug=args.allow_recovery_debug_notifications), args.json)
             elif args.action == "converge":
                 plist, _ = paths()
                 managed = owned_definition(plist)

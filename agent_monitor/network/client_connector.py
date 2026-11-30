@@ -22,6 +22,7 @@ import urllib.request
 from agent_monitor.network import client_network
 from agent_monitor.network import network_policy
 from agent_monitor.runtime import service_runtime
+from agent_monitor.runtime.connector_service import RECOVERY_DEBUG_OPTION, connector_signature
 from agent_monitor.paths import PROJECT_ROOT
 
 BOOT_DEPLOYMENT_SIGNATURE = service_runtime.signature(PROJECT_ROOT)
@@ -61,7 +62,8 @@ def connect_via(route, target, *, scheme="https", scope=None, confirmation=None)
 
 
 class Connector:
-    def __init__(self, server, label, local_route, pair_port=39002, state_file=None):
+    def __init__(self, server, label, local_route, pair_port=39002, state_file=None, *, recovery_debug=False,
+                 recovery_debug_configured=False):
         parsed = urlsplit(server)
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise client_network.NetworkError("--server 必须是服务的 http(s) 根地址。", 400)
@@ -70,8 +72,9 @@ class Connector:
         self.local_route = local_route
         self.label = label
         self.state_file = state_file
-        self.deployment_signature = service_runtime.configured_signature(
-            BOOT_DEPLOYMENT_SIGNATURE, [self.server, str(state_file)])
+        self.recovery_debug = recovery_debug
+        self.deployment_signature = connector_signature(
+            BOOT_DEPLOYMENT_SIGNATURE, self.server, state_file, recovery_debug_configured)
         self.instance_id = uuid.uuid4().hex
         self.last_contact = 0
         self.stopped = threading.Event()
@@ -90,7 +93,8 @@ class Connector:
             raise
         try:
             self.registration = self.request("register", {"label": label,
-                "capabilities": [client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY]})
+                "capabilities": [client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
+                                 *([client_network.RECOVERY_DEBUG_CAPABILITY] if recovery_debug else [])]})
         except BaseException:
             self.pair_server.server_close()
             raise
@@ -163,6 +167,7 @@ class Connector:
                     body = json.dumps({"service": "com.agent-monitor.connector",
                         "source_root": str(PROJECT_ROOT), "pid": os.getpid(),
                         "deployment_signature": connector.deployment_signature,
+                        "recovery_debug": connector.recovery_debug,
                         "server": connector.server, "label": connector.label,
                         "instance_id": connector.instance_id,
                         "connected": bool(connector.registration and not connector.stopped.is_set()
@@ -310,6 +315,11 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
         result = client_network.confirmation(resolution)
         if before.get("generation") != result["generation"] or after.get("generation") != result["generation"]:
             raise client_network.NetworkError("观察期间设备网络已变化，请重新查看出口。")
+        if self.recovery_debug and "recovery_generation" in result:
+            if any(point.get("recovery_generation") != result["recovery_generation"] for point in (before, after)):
+                raise client_network.NetworkError("观察期间无法核实设备的恢复网络确认。")
+        else:
+            result.pop("recovery_generation", None)
         return dict(result, events=after.get("events", []))
 
     def forward(self, task):
@@ -424,6 +434,7 @@ def main():
     parser = argparse.ArgumentParser(description="连接本机与账号服务，为账号批次提供本机系统代理。")
     parser.add_argument("--server", required=True, help="账号面板连接帮助中的服务地址，例如 http://monitor.local:39001")
     parser.add_argument("--state-file", help=argparse.SUPPRESS)
+    parser.add_argument(RECOVERY_DEBUG_OPTION, action="store_true", help="本机手动恢复可保留经核实的日志状态通知。")
     args = parser.parse_args()
     from agent_monitor.runtime.connector_service import origin; from agent_monitor.runtime.connector_service import record
     try:
@@ -436,10 +447,12 @@ def main():
         # This foreground process owns a local system resolver; never inherit a
         # server-side route accidentally from an invoking process.
         record(args.state_file, "starting", server=args.server)
-        runtime = network_policy._Runtime()
+        runtime = network_policy._Runtime(recovery_debug=args.allow_recovery_debug_notifications)
         try:
             stage = "register"
-            connector = Connector(args.server, socket.gethostname(), runtime.endpoint, state_file=args.state_file)
+            connector = Connector(args.server, socket.gethostname(), runtime.endpoint, state_file=args.state_file,
+                                  recovery_debug=runtime.recovery_debug,
+                                  recovery_debug_configured=args.allow_recovery_debug_notifications)
             stage = "control_poll"
             connector.run()
         finally:

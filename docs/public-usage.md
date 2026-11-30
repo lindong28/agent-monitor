@@ -200,6 +200,20 @@ Account actions still use the existing connector on the browser computer when a 
 
 Update the local dashboard and an existing connector together through the normal update/deploy procedure. For a managed connector use `./agent-monitor connect restart`; for a foreground connector stop and rerun its original command. If pairing fails, inspect `./agent-monitor connect status` and the account panel's help; do not replace account identities, state or egress configuration. An older connector can still pair with its configured service, but cannot admit the new local-page alias.
 
+### Keep a manual recovery connected through a verified macOS logging notification
+
+On the Mac that supplies the paired network, use the following commands with the connector's **existing** server URL. Enable or disable the option when the connector is idle. Changing it replaces the running connector, closes its tunnels and requires a new pairing and confirmation.
+
+```sh
+./agent-monitor connect install --server "$SERVER_URL" --allow-recovery-debug-notifications
+./agent-monitor connect status
+./agent-monitor connect install --server "$SERVER_URL" --no-allow-recovery-debug-notifications
+```
+
+The option is off by default. Status shows whether the running connector has enabled the exception. Routine installation, deployment convergence and restart preserve the saved setting. For a foreground connector add `--allow-recovery-debug-notifications` to its original startup command. To revoke it, stop that process and restart with its original command. A fresh connector invalidates prior confirmations.
+
+This applies only to paired manual quota recovery, authentication renewal and device reauthorization. The connector recognizes one notification on the verified macOS 26.4 build 25E246: a sole mDNSResponder debug-state publication with the four known integer logging flags. It checks that complete batch locally. A new build, DNS or Wi-Fi event, mixed batch, store restart or unknown data uses the normal strict behavior. When proxy settings reload, connected recovery tunnels for the two confirmed origins pause while both routes are checked again. A change or unavailable check invalidates the recovery. Tunnels to other origins and handshakes crossing a change cannot use that exception. Other operations retain their original network confirmation rules. This option does not authorize an account action, clear a pause, verify a proxy's public exit, or establish a ten-minute window on a roaming network.
+
 ### Capabilities and prerequisites
 
 | Capability | Entry and scope | Missing condition / next step |

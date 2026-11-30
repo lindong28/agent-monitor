@@ -191,29 +191,75 @@ async function handshake(socket, route, target, tunnel, signal, timeout) {
 }
 
 const quotaOrigins = ['https://auth.openai.com', 'https://chatgpt.com'];
+const recoveryActions = new Set(['quota-recovery', 'quota-auth-recovery', 'quota-login-recovery']);
 function validOrigins(routes) {
   return routes && Object.keys(routes).sort().join(',') === quotaOrigins.join(',')
     && Object.values(routes).every(key => typeof key === 'string' && key.length > 0 && key.length <= 512);
 }
 
 class Router {
-  constructor(resolve, {timeout = 10000, now = Date.now, monotonic = () => performance.now()} = {}) {
+  constructor(resolve, {timeout = 10000, now = Date.now, monotonic = () => performance.now(), recoveryDebug = false} = {}) {
     this.resolve = resolve; this.timeout = timeout; this.now = now;
     this.bad = new Map(); this.generation = 0; this.sockets = new Set(); this.events = [];
     this.monotonic = monotonic;
     this.generationStarted = this.monotonic();
     this.automatic = new Map();
     this.confirmedSockets = new Map();
+    this.recoveryGeneration = recoveryDebug === true ? 0 : null;
+    this.recoveryRoutes = null;
+    this.recoveryCheck = null;
   }
-  invalidate() {
+  closeConfirmed(socket, reason) {
+    const entry = this.confirmedSockets.get(socket);
+    if (!entry) return;
+    if (!socket.destroyed) this.record(entry.target, entry.route, reason, entry.scope);
+    socket.destroy();
+    this.confirmedSockets.delete(socket);
+  }
+  revokeRecovery(reason) {
+    if (this.recoveryGeneration === null) return;
+    this.recoveryGeneration++;
+    this.recoveryRoutes = null;
+    for (const [socket, entry] of this.confirmedSockets) {
+      if (entry.confirmation.recovery_action) this.closeConfirmed(socket, reason);
+    }
+  }
+  invalidate(debugOnly = false, reload = Promise.resolve()) {
+    const previous = this.recoveryRoutes;
+    const verify = debugOnly === true && previous !== null && this.recoveryCheck === null
+      && ![...this.confirmedSockets.values()].some(({confirmation, target, route, client}) =>
+        confirmation.recovery_action && (!client || previous[target.url.origin] !== route.key));
     this.bad.clear(); this.generation++;
     this.generationStarted = this.monotonic();
     for (const scope of this.automatic.keys()) this.deny(scope, 'automatic_route_changed');
-    for (const [socket, {target, route, scope}] of this.confirmedSockets) {
-      if (!socket.destroyed) this.record(target, route, 'confirmed_generation_changed', scope);
-      socket.destroy();
+    if (!verify) this.revokeRecovery('confirmed_generation_changed');
+    const paused = [];
+    for (const [socket, {confirmation, client}] of this.confirmedSockets) {
+      if (verify && confirmation.recovery_action && client) {
+        // pause() alone leaves pipe's drain handlers able to resume either
+        // source before the routes have been checked.
+        client.unpipe(socket); socket.unpipe(client);
+        client.pause(); socket.pause();
+        paused.push([socket, client]);
+      } else this.closeConfirmed(socket, 'confirmed_generation_changed');
     }
-    this.confirmedSockets.clear();
+    if (!verify) return;
+    const generation = this.generation;
+    const checking = this.readOrigins(reload).then(({routes}) => {
+      if (generation !== this.generation) return;
+      if (quotaOrigins.some(origin => routes[origin] !== previous[origin])) {
+        this.revokeRecovery('confirmed_route_changed');
+        return;
+      }
+      for (const [socket, client] of paused) {
+        if (!client.destroyed && !socket.destroyed && this.confirmedSockets.has(socket)) {
+          client.pipe(socket); socket.pipe(client);
+        }
+      }
+    }).catch(() => {
+      if (generation === this.generation) this.revokeRecovery('confirmed_generation_changed');
+    }).finally(() => { if (this.recoveryCheck === checking) this.recoveryCheck = null; });
+    this.recoveryCheck = checking;
   }
   admit(scope, generation, routes, seconds, origins = null) {
     // Automatic scope names remain fail-closed even after their record expires.
@@ -262,18 +308,30 @@ class Router {
     this.deny(scope, 'automatic_route_unobserved');
     return false;
   }
-  async resolveOrigins() {
+  async readOrigins(ready = Promise.resolve()) {
     const generation = this.generation;
     const routes = {};
     let timer;
     try {
       await Promise.race([
-        Promise.all(quotaOrigins.map(async origin => { routes[origin] = (await this.routes(origin + '/'))[0].key; })),
+        ready.then(() => Promise.all(quotaOrigins.map(async origin => { routes[origin] = (await this.routes(origin + '/'))[0].key; }))),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new RouteError('proxy_resolution_timeout')), this.timeout); }),
       ]);
     } finally { clearTimeout(timer); }
     if (generation !== this.generation) throw new RouteError('confirmed_generation_changed');
     return {generation, routes};
+  }
+  async resolveOrigins() {
+    if (this.recoveryCheck) await this.recoveryCheck;
+    const result = await this.readOrigins();
+    if (this.recoveryGeneration !== null) {
+      if (this.recoveryRoutes && quotaOrigins.some(origin => result.routes[origin] !== this.recoveryRoutes[origin])) {
+        this.revokeRecovery('confirmed_route_changed');
+      }
+      this.recoveryRoutes = result.routes;
+      result.recovery_generation = this.recoveryGeneration;
+    }
+    return result;
   }
   deny(scope, reason) {
     const value = this.automatic.get(scope);
@@ -311,11 +369,21 @@ class Router {
   }
   requireConfirmation(confirmation, target, route) {
     if (!confirmation) return;
-    if (confirmation.generation !== this.generation) throw new RouteError('confirmed_generation_changed');
     const key = confirmation.routes[target.url.origin];
-    if (route && key && route.key !== key) throw new RouteError('confirmed_route_changed');
+    const recovery = recoveryActions.has(confirmation.recovery_action);
+    if ((!recovery || !key) && confirmation.generation !== this.generation) {
+      throw new RouteError('confirmed_generation_changed');
+    }
+    if (recovery && (!this.recoveryRoutes || confirmation.recovery_generation !== this.recoveryGeneration
+        || quotaOrigins.some(origin => confirmation.routes[origin] !== this.recoveryRoutes[origin]))) {
+      throw new RouteError('confirmed_generation_changed');
+    }
+    if (route && key && route.key !== key) {
+      if (confirmation.recovery_action) this.revokeRecovery('confirmed_route_changed');
+      throw new RouteError('confirmed_route_changed');
+    }
   }
-  async connect(target, tunnel, signal, scope = 'shared', confirmation = null) {
+  async connect(target, tunnel, signal, scope = 'shared', confirmation = null, client = null) {
     const admission = this.automatic.get(scope);
     if (admission?.parent && !Object.hasOwn(admission.origins, target.url.origin)) {
       // An auxiliary client request is outside this capability. Refuse it
@@ -325,32 +393,42 @@ class Router {
       throw new RouteError(reason);
     }
     let list;
+    if (confirmation?.recovery_action && this.recoveryCheck) await this.recoveryCheck;
+    const generation = this.generation;
+    const check = route => {
+      // An unsettled resolution/dial/handshake has no fully pinned socket.
+      if (confirmation && generation !== this.generation) throw new RouteError('confirmed_generation_changed');
+      this.requireConfirmation(confirmation, target, route);
+    };
     try {
-      this.requireConfirmation(confirmation, target);
+      check();
       list = await this.routes(target.url.href);
-      this.requireConfirmation(confirmation, target, list[0]);
+      check(list[0]);
     }
     catch (error) {
+      if (confirmation?.recovery_action && confirmation.recovery_generation === this.recoveryGeneration
+          && error.kind !== 'confirmed_generation_changed') {
+        this.revokeRecovery('confirmed_generation_changed');
+      }
       this.deny(scope, 'automatic_route_unobserved');
       this.record(target, {key:null}, error instanceof RouteError ? error.kind : 'proxy_resolution_failed', scope); throw error;
     }
-    const generation = this.generation;
     let last = new RouteError('proxy_connect_failed');
     for (const route of list) {
       if (signal.aborted) throw new RouteError('client_cancelled');
       let socket;
       try {
         this.require(scope, target, route);
-        this.requireConfirmation(confirmation, target, route);
+        check(route);
         socket = await connected(route, target, signal, this.timeout);
         this.require(scope, target, route);
-        this.requireConfirmation(confirmation, target, route);
+        check(route);
         this.sockets.add(socket); socket.once('close', () => this.sockets.delete(socket));
         await handshake(socket, route, target, tunnel, signal, this.timeout);
         this.require(scope, target, route);
-        this.requireConfirmation(confirmation, target, route);
+        check(route);
         if (confirmation) {
-          this.confirmedSockets.set(socket, {target, route, scope}); socket.once('close', () => this.confirmedSockets.delete(socket));
+          this.confirmedSockets.set(socket, {target, route, scope, confirmation, client}); socket.once('close', () => this.confirmedSockets.delete(socket));
         }
         const admission = this.automatic.get(scope);
         if (admission) {
@@ -410,6 +488,10 @@ function confirmedRoute(req) {
     const value = JSON.parse(Buffer.from(encoded, 'base64url').toString());
     if (!Number.isSafeInteger(value.generation) || value.generation < 0 || !value.routes
         || !validOrigins(value.routes)) throw new Error();
+    if (Object.hasOwn(value, 'recovery_action') || Object.hasOwn(value, 'recovery_generation')) {
+      if (!recoveryActions.has(value.recovery_action) || !Number.isSafeInteger(value.recovery_generation)
+          || value.recovery_generation < 0) throw new Error();
+    }
     return value;
   } catch { throw new RouteError('confirmed_route_invalid'); }
 }
@@ -425,6 +507,7 @@ function createBridge(resolve, token, options) {
       res.setHeader('content-type', 'application/json');
       const events = router.events.filter(row => scope === 'shared' || row.scope === scope).map(({scope, ...row}) => row);
       res.end(JSON.stringify({policy: 'chromium-system', generation: router.generation,
+        ...(router.recoveryGeneration === null ? {} : {recovery_generation: router.recoveryGeneration}),
         generation_age_seconds: Math.floor((router.monotonic() - router.generationStarted) / 1000),
         coverage: 'recent_connections_only', automatic_rejection: router.rejection(scope),
         quota_connected: router.automatic.get(scope)?.quotaConnected, events})); return;
@@ -510,7 +593,7 @@ function createBridge(resolve, token, options) {
       const scheme = req.headers['x-agent-monitor-target-scheme'];
       if (scheme && !['http', 'https'].includes(scheme)) throw new RouteError('invalid_target');
       if (scheme) target.url = new URL(`${scheme}://${req.url}/`);
-      const {socket} = await router.connect(target, true, controller.signal, scope, confirmedRoute(req));
+      const {socket} = await router.connect(target, true, controller.signal, scope, confirmedRoute(req), client);
       controller.signal.addEventListener('abort', () => socket.destroy(), {once: true});
       if (controller.signal.aborted) { socket.destroy(); return; }
       socket.on('error', () => client.destroy()); socket.on('close', () => client.destroy());

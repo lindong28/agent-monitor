@@ -118,6 +118,57 @@ test('confirmed generation applies to dynamic auth origins without a 120-second 
   assert.match(changed.response, /confirmed_generation_changed/); changed.socket.destroy(); assert.equal(reached, 1);
 });
 
+test('recovery keeps only the confirmed path across a debug notification', async t => {
+  let reached = 0;
+  const peer = net.createServer(socket => {
+    reached++; socket.once('data', () => socket.write('HTTP/1.1 200 OK\r\n\r\n'));
+  });
+  const port = await listen(peer); dispose(t, peer);
+  const first = `PROXY 127.0.0.1:${port}`;
+  let route = first;
+  const proxy = await bridge(t, async () => route, {recoveryDebug: true});
+  await proxy.router.resolveOrigins();
+  const pinned = {generation: 0, recovery_generation: 0, recovery_action: 'quota-login-recovery',
+    routes: {'https://auth.openai.com': first, 'https://chatgpt.com': first}};
+  proxy.router.invalidate(true);
+  const allowed = await tunnel(proxy.port, 'auth.openai.com:443', undefined, pinned);
+  assert.match(allowed.response, /^HTTP\/1.1 200/);
+  const dynamic = await tunnel(proxy.port, 'login.openai.com:443', undefined, pinned);
+  assert.match(dynamic.response, /confirmed_generation_changed/);
+  const closed = once(allowed.socket, 'close');
+  route = 'PROXY 127.0.0.1:1';
+  const changed = await tunnel(proxy.port, 'auth.openai.com:443', undefined, pinned);
+  assert.match(changed.response, /confirmed_route_changed/);
+  const rejected = await tunnel(proxy.port, 'auth.openai.com:443', undefined, {...pinned, recovery_action: 'batch-start'});
+  assert.match(rejected.response, /confirmed_route_invalid/);
+  proxy.router.invalidate(); await closed;
+  const stale = await tunnel(proxy.port, 'auth.openai.com:443', undefined, pinned);
+  assert.match(stale.response, /confirmed_generation_changed/);
+  assert.equal(reached, 1);
+});
+
+test('dynamic auth connections require a live recovery receipt in the same global generation', async t => {
+  let reached = 0;
+  const peer = net.createServer(socket => {
+    reached++; socket.once('data', () => socket.write('HTTP/1.1 200 OK\r\n\r\n'));
+  });
+  const port = await listen(peer); dispose(t, peer);
+  const key = `PROXY 127.0.0.1:${port}`;
+  let authRoute = key;
+  const proxy = await bridge(t, async url => new URL(url).origin === 'https://auth.openai.com'
+    ? authRoute : key, {recoveryDebug: true});
+  const receipt = {...await proxy.router.resolveOrigins(), recovery_action: 'quota-auth-recovery'};
+  const before = await tunnel(proxy.port, 'login.openai.com:443', undefined, receipt);
+  assert.match(before.response, /^HTTP\/1.1 200/); before.socket.destroy();
+  authRoute = 'PROXY 127.0.0.1:1';
+  const updated = await proxy.router.resolveOrigins();
+  assert.equal(updated.generation, receipt.generation);
+  assert.notEqual(updated.recovery_generation, receipt.recovery_generation);
+  const after = await tunnel(proxy.port, 'login.openai.com:443', undefined, receipt);
+  assert.match(after.response, /confirmed_generation_changed/); after.socket.destroy();
+  assert.equal(reached, 1);
+});
+
 test('confirmed CONNECT rejects generation changes during resolution and handshake before application bytes', async t => {
   let finishHandshake, started;
   const pending = new Promise(resolve => { started = resolve; });
@@ -144,6 +195,70 @@ test('confirmed CONNECT rejects generation changes during resolution and handsha
   const response = once(client, 'data');
   await pending; proxy.router.invalidate(); finishHandshake();
   assert.match((await response)[0].toString(), /confirmed_generation_changed/); assert.equal(bytes, 0);
+});
+
+test('debug reload holds live bytes and revokes the receipt when the other pinned origin changes', async t => {
+  const bytes = [];
+  const peer = net.createServer(socket => socket.once('data', () => {
+    socket.write('HTTP/1.1 200 OK\r\n\r\n');
+    socket.on('data', chunk => bytes.push(chunk));
+  }));
+  const port = await listen(peer); dispose(t, peer);
+  const selected = `PROXY 127.0.0.1:${port}`, alternate = 'PROXY 127.0.0.1:1';
+  const proxy = await bridge(t, async url => url.startsWith('https://auth.openai.com')
+    ? `${alternate}; ${selected}` : selected, {recoveryDebug: true});
+  // The failed first candidate is demoted at preview time. Invalidation
+  // clears the bad-proxy cache even when the OS published only a log flag.
+  proxy.router.bad.set(alternate, Date.now() + 60000);
+  const snapshot = await proxy.router.resolveOrigins();
+  assert.deepEqual(Object.values(snapshot.routes), [selected, selected]);
+  const pinned = {...snapshot, recovery_action: 'quota-auth-recovery'};
+  const open = await tunnel(proxy.port, 'chatgpt.com:443', undefined, pinned);
+  assert.match(open.response, /^HTTP\/1.1 200/);
+  open.socket.on('error', error => assert.equal(error.code, 'ECONNRESET'));
+  const closed = new Promise(resolve => open.socket.once('close', resolve));
+  let finish;
+  proxy.router.invalidate(true, new Promise(resolve => { finish = resolve; }));
+  open.socket.write('private');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bytes.length, 0);
+  finish(); await closed;
+  assert.equal(bytes.length, 0);
+  assert.notEqual(proxy.router.recoveryGeneration, pinned.recovery_generation);
+});
+
+test('drain in either direction cannot resume an established recovery during revalidation', async t => {
+  let peerSocket;
+  const upstream = [], downstream = [];
+  const peer = net.createServer(socket => socket.once('data', () => {
+    peerSocket = socket; socket.on('data', data => upstream.push(data.toString()));
+    socket.write('HTTP/1.1 200 OK\r\n\r\n');
+  }));
+  const port = await listen(peer); dispose(t, peer);
+  const proxy = await bridge(t, async () => `PROXY 127.0.0.1:${port}`, {recoveryDebug: true});
+  const confirmed = {...await proxy.router.resolveOrigins(), recovery_action: 'quota-login-recovery'};
+  const open = await tunnel(proxy.port, 'chatgpt.com:443', undefined, confirmed);
+  assert.match(open.response, /^HTTP\/1.1 200/);
+  open.socket.on('data', data => downstream.push(data.toString()));
+  const [[remote, {client}]] = proxy.router.confirmedSockets;
+  const blocked = [remote, client].map(s => new Promise(resolve => {
+    const write = s.write;
+    s.write = function(...args) {
+      this.write = write; write.apply(this, args); resolve();
+      return false; // Force a real pipe's backpressure/drain path.
+    };
+  }));
+  open.socket.write('A'); peerSocket.write('B'); await Promise.all(blocked);
+  let release;
+  proxy.router.invalidate(true, new Promise(resolve => { release = resolve; }));
+  open.socket.write('C'); peerSocket.write('D');
+  remote.emit('drain'); client.emit('drain');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(upstream.join(''), 'A'); assert.equal(downstream.join(''), 'B');
+  const received = Promise.all([once(peerSocket, 'data'), once(open.socket, 'data')]);
+  release(); await received;
+  assert.equal(upstream.join(''), 'AC'); assert.equal(downstream.join(''), 'BD');
+  open.socket.destroy();
 });
 
 test('configuration age measures the current generation without resolving a target', async t => {
