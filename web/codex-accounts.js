@@ -115,6 +115,13 @@ export function accountQuotaPauseGuidance(account) {
     : "本机账号已启用，配额暂停仍保留。恢复此账号的额度查询后，按面板当前提示完成恢复；仅打开面板不会发起上游请求。";
 }
 
+export function recoveryStatusKey(upstreamPause, account) {
+  // A refused login restores the original operation and keeps both pause IDs.
+  return JSON.stringify([upstreamPause?.id, account?.id, account?.account_quota_pause?.id,
+    Boolean(account?.disabled), Boolean(account?.busy), account?.operation?.id,
+    account?.last_recovery_refusal?.observed_at]);
+}
+
 export function accountToggleNotice(account) {
   if (account.disabled) return "已停用此账号；未发出上游请求，历史记录和其他限制保留。";
   return account.account_quota_pause
@@ -368,6 +375,7 @@ export function init({ autoLoad = true } = {}) {
       update(data);
     } catch (error) {
       if (current() && error.name !== "AbortError") {
+        recoveryBody?.querySelector(".quota-recovery-panel")?.setRecoveryAccount?.(null);
         notice.textContent = error.message + " 可点击“重读本地状态”重试。";
         batchStatus.textContent = hasSnapshot
           ? (lastBatchStatus ? lastBatchStatus + " · " : "") + "刷新失败，当前展示为上次记录；点击“重读本地状态”可重试。"
@@ -481,6 +489,51 @@ export function init({ autoLoad = true } = {}) {
     return node;
   }
 
+  function appendLoginControls(container, account, primary = false) {
+    const op = account.operation;
+    const actionClass = primary ? "btn btn-primary" : "btn";
+    if (op.browser_authorization_url) {
+      const link = element("a", "打开 OpenAI 官方授权页", actionClass);
+      link.href = op.browser_authorization_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      container.append(link, element("p", `请在原配对设备上用 ${account.email} 和原工作区完成登录。若浏览器仍在等待，请返回这张卡片核对当前出口。`, "quota-scope"));
+    }
+    if (op.browser_confirmation_required) {
+      const confirm = element("button", "确认原设备出口并继续", actionClass);
+      confirm.type = "button";
+      confirm.addEventListener("click", async () => {
+        confirm.disabled = true;
+        try {
+          const connection = await actions.requireDevice();
+          const payload = {connection, profile_ids: [account.id], approval_action: "quota-browser-callback", approval_expected: op.id};
+          const approval = await previewEgress(request, [account], controller.signal, payload);
+          if (approval) {
+            await request("confirm-browser-callback", {connection, id: account.id, approval_expected: op.id, confirmation: approval});
+            await load();
+          }
+        } catch (error) {
+          notice.textContent = error.message;
+        } finally {
+          confirm.disabled = false;
+        }
+      });
+      container.append(element("p", "配对设备正在连接本次登录的官方回调。原出口确认已失效或暂时无法核实，请核对原设备的当前出口后继续。", "quota-scope"), confirm);
+    }
+    if (op.verification_url && op.user_code) {
+      const box = element("div", undefined, "codex-authorization");
+      const link = element("a", "打开 OpenAI 官方授权页", actionClass);
+      link.href = op.verification_url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      box.append(link, element("span", "设备码（不是邮箱验证码）："), element("code", op.user_code));
+      container.append(box, element("p", op.recovery
+        ? `请确认官方页面登录的是 ${account.email} 及原工作区。官方授权成功且新凭据身份核验通过后，将复验一次配额；有效读数保存并发布后才结清原任务和暂停。不发送消息。设备确认最多等待 10 分钟，另有有界的身份、配额与保存阶段；期间占用本机 Codex 通道。`
+        : `请确认官方页面登录的是 ${account.email}。授权成功后仅保存登录态，不自动发送或查询；最多等待 10 分钟。`, "quota-scope"));
+      if (op.recovery) container.append(element("p", "后台认证与配额检查使用本次确认的出站设备；官方授权网页使用浏览器自己的网络。需要网页同出口时，请先核实浏览器路由。", "quota-scope"));
+    }
+  }
+
   function renderBatch() {
     renderAccountBatch({ accounts, batch, selectedIds, unavailable, busy: actions.busy, upstreamPause },
       { root, batchStart, batchNext, batchRetry, batchStatus, batchHelp, egressPreview, deviceConnect, blockedReason });
@@ -493,7 +546,8 @@ export function init({ autoLoad = true } = {}) {
     const panel = recoveryBody?.querySelector(".quota-recovery-panel");
     if (panel) {
       const selected = accounts.find(account => account.id === recoveryAccountId);
-      const pauseKey = recoveryAccountId ? `${recoveryAccountId}:${selected?.account_quota_pause?.id || ""}:disabled:${Boolean(selected?.disabled)}:global:${upstreamPause?.id || ""}` : `global:${upstreamPause?.id || ""}`;
+      panel.setRecoveryAccount?.(selected);
+      const pauseKey = recoveryStatusKey(upstreamPause, selected);
       if (recoveryPauseId !== pauseKey) {
         recoveryPauseId = pauseKey;
         panel.refresh?.();
@@ -515,10 +569,10 @@ export function init({ autoLoad = true } = {}) {
       panel = null;
     }
     recoveryAccountId = selectedId;
-    const pauseKey = selectedId ? `${selectedId}:${account.account_quota_pause?.id || ""}:disabled:${Boolean(account.disabled)}:global:${upstreamPause?.id || ""}` : `global:${upstreamPause?.id || ""}`;
+    const pauseKey = recoveryStatusKey(upstreamPause, account);
     if (!panel) {
       panel = window.AgentMonitor.createRecoveryPanel?.("self", {
-        ...(selectedId ? {profile: `monitor-${selectedId}`, pauseScope: "account"} : {}),
+        ...(selectedId ? {profile: `monitor-${selectedId}`, pauseScope: "account", appendLoginControls} : {}),
         getConnection: () => actions.requireDevice(),
         onSaved: () => load(), onContinue: async () => {
         await load();
@@ -534,6 +588,7 @@ export function init({ autoLoad = true } = {}) {
       recoveryPauseId = pauseKey;
       panel.refresh?.();
     }
+    panel?.setRecoveryAccount?.(account);
     if (recoveryHistory) recoveryHistory.open = true;
     const summary = recoveryHistory?.querySelector("summary");
     if (summary) summary.textContent = selectedId ? "查看此账号的登录修复" : upstreamPause ? "查看通道暂停与检查" : "查看最近恢复记录";
@@ -743,46 +798,7 @@ export function init({ autoLoad = true } = {}) {
         if (diag?.last_event) technicalDetail.append(element("p", `最后进度：${diag.last_event} · ${timestamp(diag.last_event_at)}`, "quota-scope"));
         if (diag?.thread_id) technicalDetail.append(element("p", `Thread：${diag.thread_id}${diag.turn_id ? " · Turn：" + diag.turn_id : ""}`, "quota-scope"));
         if (diag?.interrupt) technicalDetail.append(element("p", `超时中止：${diag.interrupt === "acknowledged" ? "CLI 已确认" : "未取得确认"}；不代表消息未消耗额度。`, "quota-scope"));
-        if (op.stage === "login" && op.browser_authorization_url) {
-          const link = element("a", "打开 OpenAI 官方授权页", "btn");
-          link.href = op.browser_authorization_url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          card.append(link, element("p", `请在原配对设备上用 ${account.email} 和原工作区完成登录。若浏览器仍在等待，请返回这张卡片核对当前出口。`, "quota-scope"));
-        }
-        if (op.stage === "login" && op.browser_confirmation_required) {
-          const confirm = element("button", "确认原设备出口并继续", "btn");
-          confirm.type = "button";
-          confirm.addEventListener("click", async () => {
-            confirm.disabled = true;
-            try {
-              const connection = await actions.requireDevice();
-              const payload = {connection, profile_ids: [account.id], approval_action: "quota-browser-callback", approval_expected: op.id};
-              const approval = await previewEgress(request, [account], controller.signal, payload);
-              if (approval) {
-                await request("confirm-browser-callback", {connection, id: account.id, approval_expected: op.id, confirmation: approval});
-                await load();
-              }
-            } catch (error) {
-              notice.textContent = error.message;
-            } finally {
-              confirm.disabled = false;
-            }
-          });
-          card.append(element("p", "配对设备正在连接本次登录的官方回调。原出口确认已失效或暂时无法核实，请核对原设备的当前出口后继续。", "quota-scope"), confirm);
-        }
-        if (op.stage === "login" && op.verification_url && op.user_code) {
-          const box = element("div", undefined, "codex-authorization");
-          const link = element("a", "打开 OpenAI 官方授权页", "btn");
-          link.href = op.verification_url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          box.append(link, element("span", "设备码（不是邮箱验证码）："), element("code", op.user_code));
-          card.append(box, element("p", op.recovery
-            ? `请确认官方页面登录的是 ${account.email} 及原工作区。官方授权成功且新凭据身份核验通过后，将复验一次配额；有效读数保存并发布后才结清原任务和暂停。不发送消息。设备确认最多等待 10 分钟，另有有界的身份、配额与保存阶段；期间占用本机 Codex 通道。`
-            : `请确认官方页面登录的是 ${account.email}。授权成功后仅保存登录态，不自动发送或查询；最多等待 10 分钟。`, "quota-scope"));
-          if (op.recovery) card.append(element("p", "后台认证与配额检查使用本次确认的出站设备；官方授权网页使用浏览器自己的网络。需要网页同出口时，请先核实浏览器路由。", "quota-scope"));
-        }
+        if (op.stage === "login") appendLoginControls(card, account);
         if (latestReading) {
           const reading = element("dl", undefined, "codex-account-reading");
           reading.append(element("dt", "7 天配额窗口重置"), element("dd", `${resetLabel || "重置时间未知"} · ${timestamp(latestReading.seven_day_resets_at, true)}`));

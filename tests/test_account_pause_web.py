@@ -11,6 +11,18 @@ class AccountPauseWebTests(unittest.TestCase):
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_recovery_observer_refreshes_after_refusal_with_same_pause(self):
+        self.run_js(r'''const assert = require('node:assert/strict');
+const {recoveryStatusKey} = require('./web/codex-accounts.js');
+const shared = {id:'shared'};
+const original = {id:'profile-a', busy:false, account_quota_pause:{id:'same'}, operation:{id:'original'}};
+const running = {...original,busy:true,operation:{id:'login'}};
+const refused = {...original,last_recovery_refusal:{observed_at:'2026-11-30T09:00:00Z'}};
+assert.notEqual(recoveryStatusKey(shared,running),recoveryStatusKey(shared,refused));
+assert.notEqual(recoveryStatusKey(shared,original),recoveryStatusKey(shared,refused));
+assert.equal(recoveryStatusKey(shared,refused),recoveryStatusKey(shared,{...refused}));
+''')
+
     def test_quota_refusal_and_unattempted_reason_stay_distinct(self):
         self.run_js(r'''const assert = require('assert');
 const {quotaFailureExplanation} = require('./web/codex-accounts.js');

@@ -250,14 +250,16 @@ async function render(changes={}, error=false) {
   {
     let current={...base,network_context:{operation_id:'fixture-operation',device:{id:'old-connection',label:'US'}},account:{...base.account,source:'managed',auth_recovery_available:true,quota_profile:'monitor-fixture'},
       pause:{id:'b'.repeat(32),failure:{stage:'quota_read',kind:'rpc_error',http_status:401,upstream_code:'token_revoked'}}};
-    let preview, submitted;
+    let preview, submitted, refuseBeforeRead = false;
     const repair=require('./web/quota.js')({platform:{document:{createElement:node,dispatchEvent(){}},
       window:{AgentMonitor:{onPageCleanup(){},previewUpstream:async(accounts,payload)=>{preview=payload;return 'auth-confirmation';}}},
       fetch:async(url,options)=>{
         if(options?.method==='POST') {
           submitted=JSON.parse(options.body);
           if(submitted.mode==='reauthorize'||submitted.mode==='verify_login') {
-            current={...current,active:{id:'pending-login'}};
+            current=refuseBeforeRead
+              ? {...current,active:null,last_recovery_refusal:{request_id:submitted.request_id,detail:'fixture early refusal'}}
+              : {...current,active:{id:'pending-login'}};
             return {ok:true,status:202,json:async()=>({ok:true,login_pending:true})};
           }
           const receipt={ok:true,authentication_recovery:{outcome:'quota_confirmed'},request:submitted};
@@ -305,6 +307,15 @@ async function render(changes={}, error=false) {
     assert.equal(submitted.operation_id,'original-operation');
     assert.deepEqual(preview.approval_scope.slice(-2),['reauthorize','original-operation']);
     assert.doesNotMatch(canLogin.textContent,/本次配额读取成功/,'queued login is not a successful quota observation');
+    assert.match(visibleText(canLogin), /账号管理中，打开 .* 的账号卡，继续这次官方授权/);
+    refuseBeforeRead=true;
+    current={...current,active:null};
+    const earlyRefusal=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'});await settle();
+    await action(earlyRefusal,'reauthorize').click();
+    assert.match(visibleText(earlyRefusal), /fixture early refusal/);
+    assert.doesNotMatch(visibleText(earlyRefusal), /的账号卡，继续这次官方授权/);
+    refuseBeforeRead=false;
+    delete current.last_recovery_refusal;
     current={...current,active:null,pause:{id:'route-interrupted',source:{action:'login'}},
       account:{...current.account,login_recovery:{...current.account.login_recovery,pause_id:'route-interrupted'}}};
     const interrupted=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
@@ -347,6 +358,32 @@ async function render(changes={}, error=false) {
     const saving=repair.createRecoveryPanel('fixture-host',{});await settle();
     assert.match(visibleText(saving),/已有操作正在进行/);
     assert.equal(action(saving,'commit').hidden,true);
+    const priorState = current;
+    current = {...current, pause_scope:'account', account:{...current.account, quota_profile:'monitor-A'}};
+    const recovery = repair.createRecoveryPanel('self', {profile:'monitor-A', pauseScope:'account',
+      appendLoginControls(box, account) {
+        const link = node('a'); link.textContent = '官方授权测试入口'; link.href = account.operation.browser_authorization_url;
+        box.append(link);
+      }});
+    await settle();
+    const acct = {id:'A', busy:true, account_quota_pause:current.pause,
+      operation:{id:'login-1',stage:'login',recovery:{pause_id:current.pause.id},browser_authorization_url:'https://example.test/login'}};
+    recovery.setRecoveryAccount(acct);
+    assert.match(visibleText(recovery), /需要你完成 OpenAI 授权/);
+    const link = all(recovery).find(n=>n.tag==='a' && n.textContent==='官方授权测试入口');
+    assert.equal(link.href, acct.operation.browser_authorization_url);
+    recovery.setRecoveryAccount({...acct});
+    assert(all(recovery).includes(link), 'polling keeps the existing interactive control');
+    recovery.setRecoveryAccount({...acct,operation:{...acct.operation,browser_confirmation_required:true}});
+    assert.match(visibleText(recovery), /需要你确认原设备出口/);
+    recovery.setRecoveryAccount({...acct,operation:{...acct.operation,stage:'reading'}});
+    assert.doesNotMatch(visibleText(recovery), /官方授权测试入口/);
+    assert.match(visibleText(recovery), /正在复验此账号的配额/);
+    for (const other of [{...acct,id:'B'}, {...acct,operation:{...acct.operation,recovery:{pause_id:'older'}}}, null]) {
+      recovery.setRecoveryAccount(other);
+      assert.doesNotMatch(visibleText(recovery), /官方授权测试入口/);
+    }
+    current = priorState;
     delete current.account.saving_quota;
     let saved=0;
     const resumable=repair.createRecoveryPanel('fixture-host',{onSaved:()=>saved++});await settle();

@@ -776,8 +776,9 @@
     return box;
   }
 
-  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, sourceFailure = null, profile = "", pauseScope = ""} = {}) {
+  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, sourceFailure = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
+    const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
     const scoped = discoveredProfile || pauseScope === "account";
     function canRenewAuth(value) {
       // Recovery eligibility belongs to the server; do not duplicate its code list.
@@ -791,10 +792,14 @@
     };
     const panel = make("section", "", "quota-recovery-panel");
     const title = make("h3", "正在读取恢复状态…");
+    title.setAttribute("aria-live", "polite");
     const guidance = make("p");
     const target = make("p", "", "recovery-target");
     const result = make("p", "", "recovery-result");
     const actions = make("div", "", "codex-account-controls");
+    const loginControls = make("div", "", "recovery-login-controls");
+    loginControls.hidden = true;
+    let currentAccount = null, controlsKey = "";
     const effect = make("p", "", "recovery-effect");
     const notice = make("p");
     notice.setAttribute("role", "status");
@@ -837,7 +842,7 @@
     const technicalBody = make("div", "", "disclosure-body recovery-technical-body");
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
-    panel.append(title, guidance, target, result, actions, effect, notice, networkReading, steps, technical);
+    panel.append(title, guidance, target, result, loginControls, actions, effect, notice, networkReading, steps, technical);
     let state = null, busy = false, pendingRequest = null, unrecordedOutcome = false, refreshPending = false;
     let reviewingPause = null;
     let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
@@ -857,6 +862,48 @@
       } finally {
         clearTimeout(timer);
         controller.signal.removeEventListener("abort", abort);
+      }
+    }
+    function ongoingRecovery(value) {
+      const op = currentAccount?.operation, pauseId = value?.pause?.id;
+      return pauseId && currentAccount?.busy && op?.recovery?.pause_id === pauseId
+        && currentAccount.account_quota_pause?.id === pauseId ? op : null;
+    }
+    function renderLoginProgress(value) {
+      const op = ongoingRecovery(value);
+      const login = op?.stage === "login";
+      const confirm = login && op.browser_confirmation_required;
+      const official = login && (op.browser_authorization_url || (op.verification_url && op.user_code));
+      const key = confirm || official
+        ? JSON.stringify([op.id, op.browser_authorization_url, op.verification_url, op.user_code, Boolean(confirm)])
+        : "";
+      if (controlsKey !== key) {
+        controlsKey = key;
+        loginControls.replaceChildren();
+        loginControls.hidden = !key;
+        if (key) {
+          appendLoginControls(loginControls, currentAccount, true);
+          window.requestAnimationFrame?.(() => {
+            if (controlsKey !== key || document.hidden) return;
+            const bounds = panel.getBoundingClientRect();
+            if (bounds.bottom <= 0 || bounds.top >= window.innerHeight) return;
+            loginControls.querySelector(confirm ? "button" : "a")?.scrollIntoView({block: "nearest"});
+          });
+        }
+      }
+      if (key) read.className = "btn";
+      if (confirm) {
+        title.textContent = "需要你确认原设备出口";
+        guidance.textContent = "在这里确认后，本次授权会继续。";
+      } else if (official) {
+        title.textContent = "需要你完成 OpenAI 授权";
+        guidance.textContent = "打开下方官方授权页，完成登录后回到这里查看复验结果。";
+      } else if (value?.browser_authorizing && (!op || login || op.stage === "queued")) {
+        title.textContent = "正在更新本次授权进度";
+        guidance.textContent = appendLoginControls ? "需要你操作时，入口会显示在这里。" : `请在 ${value.machine} 的账号管理中，打开 ${value.account?.account_label || "原账号"} 的账号卡继续授权。`;
+      } else if (op && ["checking", "reading", "saving"].includes(op.stage)) {
+        title.textContent = {checking: "正在核对授权身份", reading: "正在复验此账号的配额", saving: "正在保存配额结果"}[op.stage];
+        guidance.textContent = "复验结果会显示在这里。";
       }
     }
     function render(value) {
@@ -890,7 +937,7 @@
       const mismatchEvidence = sourceMismatch
         ? `页面汇总显示“${sourceGuidance.summary}”，目标机器状态显示“${failureGuidance.summary}”`
         : "";
-      const mode = !value ? "unknown" : value.active || a.saving_quota || value.browser_authorizing ? "active"
+      const mode = !value ? "unknown" : value.active || a.saving_quota || value.browser_authorizing || ongoingRecovery(value) ? "active"
         : pendingRequest ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
         : pause.id === "unreadable" ? "unreadable"
         : a.local_commit?.pause_id && a.local_commit.pause_id === pause.id ? "local-commit"
@@ -1066,7 +1113,7 @@
       ] : mode === "auth-unresolved" ? [
         "本次官方认证刷新没有确认写入新凭据，程序未查询配额，原错误和暂停仍保留。",
         "展开技术详情查看认证修复结果及已保存的客户端诊断；没有明确上游原因时，不据此认定必须重新登录。",
-        externalLogin ? `在 ${host} 按原配置 ${profile} 的登录流程完成授权，返回此卡片更新状态；系统会核对同一来源、账号与工作区。请保留本次暂停记录。` : !relogin.hidden ? "若决定重新授权，点击“重新授权并复验配额”。账号卡片将给出本次官方授权入口；在配对设备的官方页面确认本账号身份，程序只在同身份新凭据与一次配额验证成功后结清原任务及暂停。" : `由维护者核对 ${host} 上本账号的后续认证恢复路径。普通登录可能仍受当前暂停约束；不要清除暂停、切换出口或重复检查。`
+        externalLogin ? `在 ${host} 按原配置 ${profile} 的登录流程完成授权，返回此卡片更新状态；系统会核对同一来源、账号与工作区。请保留本次暂停记录。` : !relogin.hidden ? `若决定重新授权，点击“重新授权并复验配额”。${authorizationLocation}会显示本次官方授权入口。在配对设备的官方页面确认本账号身份，取得并验证配额后才结清原任务。` : `由维护者核对 ${host} 上本账号的后续认证恢复路径。普通登录可能仍受当前暂停约束；不要清除暂停、切换出口或重复检查。`
       ] : mode === "unreadable" ? [
         `在 ${host} 的终端运行 agent-monitor status，核对服务状态及显示的日志位置。`,
         "查看日志中的状态文件读取错误，修复对应文件的权限或格式；不要删除暂停记录来恢复发送。",
@@ -1102,6 +1149,17 @@
         steps.hidden = !reviewingPause;
         if (reviewingPause) steps.appendChild(confirmReview);
       }
+      const completed = currentAccount?.operation;
+      if (mode === "ready" && last?.ok && completed?.stage === "succeeded" && completed.id === last.request?.operation_id
+          && completed.quota_status === "observed" && completed.after && completed.after.observed_at === currentAccount.last_quota?.observed_at) {
+        const windows = [["5 小时", completed.after.five_hour_used_pct], ["7 天", completed.after.seven_day_used_pct]]
+          .filter(([, used]) => typeof used === "number").map(([name, used]) => `${name}已用 ${used}%`);
+        if (windows.length) {
+          title.textContent = "已复验并保存此账号的配额";
+          guidance.textContent = windows.join(" · ");
+        }
+      }
+      renderLoginProgress(value);
       if (!value) return;
       context.replaceChildren();
       const add = text => context.appendChild(make("p", text));
@@ -1180,6 +1238,20 @@
       }
     }
     panel.refresh = refresh;
+    let lastAccountView;
+    panel.setRecoveryAccount = account => {
+      if (!appendLoginControls) return;
+      const selected = account && profile === "monitor-" + account.id ? account : null;
+      if (!selected && !currentAccount) return;
+      const op = selected?.operation;
+      const view = JSON.stringify([selected?.busy, selected?.account_quota_pause?.id, op?.id, op?.stage, op?.recovery?.pause_id,
+        op?.browser_authorization_url, op?.browser_confirmation_required, op?.verification_url, op?.user_code,
+        op?.after?.observed_at, selected?.last_quota?.observed_at]);
+      currentAccount = selected;
+      if (view === lastAccountView) return;
+      lastAccountView = view;
+      if (state && !busy) render(state);
+    };
     panel.updateSourceFailure = failure => { sourceFailure = failure; if (state) render(state); };
     read.addEventListener("click", refresh);
     reviewPause.addEventListener("click", () => {
@@ -1278,8 +1350,8 @@
       unrecordedOutcome = false;
       busy = true; read.disabled = probe.disabled = relogin.disabled = true;
       panel.setAttribute("aria-busy", "true");
-      title.textContent = "正在检查配额…";
-      guidance.textContent = "请等待本次检查结束。不会发送消息，请勿重复提交。";
+      title.textContent = "正在准备出口确认";
+      guidance.textContent = "请先核对这次操作使用的出站设备。确认前不会提交请求。";
       notice.textContent = "";
       let receipt, code, previewError, attempted = false;
       try {
@@ -1300,6 +1372,8 @@
           request.request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
         }
         attempted = true;
+        title.textContent = reauthorize ? "正在准备官方授权页" : "正在检查配额…";
+        guidance.textContent = reauthorize ? `本次官方授权入口就绪后会显示在${authorizationLocation}。` : "检查结束后会显示结果。";
         const {response, value} = await requestJSON("/api/quota-recovery", {method:"POST",headers:{"Content-Type":"application/json","X-Agent-Monitor":"action"},body:JSON.stringify({...request, confirmation: approval})},90000);
         code = response.status; receipt = value;
       } catch (error) {
@@ -1310,6 +1384,11 @@
       busy = false;
       await refresh();
       if (previewError) notice.textContent = [previewError, notice.textContent].filter(Boolean).join(" ");
+      const refusal = state?.last_recovery_refusal;
+      if (receipt?.login_pending && !appendLoginControls && state?.pause?.id === request.pause_id
+          && (state.active || state.browser_authorizing) && !(refusal && refusal.request_id === request.request_id)) {
+        notice.textContent = `请在 ${request.machine} 的账号管理中，打开 ${request.account_label} 的账号卡，继续这次官方授权。`;
+      }
       if (receipt?.ok && !receipt.login_pending) await onSaved?.();
       if (!receipt?.login_pending && (receipt?.ok || receipt?.failure)) {
         const diagnostic = recoveryDiagnostics({...receipt,request}, code);
