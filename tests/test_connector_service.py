@@ -69,7 +69,9 @@ class ServiceTests(unittest.TestCase):
                 'deployment_signature': enabled['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE']}
         live['device'] = live['label']
         loaded = subprocess.CompletedProcess([], 0, 'arguments = {\n' + '\n'.join(enabled['ProgramArguments']) + '\n}\n', '')
-        with mock.patch.object(service, 'launch', return_value=loaded), mock.patch.object(service, 'health', return_value=live):
+        with (mock.patch.object(service.platform, 'system', return_value='Darwin'),
+              mock.patch.object(service, 'launch', return_value=loaded),
+              mock.patch.object(service, 'health', return_value=live)):
             service.install(server)
             self.assertEqual(service.main(['converge']), 0)
             self.assertEqual(service.main(['restart']), 0)
