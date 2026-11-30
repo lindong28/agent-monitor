@@ -48,6 +48,7 @@ usage() {
   echo "Local Agent network: agent-monitor process-network [--json] (read-only process observations)"
   echo "Provider holds: agent-monitor upstream-holds {status|resume} {claude|codex} [--pause-id ID]"
   echo "Manual browser recovery: agent-monitor connect browser-recovery-device --server URL"
+  echo "On the Hub: agent-monitor upstream-holds {allow-settled-resume|settled-resume-status|revoke-settled-resume|resume-settled} codex --profile-id UUID [--pause-id ID]"
   echo "On the Hub: agent-monitor upstream-holds {allow-browser-recovery|revoke-browser-recovery} codex --profile-id UUID [--device-fingerprint HEX]"
   echo "Quota pause status and approved recovery: agent-monitor quota-recover --help"
   echo "usage: agent-monitor {start|stop|restart|status|open|refresh|connect [install --server URL|status|stop|restart|--server URL]|process-network [--json]|network [--json] [--force]|session-quota SESSION_ID [--json]|export (--out PATH|--version)|machines (accept NAME [--yes]|retire NAME...)|rollup [--check [--json]|adopt-timezone|blockers|recover|recover-reviewed]}"

@@ -263,7 +263,21 @@ def local_status(*, profile=None, pause_scope=None):
             auth_recovery_available = True
         except codex_quota.ReadingError:
             pass
+    host_identity = generation.self_certified_host_identity()
     context = {}
+    account_state = (account_holds.controls(exporter.ROOT / "state", account.account_id, account.label).read("codex")
+                     if account else {})
+    if not pause_scope and record and account and not blocked_reason and not resolution_reason:
+        try:
+            from agent_monitor.accounts import settled_resume
+            result = settled_resume.account_quota(shared, account_state, record, account)
+            if result:
+                context["settled_account_quota"] = result
+                if (settled_resume.permitted(reader.controls, record, host_identity)
+                        and settled_resume.login_interruption(shared, account_state, record, account)):
+                    context["settled_resume_permitted"] = True
+        except (AttributeError, KeyError, TypeError):
+            pass  # Incomplete local history cannot identify a completed account check.
     if managed_monitor:
         from agent_monitor.accounts import codex_accounts
         try:
@@ -278,7 +292,7 @@ def local_status(*, profile=None, pause_scope=None):
     return {**context, **({"finished_recovery_request_id": finished_request} if finished_request else {}),
             **({"last_recovery_refusal": last_refusal} if last_refusal else {}),
             **({"pause_scope": "account", "shared_pause": shared.get("pause")} if pause_scope else {}),
-            "source_host_identity": generation.self_certified_host_identity(),
+            "source_host_identity": host_identity,
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "pause": state.get("pause"), "active": state.get("active"),
             "account": {"account_id": account.account_id if account else None,
@@ -295,8 +309,7 @@ def local_status(*, profile=None, pause_scope=None):
                         **({"login_transport_evidence": login_transport_evidence} if login_transport_evidence else {}),
                         "local_commit": local_commit,
                         **({"shared_pause_review": review} if review else {}),
-                        "account_quota_pause": (account_holds.controls(exporter.ROOT / "state", account.account_id,
-                            account.label).read("codex").get("pause") if account else None),
+                        "account_quota_pause": account_state.get("pause"),
                         "blocked_reason": blocked_reason,
                         "resolution_reason": resolution_reason,
                         "credential_path": str(auth), "quota_profile": profile or ""},

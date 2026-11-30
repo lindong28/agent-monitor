@@ -1,5 +1,7 @@
 """Account-scope admission exercised through the real isolated stdio peer."""
 import json
+import os
+from pathlib import Path
 import copy
 import fcntl
 import threading
@@ -450,6 +452,132 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertNotIn("pause", self.manager.controls.read("codex"))
         self.assertEqual(other.read("codex"), other_before)
         self.assertIn("a" * 64, self.local.read("codex")["rejected_credentials"])
+
+    def test_settled_shared_incident_status_and_operator_permission(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from datetime import datetime
+        from agent_monitor.accounts import upstream_controls
+        from agent_monitor.quota import quota_recovery
+        from agent_monitor.snapshots import exporter, generation
+
+        self.manager.close()
+        service_root = self.root
+        self.root = service_root / "state"
+        self.manager = ca.Manager(self.root / "codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, binding = self.seed()
+        pid, event = account["id"], "7" * 32
+        self.manager.start_reauthorization(pid, binding, publication=lambda block: nullcontext())
+        self.assertEqual(self.wait(pid)["operation"]["stage"], "succeeded")
+        directory = self.manager.directory(pid)
+        record = self.manager.read(directory)
+        local = self.local.read("codex")
+        probe_at = datetime.fromisoformat(record["operation"]["after"]["observed_at"].replace("Z", "+00:00")).timestamp() - 2
+        old_login = "fixture-interrupted-login"
+        source = {"action": "login", "profile_id": pid, "operation_id": old_login}
+        network_event = {"scope": "f" * 32, "target": "https://auth.openai.com", "generation": 4,
+                         "result": "confirmed_generation_changed"}
+        record["operation"]["recovery"]["interrupted_login"] = {
+            "id": old_login, "stage": "failed", "login_only": True, "refresh_only": False,
+            "message_status": "not_sent", "quota_status": "not_read", "failure": {"stage": "login", "category": "unknown"},
+            "network_context": {"preview": {"generation": 3}}, "diagnostics": {
+                "login_completion": {"success": False,
+                    "detail": "error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)"},
+                "network": {"coverage": "recent_connections_only", "events": [network_event]}}}
+        record["operation"]["after"].update(five_hour_used_pct=None, seven_day_used_pct=68)
+        record["last_quota"] = dict(record["operation"]["after"])
+        failure = {**local["last_pause"]["failure"], "stage": "device_login", "kind": "invalid_result"}
+        local["last_pause"].update(source=source, shared_pause_id=event, reason="operationFailed", failure=failure)
+        shared = {"version": 1, "pause": {"id": event, "reason": "operationFailed", "source": source, "failure": failure,
+                                          "probe_attempt": {"id": "shared-probe", "at": probe_at}}}
+        controls = self.manager.controls
+
+        def install(r=record, l=local, s=shared):
+            ca.write_record(directory / "profile.json", r)
+            self.local._save("codex", l)
+            controls._save("codex", s)
+
+        def invoke(action, *args):
+            out = StringIO()
+            with redirect_stdout(out), redirect_stderr(out):
+                code = upstream_controls.main([action, "codex", "--profile-id", pid, "--state-root", str(controls.root), *args])
+            return code, out.getvalue()
+
+        def release(expected, event_id=event):
+            code, detail = invoke("resume-settled", "--pause-id", event_id)
+            self.assertEqual(code, expected, detail)
+            self.assertEqual(bool(controls.read("codex").get("pause")), bool(expected))
+
+        install()
+        with (mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True),
+              mock.patch.object(generation, "self_certified_host_identity", return_value="fixture-host") as host):
+            card = quota_recovery.local_status()
+            self.assertEqual(card["settled_account_quota"], {"shared_pause_id": event,
+                "observed_at": record["operation"]["after"]["observed_at"], "five_hour_used_pct": None, "seven_day_used_pct": 68})
+            self.assertNotIn("settled_resume_permitted", card)
+            self.assertIn("未启用", invoke("settled-resume-status")[1])
+            release(1)
+            self.assertEqual(invoke("allow-settled-resume")[0], 0)
+            self.assertIs(quota_recovery.local_status()["settled_resume_permitted"], True)
+            release(1, "9" * 32)
+            host.return_value = "other-host"
+            release(1)
+            host.return_value = "fixture-host"
+            for target, path, replacement in [
+                ("shared", ("active",), {"id": "in-flight"}),
+                ("local", ("pause",), local["last_pause"]),
+                ("local", ("last_pause", "shared_pause_id"), "older-event"),
+                ("local", ("last_recovery", "request", "account_id"), "other-workspace"),
+                ("local", ("last_recovery", "request", "account_label"), "other@example.test"),
+                ("local", ("profile_commits", pid, "id"), "old-login"),
+                ("record", ("operation", "stage"), "reading"),
+                ("record", ("operation", "recovery", "interrupted_login", "id"), "unrelated-login"),
+                ("shared", ("pause", "probe_attempt", "at"), probe_at + 10),
+                ("shared", ("pause", "failure", "http_status"), 429),
+                ("shared", ("pause", "failure", "account_fingerprint"), "1" * 64),
+                ("record", ("last_quota", "seven_day_used_pct"), 12),
+                ("record", ("operation", "recovery", "interrupted_login", "message_status"), "unknown"),
+                ("record", ("operation", "recovery", "interrupted_login", "diagnostics", "network"), {}),
+            ]:
+                with self.subTest(target=target, path=path):
+                    copies = {k: copy.deepcopy(v) for k, v in (("record", record), ("local", local), ("shared", shared))}
+                    node = copies[target]
+                    for key in path[:-1]:
+                        node = node[key]
+                    node[path[-1]] = replacement
+                    install(copies["record"], copies["local"], copies["shared"])
+                    current = quota_recovery.local_status()
+                    self.assertNotIn("settled_resume_permitted", current)
+                    if path[-1] not in ("at", "http_status", "message_status", "network", "seven_day_used_pct"):
+                        self.assertNotIn("settled_account_quota", current)
+                    release(1)
+            install()
+            self.assertEqual(invoke("revoke-settled-resume")[0], 0)
+            release(1)
+            self.assertEqual(invoke("allow-settled-resume")[0], 0)
+            release(0)
+            after = controls.read("codex")
+            self.assertEqual(after["last_pause"], shared["pause"])
+            self.assertEqual(self.local.read("codex"), local)
+            self.assertEqual(self.manager.read(directory)["operation"], record["operation"])
+            self.assertEqual(len(self.spawned), 1)
+
+        # A separate CLI process reads the persisted grant and original event.
+        install()
+        cli = Path(__file__).resolve().parents[1] / "agent-monitor"
+        for action, flags, expected in [
+            ("resume-settled", ["--pause-id", event], 1),  # The fixture-host grant is foreign.
+            ("allow-settled-resume", [], 0), ("settled-resume-status", [], 0),
+            ("resume-settled", ["--pause-id", event], 0), ("revoke-settled-resume", [], 0),
+        ]:
+            with mock.patch.object(subprocess, "Popen", self.real_popen):
+                launched = subprocess.run([str(cli), "upstream-holds", action, "codex", "--profile-id", pid,
+                    "--state-root", str(controls.root), *flags], cwd=service_root, text=True, capture_output=True,
+                    env={**os.environ, "HOME": str(service_root), "AGENT_MONITOR_PYTHON": sys.executable}, timeout=10)
+            self.assertEqual(launched.returncode, expected, launched.stderr)
+        self.assertEqual(controls.read("codex")["last_pause"]["id"], event)
+        self.assertNotIn("pause", controls.read("codex"))
 
     def test_scoped_retained_candidate_commit_is_local_and_releases_shared_lane(self):
         account, binding = self.seed()

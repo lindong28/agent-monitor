@@ -22,7 +22,7 @@ const assert=require('node:assert/strict');
   }
   const flatten=n=>[n,...n.children.flatMap(flatten)];
   const table=element('table'),location=new URL('http://fixture/'),calls=[],cleanup=[];
-  let hold=false;
+  let hold=false, state={machine:'held machine',observed_at:'2026-11-18T00:00:00Z',pause:{id:'current'},active:null,account:{}};
   const account={account_state:'known',account_id:'a',account_label:'one@example.test',
     machines:['held machine','clear'],updated_at:'2026-11-18T00:00:00Z'};
   const ui=require('./web/quota.js')({qs:s=>s==='#quota-diagnostic-table'?table:null,
@@ -31,8 +31,7 @@ const assert=require('node:assert/strict');
       window:{location,AgentMonitor:{onPageCleanup:f=>cleanup.push(f)}},fetch:async(url,options)=>{
         calls.push({url,options});
         if(hold)await new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));
-        return {ok:true,json:async()=>({machine:'held machine',
-          observed_at:'2026-11-18T00:00:00Z',pause:{id:'current'},active:null,account:{}})};
+        return {ok:true,json:async()=>state};
       }}});
   ui.updateQuotaMachineState('held machine',{machine:'held machine',observed_at:account.updated_at,pause:{id:'current'},active:null});
   ui.updateQuotaMachineState('clear',{machine:'clear',observed_at:account.updated_at,pause:null,active:null});
@@ -52,8 +51,28 @@ const assert=require('node:assert/strict');
   ui.renderQuotaDiagnostics(data);
   assert.equal(flatten(table).find(n=>n.className==='quota-recovery-panel'),panel);
   assert.equal(calls.length,1,'snapshot refresh must not restart checks or discard the card');
+  const event='7'.repeat(32);
+  state={...state, pause:{id:event,probe_attempt:{id:'used'}},account:{account_id:'a',account_label:'one@example.test'},
+    settled_account_quota:{shared_pause_id:event,observed_at:account.updated_at,seven_day_used_pct:68,five_hour_used_pct:null}};
+  await panel.refresh();
+  function visible(n){return n.hidden ? '' : n.children.length ? n.children.map(visible).join(' ') : n.textContent;}
+  assert.match(visible(panel),/账号配额已复验，机器自动查询仍暂停/);
+  assert.match(visible(panel),/5 小时未提供，7 天已用 68%/);
+  assert(visible(panel).includes('agent-monitor upstream-holds resume codex --pause-id '+event));
+  function cardLink(row){
+    return flatten(ui.quotaUpdatedCell({key:'codex'},row,false,ui.quotaRefreshNotice({key:'codex'},row))).find(n=>n.tag==='a');
+  }
+  const matched=cardLink(account), other=cardLink({...account,account_id:'other'});
+  assert.match(matched.textContent,/此账号配额已复验/);assert.equal(other.href,matched.href);
+  assert.match(other.textContent,/查看机器状态/);assert.doesNotMatch(other.textContent,/one@example|此账号配额已复验/);
+  for(const change of [{active:{id:'ongoing'}},{pause:{id:'other',probe_attempt:{id:'used'}}},
+                       {account:{...state.account,account_quota_pause:{id:'account-pause'}}}]){
+    const previous=state;state={...previous,...change};await panel.refresh();
+    assert.doesNotMatch(visible(panel),/账号配额已复验|resume-settled/);state=previous;
+  }
+  assert(calls.every(call=>!call.options.method));const beforePending=calls.length;
   hold=true;const pending=panel.refresh();await new Promise(r=>setImmediate(r));
-  cleanup.forEach(f=>f());await pending;assert(calls[1].options.signal.aborted);
+  cleanup.forEach(f=>f());await pending;assert(calls[beforePending].options.signal.aborted);
   console.log('current machine link; no history required; one GET; card retained; page cancellation');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """

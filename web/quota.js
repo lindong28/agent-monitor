@@ -776,6 +776,12 @@
     return box;
   }
 
+  function settledAccountQuota(state) {
+    const result = state?.settled_account_quota;
+    return result && state.pause?.id === result.shared_pause_id && !state.pause_scope && !state.active
+      && !state.account?.account_quota_pause ? result : null;
+  }
+
   function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, sourceFailure = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
@@ -910,8 +916,10 @@
       const a = value?.account || {}, pause = value?.pause, last = value?.last_recovery;
       const sharedPause = value?.shared_pause || (value?.pause_scope !== "account" && a.account_quota_pause ? pause : null);
       const layeredPause = Boolean(sharedPause && (value?.pause_scope === "account" ? pause : a.account_quota_pause));
-      const sharedResumeCommand = layeredPause && /^[a-f0-9]{32}$/.test(sharedPause.id)
-        ? `agent-monitor upstream-holds resume codex --pause-id ${sharedPause.id}` : null;
+      const settled = settledAccountQuota(value);
+      const heldId = layeredPause ? sharedPause.id : settled?.shared_pause_id;
+      const sharedResumeCommand = /^[a-f0-9]{32}$/.test(heldId)
+        ? `agent-monitor upstream-holds resume codex --pause-id ${heldId}` : null;
       const lastRequest = last?.request;
       const lastMatchesPause = last?.ok === false && pause?.id && lastRequest
         && (lastRequest.pause_id === pause.id || last.pause_id === pause.id)
@@ -941,6 +949,7 @@
         : pendingRequest ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
         : pause.id === "unreadable" ? "unreadable"
         : a.local_commit?.pause_id && a.local_commit.pause_id === pause.id ? "local-commit"
+        : settled ? "account-settled"
         : pause.probe_attempt ? "used"
         : a.blocked_reason || (value.shared_pause && !a.limited_browser_recovery) ? "account-blocked"
         : !a.account_id || !a.account_label ? "identity"
@@ -970,6 +979,7 @@
         ready: ["当前没有通道暂停", onContinue ? "可以返回账号操作，核对待完成的查询或发送。已有结果和选择保留，不会自动发起请求。" : "该机器的通道暂停已解除或当前不存在；其他机器和账号的可用性需分别查看。不会自动发送消息。"],
         "account-blocked": ["此账号有本地限制，不执行恢复查询", a.blocked_reason || "请在账号卡片核对状态；已停用账号不应作为其他账号继续查询的前置条件。"],
         unreadable: ["暂停记录无法读取", "发送仍暂停。先按排查步骤修复状态记录，再更新状态；不能直接清除暂停。"],
+        "account-settled": ["账号配额已复验，机器自动查询仍暂停", `${a.account_label} 的原配额任务已完成。其他账号的自动查询和批量任务仍受 ${value?.machine} 的共享暂停保护。`],
         used: ["本次暂停的检查机会已使用", "先更新状态查看已有结果。若仍未结束，按下方排查步骤处理；此处不能重复检查或重置机会。"],
         identity: ["查询账号身份需要确认", "暂停保留。先核对目标机器上的原账号凭据来源；可恢复原账号的独立配置，无需切换默认登录。确认后更新状态。"],
         "source-mismatch": ["恢复状态来源不一致，需要核对", `${mismatchEvidence}；两份记录不一致，页面不能据此判断根因。先通过本次确认的出站路径只检查一次；若仍失败，页面不能替你修复该机器的账号或部署。`],
@@ -1063,6 +1073,16 @@
       probe.disabled = busy || probe.hidden;
       probe.textContent = mode === "failed" ? "处理后再次检查配额" : "确认出口并检查配额";
       effect.textContent = probe.hidden ? "更新状态只读取已有记录，不查询上游。" : "检查只查询一次配额，使用本次确认的出站路径；不会发送消息。";
+      if (mode === "account-settled") {
+        const window = (label, pct) => {
+          const usage = quotaUsage(pct);
+          return usage.known ? `${label}已用 ${usage.used}%` : `${label}未提供`;
+        };
+        result.textContent = `本次复验（${when(settled.observed_at)}）：${window("5 小时", settled.five_hour_used_pct)}，${window("7 天", settled.seven_day_used_pct)}。`;
+        effect.textContent = value.settled_resume_permitted
+          ? `已获准由维护者在 ${value.machine} 运行 agent-monitor upstream-holds resume-settled codex --profile-id ${a.quota_profile.slice(8)} --pause-id ${pause.id}。命令会重新核验这笔暂停和账号复验结果，通过后恢复机器自动查询。可用 agent-monitor upstream-holds revoke-settled-resume codex --profile-id ${a.quota_profile.slice(8)} 撤销这项许可。`
+          : `若需恢复机器自动查询，请维护者核对原设备出口和同通道故障记录。确认可以恢复后，在 ${value.machine} 运行 ${sharedResumeCommand}。该命令只解除这笔共享暂停。`;
+      }
       const renewAuth = canRenewAuth(value) && !probe.hidden;
       relogin.hidden = discoveredProfile || !["auth-unresolved", "interrupted-login"].includes(mode) || !a.login_recovery
         || a.login_recovery.pause_id !== pause?.id;
@@ -2538,10 +2558,14 @@
             for (const machine of pausedMachines) {
               const link = document.createElement('a');
               link.className = 'quota-history-note';
-              const recoveryAccount = quotaMachineStates.get(machine).account?.account_label;
-              link.textContent = recoveryAccount
-                ? `${machine} 自动查询已暂停：查看 ${recoveryAccount} 的恢复步骤`
-                : `${machine} 自动查询已暂停：查看状态与恢复`;
+              const state = quotaMachineStates.get(machine);
+              const rowKey = failureAccountKey(provider, account);
+              const sameAccount = rowKey && rowKey === failureAccountKey(provider, state.account || {});
+              link.textContent = sameAccount && settledAccountQuota(state)
+                ? `此账号配额已复验；${machine} 自动查询仍暂停：查看机器状态`
+                : sameAccount && state.account.account_quota_pause
+                ? `${machine} 自动查询已暂停：查看此账号与机器的恢复步骤`
+                : `${machine} 自动查询已暂停：查看机器状态与恢复`;
               link.href = collectionUrl(`#quota-recovery=${encodeURIComponent(machine)}`);
               cell.appendChild(link);
             }
