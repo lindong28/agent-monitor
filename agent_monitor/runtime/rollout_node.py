@@ -101,7 +101,15 @@ def snapshot(root):
         managed = connector_service.owned_definition(connector_service.paths()[0])
         if managed:
             argv = managed['ProgramArguments']
-            expected = connector_service.definition(argv[-3], argv[-1])['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE']
+            # Rebuild identity from the current checkout and the validated launch
+            # arguments. Pre-option installations accept only the two positional arguments.
+            options = {}
+            if argv[3:-4]:
+                if argv[3:-4] != [getattr(connector_service, 'RECOVERY_DEBUG_OPTION', None)]:
+                    raise ValueError('Cannot verify the configured connector options on this release.')
+                options['recovery_debug'] = True
+            wanted = connector_service.definition(argv[-3], argv[-1], **options)
+            expected = wanted['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE']
             runtime['connector'] = service_runtime.matches(connector_service.health(), root, expected)
         else:
             runtime['connector'] = None

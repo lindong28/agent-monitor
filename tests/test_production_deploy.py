@@ -333,6 +333,44 @@ deployment_guard.run_install(deploy.ROOT, [], preflight=admission)
         result, receipt = node('release', observed=observed)
         self.assertEqual(result.returncode, 0, receipt)
 
+    def test_node_inspection_matches_managed_connector_options_and_current_source(self):
+        # The node inspects a real isolated checkout and LaunchAgent. Only the
+        # connector's loopback health reply is supplied by the fixture.
+        code = """
+import json, plistlib, sys
+from types import SimpleNamespace
+from agent_monitor.runtime import connector_service as connector, rollout_node, service_runtime
+
+root = connector.ROOT
+plist, state = connector.paths()
+plist.parent.mkdir(parents=True)
+server = 'http://fixture.example:39001'
+source = service_runtime.signature(root)
+rollout_node.sys = SimpleNamespace(platform='darwin', path=sys.path)
+def inspect(configured, running, *, stale=False, live_server=server):
+    managed = connector.definition(server, state, recovery_debug=configured)
+    signature = connector.connector_signature('prior-source' if stale else source, live_server, state, running)
+    if stale:
+        managed['EnvironmentVariables']['AGENT_MONITOR_DEPLOYMENT_SIGNATURE'] = signature
+    plist.write_bytes(plistlib.dumps(managed))
+    connector.health = lambda: {'source_root': str(root), 'deployment_signature': signature}
+    return rollout_node.perform({'action': 'inspect', 'root': str(root)})['runtime']['connector']
+
+observed = {'opted_in': inspect(True, True), 'missing_opt_in': inspect(True, False),
+            'unexpected_opt_in': inspect(False, True), 'stale_source': inspect(True, True, stale=True),
+            'other_hub': inspect(True, True, live_server='http://another.example'), 'default': inspect(False, False)}
+# The transported inspector also runs against versions with a two-argument definition.
+current_definition = connector.definition
+connector.definition = lambda server, state: current_definition(server, state)
+observed['legacy_default'] = rollout_node.perform({'action': 'inspect', 'root': str(root)})['runtime']['connector']
+print(json.dumps(observed))
+"""
+        result = subprocess.run([sys.executable, '-c', code], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'opted_in': True, 'default': True, 'legacy_default': True,
+            'missing_opt_in': False, 'unexpected_opt_in': False, 'stale_source': False, 'other_hub': False})
+
     def test_diverged_history_blocks(self):
         self.advance_remote()
         self.run_git(self.repo, "commit", "--allow-empty", "-m", "local divergence")
