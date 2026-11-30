@@ -1031,7 +1031,15 @@ class ReauthorizationTests(unittest.TestCase):
             self.assertEqual(binding(), current)
             diagnostics['network_at_failure'] = {**latest, 'generation':5}
             self.assertEqual(binding(), current, 'a later global generation does not undo a recorded tunnel closure')
+            repeated = {**latest, 'generation':6, 'events':[
+                *latest['events'], {**latest['events'][-2], 'generation':6}]}
+            diagnostics['network_at_failure'] = repeated
+            self.assertEqual(quota.device_poll_transport_evidence(op), 'confirmed_generation_changed')
+            self.assertEqual(binding(), current)
             for unusable in (None, {}, {'coverage':'recent_connections_only','events':[]},
+                             {k:v for k,v in repeated.items() if k != 'generation'},
+                             {**repeated, 'events':[*repeated['events'], latest['events'][-1]]},
+                             {**repeated, 'events':[*repeated['events'], {**events[0], 'generation':6}]},
                              {**latest, 'generation':3}, {**latest, 'events':[events[0], {'scope':'b'*32}]}):
                 diagnostics['network_at_failure'] = unusable
                 self.assertIsNone(binding(), 'old connections cannot override a newer unusable observation')

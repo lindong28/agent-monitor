@@ -273,7 +273,10 @@ def device_poll_transport_evidence(op):
             connections_only = connections_only and outcome == "connected"
             auth_connected = auth_connected or (auth and outcome == "connected")
         elif (observed > generation and outcome == "confirmed_generation_changed"
-              and (changed_generation is None or changed_generation == observed)):
+              and (changed_generation is None or observed == changed_generation
+                   or (not cached and type(network.get("generation")) is int and observed > changed_generation))):
+            # The device's scoped event stream is ordered. Further network
+            # changes can reject later polls of the same original confirmation.
             changed_generation = observed
             auth_invalidated = auth_invalidated or auth
         else:

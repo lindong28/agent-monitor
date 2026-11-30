@@ -894,7 +894,7 @@
         : failureGuidance?.key === "read_error" ? "read-error"
         : "paused";
       const loginEvidence = ({
-        confirmed_generation_changed: "路由桥已记录认证连接使用的出口确认已失效。",
+        confirmed_generation_changed: "路由桥已记录认证连接使用的出口确认已失效。请先核对原出站设备的网络是否稳定。即使前后预览的公网 IP 相同，网络配置变化也可能中断授权。",
         prior_connections_only: "路由桥仅记录到此前的连接，轮询中断原因尚未确认。",
       })[a.login_transport_evidence] || "";
       const copyText = {
