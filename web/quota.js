@@ -808,12 +808,17 @@
     const probe = make("button", "重新检查配额");
     const relogin = make("button", "重新授权并复验配额");
     relogin.hidden = true;
+    const checkNetwork = make("button", "检查设备网络（不领码）");
+    checkNetwork.hidden = true;
+    const networkReading = make("p", "", "quota-scope");
+    networkReading.hidden = true;
+    networkReading.setAttribute("role", "status");
     const commit = make("button", "保存已有配额结果");
     commit.hidden = true;
     const help = make("button", "查看排查步骤");
     const resume = make("button", !discoveredProfile && profile.startsWith("monitor-") ? "返回配额查询" : "返回账号操作");
     const copy = make("button", "复制诊断信息", "btn");
-    for (const [button, action] of [[read,"read"],[probe,"probe"],[relogin,"reauthorize"],[commit,"commit"],[help,"help"],[resume,"continue"],[copy,"copy"]]) {
+    for (const [button, action] of [[read,"read"],[probe,"probe"],[relogin,"reauthorize"],[checkNetwork,"network"],[commit,"commit"],[help,"help"],[resume,"continue"],[copy,"copy"]]) {
       button.type = "button";
       button.className = "btn";
       button.setAttribute("data-recovery-action", action);
@@ -823,12 +828,13 @@
     report.setAttribute("aria-label", "诊断信息，可选择后复制");
     const copyNotice = make("p");
     copyNotice.setAttribute("role", "status");
-    actions.append(probe, relogin, commit, help, resume, read);
+    actions.append(checkNetwork, probe, relogin, commit, help, resume, read);
     const technicalBody = make("div", "", "disclosure-body recovery-technical-body");
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
-    panel.append(title, guidance, target, result, actions, effect, notice, steps, technical);
+    panel.append(title, guidance, target, result, actions, effect, notice, networkReading, steps, technical);
     let state = null, busy = false, pendingPauseId = null, unrecordedOutcome = false, refreshPending = false;
+    let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
     const controller = new AbortController();
     panel.dispose = () => controller.abort();
     window.AgentMonitor?.onPageCleanup?.(panel.dispose);
@@ -893,6 +899,11 @@
         : failureGuidance?.key === "upstream_auth" ? "upstream-auth"
         : failureGuidance?.key === "read_error" ? "read-error"
         : "paused";
+      checkNetwork.hidden = !(profile.startsWith("monitor-") && pause?.id && !value.active
+        && (mode === "interrupted-login" || (a.login_transport_evidence && layeredPause)));
+      checkNetwork.disabled = checkingNetwork || busy;
+      networkReading.hidden = checkNetwork.hidden || readingForPause !== pause?.id;
+      if (lastNetworkCheck?.pauseId !== pause?.id || checkNetwork.hidden) lastNetworkCheck = null;
       const loginEvidence = ({
         confirmed_generation_changed: "路由桥已记录认证连接使用的出口确认已失效。请先核对原出站设备的网络是否稳定。即使前后预览的公网 IP 相同，网络配置变化也可能中断授权。",
         prior_connections_only: "路由桥仅记录到此前的连接，轮询中断原因尚未确认。",
@@ -1139,6 +1150,45 @@
       } catch (_) {
         report.hidden = false; report.focus(); report.select();
         copyNotice.textContent = "浏览器未允许自动复制；已选中下方信息，请手动复制。";
+      }
+    });
+    checkNetwork.addEventListener("click", async () => {
+      const pauseId = state?.pause?.id;
+      if (!pauseId || checkNetwork.hidden || checkingNetwork || busy) return;
+      checkingNetwork = true;
+      checkNetwork.disabled = true;
+      readingForPause = pauseId;
+      networkReading.hidden = false;
+      networkReading.textContent = "正在读取当前设备的网络配置记录…";
+      try {
+        const connection = await (getConnection ? getConnection() : window.AgentMonitor.requireRecoveryDevice?.(controller.signal));
+        const {response, value} = await requestJSON("/api/codex-accounts/network-status", {
+          method: "POST", headers: {"Content-Type":"application/json", "X-Agent-Monitor":"codex-accounts"},
+          body: JSON.stringify({connection, observe_configuration:true}),
+        });
+        if (!response.ok || !value.connected || !Number.isSafeInteger(value.generation)
+            || !Number.isFinite(value.observed_at)) throw new Error(value.error || "设备未提供当前配置记录。");
+        if (controller.signal.aborted || state?.pause?.id !== pauseId) return;
+        const previous = state.network_context?.device;
+        const identity = previous?.id === connection.id ? "与原配额查询使用同一临时连接。"
+          : previous ? `原配额查询记录为 ${previous.label || "未知设备"}，本次临时连接已更换。` : "原配额查询未记录连接身份。";
+        let comparison = "";
+        if (lastNetworkCheck?.pauseId === pauseId) {
+          if (lastNetworkCheck.id !== connection.id) comparison = "与上次检查的临时连接不同，两次代次无法比较。";
+          else if (lastNetworkCheck.generation === value.generation) comparison = "与上次检查为同一连接，配置代次保持不变。";
+          else comparison = "与上次检查为同一连接，配置代次已变化。";
+        }
+        lastNetworkCheck = {pauseId, id:connection.id, generation:value.generation};
+        const age = value.generation_age_seconds;
+        const duration = Number.isSafeInteger(age) && age >= 0
+          ? `自连接端启动或最近一次配置变化已过 ${age} 秒。` : "此连接端未提供距上次变化的时长。";
+        networkReading.textContent = `${when(value.observed_at * 1000)} · ${value.label} · 配置代次 ${value.generation}。${identity}${duration}${comparison}设备授权最多等待 10 分钟。`;
+      } catch (error) {
+        if (!controller.signal.aborted && state?.pause?.id === pauseId)
+          networkReading.textContent = `设备网络状态未知。${error.message || "未取得当前读数。"} 本次未申请设备码或查询配额。`;
+      } finally {
+        checkingNetwork = false;
+        checkNetwork.disabled = busy;
       }
     });
     async function requestRecovery(reauthorize = false) {

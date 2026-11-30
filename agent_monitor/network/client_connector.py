@@ -90,7 +90,7 @@ class Connector:
             raise
         try:
             self.registration = self.request("register", {"label": label,
-                "capabilities": [client_network.OBSERVATION_CAPABILITY]})
+                "capabilities": [client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY]})
         except BaseException:
             self.pair_server.server_close()
             raise
@@ -315,6 +315,11 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
     def forward(self, task):
         upstream = tunnel = None
         try:
+            if task.get("type") == "configuration":
+                facts = network_policy.observations(self.local_route)
+                reading = {key: facts.get(key) for key in ("generation", "generation_age_seconds")}
+                self.request("observed", {"channel": task["channel"], "observation": reading})
+                return
             if task.get("type") == "observe":
                 scope = task.get("scope")
                 if scope is not None and not re.fullmatch(r"[a-f0-9]{32}", scope):

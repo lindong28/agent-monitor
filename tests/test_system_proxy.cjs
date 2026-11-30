@@ -146,6 +146,18 @@ test('confirmed CONNECT rejects generation changes during resolution and handsha
   assert.match((await response)[0].toString(), /confirmed_generation_changed/); assert.equal(bytes, 0);
 });
 
+test('configuration age measures the current generation without resolving a target', async t => {
+  let elapsed = 100;
+  const proxy = await bridge(t, async () => { throw Error('unexpected resolution'); }, {monotonic: () => elapsed});
+  const status = async () => JSON.parse((await get(proxy.port, '/status')).body);
+  assert.equal((await status()).generation_age_seconds, 0);
+  elapsed += 600050;
+  assert.equal((await status()).generation_age_seconds, 600);
+  proxy.router.invalidate();
+  assert.equal((await status()).generation_age_seconds, 0);
+  assert.equal((await status()).generation, 1);
+});
+
 test('confirmed active tunnels close on generation changes; malformed constraints fail closed', async t => {
   let reached = 0;
   const upstream = net.createServer(socket => {

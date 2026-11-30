@@ -197,14 +197,17 @@ function validOrigins(routes) {
 }
 
 class Router {
-  constructor(resolve, {timeout = 10000, now = Date.now} = {}) {
+  constructor(resolve, {timeout = 10000, now = Date.now, monotonic = () => performance.now()} = {}) {
     this.resolve = resolve; this.timeout = timeout; this.now = now;
     this.bad = new Map(); this.generation = 0; this.sockets = new Set(); this.events = [];
+    this.monotonic = monotonic;
+    this.generationStarted = this.monotonic();
     this.automatic = new Map();
     this.confirmedSockets = new Map();
   }
   invalidate() {
     this.bad.clear(); this.generation++;
+    this.generationStarted = this.monotonic();
     for (const scope of this.automatic.keys()) this.deny(scope, 'automatic_route_changed');
     for (const [socket, {target, route, scope}] of this.confirmedSockets) {
       if (!socket.destroyed) this.record(target, route, 'confirmed_generation_changed', scope);
@@ -422,6 +425,7 @@ function createBridge(resolve, token, options) {
       res.setHeader('content-type', 'application/json');
       const events = router.events.filter(row => scope === 'shared' || row.scope === scope).map(({scope, ...row}) => row);
       res.end(JSON.stringify({policy: 'chromium-system', generation: router.generation,
+        generation_age_seconds: Math.floor((router.monotonic() - router.generationStarted) / 1000),
         coverage: 'recent_connections_only', automatic_rejection: router.rejection(scope),
         quota_connected: router.automatic.get(scope)?.quotaConnected, events})); return;
     }

@@ -357,6 +357,14 @@ try {
     await click(repair('1'),`document.querySelector('${panel} h3')?.textContent==='账号与本机通道均已暂停'`);
     assert.match(await read(`document.querySelector('${panel}').innerText`), /设备授权轮询中断。路由桥已记录认证连接使用的出口确认已失效/);
     assert.equal(await read(`document.querySelector('${panel} [data-recovery-action=reauthorize]').hidden`), true);
+    const previewsBeforeNetworkCheck = (await stats()).previews;
+    await click(panel+' [data-recovery-action=network]',`document.querySelector('${panel}').innerText.includes('已过 12 秒')`);
+    await configure({status_mode:'changed'});
+    await click(panel+' [data-recovery-action=network]',`document.querySelector('${panel}').innerText.includes('配置代次已变化')`);
+    await configure({status_mode:'legacy'});
+    await click(panel+' [data-recovery-action=network]',`document.querySelector('${panel}').innerText.includes('未提供距上次变化的时长')`);
+    await configure({status_mode:'ready'});
+    assert.equal((await stats()).previews,previewsBeforeNetworkCheck,'reading the device history issues no public probes');
     assert.equal(await read(`document.querySelector('${probe}').disabled`),true);
     await click(panel+' [data-recovery-action=help]',`!document.querySelector('${panel} .recovery-steps').hidden`);
     assert((await read(`document.querySelector('${panel} .recovery-steps').textContent`)).includes('agent-monitor upstream-holds resume codex --pause-id '+'f'.repeat(32)));

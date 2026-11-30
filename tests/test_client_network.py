@@ -263,6 +263,33 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaisesRegex(client_network.NetworkError, '版本不支持'):
             legacy.observe()
 
+    def test_browser_reads_generation_age_without_account_or_public_requests(self):
+        connector, route, seen = self.connector(b'device-A')
+        def status(**extra):
+            connection = http.client.HTTPConnection('127.0.0.1', self.http.server_port, timeout=8)
+            try:
+                payload = dict(connection=dict(id=route.id, capability=route.browser), **extra)
+                connection.request('POST', '/api/codex-accounts/network-status', json.dumps(payload),
+                                   {'Origin':self.url, 'X-Agent-Monitor':'codex-accounts', 'Content-Type':'application/json'})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.load(response)
+            finally:
+                connection.close()
+
+        self.assertEqual(status(), {'connected': True, 'label': route.label})
+        with mock.patch.object(connector, 'observe', side_effect=AssertionError('configuration tried to resolve targets')):
+            before = status(observe_configuration=True)
+        self.assertIsInstance(before["generation_age_seconds"], int)
+        self.change_fixture(connector, invalidate=True)
+        after = status(observe_configuration=True)
+        self.assertGreater(after['generation'], before['generation'])
+        self.assertGreaterEqual(after['generation_age_seconds'], 0)
+        self.assertEqual(set(after), {'connected','label','generation','observed_at','generation_age_seconds'})
+        self.assertEqual(seen, [])
+        with mock.patch.object(route, 'configuration', return_value={'generation': 8}):
+            self.assertIsNone(status(observe_configuration=True)['generation_age_seconds'])
+
     def change_fixture(self, connector, **command):
         import select
         connector.fixture_process.stdin.write(json.dumps(command) + '\n')

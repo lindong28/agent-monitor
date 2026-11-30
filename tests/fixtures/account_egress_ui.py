@@ -309,7 +309,12 @@ def main():
                     return
                 try:
                     route = client_network.hub.browser_route(payload.get('connection'))
-                    self.send(dict(label=route.label, connected=True))
+                    reading = dict(label=route.label, connected=True)
+                    if payload.get('observe_configuration') is True:
+                        reading.update(generation=4 if state['status_mode'] == 'changed' else 3, observed_at=time.time())
+                        if state['status_mode'] != 'legacy':
+                            reading['generation_age_seconds'] = 0 if state['status_mode'] == 'changed' else 12
+                    self.send(reading)
                 except client_network.NetworkError as exc:
                     self.send(dict(error=str(exc)), status=exc.status)
             elif self.path == '/api/codex-accounts/batch-start':

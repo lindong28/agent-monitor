@@ -28,6 +28,7 @@ POLL_SECONDS = 15
 CONTROL_SECONDS = CONNECT_SECONDS + POLL_SECONDS
 LEASE_SECONDS = CONTROL_SECONDS + 5
 OBSERVATION_CAPABILITY = "confirmed-route-v1"
+CONFIGURATION_CAPABILITY = "configuration-age-v1"
 PREVIEW_ORIGINS = ("https://chatgpt.com", "https://auth.openai.com")
 
 
@@ -336,10 +337,18 @@ class Route:
 
     def observe(self, scope=None, *, deadline=None, cancelled=None):
         """Ask the owning connector now; async report tails are not current evidence."""
+        return self._observation("observe", scope, deadline, cancelled)
+
+    def configuration(self):
+        if CONFIGURATION_CAPABILITY not in self.capabilities:
+            raise NetworkError("此连接端版本尚不支持读取网络配置记录。")
+        return self._observation("configuration", None, time.monotonic() + 5, None)
+
+    def _observation(self, kind, scope, deadline, cancelled):
         self.require()
-        if OBSERVATION_CAPABILITY not in self.capabilities:
+        if kind == "observe" and OBSERVATION_CAPABILITY not in self.capabilities:
             raise NetworkError("设备连接端版本不支持出口确认，请更新并重新连接；不会切换出口。")
-        item = self.enqueue(None, scope, kind="observe")
+        item = self.enqueue(None, scope, kind=kind)
         try:
             deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + CONNECT_SECONDS)
             while time.monotonic() < deadline:
@@ -358,8 +367,18 @@ class Route:
     def observed(self, channel, value):
         with self.guard:
             item = self.pending.get(channel)
-            if not item or item.kind != "observe" or item.done.is_set():
+            if not item or item.kind not in {"observe", "configuration"} or item.done.is_set():
                 raise NetworkError("设备观察请求已失效。", 410)
+            if item.kind == "configuration":
+                generation = value.get("generation") if isinstance(value, dict) else None
+                if type(generation) is int and 0 <= generation <= 2**53 - 1:
+                    age = value.get("generation_age_seconds")
+                    item.observation = {"generation": generation, "generation_age_seconds":
+                                        age if type(age) is int and 0 <= age <= 2**53 - 1 else None}
+                else:
+                    item.error = "未取得设备网络配置记录。"
+                item.ready.set()
+                return
             try:
                 data = confirmation(value)
                 if not isinstance(value.get("events"), list):
@@ -387,8 +406,8 @@ class Route:
                 continue
             if not item.done.is_set():
                 value = {"channel": item.id, "target": item.target, "scope": item.scope}
-                if item.kind == "observe":
-                    value["type"] = "observe"
+                if item.kind in {"observe", "configuration"}:
+                    value["type"] = item.kind
                 if item.confirmation:
                     value["confirmation"] = item.confirmation
                 return value

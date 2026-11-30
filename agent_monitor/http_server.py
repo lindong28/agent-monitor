@@ -643,6 +643,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/codex-accounts/network-status":
                 route = client_network.hub.browser_route(payload.get("connection"))
                 result = {"label": route.label, "connected": True}
+                if payload.get("observe_configuration") is True:
+                    observed = route.configuration()
+                    result.update(generation=observed["generation"], observed_at=time.time(),
+                                  generation_age_seconds=observed.get("generation_age_seconds"))
             elif path == "/api/codex-accounts/add":
                 result = manager.add(payload.get("email"), payload.get("account_id"))
             elif path == "/api/codex-accounts/batch-start":
