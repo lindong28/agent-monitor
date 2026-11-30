@@ -26,7 +26,7 @@ from agent_monitor.accounts.codex_messages import MESSAGES
 from agent_monitor.network import network_policy
 from agent_monitor.network import client_network
 from agent_monitor.quota import codex_quota
-from agent_monitor.accounts import account_holds
+from agent_monitor.accounts import account_holds, browser_recovery
 from agent_monitor import diagnostics as diagnostic_evidence
 
 
@@ -631,6 +631,7 @@ class Manager:
         self.slots = threading.BoundedSemaphore(1)
         self.controls = Controls(self.root.parent / "upstream_controls")
         self.login_slot = threading.BoundedSemaphore(1)
+        self.browser_slot = threading.BoundedSemaphore(1)
         self.login_generation = 0
         self.start_interval = START_INTERVAL_SECONDS
         self.next_start = 0
@@ -652,7 +653,7 @@ class Manager:
                         self.next_start = time.monotonic() + self.start_interval
                         route = job.get("network_route")
                         try:
-                            with network_policy.using_route(route.endpoint if route else None):
+                            with network_policy.using_route((job.get("browser") or route).endpoint if route else None):
                                 rpc = self.rpc_factory(directory, job["cancelled"])
                         except client_network.NetworkError as exc:
                             raise ActionError(str(exc), exc.status, "clientNetworkDisconnected") from None
@@ -796,8 +797,10 @@ class Manager:
 
     def view(self, directory):
         record = self.current_record(directory)
-        operation = record.get("operation")
         job = self.jobs.get(record["id"])
+        if job and job.get("browser_staging"):
+            record = job["browser_record"]
+        operation = record.get("operation")
         result = copy.deepcopy(record)
         result["restriction_messages"] = {key: text for key, text in RESTRICTION_DETAILS.items()
                                           if key in record.get("restrictions", {})}
@@ -822,6 +825,11 @@ class Manager:
                    for key in ("authentication", "unknown", "rate_limit", "login_rate_limit")))
         if job and operation and operation["stage"] == "login":
             result["operation"].update(job.get("authorization", {}))
+            browser = job.get("browser")
+            if browser and browser.received:
+                if browser.want_egress:
+                    result["operation"].pop("browser_authorization_url", None)
+                result["operation"]["browser_confirmation_required"] = browser.needs_confirmation
         return result
 
     def discover(self, entries):
@@ -977,7 +985,7 @@ class Manager:
                 return operation
         return None
 
-    def prepare(self, profile_id, *, published_id=None, batch_id=None, refresh_only=False, login_only=False, login_recovery=None, verify_saved=False):
+    def prepare(self, profile_id, *, published_id=None, batch_id=None, refresh_only=False, login_only=False, login_recovery=None, verify_saved=False, browser_staging=False):
         if self.stopping:
             raise ActionError("服务正在停止，请稍后重试；本次未启动账号操作。", 503)
         directory = self.directory(profile_id)
@@ -1040,7 +1048,8 @@ class Manager:
                 # A retry replaces the result of that same batch; keep one authority.
                 if (record.get("batch_result") or {}).get("batch_id") == batch_id:
                     record.pop("batch_result")
-            self.save(directory, record)
+            if not browser_staging:
+                self.save(directory, record)
             return directory, record, {"cancelled": threading.Event(), "done": threading.Event(), "authorization": {},
                                        "original_record": original_record,
                                        "login_generation": self.login_generation, "login_recovery": recovery,
@@ -1111,7 +1120,12 @@ class Manager:
                     network_route.require()
                 if verify_saved and not isinstance(network_route, client_network.ConfirmedRoute):
                     raise ActionError("复验已保存凭据需要本次确认的设备出口。", 409)
-                prepared = self.prepare(profile_id, login_only=True, login_recovery=binding, verify_saved=verify_saved)
+                paired = isinstance(network_route, client_network.ConfirmedRoute)
+                browser = paired and not verify_saved and browser_recovery.CAPABILITY in (network_route._route.capabilities or ())
+                if paired and not verify_saved and not browser and (self.read(self.directory(profile_id)).get("operation") or {}).get("login_only"):
+                    raise ActionError("原设备当前不支持浏览器授权回调。请核对配对 Mac 的连接端版本及其返回 Hub 的 SSH 配置，再从此卡继续。", 409)
+                prepared = self.prepare(profile_id, login_only=True, login_recovery=binding, verify_saved=verify_saved,
+                                        browser_staging=browser)
                 directory, record, job, _ = prepared
                 job["quota_publication"] = publication
                 if request_id:
@@ -1119,7 +1133,11 @@ class Manager:
                 if network_route:
                     job["network_route"] = network_route
                     record["operation"]["network_context"] = self.selected_network(network_route, record["operation"])
-                if request_id or network_route:
+                if browser:
+                    record["operation"]["login_method"] = "browser"
+                    job.update(browser_staging=True, browser_record=record,
+                               browser_original_digest=codex_quota.credential_digest(directory / "codex/auth.json"))
+                elif request_id or network_route:
                     self.save(directory, record)
             except (ActionError, client_network.NetworkError, ValueError, OSError) as exc:
                 if prepared:
@@ -1128,6 +1146,15 @@ class Manager:
                 raise RecoveryNotStarted(detail, getattr(exc, "status", 409)) from exc
             self.launch(prepared)
             return self.view(directory)
+
+    def browser_confirmation(self, profile_id, operation_id, route):
+        with self.guard:
+            job = self.jobs.get(profile_id)
+            browser = job and job.get("browser")
+            if (not browser or browser.operation_id != operation_id or not browser.needs_confirmation
+                    or browser.route._route is not route or job["cancelled"].is_set()):
+                raise ActionError("此浏览器授权未在等待本设备确认，请更新原账号卡片。", 409)
+            return browser
 
     def completed_reauthorization(self, record, recovery, reading):
         verify_saved = recovery.get("mode") == "verify_login"
@@ -1636,7 +1663,7 @@ class Manager:
             "rpc_code": facts.get("rpc_error_code"), "upstream_code": facts.get("rpc_error_reason"),
             "kind": "rpc_error", **facts.get("rpc_failure", {})}
         if op["stage"] == "login" and (facts.get("login_completion") or {}).get("success") is False:
-            failure = {"stage": "device_login", "kind": "invalid_result"}
+            failure = {"stage": "browser_login" if op.get("login_method") == "browser" else "device_login", "kind": "invalid_result"}
         lease.pause(reason, failure={**failure,
             "account_profile": "monitor-" + record["id"],
             "account_fingerprint": account_fingerprint("codex", Account(record["account_id"], record["email"], None))},
@@ -1648,7 +1675,7 @@ class Manager:
         lease = None
         thread_id = turn_id = None
         slot = False
-        login_slot = False
+        login_slot = browser_slot = False
         def acquire_slot():
             while not job["cancelled"].is_set():
                 if self.slots.acquire(timeout=.25):
@@ -1723,36 +1750,87 @@ class Manager:
                 record["account_id"] = account_id
                 (directory / "codex/auth.json").chmod(0o600)
                 self.save(directory, record)
-            acquire_slot()
-            slot = True
+            browser = None
+            if job.get("browser_staging"):
+                try:
+                    while not browser_slot:
+                        check_login_queue()
+                        browser_slot = self.browser_slot.acquire(timeout=.25)
+                    job["network_route"].check_before_start()
+                    browser = browser_recovery.BrowserLogin(job["network_route"], record["operation"]["id"], job["cancelled"])
+                    job["browser"] = browser
+                    rpc = self.open_rpc(directory, job)
+                    rpc.initialize()
+                    login = rpc.request("account/login/start", {"type": "chatgpt"}, time.monotonic() + 30)
+                    url = browser.offer(login, rpc.process)
+                    job["authorization"] = {"browser_authorization_url": url}
+                    record["operation"].update(stage="login", detail="请在原配对设备的浏览器完成官方授权，然后返回此卡片。")
+                    browser_deadline = time.monotonic() + LOGIN_SECONDS
+                    selected = browser.select_route(browser_deadline)
+                    acquire_slot()
+                    slot = True
+                    selected = browser.select_route(browser_deadline)
+                    browser.admit_callback()
+                    # The native SDK owns the callback and validates OAuth state.
+                    # A browser preconnect, malformed callback or local GET alone
+                    # must not consume the original quota task's one-time probe.
+                    while not browser.want_egress:
+                        try:
+                            rpc.event("account/login/completed", lambda p: p.get("loginId") == login["loginId"],
+                                                min(browser_deadline, time.monotonic() + .25))
+                        except ActionError as exc:
+                            if exc.category != "timeout" or time.monotonic() >= browser_deadline:
+                                raise
+                        else:
+                            raise ValueError("官方授权已在交换凭据之前结束。")
+                    job["network_route"] = selected
+                    record["operation"]["network_context"] = self.selected_network(selected, record["operation"])
+                except Exception:
+                    raise ActionError("本次浏览器授权未提交。原任务与暂停已保留；请核对设备连接及 SSH 回调后从此卡片继续。", 409, "locallyPaused") from None
+            if not slot:
+                acquire_slot()
+                slot = True
             try:
                 options = {"probe_pause_id": job["login_recovery"]["pause_id"]} if job.get("login_recovery") else {}
                 selected = job.get("network_route")
                 def check_route_before_start():
+                    if browser and codex_quota.credential_digest(directory / "codex/auth.json") != job["browser_original_digest"]:
+                        raise ActionError("等待期间本账号凭据已变化，请从原卡片复验已保存的凭据。", 409, "locallyPaused")
                     if not isinstance(selected, client_network.ConfirmedRoute):
                         return
                     if record["operation"].get("network_context") != self.selected_network(selected, record["operation"]):
                         raise client_network.NetworkError("本次操作的出口确认绑定已变化，未启动上游请求。")
                     selected.check_before_start()
-                if recovery.get("pause_scope") == "account":
-                    lease = account_holds.acquire(self.root.parent, record["account_id"], record["email"],
-                        pause_id=recovery["pause_id"], cancelled=job["cancelled"], timeout=0, interval=self.start_interval,
-                        recovery_profile=record["id"],
-                        before_probe=check_interrupted_login if recovery.get("interrupted_login") else None,
-                        before_start=check_route_before_start)
-                else:
-                    lease = self.controls.acquire("codex", cancelled=job["cancelled"], timeout=0,
-                                                  interval=self.start_interval, before_start=check_route_before_start, **options)
+                while True:
+                    try:
+                        if recovery.get("pause_scope") == "account":
+                            lease = account_holds.acquire(self.root.parent, record["account_id"], record["email"],
+                                pause_id=recovery["pause_id"], cancelled=job["cancelled"], timeout=0, interval=self.start_interval,
+                                recovery_profile=record["id"],
+                                before_probe=check_interrupted_login if recovery.get("interrupted_login") else None,
+                                before_start=check_route_before_start)
+                        else:
+                            lease = self.controls.acquire("codex", cancelled=job["cancelled"], timeout=0,
+                                                          interval=self.start_interval, before_start=check_route_before_start, **options)
+                        break
+                    except client_network.NetworkError:
+                        if not browser:
+                            raise
+                        selected = browser.select_route(browser_deadline)
+                        job["network_route"] = selected
+                        record["operation"]["network_context"] = self.selected_network(selected, record["operation"])
             except (Paused, Busy, client_network.NetworkError) as exc:
                 if job["cancelled"].is_set():
                     raise Cancelled("操作已取消。") from None
                 raise ActionError(str(exc), 409, "locallyPaused") from None
+            job.pop("browser_staging", None)
             if not recovery.get("interrupted_login"):
                 check_account_hold()
             self.update(directory, record, stage="checking", detail="正在检查登录状态。")
             original_digest = codex_quota.credential_digest(directory / "codex/auth.json")
-            rpc = self.open_rpc(directory, job)
-            rpc.initialize()
+            if rpc is None:
+                rpc = self.open_rpc(directory, job)
+                rpc.initialize()
             if job.get("verify_saved"):
                 check_saved_login()
             if record["operation"]["refresh_only"]:
@@ -1783,19 +1861,23 @@ class Manager:
             if not job.get("verify_saved") and (job.get("login_recovery") or force_login or not self.identity(rpc, directory, record)):
                 if not record["operation"].get("login_only"):
                     raise ActionError("登录态不可用，请单独登录；本次未发送消息。", 409, "needsLogin")
-                self.update(directory, record, stage="login_queued", detail="等待逐个授权；轮到此账号后显示设备码，已有登录态的账号会继续处理。")
-                while not login_slot:
+                if browser:
+                    self.update(directory, record, stage="login", browser_quota_dispatched=False, detail="正在通过已确认的原设备出口提交官方授权。")
+                    browser.allow_outbound()
+                else:
+                    self.update(directory, record, stage="login_queued", detail="等待逐个授权；轮到此账号后显示设备码，已有登录态的账号会继续处理。")
+                    while not login_slot:
+                        check_login_queue()
+                        login_slot = self.login_slot.acquire(timeout=.25)
+                    # A preceding login may have hit its rate limit while we waited.
                     check_login_queue()
-                    login_slot = self.login_slot.acquire(timeout=.25)
-                # A preceding login may have hit its rate limit while we waited.
-                check_login_queue()
-                login = rpc.request("account/login/start", {"type": "chatgptDeviceCode"}, time.monotonic() + 30)
-                url = login.get("verificationUrl", "")
-                parsed = urlparse(url)
-                if parsed.scheme != "https" or parsed.netloc != "auth.openai.com" or not login.get("userCode") or not login.get("loginId"):
-                    raise ActionError("Codex 未返回有效的官方设备授权信息。请更新 CLI。", 502)
-                job["authorization"] = {"verification_url": url, "user_code": login["userCode"]}
-                self.update(directory, record, stage="login", detail="请在 OpenAI 官方页面登录所选邮箱，再输入下方设备码。邮箱验证码也在官方页面填写。")
+                    login = rpc.request("account/login/start", {"type": "chatgptDeviceCode"}, time.monotonic() + 30)
+                    url = login.get("verificationUrl", "")
+                    parsed = urlparse(url)
+                    if parsed.scheme != "https" or parsed.netloc != "auth.openai.com" or not login.get("userCode") or not login.get("loginId"):
+                        raise ActionError("Codex 未返回有效的官方设备授权信息。请更新 CLI。", 502)
+                    job["authorization"] = {"verification_url": url, "user_code": login["userCode"]}
+                    self.update(directory, record, stage="login", detail="请在 OpenAI 官方页面登录所选邮箱，再输入下方设备码。邮箱验证码也在官方页面填写。")
                 completed = rpc.event("account/login/completed", lambda p: p.get("loginId") == login["loginId"], time.monotonic() + LOGIN_SECONDS)
                 job["authorization"] = {}
                 if not completed.get("success"):
@@ -1805,6 +1887,8 @@ class Manager:
                     # transport envelope; recovery has its saved secret set.
                     if not job.get("login_recovery") and detail != "error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)":
                         detail = None
+                    if browser:
+                        detail = None  # OAuth callback errors can contain ephemeral secrets.
                     if isinstance(detail, str):
                         known = [*codex_quota.credential_secrets(directory / "codex/auth.json"), job.get("login_access_before"), login.get("userCode")]
                         for secret in sorted({s for s in known if isinstance(s, str) and s}, key=len, reverse=True):
@@ -1813,9 +1897,12 @@ class Manager:
                         "detail": diagnostic_evidence.safe_upstream_detail(detail)}
                     if completed.get("error") == "device auth failed with status 429 Too Many Requests":
                         raise LoginRateLimited()
+                    if browser:
+                        raise ActionError("官方浏览器授权未完成。请在原卡核对已保存的登录结果与暂停状态。", 502)
                     raise ActionError("官方授权未完成，本次设备码已停止使用。请重新发起操作获取新码；本次未发送消息。", 502)
-                self.login_slot.release()
-                login_slot = False
+                if login_slot:
+                    self.login_slot.release()
+                    login_slot = False
                 if not self.identity(rpc, directory, record):
                     raise ActionError("授权后仍未取得登录态，请重试。", 502)
                 if force_login and login_digest == codex_quota.credential_digest(directory / "codex/auth.json"):
@@ -1824,7 +1911,7 @@ class Manager:
                 after_access = json.loads((directory / "codex/auth.json").read_text()).get("tokens", {}).get("access_token")
                 if not job.get("verify_saved") and (not isinstance(after_access, str) or not after_access or after_access == job["login_access_before"]):
                     raise ActionError("官方授权未确认保存新凭据，未复查配额；暂停保留。", 502)
-                self.update(directory, record, stage="reading", detail=("正在使用已保存凭据复验配额；不重新授权或发送消息。"
+                self.update(directory, record, stage="reading", **({"browser_quota_dispatched": True} if browser else {}), detail=("正在使用已保存凭据复验配额；不重新授权或发送消息。"
                     if job.get("verify_saved") else "官方授权已完成，正在复验本账号配额；本次不发送消息。"))
                 after = codex_quota.read_bound(
                     lambda method, params: rpc.request(method, params, time.monotonic() + 20),
@@ -1836,7 +1923,11 @@ class Manager:
                     rpc.diagnostics["rpc_failure"] = {"stage": "quota_parse", "kind": "invalid_result",
                         "detail": "复验未返回当前有效配额窗口，暂停保留。"}
                     raise ActionError("复验未返回当前有效配额窗口，暂停保留。", 502)
-                rpc.diagnostics["network"] = network_policy.observations(rpc.network_route)
+                try:
+                    observed_route = browser.diagnostic_route(rpc.network_route) if browser else rpc.network_route
+                    rpc.diagnostics["network"] = network_policy.observations(observed_route)
+                except client_network.NetworkError:
+                    rpc.diagnostics["network"] = {"coverage": "unavailable", "events": []}
                 proof = {"operation_id": record["operation"]["id"], "pause_id": recovery["pause_id"],
                     "active_id": lease.state["active"]["id"], "probe_id": lease.state["pause"]["probe_attempt"]["id"],
                     "observed_at": after["observed_at"], "peer_pid": getattr(getattr(rpc, "process", None), "pid", None)}
@@ -1964,6 +2055,8 @@ class Manager:
                 record["last_failure"] = copy.deepcopy(record["operation"])
                 self.save(directory, record)
         except Cancelled:
+            if job.get("browser_staging") and lease is None:
+                return  # Durable profile still holds the exact original task.
             if rpc:
                 record.setdefault("restrictions", {})["unknown"] = {"category": "cancelled", "created_at": now()}
                 if lease:
@@ -2028,6 +2121,11 @@ class Manager:
                     job["batch_stopped"].set()
             diagnostics = {**record["operation"].get("diagnostics", {}), **copy.deepcopy(getattr(rpc, "diagnostics", {}))}
             route = getattr(rpc, "network_route", None)
+            if isinstance(route, str) and job.get("browser"):
+                try:
+                    route = job["browser"].diagnostic_route(route)
+                except client_network.NetworkError:
+                    route = None
             if isinstance(route, str):
                 diagnostics["network"] = network_policy.observations(route)
                 selected = job.get("network_route")
@@ -2070,8 +2168,12 @@ class Manager:
                 self.save(directory, record)
         finally:
             try:
-                if rpc:
-                    rpc.close()
+                try:
+                    if rpc:
+                        rpc.close()
+                finally:
+                    if job.get("browser"):
+                        job["browser"].close()
             except Exception as exc:
                 job["cleanup_error"] = exc
                 raise
@@ -2083,6 +2185,8 @@ class Manager:
                     job["cleanup_error"] = exc
                     raise
                 finally:
+                    if browser_slot:
+                        self.browser_slot.release()
                     if login_slot:
                         self.login_slot.release()
                     if slot:

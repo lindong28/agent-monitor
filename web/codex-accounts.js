@@ -743,6 +743,34 @@ export function init({ autoLoad = true } = {}) {
         if (diag?.last_event) technicalDetail.append(element("p", `最后进度：${diag.last_event} · ${timestamp(diag.last_event_at)}`, "quota-scope"));
         if (diag?.thread_id) technicalDetail.append(element("p", `Thread：${diag.thread_id}${diag.turn_id ? " · Turn：" + diag.turn_id : ""}`, "quota-scope"));
         if (diag?.interrupt) technicalDetail.append(element("p", `超时中止：${diag.interrupt === "acknowledged" ? "CLI 已确认" : "未取得确认"}；不代表消息未消耗额度。`, "quota-scope"));
+        if (op.stage === "login" && op.browser_authorization_url) {
+          const link = element("a", "打开 OpenAI 官方授权页", "btn");
+          link.href = op.browser_authorization_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          card.append(link, element("p", `请在原配对设备上用 ${account.email} 和原工作区完成登录。若浏览器仍在等待，请返回这张卡片核对当前出口。`, "quota-scope"));
+        }
+        if (op.stage === "login" && op.browser_confirmation_required) {
+          const confirm = element("button", "确认原设备出口并继续", "btn");
+          confirm.type = "button";
+          confirm.addEventListener("click", async () => {
+            confirm.disabled = true;
+            try {
+              const connection = await actions.requireDevice();
+              const payload = {connection, profile_ids: [account.id], approval_action: "quota-browser-callback", approval_expected: op.id};
+              const approval = await previewEgress(request, [account], controller.signal, payload);
+              if (approval) {
+                await request("confirm-browser-callback", {connection, id: account.id, approval_expected: op.id, confirmation: approval});
+                await load();
+              }
+            } catch (error) {
+              notice.textContent = error.message;
+            } finally {
+              confirm.disabled = false;
+            }
+          });
+          card.append(element("p", "配对设备正在连接本次登录的官方回调。原出口确认已失效或暂时无法核实，请核对原设备的当前出口后继续。", "quota-scope"), confirm);
+        }
         if (op.stage === "login" && op.verification_url && op.user_code) {
           const box = element("div", undefined, "codex-authorization");
           const link = element("a", "打开 OpenAI 官方授权页", "btn");

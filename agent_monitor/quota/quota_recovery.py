@@ -259,7 +259,12 @@ def local_status(*, profile=None, pause_scope=None):
     if managed_monitor:
         from agent_monitor.accounts import codex_accounts
         try:
-            context["network_context"] = codex_accounts.manager.recovery_network_context(profile[8:])
+            manager = codex_accounts.manager
+            context["network_context"] = manager.recovery_network_context(profile[8:])
+            with manager.guard:
+                job = manager.jobs.get(profile[8:]) if manager.root == home.parent.parent else None
+                if (job and job.get("browser_staging") and job["login_recovery"]["pause_id"] == (state.get("pause") or {}).get("id")):
+                    context["browser_authorizing"] = True
         except (codex_accounts.ActionError, OSError, ValueError):
             context["network_context"] = None
     return {**context, **({"finished_recovery_request_id": finished_request} if finished_request else {}),

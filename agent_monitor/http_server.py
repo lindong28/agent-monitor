@@ -629,9 +629,13 @@ class Handler(BaseHTTPRequestHandler):
                     if (not isinstance(selected, list) or len(selected) > 200
                             or any(not isinstance(pid, str) or len(pid) > 128 for pid in selected)):
                         raise codex_accounts.ActionError("预览账号选择无效。")
+                    if approval_action == "quota-browser-callback":
+                        if len(selected) != 1:
+                            raise codex_accounts.ActionError("请选择原浏览器授权的账号。", 409)
+                        manager.browser_confirmation(selected[0], payload.get("approval_expected"), route)
                     result = account_egress.preview(route)
                     if approval_action:
-                        if approval_action not in {"batch-start", "batch-retry", "refresh", "refresh-all", "refresh-selected", "refresh-retry", "login"}:
+                        if approval_action not in {"batch-start", "batch-retry", "refresh", "refresh-all", "refresh-selected", "refresh-retry", "login", "quota-browser-callback"}:
                             raise codex_accounts.ActionError("预览操作类型无效。")
                         preview = dict(result)
                         if approval_action in {"batch-start", "batch-retry"}:
@@ -640,10 +644,18 @@ class Handler(BaseHTTPRequestHandler):
                         result["approval_action"] = approval_action
                     elif selected:
                         result["confirmation"] = route.issue(selected, payload.get("expected_batch_id"), preview=result)
+            elif path == "/api/codex-accounts/confirm-browser-callback":
+                route = client_network.hub.browser_route(payload.get("connection"))
+                pid, operation = payload.get("id"), payload.get("approval_expected")
+                browser = manager.browser_confirmation(pid, operation, route)
+                fresh = route.consume(payload.get("confirmation"), [pid], operation, "quota-browser-callback")
+                browser.confirm(fresh)
+                result = {"ok": True}
             elif path == "/api/codex-accounts/network-status":
                 route = client_network.hub.browser_route(payload.get("connection"))
                 result = {"label": route.label, "connected": True}
                 if payload.get("observe_configuration") is True:
+                    result["browser_callback_supported"] = codex_accounts.browser_recovery.CAPABILITY in route.capabilities
                     observed = route.configuration()
                     result.update(generation=observed["generation"], observed_at=time.time(),
                                   generation_age_seconds=observed.get("generation_age_seconds"))

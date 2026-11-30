@@ -766,7 +766,7 @@ class ReauthorizationTests(unittest.TestCase):
         from agent_monitor.network import client_network
 
         account, binding = self.seed()
-        device = mock.Mock(id="fixture-device", label="laptop", secret="fixture-secret")
+        device = mock.Mock(id="fixture-device", label="laptop", secret="fixture-secret", capabilities=set())
         device.server.server_port = 9
         confirmed = client_network.ConfirmedRoute(device, {"generation":3,
             "routes":{origin:"DIRECT" for origin in client_network.PREVIEW_ORIGINS}})
@@ -818,7 +818,7 @@ class ReauthorizationTests(unittest.TestCase):
         account = self.account()
         directory = self.manager.directory(account['id'])
         (directory / 'codex/auth.json').unlink()
-        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret', capabilities=set())
         device.server.server_port = 9
         routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
         route = client_network.ConfirmedRoute(device, {'generation':3,'routes':routes,'observed_at':time.time()})
@@ -849,7 +849,7 @@ class ReauthorizationTests(unittest.TestCase):
         directory = self.manager.directory(account['id'])
         original = self.manager.read(directory)
         state = self.manager.controls.read('codex')
-        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret', capabilities=set())
         device.server.server_port = 9
         routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
         old = client_network.ConfirmedRoute(device, {'generation':3, 'routes':routes})
@@ -900,7 +900,7 @@ class ReauthorizationTests(unittest.TestCase):
         from agent_monitor.accounts import codex_accounts as ca
         from agent_monitor.network import client_network
         a, b = self.account(), self.account('independent@example.test', 'independent-workspace')
-        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret', capabilities=set())
         device.server.server_port = 9
         routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
         old = client_network.ConfirmedRoute(device, {'generation':3, 'routes':routes})
@@ -1036,6 +1036,22 @@ class ReauthorizationTests(unittest.TestCase):
         changed_auth["tokens"]["access_token"] = "replaced-fixture"
         path.write_text(json.dumps(changed_auth))
         self.assertIsNone(binding(), 'a changed credential needs its own verification')
+        # A browser SDK can save the new matching identity and exit before the
+        # identity RPC returns. Admission still requires this exact incident's
+        # shared acknowledgement and proof quota dispatch had not started.
+        browser_op = {**op, "login_method":"browser", "browser_quota_dispatched":False,
+                      "failure":{"stage":"login","category":"processExited"}, "diagnostics":{}}
+        browser_record = {**record, "operation":browser_op}
+        shared_ack = self.manager.controls.read("codex")
+        browser_saved = quota.saved_login_binding(browser_record, state, shared_ack, path)
+        self.assertEqual(browser_saved["operation_id"], self.original_id)
+        self.assertEqual(browser_saved["credential_digest"], quota.credential_digest(path))
+        self.assertIsNone(quota.interrupted_login_binding(browser_record, state, shared_ack, path))
+        self.assertIsNone(quota.saved_login_binding(browser_record, state, {**shared_ack, "pause":shared}, path))
+        for unsupported in ({**browser_op, "browser_quota_dispatched":True},
+                            {k:v for k,v in browser_op.items() if k != "browser_quota_dispatched"},
+                            {**browser_op, "failure":{"stage":"reading","category":"processExited"}}):
+            self.assertIsNone(quota.saved_login_binding({**record,"operation":unsupported},state,shared_ack,path))
         with mock.patch.object(exporter, 'ROOT', self.root), mock.patch('agent_monitor.hub_config.is_hub', return_value=True), mock.patch.object(ca, 'manager', self.manager):
             changed_status = quota_recovery.local_status(profile='monitor-'+pid, pause_scope='account')
             self.assertIsNone(changed_status['account']['login_recovery'])
@@ -1097,7 +1113,7 @@ class ReauthorizationTests(unittest.TestCase):
         key = 'credential_recovery' if verify_saved else 'login_recovery'
         from agent_monitor.network import client_network
         import time
-        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret')
+        device = mock.Mock(id='fixture-device', label='laptop', secret='fixture-secret', capabilities=set())
         device.server.server_port = 9
         routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
         route = client_network.ConfirmedRoute(device, {'generation':4, 'routes':routes, 'observed_at':time.time()})
@@ -1122,6 +1138,26 @@ class ReauthorizationTests(unittest.TestCase):
             previous_shared = self.manager.controls.read('codex')
             previous_calls = self.calls(account)
             peers = len(self.spawned)
+            if not verify_saved:
+                with self.assertRaisesRegex(ca.RecoveryNotStarted, "原设备当前不支持浏览器授权回调"):
+                    self.manager.start_reauthorization(pid, status['account'][key],
+                        publication=self.publication, network_route=route)
+                self.assertEqual(local.read('codex'), previous_state)
+                self.assertEqual(self.manager.controls.read('codex'), previous_shared)
+                self.assertEqual(self.manager.view(path.parent.parent)['operation'], previous_view['operation'])
+                self.assertEqual(self.calls(account), previous_calls)
+                device.capabilities.add(ca.browser_recovery.CAPABILITY)
+                # Keep the established worker/lock/probe fixture for the new
+                # protocol. Native OAuth and callback transport have separate tests.
+                fake_browser = mock.Mock(received=True, want_egress=True, needs_confirmation=False)
+                fake_browser.offer.return_value = "https://auth.openai.com/oauth/authorize"
+                fake_browser.select_route.return_value = route
+                self.scenario = "deferred_login"
+                fake_browser.allow_outbound.side_effect = (path.parent.parent / "authorize").touch
+                fake_browser.endpoint = route.endpoint
+                transition = mock.patch.object(ca.browser_recovery, "BrowserLogin", return_value=fake_browser)
+                transition.start()
+                self.addCleanup(transition.stop)
             if verify_saved and verification_outcome is None:
                 # Route.consume preceded this queue. A later mismatch or unknown
                 # observation must leave A's original task and probe untouched.
@@ -1183,7 +1219,7 @@ class ReauthorizationTests(unittest.TestCase):
                         self.manager.launch(launch.call_args.args[0])
                         restored = self.wait(pid)
                     self.assertEqual(entered, [True])
-                    self.assertNotEqual(queued['operation']['id'], previous_view['operation']['id'])
+                    self.assertNotEqual(launch.call_args.args[0][1]['operation']['id'], previous_view['operation']['id'])
                     self.assertFalse(restored['busy'])
                     self.assertEqual(restored['operation'], previous_view['operation'])
                     self.assertEqual(restored['last_failure'], previous_view['last_failure'])
@@ -1192,10 +1228,18 @@ class ReauthorizationTests(unittest.TestCase):
                     self.assertIsNone(shared_now.get('active'))
                     self.assertIsNone(shared_now.get('pause'))
                     self.assertEqual(shared_now['last_pause'], previous_shared['last_pause'])
-                    self.assertEqual(self.calls(account), previous_calls)
-                    self.assertEqual(len(self.spawned), peers)
+                    if verify_saved:
+                        self.assertEqual(self.calls(account), previous_calls)
+                        self.assertEqual(len(self.spawned), peers)
+                    else:
+                        local_calls = self.calls(account)[len(previous_calls):]
+                        self.assertEqual([item["method"] for item in local_calls], ["initialize", "initialized", "account/login/start"])
+                        self.assertEqual(local_calls[-1]["params"]["type"], "chatgpt")
+                        fake_browser.allow_outbound.assert_not_called()
+                        previous_calls = self.calls(account)
                     path.write_text(old_auth)
-            self.scenario='prequota_failure' if verification_outcome == 'prequota_failure' else 'success'
+            self.scenario = ('prequota_failure' if verification_outcome == 'prequota_failure' else
+                             'success' if verify_saved else 'deferred_login')
             from contextlib import ExitStack
             from agent_monitor.quota import quota_service
             with ExitStack() as faults:
@@ -1238,7 +1282,9 @@ class ReauthorizationTests(unittest.TestCase):
         self.assertIsNone(local.read('codex').get('pause'))
         self.assertEqual(local.read('codex')['last_recovery']['request']['mode'], mode)
         methods = [c.get('method') for c in self.calls(account)]
-        self.assertEqual(methods.count('account/login/start'), 1 if verify_saved else 2)
+        self.assertEqual(methods.count('account/login/start'), 1 if verify_saved else 5)
+        if not verify_saved:
+            fake_browser.allow_outbound.assert_called_once_with()
         self.assertEqual(methods.count('account/rateLimits/read'), 1)
         self.assertNotIn('turn/start', methods)
 

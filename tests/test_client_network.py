@@ -308,7 +308,8 @@ class NetworkTests(unittest.TestCase):
         after = status(observe_configuration=True)
         self.assertGreater(after['generation'], before['generation'])
         self.assertGreaterEqual(after['generation_age_seconds'], 0)
-        self.assertEqual(set(after), {'connected','label','generation','observed_at','generation_age_seconds'})
+        self.assertEqual(set(after), {'connected','label','generation','observed_at','generation_age_seconds','browser_callback_supported'})
+        self.assertIs(after['browser_callback_supported'], False)
         self.assertEqual(seen, [])
         with mock.patch.object(route, 'configuration', return_value={'generation': 8}):
             self.assertIsNone(status(observe_configuration=True)['generation_age_seconds'])

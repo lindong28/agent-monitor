@@ -291,22 +291,27 @@ def device_poll_transport_evidence(op):
     return None
 
 
-def interrupted_login_context(record, state, shared):
+def interrupted_login_context(record, state, shared, *, saved=False):
     """Identify the retained task; this alone is not permission to authenticate."""
     pause, op = state.get("pause") or {}, record.get("operation") or {}
     source = {"profile_id": record.get("id"), "operation_id": op.get("id"), "action": "login"}
     acknowledged = (shared.get("acknowledgements") or {}).get(record.get("id")) or shared.get("last_pause") or {}
+    # Browser login may have saved a new credential before an identity RPC
+    # failed. A durable pre-quota phase permits only separately confirmed
+    # verification after the exact shared pause has been acknowledged.
+    browser_saved = (saved and op.get("login_method") == "browser" and op.get("browser_quota_dispatched") is False
+                     and (op.get("failure") or {}).get("stage") == "login")
     if (shared.get("pause") or shared.get("active") or state.get("active") or not op.get("id")
             or op.get("stage") != "failed" or op.get("login_only") is not True
             or op.get("refresh_only") is not False or op.get("message_status") != "not_sent"
             or op.get("quota_status") != "not_read" or op.get("candidate_quota")
-            or op.get("failure") != {"stage": "login", "category": "unknown"}
+            or (not browser_saved and op.get("failure") != {"stage": "login", "category": "unknown"})
             or pause.get("reason") != "operationFailed" or pause.get("source") != source
             or not pause.get("id") or pause.get("probe_attempt")
             or acknowledged.get("reason") != "operationFailed" or acknowledged.get("source") != source
             or pause.get("shared_pause_id") and pause["shared_pause_id"] != acknowledged.get("id")):
         return None
-    if not device_poll_transport_evidence(op):
+    if not browser_saved and not device_poll_transport_evidence(op):
         return None
     rec = op.get("recovery") or {}
     original, previous = rec.get("original_operation") or {}, rec.get("previous_recovery") or {}
@@ -334,7 +339,7 @@ def interrupted_login_binding(record, state, shared, auth_path):
 
 def saved_login_binding(record, state, shared, auth_path):
     """A new local access generation, never an authorization to obtain one."""
-    binding = interrupted_login_context(record, state, shared)
+    binding = interrupted_login_context(record, state, shared, saved=True)
     if not binding:
         return None
     try:

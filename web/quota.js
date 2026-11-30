@@ -884,7 +884,7 @@
       const mismatchEvidence = sourceMismatch
         ? `页面汇总显示“${sourceGuidance.summary}”，目标机器状态显示“${failureGuidance.summary}”`
         : "";
-      const mode = !value ? "unknown" : value.active || a.saving_quota ? "active"
+      const mode = !value ? "unknown" : value.active || a.saving_quota || value.browser_authorizing ? "active"
         : pendingRequest ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
         : pause.id === "unreadable" ? "unreadable"
         : a.local_commit?.pause_id && a.local_commit.pause_id === pause.id && !a.blocked_reason && !value.shared_pause ? "local-commit"
@@ -926,7 +926,7 @@
         replacement: ["已检测到此账号的新凭据", "可以使用原来源的新凭据检查一次配额。取得并保存有效读数后，此账号的配额暂停会解除。"],
         "auth-unresolved": ["认证刷新未取得新凭据", "本次没有继续查询配额，暂停保留。官方接口未提供明确失败原因；先查看诊断，不要重复查询同一份凭据。"],
         "interrupted-login": ["设备授权轮询中断",
-          loginEvidence + "原设备码已停止使用。重新确认出站设备和路由后可领取新码，完成官方授权后继续原账号的配额查询。"],
+          loginEvidence + "原设备码已结束。在原卡确认设备出口并完成官方浏览器授权后，可继续这次配额查询。"],
         "local-commit": ["配额已有候选结果，本地结清未完成", "暂停保留。先查看已有结果和本地发布状态；不要重新授权或再次查询配额。"],
         paused: ["Codex 请求已暂停", "此前请求异常触发本机通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
       };
@@ -1009,7 +1009,7 @@
       commit.hidden = discoveredProfile || mode !== "local-commit" || !a.local_commit || a.local_commit.pause_id !== pause?.id;
       commit.disabled = busy || commit.hidden;
       if (!commit.hidden) effect.textContent = "只保存并发布已取得的结果，不登录、不查询上游，也不发送消息。";
-      if (!relogin.hidden) effect.textContent = "需要本人在官方页面授权。设备确认等待最多 10 分钟，另有初始化、身份及配额检查的有界阶段；期间占用本机 Codex 通道，不发送消息。";
+      if (!relogin.hidden) effect.textContent = "请在原配对设备上打开官方授权页。授权会话最多等待 10 分钟；取得同身份新凭据后查询一次配额。";
       if (renewAuth) {
         probe.textContent = "刷新认证并检查配额";
         guidance.textContent = "配额接口拒绝了当前认证。可通过官方接口尝试刷新本账号登录态；只有取得同身份的新凭据才检查配额，未恢复时保留暂停与诊断。";
@@ -1031,7 +1031,7 @@
         sharedResumeCommand
           ? `确认通道故障已处理后，在 ${host} 本机运行：${sharedResumeCommand}。这是既有的人工确认命令，只解除该通道暂停，不查询上游、不解除账号暂停，也不证明上游已恢复。`
           : "通道暂停标识无法核实，先修复状态记录；不能直接解除保护。",
-        "处理后点击“更新状态”，按此卡片显示的下一步继续原配额查询。如需官方设备授权，可在方便时领取设备码。"
+        "处理后点击“更新状态”，按此卡片显示的下一步继续原配额查询。需要重新登录时，使用卡片提供的官方授权入口。"
       ] : mode === "local-commit" ? [
         "本次配额复验已有候选结果，但本地核验、保存或正常配额页发布尚未结清，暂停仍保留。",
         !commit.hidden ? "点击“保存已有配额结果”只继续本地保存。若仍失败，保留诊断交由维护者修复，不先重复授权或查询。" : `由维护者核对 ${host} 上本次本地保存/发布错误与原任务的候选观测，修复后利用已有结果处理，不先重复授权或查询。`,
@@ -1039,7 +1039,7 @@
       ] : mode === "auth-unresolved" ? [
         "本次官方认证刷新没有确认写入新凭据，程序未查询配额，原错误和暂停仍保留。",
         "展开技术详情查看认证修复结果及已保存的客户端诊断；没有明确上游原因时，不据此认定必须重新登录。",
-        externalLogin ? `在 ${host} 按原配置 ${profile} 的登录流程完成授权，返回此卡片更新状态；系统会核对同一来源、账号与工作区。请保留本次暂停记录。` : !relogin.hidden ? "若决定重新授权，点击“重新授权并复验配额”。账号卡片将显示本次官方设备码；在官方页面确认本账号身份，程序只在同身份新凭据与一次配额验证成功后结清原任务及暂停。" : `由维护者核对 ${host} 上本账号的后续认证恢复路径。普通登录可能仍受当前暂停约束；不要清除暂停、切换出口或重复检查。`
+        externalLogin ? `在 ${host} 按原配置 ${profile} 的登录流程完成授权，返回此卡片更新状态；系统会核对同一来源、账号与工作区。请保留本次暂停记录。` : !relogin.hidden ? "若决定重新授权，点击“重新授权并复验配额”。账号卡片将给出本次官方授权入口；在配对设备的官方页面确认本账号身份，程序只在同身份新凭据与一次配额验证成功后结清原任务及暂停。" : `由维护者核对 ${host} 上本账号的后续认证恢复路径。普通登录可能仍受当前暂停约束；不要清除暂停、切换出口或重复检查。`
       ] : mode === "unreadable" ? [
         `在 ${host} 的终端运行 agent-monitor status，核对服务状态及显示的日志位置。`,
         "查看日志中的状态文件读取错误，修复对应文件的权限或格式；不要删除暂停记录来恢复发送。",
@@ -1195,10 +1195,11 @@
         const age = value.generation_age_seconds;
         const duration = Number.isSafeInteger(age) && age >= 0
           ? `自连接端启动或最近一次配置变化已过 ${age} 秒。` : "此连接端未提供距上次变化的时长。";
-        networkReading.textContent = `${when(value.observed_at * 1000)} · ${value.label} · 配置代次 ${value.generation}。${identity}${duration}${comparison}设备授权最多等待 10 分钟。`;
+        const capability = value.browser_callback_supported === true ? "连接端支持浏览器授权回调。" : "此连接端尚未报告浏览器授权回调能力。";
+        networkReading.textContent = `${capability}${when(value.observed_at * 1000)} · ${value.label} · 配置代次 ${value.generation}。${identity}${duration}${comparison}授权会话最多等待 10 分钟。`;
       } catch (error) {
         if (!controller.signal.aborted && state?.pause?.id === pauseId)
-          networkReading.textContent = `设备网络状态未知。${error.message || "未取得当前读数。"} 本次未申请设备码或查询配额。`;
+          networkReading.textContent = `设备网络状态未知。${error.message || "未取得当前读数。"} 本次未开始授权或查询配额。`;
       } finally {
         checkingNetwork = false;
         checkNetwork.disabled = busy;

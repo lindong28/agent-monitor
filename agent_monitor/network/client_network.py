@@ -81,6 +81,11 @@ class ConfirmedRoute:
         self._route = route
         self.id, self.label = route.id, route.label
         self._confirmation = confirmation(preview)
+        # The callback ticket binds its own operation/phase in Route.consume.
+        # On the wire it continues that same user's manual login, preserving
+        # only the connector's separately enabled manual-recovery policy.
+        if action == "quota-browser-callback":
+            action = "quota-login-recovery"
         self._confirmation.pop("recovery_action", None)
         if (action in RECOVERY_ACTIONS and RECOVERY_DEBUG_CAPABILITY in route.capabilities
                 and "recovery_generation" in self._confirmation):

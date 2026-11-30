@@ -16,9 +16,9 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const sending = Array.isArray(targets) && ["batch-start", "batch-retry"].includes(payload.approval_action);
   const needsApproval = Boolean(payload.approval_action);
   const hasRenewals = payload.approval_action === "quota-settings" && targets?.some(account => account.renewal);
-  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
+  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
   const followRunning = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-running");
-  const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未申请设备码或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
+  const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
   let receipt = null;
   const dialog = node("dialog", undefined, "account-egress-dialog");
   dialog.setAttribute("aria-labelledby", "account-egress-title");
@@ -88,8 +88,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       dialog.append(node("p", "将为所选账号调用一次官方认证刷新 RPC；仅同身份的新凭据已保存时，再查询一次配额。共用原总时限，失败即停。官方内部可能有多次 HTTP/OAuth 请求；不发送消息，也不保证恢复。", "quota-scope"));
     }
     if (payload.approval_action === "quota-login-recovery") {
-      dialog.append(node("p", "将申请一次官方设备码，需要本人完成授权。设备确认等待最多 10 分钟，另有初始化、身份核验、一次配额复验及清理的有界阶段；期间占用本机 Codex 通道。只有同账号新凭据与有效配额已保存后才结清原任务和暂停；失败即停，不发送消息。官方内部可能产生多次 HTTP/OAuth 请求。", "quota-scope"));
-      dialog.append(node("p", "设备码申请、轮询与配额检查使用本次确认的出站设备路由。你打开官方授权页时使用浏览器自己的网络，不会自动接入此路由桥；如也要求授权网页使用相同出口，请先核实浏览器路由再授权。", "quota-scope"));
+      dialog.append(node("p", "请本人在官方页面确认原账号和工作区。支持浏览器回调的原设备会使用一次官方浏览器授权；如期间出口变化，可返回原账号卡片确认。取得同身份新凭据后只复验一次配额。", "quota-scope"));
+      dialog.append(node("p", "后台认证及配额检查使用本次确认的出站设备路由。你打开官方授权页时使用浏览器自己的网络，不会自动接入此路由桥；如也要求授权网页使用相同出口，请先核实浏览器路由再授权。", "quota-scope"));
     }
   }
   dialog.append(controls);
