@@ -765,6 +765,9 @@ class Handler(BaseHTTPRequestHandler):
                             expected_source=current["source_host_identity"])
                     result = manager.commit_saved_recovery(payload["id"], binding["operation_id"], binding["pause_id"],
                         publication=publication, **({"pause_scope": "account"} if options else {}))
+            elif path == "/api/codex-accounts/review-shared-pause":
+                result = manager.review_shared_pause(payload.get("id"), payload.get("operation_id"),
+                    payload.get("pause_id"), payload.get("shared_pause_id"))
             elif path == "/api/codex-accounts/resume":
                 result = manager.resume(payload.get("id"), payload.get("operation_id"), payload.get("pause_id"))
 

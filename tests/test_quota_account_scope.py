@@ -424,7 +424,8 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.local = account_holds.controls(self.root, account["account_id"], account["email"])
         self.local.root.mkdir(parents=True)
         state = self.manager.controls.read("codex")
-        state["last_recovery"]["request"]["pause_scope"] = "account"
+        state["last_recovery"]["request"].update(pause_scope="account", operation_id=self.original_id)
+        state["last_recovery"]["original_pause"] = dict(state["pause"])
         state["rejected_credentials"] = {"a" * 64: "fixture"}
         self.local._save("codex", state)
         self.manager.controls._save("codex", {"version": 1})
@@ -511,6 +512,104 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertEqual(calls.count("account/rateLimits/read"), 1)
         self.assertEqual(calls.count("account/login/start"), 1)
         self.assertNotIn("turn/start", calls)
+
+    def check_scoped_login_failure(self, scenario, reason):
+        # No prior acknowledgement. The account recovery starts using a real stdio client
+        # speaking to an isolated peer, then another account enters its normal query route.
+        a, binding = self.seed()
+        b = self.account("independent@example.test", "other-workspace")
+        b_path = self.manager.directory(b["id"]) / "codex/auth.json"
+        b_auth = json.loads(b_path.read_text())
+        b_auth["tokens"]["access_token"] = "independent-fixture-access"
+        b_path.write_text(json.dumps(b_auth))
+        self.scenario = scenario
+        self.manager.start_reauthorization(a["id"], binding, publication=lambda block: nullcontext())
+        failed = self.wait(a["id"])
+        shared = self.manager.controls.read("codex")
+        self.assertNotIn("acknowledgements", shared)
+        self.assertEqual([r["method"] for r in self.calls(a)].count("account/login/start"), 1)
+        self.scenario = "success"
+        self.manager.start(b["id"], refresh_only=True)
+        finished_b = self.wait(b["id"])
+        if reason is None:
+            self.assertEqual(shared["pause"]["reason"], "operationFailed")
+            self.assertEqual(finished_b["operation"]["failure"]["category"], "locallyPaused")
+            self.assertEqual(len(self.spawned), 1)
+            return
+        self.assertNotIn("pause", shared)
+        self.assertEqual(finished_b["operation"]["stage"], "succeeded")
+        self.assertEqual([r["method"] for r in self.calls(b)].count("account/rateLimits/read"), 1)
+        self.assertEqual(self.local.read("codex")["pause"]["reason"], reason)
+        self.assertEqual(self.manager.view(self.manager.directory(a["id"]))["operation"], failed["operation"])
+        record = self.manager.read(self.manager.directory(a["id"]))
+        self.assertEqual(record["operation"]["recovery"]["operation_id"], self.original_id)
+        # A same-identity replacement can verify this original task without redoing login.
+        directory = self.manager.directory(a["id"])
+        target = json.loads((directory / "codex/auth.json").read_text())
+        if scenario == "wrong_workspace":
+            import base64
+            claims = {"email": a["email"], "https://api.openai.com/auth": {"chatgpt_account_id": a["account_id"]}}
+            target["tokens"]["account_id"] = a["account_id"]
+            target["tokens"]["id_token"] = "fixture." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".fixture"
+        target["tokens"]["access_token"] = "new-synthetic-verified-generation"
+        (directory / "codex/auth.json").write_text(json.dumps(target))
+        resumed = self.manager.reauthorization_binding(record, self.local.read("codex"), pause_scope="account", verify_saved=True)
+        self.assertEqual(resumed["operation_id"], self.original_id)
+
+    def test_confirmed_login_with_local_identity_mismatch_is_account_only(self):
+        self.check_scoped_login_failure("wrong_workspace", "loginIdentityUnverified")
+
+    def test_refusal_of_new_credential_is_account_only(self):
+        self.check_scoped_login_failure("scoped_revoked", "recoveryCredentialRejected")
+
+    def test_unknown_quota_or_changed_credential_after_login_keeps_shared_scope(self):
+        self.check_scoped_login_failure("scoped_changed", None)
+
+    def check_preflight_exit(self, boundary, *, dispatched):
+        self.manager.close()
+        self.manager = ca.Manager(self.root / "state/codex-accounts")
+        self.addCleanup(self.manager.close)
+        service_root = self.root
+        self.root = self.manager.root.parent
+        a, binding = self.seed()
+        b = self.account("b-independent@example.test", "workspace-independent")
+        original = self.manager.read(self.manager.directory(a["id"]))["operation"]
+        test_quota_auth_recovery.run_commit_until_exit(self, a["id"], self.original_id,
+            binding["pause_id"], "reauthorize", boundary)
+        pending = self.manager.controls.read("codex")
+        self.assertIn("active", pending)
+        self.assertEqual(self.manager.read(self.manager.directory(a["id"]))["operation"], original)
+        self.manager.start(b["id"], refresh_only=True)
+        completed_b = self.wait(b["id"])
+        if dispatched:
+            self.assertEqual(completed_b["operation"]["failure"]["category"], "locallyPaused")
+            self.assertEqual(self.manager.controls.read("codex")["pause"]["reason"], "interrupted")
+            self.assertFalse(self.spawned)
+            return
+        self.assertEqual(completed_b["operation"]["stage"], "succeeded")
+        self.assertEqual([r["method"] for r in self.calls(b)].count("account/rateLimits/read"), 1)
+        self.assertEqual(self.manager.controls.read("codex")["last_undispatched"]["id"], pending["active"]["id"])
+        self.assertNotIn("probe_attempt", self.local.read("codex")["pause"])
+        self.assertFalse(self.local.read("codex").get("active"))
+        from agent_monitor.quota import quota_recovery
+        from agent_monitor.snapshots import exporter
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
+            card = quota_recovery.local_status(profile="monitor-" + a["id"], pause_scope="account")
+            self.assertEqual(card["account"]["login_recovery"]["operation_id"], self.original_id)
+        self.manager.start_reauthorization(a["id"], binding, publication=lambda block: nullcontext())
+        settled = self.wait(a["id"])
+        self.assertEqual((settled["operation"]["id"], settled["operation"]["stage"]), (self.original_id, "succeeded"))
+        self.assertEqual([r["method"] for r in self.calls(a)].count("account/rateLimits/read"), 1)
+        self.assertEqual(self.manager.view(self.manager.directory(a["id"]))["last_quota"], settled["operation"]["after"])
+
+    def test_crash_before_account_probe_preserves_both_tasks(self):
+        self.check_preflight_exit("before-local-probe", dispatched=False)
+
+    def test_crash_after_account_probe_before_handoff_preserves_both_tasks(self):
+        self.check_preflight_exit("before-handoff", dispatched=False)
+
+    def test_crash_after_handoff_remains_shared_and_does_not_replay(self):
+        self.check_preflight_exit("after-handoff", dispatched=True)
 
     def test_initial_recovery_crash_before_publish_keeps_local_card_action(self):
         self.check_initial_recovery_crash("before-publication")

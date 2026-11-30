@@ -3,6 +3,10 @@ import argparse
 import contextlib
 from agent_monitor.runtime import deployment_guard
 import json
+import hashlib
+import hmac
+import re
+import secrets
 import os
 from pathlib import Path
 import platform
@@ -44,6 +48,34 @@ def origin(value):
     # Force validation of malformed ports before saving a launch job.
     p.port
     return value.rstrip("/")
+
+
+def recovery_device_key(server, state_path, *, create=False):
+    """A device proof dedicated to this Hub. Only the operator enrolls a device."""
+    server = origin(server)
+    if not state_path:
+        return None
+    path = Path(state_path).with_name("browser-recovery-device.key")
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "w") as stream:
+                stream.write(secrets.token_hex(32))
+                stream.flush()
+                os.fsync(stream.fileno())
+    try:
+        key = path.read_text()
+    except FileNotFoundError:
+        return None
+    if path.is_symlink() or path.stat().st_mode & 0o077 or not re.fullmatch("[a-f0-9]{64}", key):
+        if create:
+            raise ValueError("本机设备登记文件格式或权限无效。")
+        return None
+    return hmac.new(bytes.fromhex(key), server.encode(), hashlib.sha256).hexdigest()
 
 
 def atomic_json(path, value):
@@ -256,7 +288,7 @@ def stop():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="管理浏览器设备的后台网络连接，不执行账号请求。")
-    parser.add_argument("action", choices=("install", "converge", "status", "stop", "restart"))
+    parser.add_argument("action", choices=("install", "converge", "status", "stop", "restart", "browser-recovery-device"))
     parser.add_argument("--server")
     parser.add_argument(RECOVERY_DEBUG_OPTION, action=argparse.BooleanOptionalAction, default=None,
                         help="仅在本机手动配额恢复中保留经核实的日志状态通知；默认关闭。")
@@ -271,6 +303,21 @@ def main(argv=None):
         with guard:
             if platform.system() != "Darwin":
                 raise ValueError("自动连接服务当前支持macOS；其他平台可运行 agent-monitor connect --server <页面根地址>。")
+            if args.action == "browser-recovery-device":
+                plist, target = paths()
+                managed = owned_definition(plist)
+                if not args.server or (managed and origin(args.server) != managed["ProgramArguments"][-3]):
+                    raise ValueError("请提供原连接服务使用的 --server 地址。")
+                if managed:
+                    target = Path(managed["ProgramArguments"][-1])
+                from agent_monitor.network import browser_callback_transport
+                endpoint = urlsplit(origin(args.server))
+                if (endpoint.scheme != "https" and endpoint.hostname not in ("localhost", "127.0.0.1", "::1")
+                        and not browser_callback_transport.configured_ssh_target(origin(args.server))):
+                    raise ValueError("登记前请核对这台 Mac 已配置的原 Hub 和 SSH 回程。")
+                key = recovery_device_key(args.server, target, create=True)
+                print(hashlib.sha256(key.encode()).hexdigest())
+                return 0
             if args.action == "install":
                 if not args.server:
                     parser.error("install requires --server")

@@ -200,6 +200,29 @@ Account actions still use the existing connector on the browser computer when a 
 
 Update the local dashboard and an existing connector together through the normal update/deploy procedure. For a managed connector use `./agent-monitor connect restart`; for a foreground connector stop and rerun its original command. If pairing fails, inspect `./agent-monitor connect status` and the account panel's help; do not replace account identities, state or egress configuration. An older connector can still pair with its configured service, but cannot admit the new local-page alias.
 
+### Recover one account while the shared pause remains active
+
+The account recovery card follows the original unsent quota task. A confirmed rejection of a newly saved account credential or a completed login whose local identity does not match protects that account. A common upstream failure, an unreadable state or an unknown send outcome keeps the shared protection. After a process interruption, the Hub can release an admission it can prove never reached its caller. It can also reuse a recorded decision for the exact same login, account and shared pause. If a shared risk still needs a decision, the original card identifies that incident and explains which other requests a release could restart.
+
+An owner can optionally permit one new official browser login and one quota read for this account on the original Mac when a completed device-code login lost its confirmed route before any message or quota read. The owner still initiates recovery from that card and confirms the original exits for both domains. The previous code stays expired. Other accounts and scheduled or batch requests remain subject to the shared pause. Changing the account, enrolled device, exit, or failure evidence requires a new assessment.
+
+On the original Mac, register the existing Hub address and copy the returned device fingerprint. Restart the managed connector to make its new device registration available. This changes its temporary connection identity, so finish any ongoing work first.
+
+```sh
+agent-monitor connect browser-recovery-device --server "$SERVER_URL"
+agent-monitor connect restart
+agent-monitor connect status --json
+```
+
+Check `observation.browser_recovery_device_registered`. On the Hub, enable the default-off permission for the UUID in the original account URL. To revoke it at any time, use the second command. Revocation invalidates waiting authorizations before their next provider phase.
+
+```sh
+agent-monitor upstream-holds allow-browser-recovery codex --profile-id "$PROFILE_UUID" --device-fingerprint "$DEVICE_FINGERPRINT"
+agent-monitor upstream-holds revoke-browser-recovery codex --profile-id "$PROFILE_UUID"
+```
+
+The Hub stores the bound account and fingerprint. An enrolled Mac on a LAN HTTP deployment carries its connector registration, control requests and data channels through the existing trusted SSH target for that Hub. Ordinary pairing remains available when the private transport cannot be established. Only a confirmed registered pairing can exercise the permission. The provider continues to use the confirmed Mac exits.
+
 ### Keep a manual recovery connected through a verified macOS logging notification
 
 On the Mac that supplies the paired network, use the following commands with the connector's **existing** server URL. Enable or disable the option when the connector is idle. Changing it replaces the running connector, closes its tunnels and requires a new pairing and confirmation.

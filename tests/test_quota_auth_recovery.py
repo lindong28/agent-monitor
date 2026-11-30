@@ -19,7 +19,8 @@ def run_commit_until_exit(case, profile, operation, pause, route, at):
     with mock.patch.object(subprocess, "Popen", case.real_popen):
         result = subprocess.run(command, timeout=10, env={**os.environ, "TMPDIR": str(case.root)})
     case.assertEqual(result.returncode, {"before-publication": 51, "after-settlement": 52,
-                                         "before-shared-release": 53, "before-account-release": 54, "after-peer-close": 55}[at])
+                                         "before-shared-release": 53, "before-account-release": 54, "after-peer-close": 55,
+                                         "before-local-probe": 56, "before-handoff": 57, "after-handoff": 58}[at])
 
 
 class AuthRecoveryTests(unittest.TestCase):

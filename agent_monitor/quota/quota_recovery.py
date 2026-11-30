@@ -140,7 +140,7 @@ def local_status(*, profile=None, pause_scope=None):
     from agent_monitor.snapshots import exporter, generation
     from agent_monitor.accounts.upstream_controls import Controls
     from parsers import accounts
-    shared = Controls(exporter.ROOT / "state/upstream_controls").read("codex")
+    shared = Controls(exporter.ROOT / "state/upstream_controls").current("codex")
     state = shared
     from agent_monitor.quota import quota_service, quota_refresh
     from agent_monitor.accounts import account_holds
@@ -185,7 +185,7 @@ def local_status(*, profile=None, pause_scope=None):
             record = reader.current_record(home.parent)
             if (record.get("operation") or {}).get("stage") == "interrupted":
                 state = codex_accounts.local_commit_state(record, state)
-                if (pause_scope and (shared.get("active") or {}).get("recovery_profile") == record["id"] and not shared.get("pause")
+                if (pause_scope and (shared.get("active") or {}).get("recovery_profile") == record["id"]
                         and codex_accounts.shared_request_phase(reader.controls, shared) == "finished"):
                     shared = {k: v for k, v in shared.items() if k != "active"}
         except (OSError, ValueError, codex_accounts.ActionError):
@@ -195,7 +195,15 @@ def local_status(*, profile=None, pause_scope=None):
         probe_pause_id=(state.get("pause") or {}).get("id") if pause_scope else None) if account else None
     if managed_monitor and record is None:
         blocked_reason = "未能核验原账号的操作记录，请由维护者检查并恢复本机状态目录。"
-    if pause_scope and (shared.get("pause") or shared.get("active")):
+    # This transaction publishes a previously bound, current observation and calls no provider.
+    local_commit = (codex_quota.local_commit_context(record, state) if record and not blocked_reason
+                    and (not pause_scope or not shared.get("active")) else None)
+    review = account_holds.login_pause_review(record, state, shared) if record and pause_scope == "account" else None
+    permit = None
+    if review and account and not blocked_reason:
+        from agent_monitor.accounts import browser_permit
+        permit = browser_permit.eligible(record, state, shared, auth, reader.controls)
+    if pause_scope and (shared.get("pause") or shared.get("active")) and not permit:
         blocked_reason = "本机共享通道仍有暂停或在办操作，请先核对共享保护。"
     auth_recovery_available = False
     source_digest = None
@@ -204,7 +212,8 @@ def local_status(*, profile=None, pause_scope=None):
     login_transport_evidence = None
     last_refusal = None
     finished_request = None
-    local_commit = None
+    if local_commit and pause_scope == "account":
+        local_commit["pause_scope"] = "account"
     from agent_monitor.quota import codex_quota
     if record:
         from agent_monitor.quota.codex_quota import authentication_quota_failure
@@ -213,14 +222,13 @@ def local_status(*, profile=None, pause_scope=None):
             if account and not blocked_reason and hub_config.is_hub():
                 login_recovery = codex_quota.reauthorization_context(record, state)
                 if not login_recovery and pause_scope == "account" and (record.get("operation") or {}).get("login_only"):
-                    login_recovery = codex_quota.interrupted_login_binding(record, state, shared, auth)
+                    login_recovery = (dict(permit["binding"]) if permit else
+                        codex_quota.interrupted_login_binding(record, state, shared, auth))
                     if login_recovery:
                         login_transport_evidence = codex_quota.device_poll_transport_evidence(record["operation"])
                     else:
                         credential_recovery = codex_quota.saved_login_binding(record, state, shared, auth)
                         replacement_available = bool(credential_recovery)
-                from agent_monitor.quota.codex_quota import local_commit_context
-                local_commit = local_commit_context(record, state)
                 if pause_scope == "account":
                     for binding in (login_recovery, credential_recovery, local_commit):
                         if binding:
@@ -280,11 +288,13 @@ def local_status(*, profile=None, pause_scope=None):
                         "replacement_credential_available": replacement_available and not blocked_reason,
                         "source_digest": source_digest,
                         "login_recovery": login_recovery,
+                        **({"limited_browser_recovery": True} if permit and login_recovery else {}),
                         "credential_recovery": credential_recovery,
                         **({"saving_quota": True} if record and (record.get("operation") or {}).get("stage") == "saving"
                            and record["operation"].get("login_only") and record["operation"].get("candidate_quota") else {}),
                         **({"login_transport_evidence": login_transport_evidence} if login_transport_evidence else {}),
                         "local_commit": local_commit,
+                        **({"shared_pause_review": review} if review else {}),
                         "account_quota_pause": (account_holds.controls(exporter.ROOT / "state", account.account_id,
                             account.label).read("codex").get("pause") if account else None),
                         "blocked_reason": blocked_reason,

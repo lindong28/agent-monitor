@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_codex_accounts import AccountActionsTests
 from agent_monitor.accounts import account_holds, codex_accounts as ca
-from agent_monitor.accounts.upstream_controls import Lease
+from agent_monitor.accounts.upstream_controls import Controls, Lease
 
 
 def main():
@@ -29,6 +29,18 @@ def main():
             os._exit(52)
         write(path, value)
     ca.write_record = checkpoint
+    save_controls = Controls._save
+    def control_checkpoint(controls, provider, state):
+        save_controls(controls, provider, state)
+        active = state.get("active") or {}
+        if at == "before-local-probe" and active.get("account_preflight"):
+            os._exit(56)
+        if at == "before-handoff" and active.get("upstream_lease"):
+            os._exit(57)
+        if (at == "after-handoff" and controls.root == manager.controls.root
+                and active.get("recovery_profile") and not active.get("account_preflight")):
+            os._exit(58)
+    Controls._save = control_checkpoint
     close = ca.Rpc.close
     def close_peer(peer):
         close(peer)

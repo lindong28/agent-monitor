@@ -297,7 +297,8 @@ async function render(changes={}, error=false) {
     const canLogin=repair.createRecoveryPanel('fixture-host',{getConnection:async()=> 'fixture-connection'}); await settle();
     assert.equal(action(canLogin,'reauthorize').hidden,false);
     assert(action(canLogin,'reauthorize').className.includes('btn-primary'));
-    assert.match(visibleText(canLogin),/占用本机 Codex 通道/);
+    assert.match(visibleText(canLogin),/原配对设备.*官方授权页/);
+    assert.match(visibleText(canLogin),/取得同身份新凭据后查询一次配额/);
     await action(canLogin,'reauthorize').click();
     assert.equal(preview.approval_action,'quota-login-recovery');
     assert.equal(submitted.mode,'reauthorize');

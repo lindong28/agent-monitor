@@ -22,7 +22,7 @@ import urllib.request
 from agent_monitor.network import browser_callback_transport, client_network
 from agent_monitor.network import network_policy
 from agent_monitor.runtime import service_runtime
-from agent_monitor.runtime.connector_service import RECOVERY_DEBUG_OPTION, connector_signature
+from agent_monitor.runtime.connector_service import RECOVERY_DEBUG_OPTION, connector_signature, recovery_device_key
 from agent_monitor.paths import PROJECT_ROOT
 
 BOOT_DEPLOYMENT_SIGNATURE = service_runtime.signature(PROJECT_ROOT)
@@ -86,19 +86,40 @@ class Connector:
         self.sockets, self.workers = set(), set()
         self.reports = queue.Queue(maxsize=16)
         self.registration = None
+        self.hub_forward = None
         self.browser_callbacks = browser_callback_transport.CallbackForwards(self.server)
-        callback_supported = browser_callback_transport.configured_ssh_target(self.server) is not None
+        ssh_target = browser_callback_transport.configured_ssh_target(self.server)
+        callback_supported = ssh_target is not None
         try:
             self.pair_server = ThreadingHTTPServer(("127.0.0.1", pair_port), self.pair_handler())
         except OSError as exc:
             exc.failure = {"stage": "pair_listen", "error_type": type(exc).__name__, "errno": exc.errno}
             raise
         try:
-            self.registration = self.request("register", {"label": label,
-                "capabilities": [client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
-                                 *([client_network.BROWSER_CALLBACK_CAPABILITY] if callback_supported else []),
-                                 *([client_network.RECOVERY_DEBUG_CAPABILITY] if recovery_debug else [])]})
+            device_key = recovery_device_key(self.server, state_file)
+            data = {"label": label, "capabilities": [
+                client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
+                *([client_network.BROWSER_CALLBACK_CAPABILITY] if callback_supported else []),
+                *([client_network.RECOVERY_DEBUG_CAPABILITY] if recovery_debug else [])]}
+            direct_secure = parsed.scheme == "https" or parsed.hostname in ("127.0.0.1", "::1", "localhost")
+            if device_key and not direct_secure and ssh_target:
+                # A LAN HTTP route carries no long-lived device proof. SSH is
+                # the same verified Mac-to-Hub route used for official callbacks.
+                try:
+                    self.hub_forward = browser_callback_transport.HubForward(ssh_target, parsed.port or 80)
+                    self.registration = self.request("register", {**data, "recovery_device_key": device_key})
+                except (OSError, client_network.NetworkError):
+                    if self.hub_forward:
+                        self.hub_forward.close()
+                        self.hub_forward = None
+                    # Other tasks can still use the ordinary unprivileged pairing.
+            if not self.registration:
+                if device_key and direct_secure:
+                    data["recovery_device_key"] = device_key
+                self.registration = self.request("register", data)
         except BaseException:
+            if self.hub_forward:
+                self.hub_forward.close()
             self.pair_server.server_close()
             raise
 
@@ -111,6 +132,10 @@ class Connector:
     def request(self, action, data=None):
         import requests
         try:
+            if self.hub_forward:
+                value = self.hub_forward.request(action, data, self.headers())
+                self.last_contact = time.monotonic()
+                return value
             with network_policy.using_route(self.local_route), network_policy.session() as session:
                 response = session.post(self.server + "/api/client-network/" + action,
                                         json=data or {}, headers=self.headers(),
@@ -124,7 +149,7 @@ class Connector:
                     raise ValueError()
                 self.last_contact = time.monotonic()
                 return value
-        except (requests.RequestException, ValueError) as exc:
+        except (OSError, http.client.HTTPException, requests.RequestException, ValueError) as exc:
             error = client_network.NetworkError("无法连接服务；设备转发已停止，请检查网络后重新运行连接命令。")
             error.failure = {"stage": action, "error_type": type(exc).__name__}
             raise error from None
@@ -171,6 +196,7 @@ class Connector:
                         "source_root": str(PROJECT_ROOT), "pid": os.getpid(),
                         "deployment_signature": connector.deployment_signature,
                         "recovery_debug": connector.recovery_debug,
+                        "browser_recovery_device_registered": bool((connector.registration or {}).get("recovery_device_registered")),
                         "server": connector.server, "label": connector.label,
                         "instance_id": connector.instance_id,
                         "connected": bool(connector.registration and not connector.stopped.is_set()
@@ -369,7 +395,8 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
             host = self.address.hostname
             port = self.address.port or (443 if self.address.scheme == "https" else 80)
             target_hub = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-            tunnel = connect_via(self.local_route, target_hub, scheme=self.address.scheme)
+            tunnel = (self.hub_forward.connect() if self.hub_forward else
+                      connect_via(self.local_route, target_hub, scheme=self.address.scheme))
             if self.address.scheme == "https":
                 tunnel = ssl.create_default_context().wrap_socket(tunnel, server_hostname=host)
             headers = {"Host": self.address.netloc, **self.headers(), "X-Channel-ID": task["channel"]}
@@ -431,12 +458,14 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
         with contextlib.suppress(Exception):
             if self.registration:
                 self.request("close")
+        if self.hub_forward:
+            self.hub_forward.close()
         self.pair_server.shutdown()
         self.pair_server.server_close()
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in {"install", "status", "stop", "restart"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {"install", "status", "stop", "restart", "browser-recovery-device"}:
         from agent_monitor.runtime.connector_service import main as service_main
         return service_main(sys.argv[1:])
     parser = argparse.ArgumentParser(description="连接本机与账号服务，为账号批次提供本机系统代理。")

@@ -73,7 +73,7 @@ def quota_due(*, root=None, now=None):
     from agent_monitor.accounts.upstream_controls import Controls
     from datetime import datetime
     root = Path(root) if root is not None else ROOT
-    if Controls(root / "state/upstream_controls").read("codex").get("pause"):
+    if Controls(root / "state/upstream_controls").current("codex").get("pause"):
         return False
     cached = quota_service.read_cache(root / "state/quota_snapshot.json").get("codex") or {}
     rows = [cached, *cached.get("managed_accounts", [])]

@@ -101,7 +101,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         if provider == "codex" and account:
             pause, projection = _discovered_pause(root, account)
         else:
-            pause = Controls(root / "state/upstream_controls").read(provider).get("pause")
+            pause = Controls(root / "state/upstream_controls").current(provider).get("pause")
             projection = {key: pause[key] for key in ("id", "at", "probe_attempt") if key in pause} if pause else None
         if block is None:
             if not pause:
@@ -297,7 +297,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
 def _discovered_pause(root, account):
     from agent_monitor.accounts import account_holds
     from agent_monitor.accounts.upstream_controls import Controls
-    pause = Controls(root / "state/upstream_controls").read("codex").get("pause")
+    pause = Controls(root / "state/upstream_controls").current("codex").get("pause")
     if pause:
         return pause, {key: pause[key] for key in ("id", "at", "probe_attempt") if key in pause}
     pause = account_holds.controls(root / "state", account.account_id, account.label).read("codex").get("pause")

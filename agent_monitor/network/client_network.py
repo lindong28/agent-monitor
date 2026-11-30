@@ -565,9 +565,12 @@ class Hub:
         self.routes = {}
         self.guard = threading.RLock()
 
-    def register(self, label, capabilities=()):
+    def register(self, label, capabilities=(), recovery_device_key=None):
         if not isinstance(label, str) or not label.strip() or len(label) > 80 or any(ord(c) < 32 for c in label):
             raise NetworkError("设备名称无效。", 400)
+        if recovery_device_key is not None and (not isinstance(recovery_device_key, str)
+                or not re.fullmatch("[a-f0-9]{64}", recovery_device_key)):
+            raise NetworkError("设备登记标识无效。", 400)
         with self.guard:
             for key, route in list(self.routes.items()):
                 if route.stopped.is_set() or time.monotonic() - route.last_seen > LEASE_SECONDS:
@@ -576,6 +579,8 @@ class Hub:
             if len(self.routes) >= 8:
                 raise NetworkError("已连接设备过多，请先关闭不用的连接端。", 503)
             route = Route(label.strip(), capabilities)
+            if recovery_device_key:
+                route.recovery_device_fingerprint = hashlib.sha256(recovery_device_key.encode()).hexdigest()
             self.routes[route.id] = route
             # Ends when the route is closed or its heartbeat lease expires.
             threading.Thread(target=self._watch, args=(route,), daemon=True).start()
@@ -626,11 +631,14 @@ def handle(handler):
             if not 0 < length <= 512 or handler.headers.get_content_type() != "application/json":
                 raise NetworkError("连接请求无效。", 400)
             data = json.loads(handler.rfile.read(length))
-            capabilities = data.get("capabilities", []) if isinstance(data, dict) else []
+            if not isinstance(data, dict):
+                raise NetworkError("连接请求无效。", 400)
+            capabilities = data.get("capabilities", [])
             if not isinstance(capabilities, list) or len(capabilities) > 8 or any(not isinstance(x, str) for x in capabilities):
                 raise NetworkError("连接端能力标识无效。", 400)
-            route = hub.register(data.get("label") if isinstance(data, dict) else None, capabilities)
+            route = hub.register(data.get("label"), capabilities, data.get("recovery_device_key"))
             handler._send_json({"id": route.id, "control": route.control,
+                                **({"recovery_device_registered": True} if data.get("recovery_device_key") else {}),
                                 "connection": {"id": route.id, "capability": route.browser, "label": route.label}})
             return True
         authorization = handler.headers.get("Authorization", "")

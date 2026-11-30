@@ -6,10 +6,13 @@ operator changes take the same lock, so a disable cannot race a new request.
 
 import json
 import hashlib
+import re
+import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from parsers.accounts import quota_identity
-from agent_monitor.accounts.upstream_controls import Controls
+from agent_monitor.accounts.upstream_controls import Busy, Controls
 from agent_monitor.quota.codex_quota import credential_digest
 
 
@@ -56,16 +59,94 @@ def remember_rejection(state_root, account_id, label, digest):
 
 
 def acquire(state_root, account_id, label, *, pause_id, replacement=False, before_probe=None, before_start=None,
-            recovery_profile=None, **options):
+            recovery_profile=None, shared_pause_id=None, before_shared_probe=None, **options):
     """Keep the shared lane authoritative while probing one account pause."""
-    shared = Controls(Path(state_root) / "upstream_controls").acquire("codex", recovery_profile=recovery_profile, **options)
+    account = controls(state_root, account_id, label)
+    shared = Controls(Path(state_root) / "upstream_controls").acquire("codex", recovery_profile=recovery_profile,
+        account_preflight={"account": account.root.name, "pause_id": pause_id},
+        probe_pause_id=shared_pause_id, before_probe=before_shared_probe, **options)
     try:
-        local = controls(state_root, account_id, label).acquire("codex", probe_pause_id=pause_id,
+        local = account.acquire("codex", probe_pause_id=pause_id, upstream_lease=shared.state["active"]["id"],
             replacement=replacement, before_probe=before_probe, before_start=before_start, **options)
     except BaseException:
+        if shared_pause_id:
+            shared.state["pause"].pop("probe_attempt", None)
         shared.close()
         raise
+    try:
+        # Once this write succeeds, a crash may have followed handoff to the caller.
+        del shared.state["active"]["account_preflight"]
+        shared.controls._save("codex", shared.state)
+    except BaseException:
+        # Keep the durable preflight and its matching account marker for local repair.
+        local.close(completed=False)
+        shared.close(completed=False)
+        raise
     return ScopedLease(local, shared)
+
+
+def restore_preflight(shared, active):
+    preflight = active["account_preflight"]
+    fingerprint, pause_id = preflight.get("account"), preflight.get("pause_id")
+    if (not re.fullmatch("[a-f0-9]{64}", str(fingerprint))
+            or not re.fullmatch("[a-f0-9]{32}", str(pause_id))
+            or not re.fullmatch("[a-f0-9]{32}", str(active.get("id")))):
+        return False
+    local = Controls(shared.root / "accounts" / fingerprint)
+    try:
+        handle = local._lock("codex", threading.Event(), 0)
+    except Busy:
+        return False
+    with handle:
+        state = local.read("codex")
+        if (state.get("pause") or {}).get("id") != pause_id:
+            return False
+        marker = state.get("active")
+        if not marker:
+            return True
+        if marker.get("upstream_lease") != active["id"] or not state["pause"].get("probe_attempt"):
+            return False
+        state.pop("active")
+        state["pause"].pop("probe_attempt")
+        local._save("codex", state)
+        return True
+
+
+def login_pause_review(record, local, shared):
+    """Bind an existing double pause to the failed, unsent, pre-quota task."""
+    from agent_monitor.quota.codex_quota import interrupted_login_context
+    pause = shared.get("pause") or {}
+    account_pause = local.get("pause") or {}
+    source = pause.get("source") or {}
+    if (not pause.get("id") or account_pause.get("shared_pause_id") != pause["id"]
+            or pause.get("probe_attempt") or shared.get("active")
+            or source.get("profile_id") != record.get("id") or pause.get("reason") != "operationFailed"):
+        return None
+    projected = {**shared, "acknowledgements": {record["id"]: pause}}
+    projected.pop("pause")
+    if not interrupted_login_context(record, local, projected, saved=True):
+        return None
+    return {"id": record["id"], "operation_id": source["operation_id"], "pause_id": account_pause["id"],
+            "shared_pause_id": pause["id"]}
+
+
+def previously_reviewed_login(shared, state):
+    source = state["pause"]["source"]
+    try:
+        profile = source["profile_id"]
+        if str(uuid.UUID(profile)) != profile:
+            return False
+        directory = shared.root.parent / "codex-accounts" / profile
+        if directory.is_symlink():
+            return False
+        record = json.loads((directory / "profile.json").read_text())
+        if record.get("id") != profile:
+            return False
+        local = controls(shared.root.parent, record["account_id"], record["email"])
+        with local._lock("codex", threading.Event(), 0):
+            return bool(login_pause_review(record, local.read("codex"), state))
+    except (Busy, OSError, TypeError, ValueError, AttributeError, KeyError):
+        return False
 
 
 class ScopedLease:

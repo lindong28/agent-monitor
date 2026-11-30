@@ -15,6 +15,7 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -106,15 +107,16 @@ def open_forward(route, *, callback_port, gate_port, operation_id, gate_proof):
     return handle
 
 
-def _ssh(alias, sock, port):
-    return subprocess.Popen([
-        "/usr/bin/ssh", "-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-        "-oUpdateHostKeys=no", "-oClearAllForwardings=yes", "-oControlPath=none",
-        "-oControlMaster=no", "-oPermitLocalCommand=no", "-oForkAfterAuthentication=no",
-        "-oConnectionAttempts=1", "-oConnectTimeout=5", "-oServerAliveInterval=5",
-        "-oServerAliveCountMax=1", "-W", f"127.0.0.1:{port}", "--", alias,
-    ], stdin=sock, stdout=sock, stderr=subprocess.DEVNULL)
+def _ssh_command():
+    return ["/usr/bin/ssh", "-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oUpdateHostKeys=no", "-oControlPath=none", "-oControlMaster=no", "-oPermitLocalCommand=no",
+            "-oForkAfterAuthentication=no", "-oConnectionAttempts=1", "-oConnectTimeout=5",
+            "-oServerAliveInterval=5", "-oServerAliveCountMax=1"]
 
+
+def _ssh(alias, sock, port):
+    return subprocess.Popen([*_ssh_command(), "-oClearAllForwardings=yes", "-W", f"127.0.0.1:{port}", "--", alias],
+                            stdin=sock, stdout=sock, stderr=subprocess.DEVNULL)
 
 def _stop(process):
     if process.poll() is None:
@@ -150,6 +152,79 @@ def _exchange(alias, port, request, read_limit):
         with http.client.HTTPResponse(reader) as response:
             response.begin()
             return response.status, response.read(read_limit)
+
+
+class HubForward:
+    """All control and data sockets of an enrolled LAN pairing use this one trusted SSH session."""
+
+    def __init__(self, alias, port):
+        from agent_monitor.snapshots.sync_process import supervised_worker
+        self.worker = contextlib.ExitStack()
+        try:
+            self.process = self.worker.enter_context(supervised_worker(module=__name__))
+            self.process.stdin.write(json.dumps([_ssh_command(), alias, port]) + "\n")
+            self.process.stdin.flush()
+            deadline = time.monotonic() + PROBE_SECONDS
+            if select.select([self.process.stdout], [], [], PROBE_SECONDS)[0]:
+                self.path = self.process.stdout.readline().strip()
+                while self.path and self.process.poll() is None and time.monotonic() < deadline:
+                    if os.path.exists(self.path):
+                        return
+                    time.sleep(.05)
+            raise OSError("原设备到 Hub 的 SSH 通道未就绪。")
+        except BaseException:
+            self.close()
+            raise
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(client_network.CONTROL_SECONDS)
+            sock.connect(self.path)
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+
+    def request(self, action, data, headers):
+        from agent_monitor.network.process_observer import UnixConnection
+        connection = UnixConnection(self.path, client_network.CONTROL_SECONDS)
+        try:
+            connection.request("POST", "/api/client-network/" + action, json.dumps(data or {}),
+                               {**headers, "Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError("原 Hub 拒绝了本次设备请求。")
+            value = json.loads(response.read(128 * 1024))
+            if not isinstance(value, dict):
+                raise ValueError("原 Hub 返回无效的设备响应。")
+            return value
+        finally:
+            connection.close()
+
+    def close(self):
+        if hasattr(self, "process"):
+            self.process.stdin.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=2)
+        self.worker.close()
+
+
+def _forward_worker():
+    # The pipe is private to this connector. EOF also closes the long-lived
+    # SSH forward and removes its socket when the connector dies unexpectedly.
+    command, alias, port = json.loads(sys.stdin.readline())
+    with tempfile.TemporaryDirectory(prefix="am-hub-", dir="/tmp") as directory:
+        path = os.path.join(directory, "socket")
+        process = subprocess.Popen([*command, "-N", "-oExitOnForwardFailure=yes",
+            "-L", f"{path}:127.0.0.1:{port}", "--", alias], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            print(path, flush=True)
+            while process.poll() is None and not select.select([sys.stdin], [], [], .25)[0]:
+                pass
+        finally:
+            _stop(process)
 
 
 def _sdk_reachable(alias, port):
@@ -333,3 +408,7 @@ class CallbackForwards:
             if self.active:
                 self.active.close()
                 self.active = None
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    _forward_worker()

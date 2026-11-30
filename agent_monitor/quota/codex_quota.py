@@ -301,18 +301,29 @@ def interrupted_login_context(record, state, shared, *, saved=False):
     # verification after the exact shared pause has been acknowledged.
     browser_saved = (saved and op.get("login_method") == "browser" and op.get("browser_quota_dispatched") is False
                      and (op.get("failure") or {}).get("stage") == "login")
+    # Written under shared and account locks only after the scoped check passed
+    # the native response/identity checks. A diagnostic string cannot create this fact.
+    local_reason = pause.get("reason")
+    account_only = (not pause.get("shared_pause_id") and (
+        (local_reason == "recoveryCredentialRejected" and (op.get("failure") or {}).get("stage") == "reading"
+         and authentication_quota_failure(pause.get("failure"))) or
+        (local_reason == "loginIdentityUnverified" and (op.get("failure") or {}) == {
+            "stage": "login", "category": "loginIdentityUnverified"}
+         and (op.get("diagnostics", {}).get("login_completion") or {}).get("success") is True)))
     if (shared.get("pause") or shared.get("active") or state.get("active") or not op.get("id")
             or op.get("stage") != "failed" or op.get("login_only") is not True
             or op.get("refresh_only") is not False or op.get("message_status") != "not_sent"
             or op.get("quota_status") != "not_read" or op.get("candidate_quota")
-            or (not browser_saved and op.get("failure") != {"stage": "login", "category": "unknown"})
-            or pause.get("reason") != "operationFailed" or pause.get("source") != source
-            or not pause.get("id") or pause.get("probe_attempt")
-            or acknowledged.get("reason") != "operationFailed" or acknowledged.get("source") != source
-            or pause.get("shared_pause_id") and pause["shared_pause_id"] != acknowledged.get("id")):
+            or pause.get("source") != source or not pause.get("id") or pause.get("probe_attempt")):
         return None
-    if not browser_saved and not device_poll_transport_evidence(op):
-        return None
+    if not account_only:
+        if (local_reason != "operationFailed" or acknowledged.get("reason") != "operationFailed"
+                or acknowledged.get("source") != source
+                or pause.get("shared_pause_id") and pause["shared_pause_id"] != acknowledged.get("id")):
+            return None
+        if not browser_saved and (op.get("failure") != {"stage": "login", "category": "unknown"}
+                                  or not device_poll_transport_evidence(op)):
+            return None
     rec = op.get("recovery") or {}
     original, previous = rec.get("original_operation") or {}, rec.get("previous_recovery") or {}
     last_pause = state.get("last_pause") or {}

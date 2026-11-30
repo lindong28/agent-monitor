@@ -815,10 +815,15 @@
     networkReading.setAttribute("role", "status");
     const commit = make("button", "保存已有配额结果");
     commit.hidden = true;
+    const reviewPause = make("button", "核对本次共享暂停");
+    reviewPause.hidden = true;
+    const confirmReview = make("button", "确认并解除本次共享暂停");
+    confirmReview.type = "button";
+    confirmReview.className = "btn";
     const help = make("button", "查看排查步骤");
     const resume = make("button", !discoveredProfile && profile.startsWith("monitor-") ? "返回配额查询" : "返回账号操作");
     const copy = make("button", "复制诊断信息", "btn");
-    for (const [button, action] of [[read,"read"],[probe,"probe"],[relogin,"reauthorize"],[checkNetwork,"network"],[commit,"commit"],[help,"help"],[resume,"continue"],[copy,"copy"]]) {
+    for (const [button, action] of [[read,"read"],[probe,"probe"],[relogin,"reauthorize"],[checkNetwork,"network"],[commit,"commit"],[reviewPause,"review-shared"],[help,"help"],[resume,"continue"],[copy,"copy"]]) {
       button.type = "button";
       button.className = "btn";
       button.setAttribute("data-recovery-action", action);
@@ -828,12 +833,13 @@
     report.setAttribute("aria-label", "诊断信息，可选择后复制");
     const copyNotice = make("p");
     copyNotice.setAttribute("role", "status");
-    actions.append(checkNetwork, probe, relogin, commit, help, resume, read);
+    actions.append(checkNetwork, probe, relogin, commit, reviewPause, help, resume, read);
     const technicalBody = make("div", "", "disclosure-body recovery-technical-body");
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
     panel.append(title, guidance, target, result, actions, effect, notice, networkReading, steps, technical);
     let state = null, busy = false, pendingRequest = null, unrecordedOutcome = false, refreshPending = false;
+    let reviewingPause = null;
     let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
     const controller = new AbortController();
     panel.dispose = () => controller.abort();
@@ -887,9 +893,9 @@
       const mode = !value ? "unknown" : value.active || a.saving_quota || value.browser_authorizing ? "active"
         : pendingRequest ? "unknown-outcome" : externalLogin && a.resolution_reason ? "identity" : !pause ? "ready"
         : pause.id === "unreadable" ? "unreadable"
-        : a.local_commit?.pause_id && a.local_commit.pause_id === pause.id && !a.blocked_reason && !value.shared_pause ? "local-commit"
+        : a.local_commit?.pause_id && a.local_commit.pause_id === pause.id ? "local-commit"
         : pause.probe_attempt ? "used"
-        : a.blocked_reason || value.shared_pause ? "account-blocked"
+        : a.blocked_reason || (value.shared_pause && !a.limited_browser_recovery) ? "account-blocked"
         : !a.account_id || !a.account_label ? "identity"
         : failure?.stage === "recovery_commit" ? "local-commit"
         : a.login_recovery?.pause_id === pause.id && pause.source?.action === "login" ? "interrupted-login"
@@ -931,6 +937,14 @@
         paused: ["Codex 请求已暂停", "此前请求异常触发本机通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
       };
       [title.textContent, guidance.textContent] = copyText[mode];
+      if (mode === "interrupted-login" && a.limited_browser_recovery) {
+        title.textContent = "可从原设备重新授权并复验配额";
+        guidance.textContent = "原设备码轮询已结束，消息未发送，配额未读取。你已允许此账号在原 Mac 确认原出口后完成一次新的官方浏览器授权和一次配额读取。其余任务仍受共享暂停保护。";
+      }
+      if (mode === "interrupted-login" && ["loginIdentityUnverified", "recoveryCredentialRejected"].includes(pause?.reason)) {
+        title.textContent = "此账号需要重新核对登录凭据";
+        guidance.textContent = "本账号已保存的凭据未通过复验。可以从原设备重新授权，取得同身份的新凭据后恢复原配额查询。";
+      }
       if (mode === "read-error" && pause?.reason === "quotaReadFailed" && pause.source?.action === "send") {
         title.textContent = "消息已完成，发送后的配额读取失败";
         guidance.textContent = "确认原设备出口后，只补读该账号的配额。成功读数会保存到原发送记录；无需重新发送消息。";
@@ -1015,16 +1029,29 @@
         guidance.textContent = "配额接口拒绝了当前认证。可通过官方接口尝试刷新本账号登录态；只有取得同身份的新凭据才检查配额，未恢复时保留暂停与诊断。";
         effect.textContent = "最多一次认证刷新 RPC 和一次配额 RPC，共用原总时限与本次确认的出站路径；官方内部可能产生多次请求，不发送消息。";
       }
-      help.hidden = !(mode === "account-blocked" && layeredPause) && !["local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
+      const reviewBinding = a.shared_pause_review;
+      reviewPause.hidden = discoveredProfile || mode !== "account-blocked" || !reviewBinding
+        || reviewBinding.shared_pause_id !== sharedPause?.id || reviewBinding.pause_id !== pause?.id;
+      reviewPause.disabled = busy || reviewPause.hidden;
+      if (reviewPause.hidden || reviewBinding.shared_pause_id !== reviewingPause) reviewingPause = null;
+      if (!reviewPause.hidden) {
+        guidance.textContent = "原设备码轮询已经结束，原消息未发送，配额未读取。现有记录无法排除认证服务的共同故障。可先检查原设备出口，再核对这一笔共享暂停。";
+      }
+      help.hidden = !reviewPause.hidden || !(mode === "account-blocked" && layeredPause) && !["local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
       resume.hidden = mode !== "ready" || !onContinue;
       read.disabled = busy;
       read.textContent = ["unknown", "unknown-outcome"].includes(mode) ? "重新读取状态" : mode === "active" ? "更新进度" : "更新状态";
-      const primary = !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
-      for (const button of [read,probe,relogin,commit,help,resume]) button.className = "btn" + (button === primary ? " btn-primary" : "");
+      const primary = !reviewPause.hidden ? reviewPause : !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
+      for (const button of [read,probe,relogin,commit,reviewPause,help,resume]) button.className = "btn" + (button === primary ? " btn-primary" : "");
       steps.replaceChildren();
       const list = make("ol");
       const host = value?.machine || "执行机器";
-      const instructions = mode === "account-blocked" && layeredPause ? [
+      steps.hidden = reviewingPause ? false : steps.hidden;
+      const instructions = !reviewPause.hidden ? [
+        `原账号 ${a.account_label}；失败操作 ${reviewBinding.operation_id}；账号暂停 ${reviewBinding.pause_id}；共享暂停 ${reviewBinding.shared_pause_id}。`,
+        "请先核对原设备的出口，以及其他账号在同一通道的失败记录。如有服务端限流、多个账号同类失败或出口无法确认，保留暂停。确认解除代表你已核查并接受恢复本机其他请求的风险。",
+        "确认后，本机共享通道恢复原先的准入规则，已启用的其他查询可按原设置执行。此账号仍暂停，原查询须从此卡另行确认出口。"
+      ] : mode === "account-blocked" && layeredPause ? [
         loginEvidence
           ? `在原出站设备核对认证和配额两个目标的当前出口，与 ${host} 原操作的设备及出口记录逐项比较。`
           : `先由维护者检查 ${host} 的本次通道失败记录，修复共享网络或服务故障。不要为了继续查询而直接清除保护。`,
@@ -1071,6 +1098,10 @@
       ];
       for (const text of instructions) list.appendChild(make("li", text));
       steps.append(make("strong", "排查步骤"), list);
+      if (!reviewPause.hidden) {
+        steps.hidden = !reviewingPause;
+        if (reviewingPause) steps.appendChild(confirmReview);
+      }
       if (!value) return;
       context.replaceChildren();
       const add = text => context.appendChild(make("p", text));
@@ -1151,6 +1182,29 @@
     panel.refresh = refresh;
     panel.updateSourceFailure = failure => { sourceFailure = failure; if (state) render(state); };
     read.addEventListener("click", refresh);
+    reviewPause.addEventListener("click", () => {
+      reviewingPause = state?.account?.shared_pause_review?.shared_pause_id || null;
+      render(state);
+    });
+    confirmReview.addEventListener("click", async () => {
+      const binding = state?.account?.shared_pause_review;
+      if (!binding || !reviewingPause || binding.shared_pause_id !== reviewingPause || busy) return;
+      busy = true; render(state);
+      let message;
+      try {
+        const {response, value} = await requestJSON("/api/codex-accounts/review-shared-pause", {
+          method:"POST", headers:{"Content-Type":"application/json", "X-Agent-Monitor":"codex-accounts"},
+          body:JSON.stringify(binding),
+        });
+        message = response.ok ? "已记录本次处置。此账号的保护与原查询仍保留。" : value.error || "未能处置这笔暂停。";
+      } catch {
+        message = "未取得处置回执，请更新状态核对。";
+      }
+      reviewingPause = null;
+      busy = false;
+      await refresh();
+      notice.textContent = message;
+    });
     help.addEventListener("click", () => { steps.hidden = !steps.hidden; help.textContent = steps.hidden ? "查看排查步骤" : "收起排查步骤"; });
     resume.addEventListener("click", () => onContinue?.());
     copy.addEventListener("click", async () => {

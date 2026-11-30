@@ -42,7 +42,7 @@ class Controls:
             value = json.loads(path.read_text())
             if not isinstance(value, dict) or value.get("version") != 1:
                 raise ValueError()
-            for key in ("acknowledgements", "profile_commits"):
+            for key in ("acknowledgements", "profile_commits", "devices"):
                 items = value.get(key, {})
                 if (not isinstance(items, dict) or any(not isinstance(item, dict)
                         or not isinstance(item.get("id"), str) for item in items.values())):
@@ -93,12 +93,63 @@ class Controls:
             handle.close()
             raise
 
+    def current(self, provider):
+        """Reconcile only previously decided or provably undispatched shared work."""
+        state = self.read(provider)
+        if not self._can_reassess(provider, state):
+            return state
+        try:
+            handle = self._lock(provider, threading.Event(), 0)
+        except Busy:
+            return state
+        with handle:
+            state = self.read(provider)
+            self._reassess_locked(provider, state)
+            return state
+
+    def _can_reassess(self, provider, state):
+        if provider != "codex" or self.root.name != "upstream_controls":
+            return False
+        pause, active = state.get("pause"), state.get("active")
+        if active:
+            preflight = active.get("account_preflight")
+            if not isinstance(preflight, dict):
+                return False
+            if not pause:
+                return "shared_probe_id" not in preflight
+            return (preflight.get("shared_pause_id") == pause.get("id") and preflight.get("shared_probe_id")
+                    and preflight["shared_probe_id"] == (pause.get("probe_attempt") or {}).get("id"))
+        if not pause or pause.get("reason") != "operationFailed" or pause.get("probe_attempt"):
+            return False
+        source = pause.get("source") or {}
+        prior = (state.get("acknowledgements") or {}).get(source.get("profile_id")) or {}
+        return (source.get("action") == "login" and prior == {
+            "reason": pause["reason"], "id": pause["id"], "source": source})
+
+    def _reassess_locked(self, provider, state):
+        if not self._can_reassess(provider, state):
+            return
+        from agent_monitor.accounts import account_holds
+        if state.get("active"):
+            if not account_holds.restore_preflight(self, state["active"]):
+                return
+            state["last_undispatched"] = state.pop("active")
+            if state.get("pause"):
+                state["pause"].pop("probe_attempt")
+        else:
+            if not account_holds.previously_reviewed_login(self, state):
+                return
+            state["last_pause"] = state.pop("pause")
+        self._save(provider, state)
+
     def acquire(self, provider, *, cancelled=None, timeout=0, interval=0, probe_pause_id=None, replacement=False,
-                before_probe=None, before_start=None, recovery_profile=None):
+                before_probe=None, before_start=None, recovery_profile=None,
+                account_preflight=None, upstream_lease=None):
         cancelled = cancelled or threading.Event()
         handle = self._lock(provider, cancelled, timeout)
         try:
             state = self.read(provider)
+            self._reassess_locked(provider, state)
             if state.get("active") and not state.get("pause"):
                 phase = None
                 if provider == "codex" and state["active"].get("recovery_profile"):
@@ -130,6 +181,13 @@ class Controls:
                 # Consumed in the same durable write as active, before any child.
                 pause["probe_attempt"] = {"id": uuid.uuid4().hex, "at": time.time()}
             state["active"] = {"id": uuid.uuid4().hex, "at": time.time()}
+            if account_preflight is not None:
+                state["active"]["account_preflight"] = dict(account_preflight)
+                if probe_pause_id:
+                    state["active"]["account_preflight"].update(
+                        shared_pause_id=probe_pause_id, shared_probe_id=pause["probe_attempt"]["id"])
+            if upstream_lease is not None:
+                state["active"]["upstream_lease"] = upstream_lease
             if recovery_profile:
                 state["active"]["recovery_profile"] = recovery_profile
             self._save(provider, state)
@@ -147,19 +205,22 @@ class Controls:
                 raise Paused("暂停状态已变化，请刷新页面后重新核对。")
             if pause["id"] == "unreadable":
                 raise Paused("保护状态无法读取，请修复本机状态文件；不能直接解除。")
-            # Preserve a legacy explicitly released source before another
-            # account replaces the compatibility last_pause slot.
-            legacy = state.get("last_pause") or {}
-            if ((legacy.get("source") or {}).get("profile_id") not in state.get("acknowledgements", {})):
-                _remember_acknowledgement(state, legacy)
-            _remember_acknowledgement(state, pause)
-            state["last_pause"] = pause
-            state.pop("pause", None)
-            state.pop("active", None)
-            self._save(provider, state)
+            self.acknowledge_locked(provider, state)
         finally:
             handle.close()
 
+    def acknowledge_locked(self, provider, state):
+        pause = state["pause"]
+        # Preserve a legacy explicitly released source before another
+        # account replaces the compatibility last_pause slot.
+        legacy = state.get("last_pause") or {}
+        if ((legacy.get("source") or {}).get("profile_id") not in state.get("acknowledgements", {})):
+            _remember_acknowledgement(state, legacy)
+        _remember_acknowledgement(state, pause)
+        state["last_pause"] = pause
+        state.pop("pause", None)
+        state.pop("active", None)
+        self._save(provider, state)
 
     def record_recovery(self, receipt, *, attempt_id):
         """Attach one historical result without overwriting a later operation."""
@@ -260,13 +321,27 @@ def main(argv=None):
     import argparse
     import sys
     parser = argparse.ArgumentParser(description="查看或解除本机上游请求暂停；不会调用上游服务。")
-    parser.add_argument("action", choices=("status", "resume"))
+    parser.add_argument("action", choices=("status", "resume", "allow-browser-recovery", "revoke-browser-recovery"))
     parser.add_argument("provider", choices=("codex", "claude"))
     parser.add_argument("--pause-id", help="核对原因后，填入 status 显示的当前暂停标识")
+    parser.add_argument("--profile-id", help="原账号卡片的 profile UUID")
+    parser.add_argument("--device-fingerprint", help="原设备本机登记返回的指纹")
     from agent_monitor.paths import state_path
     parser.add_argument("--state-root", type=Path, default=state_path("upstream_controls"))
     args = parser.parse_args(argv)
     controls = Controls(args.state_root)
+    if args.action in {"allow-browser-recovery", "revoke-browser-recovery"}:
+        from agent_monitor.accounts import browser_permit
+        enable = args.action == "allow-browser-recovery"
+        if args.provider != "codex" or not args.profile_id or enable != bool(args.device_fingerprint):
+            parser.error("请指定 codex 与 --profile-id；启用还须提供原设备的 --device-fingerprint。")
+        try:
+            browser_permit.configure(controls, args.profile_id, args.device_fingerprint)
+        except (OSError, ValueError, Paused, Busy) as exc:
+            print(f"许可设置未完成：{exc}", file=sys.stderr)
+            return 1
+        print("已启用此账号在原设备上的有限浏览器恢复许可。" if enable else "已撤销此账号的有限浏览器恢复许可。")
+        return 0
     if args.action == "resume":
         if not args.pause_id:
             parser.error("解除前请先运行 status 核对暂停原因，再提供 --pause-id。")
