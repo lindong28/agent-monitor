@@ -211,7 +211,28 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                         options.update(codex_home=profile.home, account_profile=record["name"],
                                        scheduled_records=codex_activity.observe(profile)["_records"])
                         break
+                from agent_monitor.quota import quota_unavailable
+                recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
+                    accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True)
+                if recovered is not None:
+                    return provider, recovered
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
+        except quota_refresh.ObservedHold:
+            block = rate_limit_block(passive() or RateLimits(None, None, None, None), account)
+            block.update(query_state="passive", signed_out=False)
+            previous = cached.get(provider) or {}
+            if (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label):
+                previous = dict(previous)
+                clear_pause_projection(previous)
+                if quota_time(previous, provider) >= quota_time(block, provider):
+                    block = previous
+                else:
+                    # A newer log reading and the last active-query outcome have
+                    # separate clocks, just as on the normal passive export path.
+                    for key in ("query_state", "refresh_error", "refresh_failure", "refresh_skip", "refresh_attempted_at"):
+                        if key in previous:
+                            block[key] = previous[key]
+            return provider, query_state(provider, account, block)
         except automatic_egress.Skipped as exc:
             state, error, skipped = "skipped", str(exc), exc.details
             value = passive() or RateLimits(None, None, None, None)
@@ -288,6 +309,20 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             if recovered and not _discovered_pause(root, accounts.Account(native["account_id"], native["account_label"]))[0]:
                 native = dict(recovered)
                 native.pop("account_profile", None)
+        if any((row.get("refresh_pause") or {}).get("id") for row in [native, *managed]):
+            from agent_monitor.accounts.upstream_controls import Controls
+            state = Controls(root / "state/upstream_controls").read("codex")
+            released = state.get("last_pause") or {}
+            if released.get("quota_rechecked_at") and not state.get("pause"):
+                for row in [native, *managed]:
+                    if (row.get("refresh_pause") or {}).get("id") == released["id"]:
+                        account = accounts.Account(row.get("account_id"), row.get("account_label"))
+                        hold, projection = _discovered_pause(root, account) if account.account_id else (None, None)
+                        clear_pause_projection(row)
+                        if hold:
+                            remember_pre_pause_query(row)
+                            row.update(refresh_pause=projection, query_state="paused", refresh_failure=hold.get("failure"),
+                                       refresh_error="此账号的自动查询已暂停，请查看状态与恢复。")
         result["codex"] = dict(native, managed_accounts=managed)
     if refresh:
         save_cache(cache_path, result, session_links=links)
@@ -457,6 +492,23 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 from agent_monitor.accounts import upstream_controls
                 block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
             if (refresh and scheduled and enrollment and automatic_batch and enrolled
+                    and not projection.get("scope") and identity_key not in queried
+                    and time.monotonic() + quota_refresh.TIMEOUT + 2 <= deadline):
+                from agent_monitor.quota import quota_unavailable
+                try:
+                    recovered = quota_unavailable.scheduled(root, account, profile.account["name"],
+                        profile.home / "auth.json", selection.get("_records", []), automatic_batch)
+                except quota_refresh.ObservedHold:
+                    pass  # Preserve the account outcome under the existing shared overlay.
+                except automatic_egress.Skipped as exc:
+                    block["refresh_skip"] = exc.details
+                except (ValueError, OSError, RuntimeError) as exc:
+                    block["refresh_error"] = str(exc)
+                else:
+                    if recovered is not None:
+                        block = recovered
+                        queried[identity_key] = block
+            elif (refresh and scheduled and enrollment and automatic_batch and enrolled
                     and selection.get("replacement_enabled") and projection.get("scope") == "account"
                     and identity_key not in queried and time.monotonic() + quota_refresh.TIMEOUT + 2 <= deadline):
                 try:
@@ -799,14 +851,14 @@ def resolve_recovery_source(failure, root=None, *, discovered=False):
     return None, auth, None, "ambiguous" if candidates else reason
 
 
-def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None):
+def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None, temporary_503=None):
     """One operator-approved probe; retain the pause until its reading is saved."""
     root = Path(root) if root is not None else ROOT
     from agent_monitor.accounts.upstream_controls import Controls
     discovered = pause_scope == "profile"
     if discovered:
         pause_scope = "account"
-    home = recovery_home(profile, root, **({"discovered": True} if discovered else {}))
+    home = recovery_home(profile, root, **({"discovered": True} if discovered or temporary_503 else {}))
     account = accounts.codex_account(home / "auth.json") if home else accounts.codex_account()
     if (not expected_label or account is None or account.label != expected_label
             or (expected_id is not None and account.account_id != expected_id)):
@@ -818,7 +870,7 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
     failure = pause.get("failure") or {}
     fingerprint = quota_refresh.account_fingerprint("codex", account)
     legacy_source = bool(failure.get("account_fingerprint") and not failure.get("account_profile") and pause_scope != "account")
-    if legacy_source:
+    if legacy_source and not temporary_503:
         resolved_profile, _, resolved_account, _ = resolve_recovery_source(failure, root)
         if resolved_account is None or (resolved_profile or "") != (profile or ""):
             raise quota_refresh.LocalUnavailable("暂停账号来源缺失、有歧义或已变化；未开始探测，请更新状态。")
@@ -843,6 +895,8 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
         options["pause_scope"] = "account"
     if replacement:
         options["replacement"] = replacement
+    if temporary_503:
+        options["temporary_503"] = temporary_503
     recovery_operation = None
     source = pause.get("source") or {}
     if source.get("action") == "send" and pause.get("reason") in {"quotaReadFailed", "quotaRefreshFailed"}:
@@ -884,6 +938,11 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
     value = quota_refresh.load_rate_limits("codex", account, probe_pause_id=pause_id, root=root,
                                            codex_home=home, account_profile=profile or None, **options)
     current = accounts.codex_account(home / "auth.json") if home else accounts.codex_account()
+    if temporary_503:
+        from agent_monitor.quota import codex_quota
+        auth = home / "auth.json" if home else accounts.CODEX_AUTH
+        if temporary_503["source_digest"] != codex_quota.recovery_source_digest(auth):
+            raise quota_refresh.LocalUnavailable("503 复查期间账号来源已变化，原暂停保留。")
     if (source_digest or bound_source) and codex_quota.recovery_source_digest(home / "auth.json") != (source_digest or bound_source):
         raise quota_refresh.LocalUnavailable("探测期间认证来源已变化；未保存读数，暂停保留。")
     if current is None or accounts.quota_identity("codex", current.account_id, current.label) != accounts.quota_identity(
@@ -898,7 +957,22 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
     block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
     if profile:
         block["account_profile"] = profile
-    save_cache(root / "state/quota_snapshot.json", {"codex": {"managed_accounts": [block]} if profile else block})
+    payload = {"codex": {"managed_accounts": [block]} if profile else block}
+    if temporary_503:
+        from agent_monitor.quota import quota_unavailable
+        with quota_unavailable.dispatch(root, account, auth, temporary_503):
+            cache = root / "state/quota_snapshot.json"
+            save_cache(cache, payload)
+            saved = read_cache(cache).get("codex") or {}
+            rows = saved.get("managed_accounts", []) if profile else [saved]
+            if not any(row.get("account_profile") == profile and row.get("account_id") == block["account_id"]
+                       and row.get("account_label") == block["account_label"]
+                       and row.get("quota_observation") == block.get("quota_observation")
+                       and quota_applicability.current_window(row) for row in rows):
+                raise quota_refresh.LocalUnavailable("503 复查的新读数未在本机保存，原暂停保留。")
+            selected_controls.resume("codex", pause_id, saved_quota_503=True)
+        return block
+    save_cache(root / "state/quota_snapshot.json", payload)
     if not discovered and profile and profile.startswith("monitor-") and (recovery_operation or (pause.get("source") or {}).get("action") == "quota"):
         from agent_monitor.accounts.codex_accounts import ActionError, Manager
         from agent_monitor.accounts.upstream_controls import Busy

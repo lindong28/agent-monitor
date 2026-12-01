@@ -144,6 +144,38 @@ def authentication_quota_failure(failure):
             and failure.get("upstream_code") in {"token_revoked", "token_expired"})
 
 
+def official_quota_unavailable(error, method):
+    """Codex RequestError's HTTP status line for this exact official quota RPC."""
+    if (method != "account/rateLimits/read" or not isinstance(error, dict)
+            or error.get("code") != -32603 or type(error["code"]) is not int
+            or error.get("data") is not None):
+        return False
+    prefix = ("failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage"
+              " failed: 503 Service Unavailable")
+    message = error.get("message")
+    if not isinstance(message, str):
+        return False
+    if message == prefix:
+        return True
+    match = re.fullmatch(re.escape(prefix) + r"; content-type=[^\r\n]*?; body=(.*)", message, re.DOTALL)
+    if not match:
+        return False
+    try:
+        body = json.loads(match[1])
+    except ValueError:
+        return True  # The transport reported HTTP 503 even with an HTML response body.
+    if not isinstance(body, dict):
+        return True
+    if "status" in body and (type(body["status"]) is not int or body["status"] != 503):
+        return False
+    # An explicit application error can describe an account or auth failure.
+    # Accept a body with such a code only when it confirms this service outage.
+    error = body.get("error")
+    if isinstance(error, dict) and error.get("code") is not None:
+        return error["code"] in ("service_unavailable", "server_unavailable")
+    return True
+
+
 def authentication_quota_transport(error, method, *, official_only=False):
     """Validate the fixed Codex RequestError wire format, not diagnostic facts."""
     if method != "account/rateLimits/read" or not isinstance(error, dict) or type(error.get("code")) is not int or error["code"] != -32603:

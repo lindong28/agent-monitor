@@ -75,6 +75,10 @@ class LocalUnavailable(RefreshError):
     """A local prerequisite is missing; no upstream attempt was made."""
 
 
+class ObservedHold(RefreshError):
+    """This collection performed no query because it observed a shared hold."""
+
+
 class NoSubscription(RefreshError):
     """The user confirmed this account has no quota-bearing subscription."""
 
@@ -123,7 +127,7 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
-                     post_send_operation_id=None, scheduled_records=None, replacement=None, network_route=None):
+                     post_send_operation_id=None, scheduled_records=None, replacement=None, network_route=None, temporary_503=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -161,6 +165,18 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             lease = account_holds.acquire(root / "state", account.account_id, account.label, pause_id=probe_pause_id,
                                           replacement=bool(replacement), before_start=before_start)
         else:
+            if temporary_503:
+                from agent_monitor.quota import quota_unavailable
+                def check_event(state):
+                    if not quota_unavailable.eligible(state.get("pause"), account, account_profile, auth_path, root):
+                        raise LocalUnavailable("503 原事件或本机授权已变化。")
+                options["before_probe"] = check_event
+            elif provider == "codex" and automatic_batch and not probe_pause_id:
+                from agent_monitor.quota import quota_unavailable
+                def check_due(state):
+                    if quota_unavailable.recent_success(state, account):
+                        raise LocalUnavailable("本周期已取得并保存此账号的 503 复查读数。")
+                options["before_ordinary"] = check_due
             lease = upstream_controls.Controls(root / "state/upstream_controls").acquire(provider,
                 before_start=before_start, **options)
         if admitted_probe is not None and probe_pause_id is not None:
@@ -190,6 +206,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         automatic_profile = bool(automatic_batch and provider == "codex" and account_profile and codex_home
                                  and scheduled_records is not None and not probe_pause_id and not renew_auth)
         source_at_start = None
+        if provider == "codex" and automatic_batch and not probe_pause_id:
+            from agent_monitor.quota import codex_quota
+            source_at_start = codex_quota.recovery_source_digest(auth_path)
         auto_renewal = None
         if renew_auth:
             from agent_monitor.quota import codex_quota
@@ -218,7 +237,6 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
         if automatic_profile:
             from agent_monitor.quota import codex_quota, quota_settings
-            source_at_start = codex_quota.recovery_source_digest(auth_path)
             if quota_settings.renewal_authorized(root, account_profile, account, auth_path, activity_records=scheduled_records):
                 strict_env = automatic_batch.renewal_environment()
                 if strict_env:
@@ -246,6 +264,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     target["automatic_renewal"] = auto_renewal
             if replacement:
                 target["replacement"] = replacement
+            if temporary_503:
+                target["temporary_503"] = temporary_503
             if probe_pause_id is not None:
                 target["recovery_probe"] = True
             if source_digest:
@@ -361,6 +381,18 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             facts["source_digest"] = source_digest
         if account_profile is not None:
             facts["account_profile"] = account_profile
+        if (provider == "codex" and facts.get("official_quota_503") and automatic_batch
+                and not probe_pause_id and child is not None):
+            from agent_monitor.quota import codex_quota, quota_unavailable
+            try:
+                egress = quota_unavailable.original_route(automatic_batch, env, started_at)
+                binding = quota_unavailable.installation(root) if egress else None
+                if binding and source_at_start == codex_quota.recovery_source_digest(auth_path):
+                    codex_quota.check_identity(auth_path, account.account_id, account.label)
+                    facts.update(quota_egress_sha256=egress, quota_installation_sha256=binding,
+                                 source_digest=source_at_start)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                diagnostics.monitor.record_failure("quota_503_evidence", error)
         try:
             facts["reader_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         except OSError:
@@ -383,7 +415,10 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 if account_rejection:
                     lease.state.setdefault("rejected_credentials", {}).setdefault(account_rejection, datetime.now(timezone.utc).isoformat())
                 pause = lease.pause_local if no_new or account_rejection else lease.pause
-                if post_send_operation_id:
+                if temporary_503:
+                    # Preserve the original pause and its spent opportunity across restarts.
+                    lease.state["pause"]["probe_attempt"]["failure"] = facts
+                elif post_send_operation_id:
                     # The replacement pause still protects the same missing
                     # read. A later check requires its own explicit approval.
                     pause("quotaRefreshFailed", failure=facts, source=lease.state["pause"]["source"])
@@ -774,6 +809,8 @@ def _codex(account, *, recovery=None):
                             message["error"], method, official_only=True)
                         if error.authentication_quota_transport:
                             error.failure["http_status"] = 401
+                        if codex_quota.official_quota_unavailable(message["error"], method):
+                            error.failure.update(http_status=503, official_quota_503=True)
                         raise error
                     return message["result"]
             remaining = deadline - time.monotonic()
@@ -810,7 +847,16 @@ def _codex(account, *, recovery=None):
                     raise RefreshError("本次检查已达到总时限，未发出下一阶段请求。", failure={"kind": "timeout", "timeout_seconds": CODEX_RPC_SECONDS})
                 redactions += codex_quota.credential_secrets(auth_path)
                 sequence += 1
-                if replacement:
+                if account.get("temporary_503"):
+                    from agent_monitor.quota import quota_unavailable
+                    context = account["temporary_503"]
+                    if (method != "account/rateLimits/read" or sequence != 2
+                            or not automatic_egress.check_renewal_route(env)):
+                        raise LocalUnavailable("503 复查出口或请求阶段已变化，未查询额度。")
+                    with quota_unavailable.dispatch(Path(context["root"]), Account(account["account_id"], account["label"]),
+                                                    auth_path, context):
+                        send({"id": sequence, "method": method, "params": params})
+                elif replacement:
                     from agent_monitor.quota import quota_settings
                     from agent_monitor.accounts import account_holds
                     root = Path(replacement["root"])

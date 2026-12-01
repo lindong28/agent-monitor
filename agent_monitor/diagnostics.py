@@ -215,7 +215,9 @@ def safe_failure(value):
             if isinstance(recovery.get(name), dict):
                 result["authentication_recovery"][name] = safe_failure({key: item for key, item in
                     recovery[name].items() if key not in {"quota_retry", "authentication_recovery"}})
-    for key in ("account_fingerprint", "reader_sha256", "source_digest"):
+    if value.get("official_quota_503") is True:
+        result["official_quota_503"] = True
+    for key in ("account_fingerprint", "reader_sha256", "source_digest", "quota_egress_sha256", "quota_installation_sha256"):
         item = value.get(key)
         if isinstance(item, str) and len(item) == 64 and all(c in "0123456789abcdef" for c in item):
             result[key] = item

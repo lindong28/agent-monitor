@@ -143,6 +143,8 @@ Quota snapshots add optional `refresh_skip` metadata (`reason`, `checked_at`, tw
 
 The public `export --cached-state --out PATH` path uses `snapshots.exporter.export_cached_bundle`: it reads only retained rollup/quota records and reuses the existing locked snapshot copy with `refresh=False` and explicitly supplied quota. Calling `export_bundle(refresh=False)` alone is not equivalent: its default quota path still reads passive provider/account sources. Cached exports preserve the existing schema and record identities; they do not assert current account ownership or refresh missing statistics. See [cached export usage](public-usage.md#export-saved-records-without-collection) for privacy, freshness and filesystem effects.
 
+For scheduled Codex HTTP 503 recovery, keep the official RPC evidence, the original member and egress binding, and the durable one-shot admission together. Exercise both native and selected profile collection through the fixture client in `tests/test_quota_503.py`. See [the operator controls](operations/services.md#one-scheduled-quota-check-after-an-official-http-503).
+
 ## Persistence and maintenance
 
 Codex earned-reset observations use the existing bounded quota snapshots and account-action results, with their existing atomic writes, locks and observation clocks. `reset_credits` is optional; old snapshots remain readable. Account memory v2 remains unchanged: it does not retain earned-reset metadata, and selecting a historical memory observation clears reset details to unknown. No new database, history stream, background task or statistics schema version is introduced. See the [quota response contract](references/metrics.md#codex-quota-only-request-contract).

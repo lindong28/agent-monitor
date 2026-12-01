@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import os
 import math
+import hashlib
+import json
 import threading
 import time
 import uuid
@@ -63,7 +65,7 @@ def _evidence(route):
                 ttl = 60 if result.get("country_code") and not result.get("error") else max(60, delay)
                 cached[host] = (time.monotonic() + ttl, result, event)
         readings = [cached[host][1:] for host in account_egress.TARGETS]
-        targets = [{key: result.get(key) for key in ("host", "country_code", "observed_at", "error")}
+        targets = [{key: result.get(key) for key in ("host", "ip", "country_code", "observed_at", "error")}
                    for result, _event in readings]
         after = network_policy.observations(route)
         origins = {"https://" + host: event["route"]
@@ -85,6 +87,8 @@ class Batch:
         self.renewal_env = None
         self.renewal_available = False
         self.route = None
+        self.quota_egress = None
+        self.quota_generation = None
 
     def environment(self):
         with self.lock:
@@ -93,12 +97,20 @@ class Batch:
             if self.env is None:
                 try:
                     route = network_policy.endpoint()
-                    generation, origins, self.targets, reason = _evidence(route)
+                    generation, origins, targets, reason = _evidence(route)
+                    self.targets = [{k: v for k, v in row.items() if k != "ip"} for row in targets]
                     if reason:
                         raise Skipped(reason, self.targets)
                     scope = "auto-" + uuid.uuid4().hex
                     self.route = route
                     self.renewal_available = len(origins) == len(account_egress.TARGETS)
+                    target = next((row for row in targets if row.get("host") == "chatgpt.com"), {})
+                    proxy = origins.get("https://chatgpt.com")
+                    if proxy and target.get("ip") and target.get("country_code") and not target.get("error"):
+                        digest = hashlib.sha256(json.dumps(
+                            [proxy, target["ip"], target["country_code"]]).encode()).hexdigest()
+                        self.quota_egress = (proxy, digest)
+                        self.quota_generation = generation
                     network_policy.admit_automatic(route, scope, generation, sorted(set(origins.values())), 120,
                                                    origins=origins if self.renewal_available else None)
                     with network_policy.using_route(route):

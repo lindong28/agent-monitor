@@ -1,0 +1,400 @@
+"""Run the scheduled reader and official wire format against a local fixture peer."""
+import base64
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+from agent_monitor import hub_config
+from agent_monitor.accounts.upstream_controls import Controls
+from agent_monitor.network import automatic_egress, network_policy
+from agent_monitor.quota import codex_quota, quota_refresh, quota_service, quota_unavailable as policy
+from parsers import accounts, codex_profiles
+
+
+WIRE_503 = ("failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage"
+            " failed: 503 Service Unavailable; content-type=text/html; body=<html>unavailable</html>")
+
+
+class RecheckTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_quota_refresh import ProviderTests
+        ProviderTests.setUp(self)  # Isolates discovery and rejects reads from real provider roots.
+        self.auth = accounts.CODEX_AUTH
+        self.auth.parent.mkdir()
+        claim = base64.urlsafe_b64encode(b'{"email":"one@example.test"}').decode().rstrip("=")
+        self.auth.write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {
+            "account_id": "workspace", "id_token": "fixture." + claim + ".fixture",
+            "access_token": "synthetic", "refresh_token": "synthetic-refresh"}}))
+        self.account = accounts.codex_account(self.auth)
+        self.controls = Controls(self.root / "state/upstream_controls")
+        self.route = "http://agent-monitor.auto-" + "a"*32 + ":fixture@127.0.0.1:9"
+        self.narrow = self.route.replace("a"*32, "b"*32)
+        self.batch = mock.Mock(quota_egress=("DIRECT", "e"*64), quota_generation=2, renewal_available=True)
+        self.batch.environment.side_effect = lambda: {**os.environ, network_policy.INTERNAL: self.route}
+        self.batch.replacement_environment.side_effect = lambda: {**os.environ, network_policy.INTERNAL: self.narrow}
+        self.response = self.auth.parent / "response.json"
+        self.response.write_text(json.dumps({"error": {"code": -32603, "message": WIRE_503}}))
+        shim = self.root / ".local/libexec/agent-shims/codex"
+        shim.parent.mkdir(parents=True)
+        shim.write_text("#!" + sys.executable + "\n" + """
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["CODEX_HOME"])
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    with (home / "calls").open("a") as f:
+        print(m["method"], file=f)
+    with (home / "routes").open("a") as f:
+        from urllib.parse import urlsplit
+        print(urlsplit(os.environ.get("AGENT_MONITOR_PROXY_INTERNAL", "")).username, file=f)
+    value = json.loads((home / "response.json").read_text()) if m["method"] == "account/rateLimits/read" else {"result": {}}
+    print(json.dumps({"id": m["id"], **value}), flush=True)
+""")
+        shim.chmod(0o700)
+        # Cross the real bounded child-process boundary. Replace only host/bridge
+        # observations and machine configuration, never its RPC or control state.
+        bootstrap = """
+import runpy, sys
+from agent_monitor.network import automatic_egress
+from agent_monitor.quota import quota_unavailable
+automatic_egress.check_renewal_route = lambda env: True
+quota_unavailable.installation = lambda root: "1"*64
+sys.argv[0] = "agent_monitor.quota.quota_refresh"
+runpy.run_module(sys.argv[0], run_name="__main__")
+"""
+        def observe(_route):
+            at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            return {"generation": 2, "coverage": "recent_connections_only", "events": [
+                {"target": "https://chatgpt.com", "route": "DIRECT", "result": "connected", "at": at, "generation": 2}]}
+        for patch in (mock.patch.object(policy, "installation", return_value="1"*64),
+                      mock.patch.object(hub_config, "quota_interval", return_value=600),
+                      mock.patch.object(automatic_egress, "Batch", return_value=self.batch),
+                      mock.patch.object(network_policy, "observations", side_effect=observe),
+                      mock.patch.object(network_policy, "endpoint", side_effect=lambda: network_policy._selected_route.get() or self.route),
+                      mock.patch.object(quota_service.claude_status, "load_rate_limits", return_value=None),
+                      mock.patch.object(quota_refresh, "module_command",
+                          side_effect=lambda mod, *args: [sys.executable, "-c", bootstrap, *map(str, args)]),
+                      mock.patch.object(accounts, "claude_account", return_value=None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tick(self):
+        return quota_service.rate_limits(refresh=True, root=self.root, scheduled=True, automatic=True)["codex"]
+
+    def count(self):
+        return (self.auth.parent / "calls").read_text().splitlines().count("account/rateLimits/read")
+
+    def initial(self):
+        result = self.tick()
+        self.assertEqual(result["query_state"], "paused")
+        state = self.controls.read("codex")
+        failure = state["pause"]["failure"]
+        self.assertEqual((failure.get("http_status"), failure.get("official_quota_503")), (503, True))
+        self.assertEqual(failure.get("quota_egress_sha256"), "e"*64)
+        self.assertEqual(self.count(), 1)
+        return state
+
+    def due(self, state):
+        state["pause"]["at"] -= 601
+        self.controls._save("codex", state)
+
+    def successful_response(self):
+        self.response.write_text(json.dumps({"result": {"accountId": "workspace", "rateLimits": {
+            "primary": {"usedPercent": 17, "resetsAt": int(time.time())+7200, "windowDurationMins": 300}}}}))
+
+    def test_due_once_then_save_and_resume(self):
+        state = self.initial()
+        self.assertFalse(policy.change(self.root, "status"))
+        policy.change(self.root, "enable")
+        self.tick()
+        self.assertEqual(self.count(), 1)
+        self.due(state)
+        self.successful_response()
+        result = self.tick()
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(result["query_state"], "succeeded", result.get("refresh_error"))
+        saved = self.controls.read("codex")
+        self.assertNotIn("pause", saved)
+        self.assertEqual(saved["last_recovery"]["request"]["pause_id"], state["pause"]["id"])
+        cache = quota_service.read_cache(self.root / "state/quota_snapshot.json")["codex"]
+        self.assertEqual(cache["five_hour_pct"], 17)
+        self.assertEqual((self.auth.parent/"routes").read_text().splitlines(), [
+            "agent-monitor.auto-" + "a"*32]*2 + ["agent-monitor.auto-" + "b"*32]*2)
+        self.assertEqual(self.tick()["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 2)
+        # A second collector that had already passed its due check before the
+        # successful save is stopped under the ordinary provider admission lock.
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            quota_refresh.load_rate_limits("codex", self.account, root=self.root, automatic_batch=self.batch)
+        self.assertEqual(self.count(), 2)
+
+    def test_failed_probe_stays_spent_after_restart(self):
+        state = self.initial()
+        self.due(state)
+        self.tick()
+        self.assertEqual(self.count(), 1)
+        policy.change(self.root, "enable")
+        self.batch.quota_egress = ("DIRECT", "b"*64)
+        self.tick()
+        self.assertEqual(self.count(), 1)
+        self.batch.quota_egress = ("DIRECT", "e"*64)
+        self.tick()
+        self.assertEqual(self.count(), 2)
+        current = Controls(self.controls.root).read("codex")
+        self.assertEqual(current["pause"]["id"], state["pause"]["id"])
+        self.assertTrue(current["pause"]["probe_attempt"]["id"])
+        policy.change(self.root, "revoke")
+        policy.change(self.root, "enable")
+        self.tick()
+        self.assertEqual(self.count(), 2)
+
+    def test_missing_origin_and_revocation(self):
+        state = self.initial()
+        self.due(state)
+        policy.change(self.root, "enable")
+        policy.change(self.root, "revoke")
+        self.tick()
+        policy.change(self.root, "enable")
+        del state["pause"]["failure"]["official_quota_503"]
+        self.controls._save("codex", state)
+        self.tick()
+        self.assertEqual(self.count(), 1)
+
+    def test_wire_classifier_rejects_unrelated_evidence(self):
+        self.assertTrue(codex_quota.official_quota_unavailable(
+            {"code": -32603, "message": WIRE_503.replace("text/html", "text/html; charset=UTF-8")}, "account/rateLimits/read"))
+        for status in ["401 Unauthorized", "403 Forbidden", "429 Too Many Requests", "502 Bad Gateway"]:
+            self.assertFalse(codex_quota.official_quota_unavailable(
+                {"code": -32603, "message": WIRE_503.replace("503 Service Unavailable", status)}, "account/rateLimits/read"))
+        for message in [WIRE_503.replace("chatgpt.com", "example.test"), "body={\"status\":503}",
+                        WIRE_503.replace("<html>unavailable</html>", '{"status":401}')]:
+            self.assertFalse(codex_quota.official_quota_unavailable(
+                {"code": -32603, "message": message}, "account/rateLimits/read"))
+        contradictory = WIRE_503.replace("<html>unavailable</html>", '{"error":{"code":"token_revoked"}}')
+        self.assertFalse(codex_quota.official_quota_unavailable({"code": -32603, "message": contradictory}, "account/rateLimits/read"))
+        self.assertFalse(codex_quota.official_quota_unavailable({"code": -32603, "message": WIRE_503}, "account/read"))
+
+    def test_source_change_does_not_break_other_collection(self):
+        self.due(self.initial())
+        policy.change(self.root, "enable")
+        auth = json.loads(self.auth.read_text())
+        del auth["tokens"]["access_token"]
+        self.auth.write_text(json.dumps(auth))
+        self.assertEqual(self.tick()["query_state"], "paused")
+        self.assertEqual(self.count(), 1)
+        self.assertNotIn("probe_attempt", self.controls.read("codex")["pause"])
+
+    def test_ordinary_file_token_account_can_probe_without_a_refresh_token(self):
+        auth = json.loads(self.auth.read_text())
+        auth["auth_mode"] = "chatgptAuthTokens"
+        del auth["tokens"]["refresh_token"]
+        self.auth.write_text(json.dumps(auth))
+        self.due(self.initial())
+        policy.change(self.root, "enable")
+        self.successful_response()
+        self.assertEqual(self.tick()["query_state"], "succeeded")
+        self.assertEqual(self.count(), 2)
+
+    def test_selected_profile_uses_its_original_home_and_clears_shared_projection(self):
+        folder = self.root / ".local/share/codex-accounts/portable"
+        home = folder / "codex"
+        home.mkdir(parents=True)
+        identity = {"account_id": "workspace", "email": "one@example.test", "subject": "fixture"}
+        (folder / "profile.json").write_text(json.dumps({"schema_version": 1, "name": "portable", "identity": identity}))
+        self.auth.rename(home / "auth.json")
+        self.response.rename(home / "response.json")
+        self.auth = home / "auth.json"
+        self.response = home / "response.json"
+        profile = codex_profiles.Profile(home, {**identity, "name": "portable"})
+        with mock.patch.object(codex_profiles, "discover", return_value=[profile]):
+            (self.root / "state").mkdir(exist_ok=True)
+            key = policy.quota_settings.read(self.root, include_activity=False)["accounts"][0]["key"]
+            (self.root / "state/quota-settings.json").write_text(json.dumps({"version": 1, "revision":"test", "selected":[key]}))
+            self.tick()
+            state = self.controls.read("codex")
+            self.assertEqual(state["pause"]["failure"].get("account_profile"), "portable")
+            self.assertEqual(self.count(), 1)
+            self.due(state)
+            # A separate signed-in native account waits behind portable's hold.
+            native_auth = json.loads(self.auth.read_text())
+            native_auth["tokens"]["account_id"] = "other-workspace"
+            accounts.CODEX_AUTH.write_text(json.dumps(native_auth))
+            policy.change(self.root, "enable")
+            self.successful_response()
+            from agent_monitor.contracts.usage import RateLimits
+            old = RateLimits(10, 4102444800, None, None, updated_at="2026-11-25T12:00:00Z")
+            latest = RateLimits(65, 4102444800, None, None, updated_at="2026-11-26T12:00:00Z")
+            previous = quota_service.rate_limit_block(old, accounts.codex_account())
+            previous.update(query_state="succeeded", refresh_error=None)
+            quota_service.save_cache(self.root / "state/quota_snapshot.json", {"codex":previous})
+            with mock.patch.object(quota_service.codex, "load_rate_limits",
+                                   side_effect=lambda *args, **kwargs: None if args else latest):
+                result = self.tick()
+            self.assertEqual(self.count(), 2, result)
+            self.assertEqual(result["managed_accounts"][0]["query_state"], "succeeded", result)
+            self.assertEqual(result["managed_accounts"][0]["five_hour_pct"], 17)
+            self.assertFalse(result.get("refresh_pause"), result)
+            self.assertEqual(result["account_id"], "other-workspace")
+            self.assertEqual(result["query_state"], "succeeded", result)
+            self.assertEqual((result["five_hour_pct"], result["updated_at"]), (65, latest.updated_at))
+            self.assertFalse(result.get("refresh_error"), result)
+            self.assertFalse((accounts.CODEX_AUTH.parent / "calls").exists())
+            self.assertFalse(self.controls.read("codex").get("pause"))
+
+    def test_simultaneous_rechecks_cannot_replay_a_failed_probe(self):
+        self.due(self.initial())
+        policy.change(self.root, "enable")
+        def attempt(_):
+            try:
+                policy.scheduled(self.root, self.account, None, self.auth, [], self.batch, native=True)
+            except quota_refresh.RefreshError:
+                pass
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(attempt, range(2)))
+        self.assertEqual(self.count(), 2)
+        self.assertTrue(self.controls.read("codex")["pause"]["probe_attempt"]["id"])
+
+    def test_concurrent_collectors_do_not_fall_back_after_another_resumes(self):
+        self.due(self.initial())
+        policy.change(self.root, "enable")
+        self.successful_response()
+        claimed, observed, saved = (threading.Event() for _ in range(3))
+        make_command = quota_refresh.module_command
+        load_control = Controls.read
+        def before_launch(*args):
+            claimed.set()
+            self.assertTrue(observed.wait(5))
+            return make_command(*args)
+        def delayed_read(controls, provider):
+            state = load_control(controls, provider)
+            if (claimed.is_set() and state.get("active") and state.get("pause")
+                    and sys._getframe(1).f_code is policy.scheduled.__code__):
+                observed.set()
+                self.assertTrue(saved.wait(5))
+            return state
+        with mock.patch.object(quota_refresh, "module_command", side_effect=before_launch), \
+                mock.patch.object(Controls, "read", delayed_read), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.tick)
+            self.assertTrue(claimed.wait(5))
+            second = pool.submit(self.tick)
+            try:
+                self.assertEqual(first.result(8)["query_state"], "succeeded")
+            finally:
+                saved.set()
+            self.assertEqual(second.result(8)["query_state"], "succeeded")
+        self.assertEqual(self.count(), 2)
+        self.assertNotIn("pause", self.controls.read("codex"))
+
+    def test_unsaved_reading_keeps_the_pause(self):
+        state = self.initial()
+        self.due(state)
+        policy.change(self.root, "enable")
+        self.successful_response()
+        with mock.patch.object(quota_service, "save_cache"):
+            self.assertEqual(self.tick()["query_state"], "paused")
+        self.assertEqual(self.count(), 2)
+        current = self.controls.read("codex")
+        self.assertEqual(current["pause"]["id"], state["pause"]["id"])
+        self.assertFalse(current["last_recovery"]["ok"])
+
+    def test_resume_contention_after_success_stays_with_this_provider(self):
+        from agent_monitor.accounts.upstream_controls import Busy
+        self.due(self.initial())
+        policy.change(self.root, "enable")
+        self.successful_response()
+        with mock.patch.object(Controls, "resume", side_effect=Busy("fixture")):
+            result = quota_service.rate_limits(refresh=True, root=self.root, scheduled=True, automatic=True)
+        self.assertIn("claude", result)
+        self.assertEqual(result["codex"]["query_state"], "paused")
+        self.assertEqual(self.count(), 2)
+        self.assertFalse(self.controls.read("codex")["last_recovery"]["ok"])
+
+    def test_selection_changes_are_checked_against_the_real_settings_file(self):
+        # Matching profile identity alone does not enroll it.
+        profile = codex_profiles.Profile(self.auth.parent, {"name": "reader", "account_id": "workspace",
+                                                           "email": "one@example.test"})
+        context = {"installation": "1"*64, "native": False, "profile": "reader", "records": [],
+                   "source_digest": codex_quota.recovery_source_digest(self.auth)}
+        policy.change(self.root, "enable")
+        with mock.patch.object(codex_profiles, "discover", return_value=[profile]), \
+                mock.patch.object(hub_config, "managed_quota_auto_refresh", return_value=False):
+            with self.assertRaises(quota_refresh.LocalUnavailable), policy.dispatch(self.root, self.account, self.auth, context):
+                self.fail("unselected")
+            selected = policy.quota_settings.read(self.root, include_activity=False)["accounts"][0]["key"]
+            (self.root / "state/quota-settings.json").write_text(json.dumps(
+                {"version":1, "revision":"fixture", "selected":[selected]}))
+            with policy.dispatch(self.root, self.account, self.auth, context):
+                self.assertEqual(selected, policy.quota_settings.read(self.root, include_activity=False)["accounts"][0]["key"])
+            with mock.patch.object(policy, "installation", return_value="2"*64):
+                with self.assertRaises(quota_refresh.LocalUnavailable), policy.dispatch(self.root,self.account,self.auth,context):
+                    self.fail("copied grant")
+
+    def test_topology_settings_are_machine_local(self):
+        from agent_monitor.runtime import rollout
+        members = [SimpleNamespace(name="hub", is_self=True),
+                   SimpleNamespace(name="node", is_self=False, ssh_host="fixture-node")]
+        remote = self.root / "node"
+        def call(args, **_options):
+            command = args[-1].split()
+            self.assertEqual(command[-5:], ["node", "--expect-topology", policy.topology_identity(), "--expect-host", "verified-host"])
+            return SimpleNamespace(stdout=json.dumps({"machine": "node", "enabled": policy.change(remote, command[2])}))
+        with mock.patch.object(hub_config, "local_machine", return_value="hub"), \
+                mock.patch.object(hub_config, "configuration", return_value={"machines": ["hub","node"], "hub":"hub","url":"http://fixture"}), \
+                mock.patch.object(rollout, "topology", return_value=SimpleNamespace(machines=members)), \
+                mock.patch.object(policy.generation, "read_current_generation", return_value=mock.Mock(meta={"source_host_identity":"verified-host"})), \
+                mock.patch.object(policy, "self_certified_host_identity", return_value="verified-host"), \
+                mock.patch.object(policy.subprocess, "run", side_effect=call):
+            for action, expected in [("status", False), ("enable", True), ("status", True), ("revoke", False)]:
+                self.assertEqual(policy.apply_topology(self.root, action),
+                                 [{"machine": m.name, "enabled": expected} for m in members])
+        self.assertFalse((self.root / "state/quota-settings.json").exists())
+        self.assertFalse((remote / "state/quota-settings.json").exists())
+
+    def test_replacement_ssh_host_cannot_receive_the_grant(self):
+        with mock.patch.object(hub_config, "local_machine", return_value="node"), \
+                mock.patch.object(policy, "topology_identity", return_value="hub"), \
+                mock.patch.object(policy, "self_certified_host_identity", return_value="replacement"):
+            with self.assertRaises(ValueError):
+                policy.node_result(self.root, "enable", "node", "hub", "admitted-old-host")
+        self.assertFalse(policy.policy_path(self.root).exists())
+
+
+class OriginalEgressTests(unittest.TestCase):
+    def test_original_connection_and_full_exit_are_both_required(self):
+        route = "http://agent-monitor:fixture@127.0.0.1:9"
+        at = "2026-11-01T00:00:00.123Z"
+        event = {"target": "https://chatgpt.com", "route": "DIRECT", "result": "connected", "at": at, "generation": 7}
+        status = {"generation": 7, "events": [event], "coverage": "recent_connections_only"}
+        ip = ["203.0.113.17"]
+        def probe(host, _route):
+            return ({"host":host, "ip":ip[0], "country_code":"SG", "error":None},
+                    {"route":"DIRECT", "generation":7})
+        with mock.patch.object(automatic_egress, "_cache", None), \
+                mock.patch.dict(os.environ, {network_policy.INTERNAL:route}), \
+                mock.patch.object(automatic_egress, "_observed_probe", side_effect=probe), \
+                mock.patch.object(network_policy, "observations", return_value=status), \
+                mock.patch.object(network_policy, "admit_automatic"):
+            batch = automatic_egress.Batch()
+            env = batch.environment()
+            original = policy.original_route(batch, env, at)
+            self.assertEqual(len(original), 64)
+            self.assertNotIn("ip", batch.targets[0])
+            for events in [[], [dict(event, at="2000-01-01")], [dict(event, route="OTHER")],
+                           [dict(event, generation=6)], [event]*64]:
+                status["events"] = events
+                self.assertIsNone(policy.original_route(batch, env, at))
+            status["events"] = [event]
+            automatic_egress._cache = None
+            ip[0] = "203.0.113.18"
+            changed = automatic_egress.Batch()
+            self.assertNotEqual(policy.original_route(changed, changed.environment(), at), original)

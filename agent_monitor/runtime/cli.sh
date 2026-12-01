@@ -53,6 +53,7 @@ usage() {
   echo "On the Hub: agent-monitor upstream-holds {auto-settled-resume-status|revoke-auto-settled-resume} codex"
   echo "On the Hub: agent-monitor upstream-holds {allow-browser-recovery|revoke-browser-recovery} codex --profile-id UUID [--device-fingerprint HEX]"
   echo "Quota pause status and approved recovery: agent-monitor quota-recover --help"
+  echo "Local Codex HTTP 503 one-probe permission: agent-monitor quota-503-policy {status|enable|revoke}"
   echo "usage: agent-monitor {start|stop|restart|status|open|refresh|connect [install --server URL|status|stop|restart|--server URL]|process-network [--json]|network [--json] [--force]|session-quota SESSION_ID [--json]|export (--out PATH|--version)|machines (accept NAME [--yes]|retire NAME...)|rollup [--check [--json]|adopt-timezone|blockers|recover|recover-reviewed]}"
 }
 
@@ -299,6 +300,10 @@ case "${1:-}" in
   quota-recover)
     shift
     "${PYTHON_MODULE[@]}" agent_monitor.quota.quota_recovery "$@"
+    ;;
+  quota-503-policy)
+    shift
+    exec "${PYTHON_MODULE[@]}" agent_monitor.quota.quota_unavailable "$@"
     ;;
   -h|--help|help)
     usage

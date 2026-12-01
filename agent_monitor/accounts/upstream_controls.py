@@ -159,7 +159,7 @@ class Controls:
         self._save(provider, state)
 
     def acquire(self, provider, *, cancelled=None, timeout=0, interval=0, probe_pause_id=None, replacement=False,
-                before_probe=None, before_start=None, recovery_profile=None,
+                before_probe=None, before_start=None, before_ordinary=None, recovery_profile=None,
                 account_preflight=None, upstream_lease=None):
         cancelled = cancelled or threading.Event()
         handle = self._lock(provider, cancelled, timeout)
@@ -186,6 +186,8 @@ class Controls:
             elif state.get("pause"):
                 raise Paused("本机已暂停该服务的自动请求；%s。请先核对原始失败并明确解除本地暂停。" %
                              pause_summary(state["pause"]))
+            elif before_ordinary is not None:
+                before_ordinary(state)
             delay = max(0, state.get("released_at", 0) + interval - time.time())
             if cancelled.wait(min(delay, interval)):
                 raise Busy("操作已取消，未开始新的上游请求。")
@@ -212,7 +214,7 @@ class Controls:
             handle.close()
             raise
 
-    def resume(self, provider, expected_id):
+    def resume(self, provider, expected_id, *, saved_quota_503=False):
         handle = self._lock(provider, threading.Event(), 0)
         try:
             state = self.read(provider)
@@ -221,6 +223,8 @@ class Controls:
                 raise Paused("暂停状态已变化，请刷新页面后重新核对。")
             if pause["id"] == "unreadable":
                 raise Paused("保护状态无法读取，请修复本机状态文件；不能直接解除。")
+            if saved_quota_503:
+                pause["quota_rechecked_at"] = time.time()
             self.acknowledge_locked(provider, state)
         finally:
             handle.close()
