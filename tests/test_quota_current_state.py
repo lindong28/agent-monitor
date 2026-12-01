@@ -21,12 +21,12 @@ const assert=require('node:assert/strict');
       addEventListener(k,f){this.listeners[k]=f;},scrollIntoView(){},focus(){}};
   }
   const flatten=n=>[n,...n.children.flatMap(flatten)];
-  const table=element('table'),location=new URL('http://fixture/'),calls=[],cleanup=[];
+  const table=element('table'),notice=element('div'),location=new URL('http://fixture/'),calls=[],cleanup=[];
   let hold=false, state={machine:'held machine',observed_at:'2026-11-18T00:00:00Z',pause:{id:'current'},active:null,account:{}};
   const account={account_state:'known',account_id:'a',account_label:'one@example.test',
     machines:['held machine','clear'],updated_at:'2026-11-18T00:00:00Z'};
-  const ui=require('./web/quota.js')({qs:s=>s==='#quota-diagnostic-table'?table:null,
-    formatDate:String,fmtAbs:String,collectionUrl:hash=>'/collection?return=%2F'+hash,
+  const ui=require('./web/quota.js')({qs:s=>s==='#quota-diagnostic-table'?table:s==='#quota-machine-notice'?notice:null,
+    formatDate:String,fmtAbs:String,currentPageUrl:()=>location.href,collectionUrl:hash=>'/collection?return=%2F'+hash,
     platform:{document:{createElement:element,dispatchEvent(){}},
       window:{location,AgentMonitor:{onPageCleanup:f=>cleanup.push(f)}},fetch:async(url,options)=>{
         calls.push({url,options});
@@ -37,11 +37,15 @@ const assert=require('node:assert/strict');
   ui.updateQuotaMachineState('clear',{machine:'clear',observed_at:account.updated_at,pause:null,active:null});
   const cell=ui.quotaUpdatedCell({key:'codex'},account,false,ui.quotaRefreshNotice({key:'codex'},account));
   const links=flatten(cell).filter(n=>n.tag==='a');
-  assert.equal(links.length,1);assert.match(links[0].textContent,/held machine.*恢复/);
-  const target=new URL(links[0].href,'http://fixture');
+  assert.equal(links.length,0,'unknown machine incident must not offer recovery on an account row');
+  assert.match(cell.textContent,/触发账号未核实/);
+  const data={codex:{accounts:[account,{...account,account_id:'other'}]}};
+  ui.renderQuotaMachineNotice(data);
+  const machineLinks=flatten(notice).filter(n=>n.tag==='a' && n.href.includes('quota-recovery'));
+  assert.equal(machineLinks.length,1,'one machine entry for two accounts and two machines');
+  const target=new URL(machineLinks[0].href,'http://fixture');
   assert.equal(target.pathname,'/collection');assert.equal(target.searchParams.get('return'),'/');
   location.hash=target.hash;
-  const data={codex:{accounts:[account]}};
   ui.renderQuotaDiagnostics(data);
   await new Promise(r=>setImmediate(r));
   const panel=flatten(table).find(n=>n.className==='quota-recovery-panel');
@@ -59,12 +63,20 @@ const assert=require('node:assert/strict');
   assert.match(visible(panel),/账号配额已复验，机器自动查询仍暂停/);
   assert.match(visible(panel),/5 小时未提供，7 天已用 68%/);
   assert(visible(panel).includes('agent-monitor upstream-holds resume codex --pause-id '+event));
-  function cardLink(row){
-    return flatten(ui.quotaUpdatedCell({key:'codex'},row,false,ui.quotaRefreshNotice({key:'codex'},row))).find(n=>n.tag==='a');
+  function accountCell(row){
+    return ui.quotaUpdatedCell({key:'codex'},row,false,ui.quotaRefreshNotice({key:'codex'},row));
   }
-  const matched=cardLink(account), other=cardLink({...account,account_id:'other'});
-  assert.match(matched.textContent,/此账号配额已复验/);assert.equal(other.href,matched.href);
-  assert.match(other.textContent,/查看机器状态/);assert.doesNotMatch(other.textContent,/one@example|此账号配额已复验/);
+  const matched=accountCell(account), other=accountCell({...account,account_id:'other'});
+  assert.match(matched.textContent,/此账号配额已复验/);
+  assert.match(other.textContent,/其他账号/);assert.doesNotMatch(other.textContent,/one@example|此账号配额已复验/);
+  assert(!flatten(other).some(n=>n.tag==='a'),'other account must not link to this recovery');
+  assert.equal(ui.quotaRefreshNotice({key:'codex'},{...account,account_id:'other'},true),null);
+  const scopedState = {...state,settled_account_quota:null,pause:{id:event,failure:{account_fingerprint:'a'.repeat(64)}}};
+  ui.updateQuotaMachineState('held machine',scopedState);
+  assert.match(accountCell(account).textContent,/触发账号与此行一致/);
+  assert.match(accountCell({...account,account_label:'different@example.test'}).textContent,/其他账号/);
+  ui.updateQuotaMachineState('held machine',{...scopedState,pause:{id:event}});
+  assert.match(accountCell(account).textContent,/触发账号未核实/,'current credentials alone do not identify the event');
   for(const change of [{active:{id:'ongoing'}},{pause:{id:'other',probe_attempt:{id:'used'}}},
                        {account:{...state.account,account_quota_pause:{id:'account-pause'}}}]){
     const previous=state;state={...previous,...change};await panel.refresh();
@@ -107,8 +119,8 @@ const assert = require('assert');
   const data={codex:{accounts:[account,{...account,machines:['clear']}]}};
   await Promise.all([ui.refreshQuotaMachineStates(data),ui.refreshQuotaMachineStates(data)]);
   assert.deepEqual(calls.sort(),['clear','held']);
-  assert(ui.quotaRefreshNotice({key:'codex'},account,true).includes('held 自动查询已暂停'));
-  assert(!ui.quotaRefreshNotice({key:'codex'},account,true).includes('clear'));
+  assert(ui.quotaRefreshNotice({key:'codex'},account).includes('held 自动查询已暂停'));
+  assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),null);
   await ui.refreshQuotaMachineStates(data); assert.equal(calls.length,2);
   for(const nextMode of ['failed','http-error','wrong-machine','incomplete']) {
     mode=nextMode; clock+=30001; await ui.refreshQuotaMachineStates(data);
@@ -117,13 +129,13 @@ const assert = require('assert');
   mode='ok'; clock+=30001; await ui.refreshQuotaMachineStates(data);
   // An account-scoped receipt cannot clear a machine-wide hold.
   ui.updateQuotaMachineState('held',{machine:'held',observed_at:new Date(clock).toISOString(),pause_scope:'account',pause:null,active:null});
-  assert(ui.quotaRefreshNotice({key:'codex'},account,true).includes('held 自动查询已暂停'));
+  assert(ui.quotaRefreshNotice({key:'codex'},account).includes('held 自动查询已暂停'));
   mode='deferred'; clock+=30001;
   const single={codex:{accounts:[{...account,machines:['clear']}]}};
   const pending=ui.refreshQuotaMachineStates(single); await tick();
   ui.updateQuotaMachineState('clear',{machine:'clear',observed_at:new Date(clock).toISOString(),pause:{id:'newer'},active:null});
   mode='ok'; release(); await pending;
-  assert(ui.quotaRefreshNotice({key:'codex'},account,true).includes('clear 自动查询已暂停'));
+  assert(ui.quotaRefreshNotice({key:'codex'},account).includes('clear 自动查询已暂停'));
   mode='deferred'; clock+=30001;
   const cancelled=ui.refreshQuotaMachineStates(single); await tick();
   ui.resetQuotaReadings(); await cancelled;
@@ -152,9 +164,9 @@ const assert = require('assert');
     await tick();
     const sample={...account,machines:['alpha']};
     await current.refreshQuotaMachineStates({codex:{accounts:[sample]}});
-    const before=current.quotaRefreshNotice({key:'codex'},sample,true);
+    const before=current.quotaRefreshNotice({key:'codex'},sample);
     releaseCard();await tick();await tick();
-    assert.equal(current.quotaRefreshNotice({key:'codex'},sample,true),before);
+    assert.equal(current.quotaRefreshNotice({key:'codex'},sample),before);
     assert.equal(Boolean(before?.includes('自动查询已暂停')),Boolean(newPause));
     panel.dispose();current.resetQuotaReadings();
   }

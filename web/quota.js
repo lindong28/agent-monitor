@@ -1682,7 +1682,19 @@
       for (const machine of account.machines || []) {
         const state = quotaMachineStates.get(machine);
         const history = failures.some(failure => failure.machine === machine);
-        if (state?.pause) notes.push(`${machine} 自动查询已暂停`);
+        if (state?.pause) {
+          const settled = settledAccountQuota(state);
+          // Without event identity the recovery GET can return today's native login.
+          const original = settled || (state.pause.failure?.account_fingerprint && !state.account?.resolution_reason);
+          const source = original && failureAccountKey(provider, state.account || {});
+          const row = failureAccountKey(provider, account);
+          if (source && row && source === row) {
+            notes.push(settled ? `此账号配额已复验；${machine} 自动查询仍暂停`
+              : `${machine} 自动查询已暂停，触发账号与此行一致`);
+          } else if (!concise) {
+            notes.push(`${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`);
+          }
+        }
         else if ((history || quotaMachineStates.has(machine)) && !state) notes.push(`${machine} 暂停状态未核实`);
       }
       if (concise) return notes.join("；") || null;
@@ -2553,29 +2565,7 @@
       }
       if (refreshNotice) {
         const currentNotice = quotaRefreshNotice(provider, account, true);
-        if (currentNotice) {
-          const pausedMachines = provider.key === 'codex'
-            ? (account.machines || []).filter(machine => quotaMachineStates.get(machine)?.pause) : [];
-          if (!pausedMachines.length) note(currentNotice);
-          else {
-            for (const machine of pausedMachines) {
-              const link = document.createElement('a');
-              link.className = 'quota-history-note';
-              const state = quotaMachineStates.get(machine);
-              const rowKey = failureAccountKey(provider, account);
-              const sameAccount = rowKey && rowKey === failureAccountKey(provider, state.account || {});
-              link.textContent = sameAccount && settledAccountQuota(state)
-                ? `此账号配额已复验；${machine} 自动查询仍暂停：查看机器状态`
-                : sameAccount && state.account.account_quota_pause
-                ? `${machine} 自动查询已暂停：查看此账号与机器的恢复步骤`
-                : `${machine} 自动查询已暂停：查看机器状态与恢复`;
-              link.href = collectionUrl(`#quota-recovery=${encodeURIComponent(machine)}`);
-              cell.appendChild(link);
-            }
-            const unknown = (account.machines || []).filter(machine => quotaMachineStates.has(machine) && !quotaMachineStates.get(machine));
-            if (unknown.length) note(unknown.map(machine => `${machine} 暂停状态未核实`).join('；'));
-          }
-        }
+        if (currentNotice) note(currentNotice);
         const cause = document.createElement("span");
         cause.className = "quota-history-note";
         cause.textContent = refreshNotice;
@@ -2714,8 +2704,11 @@
     const entries = QUOTA_PROVIDERS.flatMap(provider => (rateLimits?.[provider.key]?.accounts || [])
       .filter(account => account.account_state !== "known").map(account => ({provider, account})));
     const warnings = QUOTA_PROVIDERS.map(provider => ({provider, worst: quotaWorstUsage(provider, entries.filter(entry => entry.provider === provider).map(entry => entry.account))})).filter(entry => entry.worst);
-    notice.hidden = !warnings.length;
-    const signature = JSON.stringify(entries) + currentPageUrl();
+    const machines = new Set((rateLimits?.codex?.accounts || []).filter(account => quotaPresence(account) === "in_use")
+      .flatMap(account => account.machines || []));
+    const paused = [...machines].filter(machine => quotaMachineStates.get(machine)?.pause);
+    notice.hidden = !warnings.length && !paused.length;
+    const signature = JSON.stringify([entries, paused]) + currentPageUrl();
     if (notice.dataset.readings === signature) return;
     notice.dataset.readings = signature;
     notice.textContent = "";
@@ -2723,10 +2716,18 @@
       if (worst) notice.appendChild(quotaBandPill(worst.band,
         `${provider.label} · ${worst.machine} · ${worst.spec.key} 已用 ${worst.used}%（${worst.band === "critical" ? "即将用尽" : "余量偏低"}；机器观测 ${worst.updatedAt ? formatDate(worst.updatedAt) : "时间未知"}，不代表当前可用账号）`));
     });
-    const link = document.createElement("a");
-    link.textContent = "查看采集与诊断";
-    link.href = collectionUrl();
-    notice.appendChild(link);
+    if (warnings.length) {
+      const link = document.createElement("a");
+      link.textContent = "查看采集与诊断";
+      link.href = collectionUrl();
+      notice.appendChild(link);
+    }
+    for (const machine of paused) {
+      const link = document.createElement("a");
+      link.textContent = `${machine} 的 Codex 自动查询已暂停，查看机器状态与恢复`;
+      link.href = collectionUrl(`#quota-recovery=${encodeURIComponent(machine)}`);
+      notice.appendChild(link);
+    }
   }
 
   function quotaWorstUsage(provider, accounts) {

@@ -48,11 +48,13 @@ def main():
     counts = {'previews': 0, 'writes': 0, 'provider_requests': 0}
     if args.paused_recovery:
         from agent_monitor.accounts.upstream_controls import Controls
+        from parsers.accounts import Account
         controls = Controls(args.artifacts / 'state/upstream_controls')
         lease = controls.acquire('codex')
         try:
             lease.pause('quotaRefreshFailed', failure={'stage': 'quota_read', 'kind': 'rpc_error',
-                'rpc_code': -32603, 'client_diagnostics': 'fixture startup [middle omitted] TLS fixture final cause',
+                'rpc_code': -32603, 'account_fingerprint': quota_refresh.account_fingerprint('codex', Account('workspace', 'alpha@example.test')),
+                'client_diagnostics': 'fixture startup [middle omitted] TLS fixture final cause',
                 'client_diagnostics_truncated': True, 'client_version': 'fixture/1.0'})
         finally:
             lease.close()
