@@ -16,7 +16,11 @@ from agent_monitor import hub_config
 from agent_monitor.accounts.upstream_controls import Controls
 from agent_monitor.network import automatic_egress, network_policy
 from agent_monitor.quota import codex_quota, quota_refresh, quota_service, quota_unavailable as policy
+
 from parsers import accounts, codex_profiles
+
+
+real_installation = policy.installation
 
 
 WIRE_503 = ("failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage"
@@ -68,7 +72,13 @@ import runpy, sys
 from agent_monitor.network import automatic_egress
 from agent_monitor.quota import quota_unavailable
 automatic_egress.check_renewal_route = lambda env: True
-quota_unavailable.installation = lambda root: "1"*64
+if "--fixture-exporter" in sys.argv:
+    sys.argv.remove("--fixture-exporter")
+    quota_unavailable.hub_config.local_machine = lambda: None
+    quota_unavailable.self_certified_host_identity = lambda: "host"
+    quota_unavailable.exporter_identity = lambda root: "d"*64
+else:
+    quota_unavailable.installation = lambda root: "1"*64
 sys.argv[0] = "agent_monitor.quota.quota_refresh"
 runpy.run_module(sys.argv[0], run_name="__main__")
 """
@@ -295,6 +305,40 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         self.assertEqual(self.count(), 2)
         self.assertNotIn("pause", self.controls.read("codex"))
 
+    def test_granted_roleless_exporter_consumes_only_its_automatic_schedule(self):
+        from agent_monitor.snapshots import exporter
+        ordinary_command = quota_refresh.module_command
+        def exporter_command(*args):
+            command = ordinary_command(*args)
+            return [*command[:3], "--fixture-exporter", *command[3:]]
+        command_patch = mock.patch.object(quota_refresh, "module_command", side_effect=exporter_command)
+        command_patch.start()
+        self.addCleanup(command_patch.stop)
+        patch = mock.patch.object(exporter, "exporter_version", return_value="e"*40)
+        self.addCleanup(patch.stop)
+        patch.start()
+        deployment = "d"*64
+        owner = ("export-slot", "a"*64, "host", deployment)
+        with mock.patch.object(hub_config, "local_machine", return_value=None), \
+                mock.patch.object(policy, "self_certified_host_identity", return_value="host"), \
+                mock.patch.object(policy, "exporter_identity", return_value=deployment), \
+                mock.patch.object(policy, "installation", side_effect=real_installation):
+            self.assertTrue(policy.node_result(self.root, "enable", *owner)["enabled"])
+            state = self.initial()
+            self.due(state)
+            with self.assertRaises(ValueError):
+                policy.node_result(self.root, "revoke", "wrong-slot", *owner[1:])
+            self.successful_response()
+            # gui-quota on a roleless node follows the ordinary manual export.
+            manual = exporter.export_quota(gui_quota=True)
+            self.assertEqual(self.count(), 1)
+            self.assertEqual(manual["rate_limits"]["codex"]["query_state"], "paused")
+            (self.root/"state/quota-collection-at").unlink(missing_ok=True)
+            result = exporter.export_quota(automatic_quota=True)
+            self.assertEqual(self.count(), 2)
+            self.assertEqual(result["rate_limits"]["codex"]["five_hour_pct"], 17)
+            self.assertFalse(policy.node_result(self.root, "revoke", *owner)["enabled"])
+
     def test_unsaved_reading_keeps_the_pause(self):
         state = self.initial()
         self.due(state)
@@ -360,6 +404,35 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         self.assertFalse((self.root / "state/quota-settings.json").exists())
         self.assertFalse((remote / "state/quota-settings.json").exists())
 
+    def test_hub_identifies_a_released_passive_export_slot(self):
+        from agent_monitor.runtime import rollout
+        remote = SimpleNamespace(name="slot", is_self=False, ssh_host="selected-ssh")
+        target = {"root":"/fixture/exporter", "members":["default"], "config":"a"*64,
+                  "hub":None, "machine":"default"}
+        release = {"status":"installed", "targets":{"slot":"selected-ssh"},
+                   "nodes":{"slot":{"status":"installed", "observed":target}}}
+        state = self.root/"state"
+        state.mkdir(exist_ok=True)
+        path = state/"release.json"
+        path.write_text(json.dumps(release))
+        expected = {"machine":"slot", "enabled":False, "applicability":"no_enabled_accounts"}
+        def invoke(command, **_):
+            self.assertIn("--expect-machine slot", command[-1])
+            proof = policy.exporter_identity(self.root, target)
+            if "--expect-exporter " + proof not in command[-1]:
+                raise policy.subprocess.CalledProcessError(1, "fixture")
+            return SimpleNamespace(stdout=json.dumps(expected))
+        with mock.patch.object(hub_config, "is_hub", return_value=True), \
+                mock.patch.object(policy, "topology_identity", return_value="b"*64), \
+                mock.patch.object(rollout, "topology", return_value=SimpleNamespace(machines=[remote])), \
+                mock.patch.object(policy.generation, "read_current_generation", return_value=mock.Mock(meta={"source_host_identity":"host"})), \
+                mock.patch.object(policy.subprocess, "run", side_effect=invoke):
+            for action in ("enable", "status", "revoke"):
+                self.assertEqual(policy.apply_topology(self.root, action), [expected])
+            release["targets"]["slot"] = "other-ssh"
+            path.write_text(json.dumps(release))
+            self.assertIn("error", policy.apply_topology(self.root, "enable")[0])
+
     def test_replacement_ssh_host_cannot_receive_the_grant(self):
         with mock.patch.object(hub_config, "local_machine", return_value="node"), \
                 mock.patch.object(policy, "topology_identity", return_value="hub"), \
@@ -398,3 +471,38 @@ class OriginalEgressTests(unittest.TestCase):
             ip[0] = "203.0.113.18"
             changed = automatic_egress.Batch()
             self.assertNotEqual(policy.original_route(changed, changed.environment(), at), original)
+
+class PassiveExporterTests(unittest.TestCase):
+    def test_admitted_empty_exporter_needs_no_grant(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            (root / "config/machines.json").write_text(json.dumps({"machines": [
+                {"name":"other-label", "ssh_host":"localhost", "self":True}], "retired_names":[]}))
+            with mock.patch.object(hub_config, "local_machine", return_value=None), \
+                    mock.patch.object(policy, "self_certified_host_identity", return_value="host"), \
+                    mock.patch.object(accounts, "CODEX_AUTH", root / "missing"), \
+                    mock.patch.object(codex_profiles, "discover", return_value=[]):
+                target = policy.exporter_identity(root)
+                result = policy.node_result(root, "enable", "admitted", "a"*64, "host", target)
+                self.assertEqual(result, {"machine":"admitted", "enabled":False, "applicability":"no_enabled_accounts"})
+                self.assertFalse(policy.policy_path(root).exists())
+                for host, deployment in [("other", target), ("host", "changed")]:
+                    with self.assertRaises(ValueError):
+                        policy.node_result(root, "enable", "admitted", "a"*64, host, deployment)
+                self.assertFalse(policy.policy_path(root).exists())
+                with self.assertRaises(ValueError):
+                    policy.node_result(root, "enable")
+                with mock.patch.object(policy, "exporter_has_query_account", side_effect=PermissionError):
+                    with self.assertRaises(PermissionError):
+                        policy.node_result(root, "enable", "admitted", "a"*64, "host", target)
+                self.assertFalse(policy.policy_path(root).exists())
+                with mock.patch.object(policy, "exporter_has_query_account", return_value=True):
+                    self.assertTrue(policy.node_result(root, "enable", "admitted", "a"*64, "host", target)["enabled"])
+                with mock.patch.object(policy, "write_message") as writer:
+                    for action in ("status", "enable"):
+                        self.assertEqual(policy.node_result(root, action, "admitted", "a"*64, "host", target), result)
+                    writer.assert_not_called()
+                self.assertFalse(policy.node_result(root, "revoke", "admitted", "a"*64, "host", target)["enabled"])
+                self.assertFalse(json.loads(policy.policy_path(root).read_text())["enabled"])

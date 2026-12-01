@@ -8,12 +8,13 @@ import subprocess
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 from agent_monitor import diagnostics, hub_config
 from agent_monitor.accounts.upstream_controls import Controls
 from agent_monitor.network import automatic_egress, network_policy
-from agent_monitor.paths import PROJECT_ROOT
+from agent_monitor.paths import PROJECT_ROOT, configuration_path
 from agent_monitor.quota import codex_quota, quota_applicability, quota_refresh, quota_settings
 from agent_monitor.quota.quota_messages import write_message
 from agent_monitor.snapshots import generation
@@ -26,13 +27,40 @@ def topology_identity():
     return hashlib.sha256(json.dumps([config["hub"], config["url"]]).encode()).hexdigest()
 
 
-def installation(root):
-    machine = hub_config.local_machine()
-    if not machine:
-        return None
-    identity = [machine, topology_identity(), self_certified_host_identity(),
-                str((Path(root) / "state").resolve())]
+def exporter_identity(root, observed=None):
+    """Reproduce the roleless exporter's last verified deployment identity."""
+    if observed is None:
+        from agent_monitor.runtime.rollout_node import configuration_signature
+        from agent_monitor.snapshots import machine_config
+        config_path = partial(configuration_path, root=root)
+        machines = machine_config.load_machine_config(config_path("machines"), retirement_root=root / "state/generations")
+        observed = {"root": str(root.resolve()), "members": sorted(machines.by_name),
+                    "config": configuration_signature(config_path, None, machine_config._config_json)}
+    return hashlib.sha256(json.dumps([observed["root"], observed["members"], observed["config"]]).encode()).hexdigest()
+
+
+def installation_digest(root, machine, topology, host):
+    identity = [machine, topology, host, str((Path(root) / "state").resolve())]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def installation(root, *, exporter_owner=None):
+    machine = hub_config.local_machine()
+    if machine:
+        topology = topology_identity()
+    else:
+        if exporter_owner is None:
+            try:
+                receipt = json.loads(policy_path(root).read_text())
+            except FileNotFoundError:
+                return None
+            if not isinstance(receipt, dict) or not receipt.get("enabled"):
+                return None
+            exporter_owner = receipt.get("exporter_owner")
+        if not isinstance(exporter_owner, list) or len(exporter_owner) != 2 or not all(exporter_owner):
+            return None
+        topology = [exporter_owner, exporter_identity(root)]
+    return installation_digest(root, machine, topology, self_certified_host_identity())
 
 
 def policy_path(root):
@@ -49,18 +77,26 @@ def enabled(root):
     return value["enabled"] and bool(value.get("installation")) and value["installation"] == installation(root)
 
 
-def change(root, action):
+def change(root, action, *, exporter_owner=None, expected_installation=None):
     path = policy_path(root)
     if action == "status":
         return enabled(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if exporter_owner:
+            try:
+                previous = json.loads(path.read_text())
+            except FileNotFoundError:
+                previous = {}
+            if previous.get("enabled") and previous.get("exporter_owner") != exporter_owner:
+                raise ValueError("该 exporter 当前许可属于不同的拓扑或机器槽位。")
         if action == "enable":
-            binding = installation(root)
-            if not binding:
+            binding = installation(root, exporter_owner=exporter_owner) if exporter_owner else installation(root)
+            if not binding or (expected_installation is not None and binding != expected_installation):
                 raise ValueError("本机未加入所配置的 Monitor 拓扑。")
-            write_message(path, {"version": 1, "enabled": True, "installation": binding})
+            write_message(path, {"version": 1, "enabled": True, "installation": binding,
+                                 **({"exporter_owner": exporter_owner} if exporter_owner else {})})
         elif action == "revoke":
             write_message(path, {"version": 1, "enabled": False})
         else:
@@ -210,11 +246,67 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False):
                 diagnostics.monitor.record_failure("recovery_receipt", exc)
 
 
-def node_result(root, action, machine=None, topology=None, host=None):
+def exporter_has_query_account(root):
+    # Distinguish an empty installation from an unreadable credential or
+    # registry. None of these checks sends a quota request or changes selection.
+    try:
+        native = accounts.codex_account_from_payload(json.loads(accounts.CODEX_AUTH.read_text()))
+    except FileNotFoundError:
+        native = None
+    from parsers import codex_profiles
+    errors = []
+    profiles = codex_profiles.discover(source_errors=errors)
+    if errors:
+        raise ValueError("无法核实 exporter 的账号目录。")
+    selected = quota_settings.read(root)
+    enrolled = {row["profile"] for row in selected["accounts"] if row.get("effective_enabled")}
+    if native:
+        native_home = accounts.CODEX_AUTH.parent.resolve()
+        registered = next((p for p in profiles if p.account and p.home.resolve() == native_home
+                           and p.account["account_id"] == native.account_id and p.account["email"] == native.label), None)
+        if not registered or registered.account["name"] in enrolled:
+            return True
+    return bool(enrolled)
+
+
+def node_result(root, action, machine=None, topology=None, host=None, exporter=None):
     local = hub_config.local_machine()
+    if exporter is not None:
+        if (local is not None or not machine or not topology or host != self_certified_host_identity()
+                or exporter != exporter_identity(root)):
+            raise ValueError("目标 exporter 的物理机器或已部署配置发生变化。")
+        owner = [machine, topology]
+        try:
+            existing = json.loads(policy_path(root).read_text())
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            enabled(root)  # Validate the existing grant before reporting an outcome.
+            if existing["enabled"] and existing.get("exporter_owner") != owner:
+                raise ValueError("该 exporter 当前许可属于不同的拓扑或机器槽位。")
+        revoking_grant = action == "revoke" and existing and existing["enabled"]
+        if not revoking_grant and not exporter_has_query_account(root):
+            return {"machine": machine, "enabled": False, "applicability": "no_enabled_accounts"}
+        binding = installation_digest(root, None, [owner, exporter], host)
+        return {"machine": machine, "enabled": change(root, action, exporter_owner=owner, expected_installation=binding)}
     if machine and (machine != local or topology != topology_identity() or host != self_certified_host_identity()):
         raise ValueError("目标机器或 Monitor 拓扑身份已变化。")
+    if action == "enable" and not local:
+        raise ValueError("请从已接纳此 exporter 的 Hub 启用。")
     return {"machine": local, "enabled": change(root, action)}
+
+
+def released_exporter(root, machine):
+    from agent_monitor.runtime import rollout_node
+    release = rollout_node.read_record(root / "state/release.json") or {}
+    if release.get("status") != "installed" or release.get("targets", {}).get(machine.name) != machine.ssh_host:
+        return None
+    node = release.get("nodes", {}).get(machine.name) or {}
+    observed = node.get("observed") or {}
+    if (node.get("status") == "installed" and "hub" in observed and observed["hub"] is None
+            and observed.get("root") and observed.get("config") and isinstance(observed.get("members"), list)):
+        return exporter_identity(root, observed)
+    return None
 
 
 def apply_topology(root, action):
@@ -226,6 +318,7 @@ def apply_topology(root, action):
     topology = topology_identity()
     results = []
     for machine in machines:
+        exporter = None
         try:
             if machine.is_self:
                 row = node_result(root, action, machine.name, topology, self_certified_host_identity())
@@ -239,14 +332,20 @@ def apply_topology(root, action):
                     current.close()
                 args = ["~/.local/bin/agent-monitor", "quota-503-policy", action, "--expect-machine",
                         machine.name, "--expect-topology", topology, "--expect-host", host]
+                exporter = released_exporter(root, machine)
+                if exporter:
+                    args.extend(["--expect-exporter", exporter])
                 command = args[0] + " " + shlex.join(args[1:])
                 reply = subprocess.run([*sync._SSH_PREFIX, machine.ssh_host, command],
                     text=True, capture_output=True, timeout=20, check=True)
                 row = json.loads(reply.stdout)
-            if (not isinstance(row, dict) or row.get("machine") != machine.name
-                    or type(row.get("enabled")) is not bool
-                    or (action != "status" and row["enabled"] != (action == "enable"))):
+            if not isinstance(row, dict) or row.get("machine") != machine.name or type(row.get("enabled")) is not bool:
                 raise ValueError("未取得绑定本机的授权回执")
+            if "applicability" in row:
+                if not exporter or row["applicability"] != "no_enabled_accounts" or row["enabled"]:
+                    raise ValueError("无法核实 exporter 的查询适用性")
+            elif action != "status" and row["enabled"] != (action == "enable"):
+                raise ValueError("未取得对应的设置回执")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             row = {"machine": machine.name, "error": type(exc).__name__}
         results.append(row)
@@ -260,6 +359,7 @@ def main():
     parser.add_argument("--expect-machine", help=argparse.SUPPRESS)
     parser.add_argument("--expect-topology", help=argparse.SUPPRESS)
     parser.add_argument("--expect-host", help=argparse.SUPPRESS)
+    parser.add_argument("--expect-exporter", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         if args.topology:
@@ -268,7 +368,7 @@ def main():
             if any("error" in row for row in rows):
                 parser.exit(1)
             return
-        row = node_result(PROJECT_ROOT, args.action, args.expect_machine, args.expect_topology, args.expect_host)
+        row = node_result(PROJECT_ROOT, args.action, args.expect_machine, args.expect_topology, args.expect_host, args.expect_exporter)
     except (ValueError, OSError, RuntimeError) as exc:
         parser.exit(1, f"503 复查授权未确认：{exc}\n")
     print(json.dumps(row, ensure_ascii=False))
