@@ -13,6 +13,7 @@ export function countryName(code) {
 }
 
 export async function previewEgress(request, targets, signal, payload = {}) {
+  if (signal.aborted) return null;
   const sending = Array.isArray(targets) && ["batch-start", "batch-retry"].includes(payload.approval_action);
   const needsApproval = Boolean(payload.approval_action);
   const hasRenewals = payload.approval_action === "quota-settings" && targets?.some(account => account.renewal);
@@ -30,7 +31,6 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const controls = node("div", undefined, "codex-account-controls");
   const cancel = node("button", sending ? "取消" : "关闭", "btn");
   cancel.type = "button";
-  cancel.addEventListener("click", () => dialog.close());
   controls.append(cancel);
   const confirm = node("button", needsApproval ? `确认${actionLabel}` : "确认发送", "btn btn-primary");
   confirm.type = "button";
@@ -95,18 +95,32 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   dialog.append(controls);
   document.body.append(dialog);
   const closed = new Promise(resolve => {
-    const abort = () => dialog.close();
-    signal.addEventListener("abort", abort, { once: true });
-    dialog.addEventListener("close", () => {
+    let settled = false;
+    function finish(value) {
+      if (settled) return;
+      settled = true;
       signal.removeEventListener("abort", abort);
-      const accepted = dialog.returnValue === "send" && !signal.aborted;
+      if (dialog.open) dialog.close(value ? "send" : "");
       dialog.remove();
-      resolve(accepted ? receipt : null);
-    }, { once: true });
+      resolve(value);
+    }
+    const abort = () => finish(null);
+    signal.addEventListener("abort", abort, { once: true });
+    cancel.addEventListener("click", abort);
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      abort();
+    });
+    // Chrome may defer the native close event until a background tab is visible.
+    // Only the enabled confirmation button can hand the preview receipt to the caller.
+    confirm.addEventListener("click", () => {
+      if (dialog.open && needsApproval && !confirm.disabled && receipt && !signal.aborted) finish(receipt);
+    });
+    dialog.addEventListener("close", abort, { once: true });
+    dialog.showModal();
+    if (signal.aborted) abort();
   });
-  confirm.addEventListener("click", () => { if (!confirm.disabled) dialog.close("send"); });
-  dialog.showModal();
-  if (signal.aborted) dialog.close();
+  if (!dialog.open) return closed;
   // Do not await the probe before returning the close promise: Cancel/Escape
   // must remain immediate, and late results must not reopen a dismissed dialog.
   request("egress-preview", sending ? {...payload, post_send_reread: true} : payload).then(data => {

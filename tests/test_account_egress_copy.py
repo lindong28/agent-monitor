@@ -16,9 +16,10 @@ class Element {
   setAttribute() {}
   append(...nodes) { this.children.push(...nodes); }
   addEventListener(name, fn) { this.listeners[name]=fn; }
-  remove() {}
+  remove() { this.removals=(this.removals || 0)+1; }
   showModal() { this.open=true; }
-  close() { this.open=false; }
+  // A hidden Chrome tab can close the dialog while deferring its close event.
+  close(value='') { this.open=false; this.returnValue=value; }
   get text() { return this.textContent + this.children.map(child => child.text || child.textContent || "").join("\n"); }
 }
 const body = {children:[], append(node){this.children.push(node);}};
@@ -56,6 +57,40 @@ assert.match(changed.text,/原任务出站设备：US.*旧|原任务出站设备
 assert.match(changed.text,/确认改用 Singapore/);
 assert.match(changed.text,/原预览：192.0.2.1.*本次预览：IP 未知/);
 assert.doesNotMatch(changed.text,/无法取得完整出口时不会继续/);
+
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+for (const action of ['confirm','cancel','escape','abort','late-preview','external-close','invalid-preview']) {
+  const control=new AbortController(), replies=[];
+  let preview;
+  previewEgress(()=>new Promise(resolve=>{preview=resolve}),[],control.signal,{approval_action:'quota-recovery'})
+    .then(value=>replies.push(value));
+  const item=body.children.at(-1), [cancel,confirm]=item.children.at(-1).children;
+  confirm.listeners.click();
+  await tick();
+  assert.equal(item.open,true,'a pending preview cannot be confirmed');
+  assert.deepEqual(replies,[]);
+  if(action!=='late-preview') {
+    preview({targets:[{host:'test.invalid'}],confirmation:action==='invalid-preview'?null:'receipt'});
+    await tick();
+  }
+  if(action==='confirm') {confirm.listeners.click();confirm.listeners.click();}
+  else if(action==='escape') item.listeners.cancel({preventDefault(){}});
+  else if(action==='abort') control.abort();
+  else if(action==='external-close') {item.close('send');item.listeners.close();}
+  else {
+    if(action==='invalid-preview') {confirm.listeners.click();assert.equal(item.open,true);}
+    cancel.listeners.click();
+    if(action==='late-preview')preview({targets:[{host:'test.invalid'}],confirmation:'late'});
+  }
+  await tick();
+  const expected=[action==='confirm'?'receipt':null];
+  assert.deepEqual(replies,expected,action+' must settle before a deferred close event');
+  item.listeners.close();control.abort();confirm.listeners.click();
+  await tick();
+  assert.deepEqual(replies,expected);assert.equal(item.removals,1);
+}
+const aborted=new AbortController();aborted.abort();
+assert.equal(await previewEgress(()=>assert.fail('aborted previews must not start'),[],aborted.signal,{}),null);
 
 '''
         result = subprocess.run(['node', '--input-type=module', '-e', script], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
