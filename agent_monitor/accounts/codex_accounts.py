@@ -2,7 +2,7 @@
 
 import atexit
 import copy
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import fcntl
 import json
 import math
@@ -705,7 +705,7 @@ class Manager:
             raise ActionError("未找到这个账号。", 404)
         return directory
 
-    def read(self, directory):
+    def read(self, directory, *, profile_locked=False):
         try:
             record = json.loads((directory / "profile.json").read_text())
         except (OSError, ValueError):
@@ -726,7 +726,7 @@ class Manager:
                 candidate = self.completed_reauthorization(record, {**recovery, "pause_id": marker["pause_id"]},
                                                            op["candidate_quota"])
                 try:
-                    with lock_file(directory / ".lock"):
+                    with nullcontext() if profile_locked else lock_file(directory / ".lock"):
                         latest = json.loads((directory / "profile.json").read_text())
                         if latest != record:
                             return latest

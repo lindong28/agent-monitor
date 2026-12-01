@@ -224,7 +224,10 @@ def request_quota_refresh(*, timeout=QUOTA_REQUEST_TIMEOUT, blocked_accounts=Non
 def collect():
     """One bounded scheduled job. No dependency on the central server or SSH."""
     from agent_monitor.accounting import rollup
+    from agent_monitor.accounts import settled_resume
+    from agent_monitor.accounts.upstream_controls import Controls
 
+    settled_resume.settle_scheduled(Controls(ROOT / "state/upstream_controls"))
     stamp = ROOT / "state" / "quota-collection-at"
     try:
         last = float(stamp.read_text())

@@ -1079,7 +1079,10 @@
           return usage.known ? `${label}已用 ${usage.used}%` : `${label}未提供`;
         };
         result.textContent = `本次复验（${when(settled.observed_at)}）：${window("5 小时", settled.five_hour_used_pct)}，${window("7 天", settled.seven_day_used_pct)}。`;
-        effect.textContent = value.settled_resume_permitted
+        if (["managed_accounts", "single_account"].includes(value.settled_auto_scope)) {
+          const scope = value.settled_auto_scope === "managed_accounts" ? "此管理端当前及今后的全部受管账号" : "此账号";
+          effect.textContent = `已允许为${scope}自动解除此类暂停。${value.machine} 的下一次采集会核实本笔复验结果与通道风险，符合条件时在本机恢复自动查询。撤销请运行 agent-monitor upstream-holds revoke-auto-settled-resume codex。`;
+        } else effect.textContent = value.settled_resume_permitted
           ? `已获准由维护者在 ${value.machine} 运行 agent-monitor upstream-holds resume-settled codex --profile-id ${a.quota_profile.slice(8)} --pause-id ${pause.id}。命令会重新核验这笔暂停和账号复验结果，通过后恢复机器自动查询。可用 agent-monitor upstream-holds revoke-settled-resume codex --profile-id ${a.quota_profile.slice(8)} 撤销这项许可。`
           : `若需恢复机器自动查询，请维护者核对原设备出口和同通道故障记录。确认可以恢复后，在 ${value.machine} 运行 ${sharedResumeCommand}。该命令只解除这笔共享暂停。`;
       }

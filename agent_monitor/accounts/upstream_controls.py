@@ -335,25 +335,35 @@ class Lease:
 
 def main(argv=None):
     import argparse
+    import subprocess
     import sys
     parser = argparse.ArgumentParser(description="查看或解除本机上游请求暂停；不会调用上游服务。")
     settled_actions = ("allow-settled-resume", "settled-resume-status", "revoke-settled-resume", "resume-settled")
-    parser.add_argument("action", choices=("status", "resume", "allow-browser-recovery", "revoke-browser-recovery", *settled_actions))
+    auto_actions = ("allow-auto-settled-resume", "auto-settled-resume-status", "revoke-auto-settled-resume")
+    parser.add_argument("action", choices=("status", "resume", "allow-browser-recovery", "revoke-browser-recovery", *settled_actions, *auto_actions))
     parser.add_argument("provider", choices=("codex", "claude"))
     parser.add_argument("--pause-id", help="核对原因后，填入 status 显示的当前暂停标识")
     parser.add_argument("--profile-id", help="原账号卡片的 profile UUID")
+    parser.add_argument("--managed-accounts", action="store_true", help="本管理端当前及今后的全部受管 Codex 账号")
     parser.add_argument("--device-fingerprint", help="原设备本机登记返回的指纹")
     from agent_monitor.paths import state_path
     parser.add_argument("--state-root", type=Path, default=state_path("upstream_controls"))
     args = parser.parse_args(argv)
     controls = Controls(args.state_root)
-    if args.action in settled_actions:
+    if args.managed_accounts and args.action not in auto_actions:
+        parser.error("--managed-accounts 仅用于自动解除许可。")
+    if args.action in (*settled_actions, *auto_actions):
         from agent_monitor.accounts import codex_accounts, settled_resume
         if args.provider != "codex" or args.device_fingerprint:
             parser.error("复验后解除暂停的许可只适用于本机 Codex 账号。")
         try:
-            print(settled_resume.operator(controls, args.action, args.profile_id, args.pause_id))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, codex_accounts.ActionError) as exc:
+            if args.action in auto_actions:
+                if args.pause_id:
+                    parser.error("自动许可不接受 --pause-id。")
+                print(settled_resume.auto_operator(controls, args.action, args.profile_id, args.managed_accounts))
+            else:
+                print(settled_resume.operator(controls, args.action, args.profile_id, args.pause_id))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError, codex_accounts.ActionError) as exc:
             print(f"未完成本机暂停处置：{exc}", file=sys.stderr)
             return 1
         return 0

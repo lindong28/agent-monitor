@@ -453,19 +453,16 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertEqual(other.read("codex"), other_before)
         self.assertIn("a" * 64, self.local.read("codex")["rejected_credentials"])
 
-    def test_settled_shared_incident_status_and_operator_permission(self):
-        from contextlib import redirect_stderr, redirect_stdout
-        from io import StringIO
-        from datetime import datetime
-        from agent_monitor.accounts import upstream_controls
-        from agent_monitor.quota import quota_recovery
-        from agent_monitor.snapshots import exporter, generation
-
+    def use_settled_installation(self):
         self.manager.close()
         service_root = self.root
         self.root = service_root / "state"
         self.manager = ca.Manager(self.root / "codex-accounts")
         self.addCleanup(self.manager.close)
+        return service_root
+
+    def seed_settled_incident(self):
+        from datetime import datetime
         account, binding = self.seed()
         pid, event = account["id"], "7" * 32
         self.manager.start_reauthorization(pid, binding, publication=lambda block: nullcontext())
@@ -485,6 +482,21 @@ class ScopedReauthorizationTests(unittest.TestCase):
                 "login_completion": {"success": False,
                     "detail": "error sending request for url (https://auth.openai.com/api/accounts/deviceauth/token)"},
                 "network": {"coverage": "recent_connections_only", "events": [network_event]}}}
+        from agent_monitor.network.client_network import PREVIEW_ORIGINS
+        preview = {"checked_host": "fixture-egress", "generation": 3,
+                   "routes": {origin: "fixture-route" for origin in PREVIEW_ORIGINS},
+                   "targets": [{"host": origin.removeprefix("https://"), "ip": "192.0.2.1", "country_code": "SG"}
+                               for origin in PREVIEW_ORIGINS]}
+        def network_context(operation_id, device_id):
+            return {"operation_id": operation_id, "device": {"id": device_id, "label": "fixture-laptop"},
+                    "preview": copy.deepcopy(preview)}
+        recovery = record["operation"]["recovery"]
+        recovery["original_operation"]["network_context"] = network_context(record["operation"]["id"], "old-pairing")
+        recovery["interrupted_login"]["network_context"] = network_context(old_login, "old-pairing")
+        receipt_route = network_context(record["operation"]["reauthorization_operation_id"], "current-pairing")
+        receipt_route["device"]["recovery_device_fingerprint"] = "f" * 64
+        local["last_recovery"]["network_context"] = receipt_route
+        local["last_recovery"]["request"]["machine"] = "fixture-hub"
         record["operation"]["after"].update(five_hour_used_pct=None, seven_day_used_pct=68)
         record["last_quota"] = dict(record["operation"]["after"])
         failure = {**local["last_pause"]["failure"], "stage": "device_login", "kind": "invalid_result"}
@@ -497,6 +509,22 @@ class ScopedReauthorizationTests(unittest.TestCase):
             ca.write_record(directory / "profile.json", r)
             self.local._save("codex", l)
             controls._save("codex", s)
+
+        install()
+        return directory, record, local, shared, install
+
+    def test_settled_shared_incident_status_and_operator_permission(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from agent_monitor.accounts import upstream_controls
+        from agent_monitor.quota import quota_recovery
+        from agent_monitor.snapshots import exporter, generation
+
+        service_root = self.use_settled_installation()
+        directory, record, local, shared, install = self.seed_settled_incident()
+        pid, event = record["id"], shared["pause"]["id"]
+        probe_at = shared["pause"]["probe_attempt"]["at"]
+        controls = self.manager.controls
 
         def invoke(action, *args):
             out = StringIO()
@@ -578,6 +606,149 @@ class ScopedReauthorizationTests(unittest.TestCase):
             self.assertEqual(launched.returncode, expected, launched.stderr)
         self.assertEqual(controls.read("codex")["last_pause"]["id"], event)
         self.assertNotIn("pause", controls.read("codex"))
+
+    def test_collector_settles_only_with_current_hub_scope_and_same_incident(self):
+        from contextlib import ExitStack, redirect_stdout
+        from io import StringIO
+        from agent_monitor import hub_config
+        from agent_monitor.accounts import settled_resume, upstream_controls
+        from agent_monitor.runtime import hub
+        from agent_monitor.snapshots import generation
+
+        service_root = self.use_settled_installation()
+        self.root.mkdir()
+        controls = self.manager.controls
+        marker = self.root / "hub-machine"
+        marker.write_text("fixture-hub")
+        config = service_root / "hub.json"
+        config.write_text(json.dumps({"schema_version": 1, "hub": "fixture-hub", "url": "http://example.test:39001",
+            "port": 39001, "sync_interval_seconds": 60, "quota_interval_seconds": 3600, "machines": ["fixture-hub", "peer"]}))
+        (self.root / "quota-collection-at").write_text("9999999999")
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(hub_config, "MACHINE_PATH", marker))
+            stack.enter_context(mock.patch.object(hub_config, "CONFIG_PATH", config))
+            stack.enter_context(mock.patch.object(hub, "ROOT", service_root))
+            host = stack.enter_context(mock.patch.object(generation, "self_certified_host_identity", return_value="host-A"))
+            stack.enter_context(mock.patch("agent_monitor.accounting.rollup.run", return_value={}))
+            stack.enter_context(mock.patch("agent_monitor.quota.quota_settings.catalog", return_value=[]))
+            stack.enter_context(mock.patch("agent_monitor.quota.quota_service.rate_limits", side_effect=AssertionError("unexpected provider query")))
+            stack.enter_context(redirect_stdout(StringIO()))
+            def change(action, *, profile=None, managed=False):
+                args = [action, "codex", "--state-root", str(controls.root)]
+                if profile:
+                    args.extend(["--profile-id", profile])
+                if managed:
+                    args.append("--managed-accounts")
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(upstream_controls.main(args), 0)
+                return output.getvalue()
+            def tick():
+                hub.collect()
+                return bool(controls.read("codex").get("pause"))
+
+            self.assertIn("没有生效", change("auto-settled-resume-status"))
+            named = self.account(email="first@example.test", account_id="first-workspace")
+            # The blanket permission is installed before the actual incident account exists.
+            self.assertIn("今后", change("allow-auto-settled-resume", managed=True))
+            directory, record, local, shared, install = self.seed_settled_incident()
+            pid, event = record["id"], shared["pause"]["id"]
+            self.assertEqual(settled_resume.auto_scope(controls, record, "host-A", shared, local), "managed_accounts")
+            self.assertEqual(controls.read("codex"), shared, "read-only status must preserve an existing pause")
+            self.assertFalse(tick())
+            released = controls.read("codex")
+            self.assertEqual(released["last_auto_settlement"]["scope"], "managed_accounts")
+            self.assertEqual(released["last_auto_settlement"]["pause_id"], event)
+            self.assertEqual(released["last_auto_settlement"]["profile_id"], pid)
+            self.assertFalse(tick())
+            self.assertEqual(controls.read("codex"), released, "a duplicate tick must not produce another decision")
+            install()
+            change("allow-auto-settled-resume", profile=named["id"])
+            self.assertTrue(tick(), "narrowing replaces the prior management-wide grant")
+            self.assertIn(pid, change("allow-auto-settled-resume", profile=pid))
+            marker.write_text("peer")
+            self.assertTrue(tick())
+            marker.write_text("fixture-hub")
+            host.return_value = "replacement-hardware"
+            self.assertTrue(tick())
+            host.return_value = "host-A"
+            with mock.patch.object(hub_config, "MACHINE_PATH", service_root / "other" / "hub-machine"):
+                self.assertTrue(tick())
+            with ca.lock_file(directory / ".lock"):
+                self.assertTrue(tick())
+            with controls._lock("codex", threading.Event(), 0):
+                self.assertTrue(tick())
+            with self.local._lock("codex", threading.Event(), 0):
+                self.assertTrue(tick())
+            for candidate in ({**shared, "active": {"id": "another-request"}},
+                    {**shared, "last_recovery": {"request": {"pause_id": event}, "ok": False}},
+                    {**shared, "pause": {**shared["pause"], "id": "9" * 32}},
+                    {**shared, "pause": {**shared["pause"], "failure": {**shared["pause"]["failure"], "http_status": 429}}}):
+                install(s=candidate)
+                self.assertTrue(tick())
+                self.assertEqual(controls.read("codex"), candidate)
+            install()
+            for mutation in ("missing_origin", "changed_quota_exit", "different_operation", "unregistered_device",
+                             "different_device", "foreign_fingerprint", "foreign_hub", "sent_task"):
+                with self.subTest(route=mutation):
+                    r, local_copy = copy.deepcopy(record), copy.deepcopy(local)
+                    start = r["operation"]["recovery"]["original_operation"]["network_context"]
+                    failed = r["operation"]["recovery"]["interrupted_login"]["network_context"]
+                    end = local_copy["last_recovery"]["network_context"]
+                    if mutation == "missing_origin":
+                        del start["preview"]["routes"]["https://auth.openai.com"]
+                    elif mutation == "changed_quota_exit":
+                        end["preview"]["targets"][0]["ip"] = "192.0.2.2"
+                    elif mutation == "different_operation":
+                        end["operation_id"] = "different"
+                    elif mutation == "unregistered_device":
+                        del end["device"]["recovery_device_fingerprint"]
+                    elif mutation == "different_device":
+                        failed["device"]["label"] = "other-device"
+                    elif mutation == "foreign_fingerprint":
+                        start["device"]["recovery_device_fingerprint"] = "e" * 64
+                    elif mutation == "foreign_hub":
+                        local_copy["last_recovery"]["request"]["machine"] = "another-hub"
+                    else:
+                        r["operation"]["recovery"]["original_operation"]["message_status"] = "unknown"
+                    install(r=r, l=local_copy)
+                    self.assertTrue(tick())
+            install()
+            auth_path = directory / "codex/auth.json"
+            auth = json.loads(auth_path.read_text())
+            incomplete = copy.deepcopy(auth)
+            del incomplete["tokens"]["access_token"]
+            ca.write_record(auth_path, incomplete)
+            self.assertTrue(tick(), "identity metadata without a credential cannot authorize automatic settlement")
+            ca.write_record(auth_path, auth)
+            original = directory.rename(self.root / "external-profile")
+            directory.symlink_to(original, target_is_directory=True)
+            self.assertTrue(tick())
+            directory.unlink()
+            original.rename(directory)
+            change("revoke-auto-settled-resume")
+            settled_resume.operator(controls, "allow-settled-resume", pid, None)
+            self.assertTrue(tick(), "a previous permission for a maintainer cannot be spent by the scheduler")
+            self.assertIn("没有生效", change("auto-settled-resume-status"))
+            change("allow-auto-settled-resume", profile=pid)
+            self.assertFalse(tick())
+            self.assertEqual(controls.read("codex")["last_auto_settlement"]["scope"], "single_account")
+            # Reproduce termination between durable settlement and the final profile rename.
+            partial = copy.deepcopy(record)
+            op = record["operation"]
+            partial["operation"] = {"id": op["reauthorization_operation_id"], "stage": "saving",
+                "login_only": True, "candidate_quota": op["after"], "recovery": op["recovery"]}
+            partial.pop("last_quota")
+            no_commit = {**local, "profile_commits": {}}
+            install(r=partial, l=no_commit)
+            self.assertTrue(tick())
+            self.assertEqual(json.loads((directory / "profile.json").read_text())["operation"]["stage"], "saving")
+            install(r=partial)
+            self.assertFalse(tick())
+            saved = json.loads((directory / "profile.json").read_text())
+            self.assertEqual(saved["operation"]["stage"], "succeeded")
+            self.assertEqual(saved["last_quota"], op["after"])
+            self.assertEqual(len(self.spawned), 1, "the only stdio call prepared the initial recovered fixture")
 
     def test_scoped_retained_candidate_commit_is_local_and_releases_shared_lane(self):
         account, binding = self.seed()

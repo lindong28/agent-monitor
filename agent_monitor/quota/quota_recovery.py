@@ -273,9 +273,12 @@ def local_status(*, profile=None, pause_scope=None):
             result = settled_resume.account_quota(shared, account_state, record, account)
             if result:
                 context["settled_account_quota"] = result
-                if (settled_resume.permitted(reader.controls, record, host_identity)
-                        and settled_resume.login_interruption(shared, account_state, record, account)):
-                    context["settled_resume_permitted"] = True
+                if settled_resume.login_interruption(shared, account_state, record, account):
+                    if settled_resume.permitted(reader.controls, record, host_identity):
+                        context["settled_resume_permitted"] = True
+                    automatic = settled_resume.auto_scope(reader.controls, record, host_identity, shared, account_state)
+                    if automatic:
+                        context["settled_auto_scope"] = automatic
         except (AttributeError, KeyError, TypeError):
             pass  # Incomplete local history cannot identify a completed account check.
     if managed_monitor:
