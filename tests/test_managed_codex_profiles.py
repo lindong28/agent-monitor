@@ -757,6 +757,59 @@ import runpy;""")
         self.assertEqual(saved["managed_accounts"][0]["seven_day_pct"], 30)
         self.assertIsNone(controls.read("codex").get("pause"))
 
+    def test_shared_profile_recovery_checks_original_credential_location(self):
+        from agent_monitor.accounts.upstream_controls import Controls
+        from agent_monitor.quota import codex_quota, quota_recovery, quota_refresh
+        from parsers import accounts
+
+        home = self.profile("alpha")
+        auth = home / "auth.json"
+        account = accounts.codex_account(auth)
+        source = codex_quota.recovery_source_digest(auth)
+        controls = Controls(self.root / "state/upstream_controls")
+        lease = controls.acquire("codex")
+        lease.pause("quotaRefreshFailed", failure={"account_profile": "alpha", "source_digest": source,
+            "account_fingerprint": quota_refresh.account_fingerprint("codex", account)})
+        lease.close()
+        pause_id = controls.read("codex")["pause"]["id"]
+        alternate = self.root / "same-account.json"
+        auth.rename(alternate)
+        auth.symlink_to(alternate)
+        with mock.patch.object(exporter, "ROOT", self.root), mock.patch.object(quota_refresh, "load_rate_limits") as run:
+            status = quota_recovery.local_status()
+            self.assertIsNone(status["account"]["account_id"])
+            with self.assertRaises(quota_refresh.LocalUnavailable):
+                quota_service.recover_codex_quota(account.label, pause_id, expected_id=account.account_id, root=self.root, profile="alpha")
+            run.assert_not_called()
+            self.assertNotIn("probe_attempt", controls.read("codex")["pause"])
+            auth.unlink()
+            alternate.rename(auth)
+            self.assertEqual(quota_recovery.local_status()["account"]["account_id"], account.account_id)
+            run.return_value = RateLimits(10, 4102444800, 30, 4102444800, updated_at="2026-11-03T00:00:00Z",
+                                          quota_observation={"source": "active_query"})
+            quota_service.recover_codex_quota(account.label, pause_id, expected_id=account.account_id, root=self.root, profile="alpha")
+            self.assertEqual(run.call_args.kwargs["source_digest"], source)
+        self.assertIsNone(controls.read("codex").get("pause"))
+
+    def test_discovered_account_hold_requires_its_recorded_source(self):
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.quota import quota_refresh
+        from parsers import accounts
+
+        account = accounts.codex_account(self.profile("alpha") / "auth.json")
+        controls = account_holds.controls(self.root / "state", account.account_id, account.label)
+        lease = controls.acquire("codex")
+        lease.pause("quotaRefreshFailed", failure={"account_profile": "alpha",
+            "account_fingerprint": quota_refresh.account_fingerprint("codex", account)})
+        lease.close()
+        pause = controls.read("codex")["pause"]
+        with mock.patch.object(quota_refresh, "load_rate_limits") as run:
+            with self.assertRaisesRegex(quota_refresh.LocalUnavailable, "凭据来源与暂停时不一致"):
+                quota_service.recover_codex_quota(account.label, pause["id"], expected_id=account.account_id,
+                                                  root=self.root, profile="alpha", pause_scope="profile")
+            run.assert_not_called()
+        self.assertEqual(controls.read("codex")["pause"], pause)
+
     def test_legacy_recovery_finds_original_profile_without_switching_native(self):
         from agent_monitor.quota import quota_recovery, quota_refresh
         from agent_monitor.snapshots import generation

@@ -853,6 +853,7 @@ def resolve_recovery_source(failure, root=None, *, discovered=False):
 
 def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None, temporary_503=None):
     """One operator-approved probe; retain the pause until its reading is saved."""
+    from agent_monitor.quota import codex_quota
     root = Path(root) if root is not None else ROOT
     from agent_monitor.accounts.upstream_controls import Controls
     discovered = pause_scope == "profile"
@@ -882,17 +883,18 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
     options = {} if admitted_probe is None else {"admitted_probe": admitted_probe}
     if network_route is not None:
         options["network_route"] = network_route
-    bound_source = None
+    auth_path = home / "auth.json" if home else accounts.CODEX_AUTH
+    bound_source = failure.get("source_digest")
+    if bound_source and bound_source != codex_quota.recovery_source_digest(auth_path):
+        raise quota_refresh.LocalUnavailable("凭据位置与暂停记录不一致，请核对原账号目录。")
     if pause_scope == "account":
         if not profile:
             raise quota_refresh.LocalUnavailable("账号恢复范围无效，未发出请求。")
-        if discovered or not profile.startswith("monitor-"):
-            from agent_monitor.quota import codex_quota
-            bound_source = failure.get("source_digest")
-            if not bound_source or bound_source != codex_quota.recovery_source_digest(home / "auth.json"):
-                raise quota_refresh.LocalUnavailable("凭据来源与暂停时不一致，请核对原账号目录。")
-            options["source_digest"] = bound_source
+        if (discovered or not profile.startswith("monitor-")) and not bound_source:
+            raise quota_refresh.LocalUnavailable("凭据来源与暂停时不一致，请核对原账号目录。")
         options["pause_scope"] = "account"
+    if bound_source:
+        options["source_digest"] = bound_source
     if replacement:
         options["replacement"] = replacement
     if temporary_503:
@@ -943,7 +945,7 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
         auth = home / "auth.json" if home else accounts.CODEX_AUTH
         if temporary_503["source_digest"] != codex_quota.recovery_source_digest(auth):
             raise quota_refresh.LocalUnavailable("503 复查期间账号来源已变化，原暂停保留。")
-    if (source_digest or bound_source) and codex_quota.recovery_source_digest(home / "auth.json") != (source_digest or bound_source):
+    if (source_digest or bound_source) and codex_quota.recovery_source_digest(auth_path) != (source_digest or bound_source):
         raise quota_refresh.LocalUnavailable("探测期间认证来源已变化；未保存读数，暂停保留。")
     if current is None or accounts.quota_identity("codex", current.account_id, current.label) != accounts.quota_identity(
             "codex", account.account_id, account.label):

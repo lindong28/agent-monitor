@@ -14,6 +14,7 @@ const {previewEgress} = await import("data:text/javascript," + encodeURIComponen
 class Element {
   constructor(tag) { this.tag=tag; this.children=[]; this.listeners={}; this.open=true; this.hidden=false; this.disabled=false; this.textContent=""; }
   setAttribute() {}
+  replaceChildren(...nodes) { this.children=nodes; }
   append(...nodes) { this.children.push(...nodes); }
   addEventListener(name, fn) { this.listeners[name]=fn; }
   remove() { this.removals=(this.removals || 0)+1; }
@@ -89,6 +90,30 @@ for (const action of ['confirm','cancel','escape','abort','late-preview','extern
   await tick();
   assert.deepEqual(replies,expected);assert.equal(item.removals,1);
 }
+// Background tabs may delay timers past the receipt's server lifetime.
+let now = Date.now(), requests = 0;
+const realNow = Date.now;
+Date.now = () => now;
+const answers = [];
+previewEgress(async () => ({targets:[{host:'example.test'}], confirmation:'receipt-' + ++requests,
+  confirmation_ttl_seconds:120}), [], signal, {approval_action:'quota-recovery'}).then(value=>answers.push(value));
+await tick();
+const expired=body.children.at(-1), actions=expired.children.at(-1).children;
+now += 121000;
+actions[1].listeners.click();
+await tick();
+assert.deepEqual(answers,[], 'an expired receipt must never be submitted');
+assert.equal(requests,1, 'expiry alone does not request a new preview');
+const retry = actions.find(b=>b.textContent==='重新预览出口');
+assert(retry && !retry.hidden);
+retry.listeners.click();
+await tick();
+assert.equal(requests,2);
+assert.deepEqual(answers,[], 'fresh preview needs a separate explicit confirmation');
+actions[1].listeners.click();
+await tick();
+assert.deepEqual(answers,['receipt-2']);
+Date.now = realNow;
 const aborted=new AbortController();aborted.abort();
 assert.equal(await previewEgress(()=>assert.fail('aborted previews must not start'),[],aborted.signal,{}),null);
 

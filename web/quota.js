@@ -782,7 +782,7 @@
       && !state.account?.account_quota_pause ? result : null;
   }
 
-  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, sourceFailure = null, profile = "", pauseScope = ""} = {}) {
+  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
     const scoped = discoveredProfile || pauseScope === "account";
@@ -849,7 +849,7 @@
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
     panel.append(title, guidance, target, result, loginControls, actions, effect, notice, networkReading, steps, technical);
-    let state = null, busy = false, pendingRequest = null, unrecordedOutcome = false, refreshPending = false;
+    let state = null, busy = false, pendingRequest = null, unrecordedRequest = null, refreshPending = false;
     let reviewingPause = null;
     let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
     const controller = new AbortController();
@@ -1011,6 +1011,7 @@
           missing: ["未找到暂停原账号的凭据", "在目标机器恢复原账号的独立配置后更新状态；无需切换默认登录。"],
           identity_changed: ["当前登录与暂停原账号不同", "同机未找到可匹配的原账号配置。请恢复原账号的独立配置后更新状态，不要用当前账号替代原事故目标。"],
           ambiguous: ["找到多个原账号凭据来源", "请在目标机器核对重复配置，保留明确的恢复来源后更新状态；页面不会代选凭据。"],
+          source_changed: ["暂停原账号的凭据位置已变化", "在目标机器核对并恢复原配置位置后更新状态。"],
           source_inconsistent: ["原账号配置与凭据身份不一致", "请先在目标机器修复独立配置的身份记录，再更新状态；不能将读数保存到另一个账号名下。"],
         };
         const resolved = resolutionCopy[a.resolution_reason];
@@ -1063,7 +1064,7 @@
       }
       if (last && pause?.at && Date.parse(last.observed_at) < pause.at * 1000) result.textContent += " 该检查早于本次暂停，不能证明本次故障已恢复。";
       if (value && !pause && !last) result.textContent = `状态更新：${when(value.observed_at)}。`;
-      if (value && unrecordedOutcome) result.textContent = "最近检查：未取得该次结果记录。当前是否暂停以上方状态为准。";
+      if (value && unrecordedRequest) result.textContent = "最近检查：未取得该次结果记录。当前是否暂停以上方状态为准。";
       if (value?.last_recovery_refusal) {
         const refusal = value.last_recovery_refusal;
         const label = pendingRequest ? "已记录一笔未启动的恢复，当前提交仍待核对" : "最近一次恢复未启动";
@@ -1235,20 +1236,34 @@
           throw new Error("目标机器或账号来源已变化，请在原机器核对账号后更新状态。");
         }
         if (controller.signal.aborted) return;
-        state = value;
+        if (machinePauseId && value.machine !== machine) throw new Error("返回状态的机器与原暂停不符。");
         if (!scoped) updateQuotaMachineState(machine, value, readVersion);
-        if (pendingRequest) {
-          const lastRequest = value.last_recovery?.request;
-          const matched = pendingRequest.id
-            ? [value.last_recovery_refusal?.request_id, value.finished_recovery_request_id, lastRequest?.request_id].includes(pendingRequest.id)
-            : lastRequest?.pause_id === pendingRequest.pause;
-          if (matched) pendingRequest = null;
+        const originalPauseEnded = machinePauseId && value.pause?.id !== machinePauseId;
+        state = originalPauseEnded ? null : value;
+        const submitted = pendingRequest || unrecordedRequest;
+        if (submitted) {
+          const last = value.last_recovery;
+          const matched = submitted.id
+            ? [value.last_recovery_refusal?.request_id, last?.request?.request_id,
+                originalPauseEnded ? null : value.finished_recovery_request_id].includes(submitted.id)
+            : (last?.request?.pause_id || last?.pause_id) === submitted.pause;
+          if (matched) {
+            pendingRequest = unrecordedRequest = null;
+          } else if (originalPauseEnded || (!value.active && !value.pause)) {
+            unrecordedRequest = submitted;
+            pendingRequest = null;
+          }
         }
-        if (pendingRequest && !value.active && !value.pause) {
-          pendingRequest = null;
-          unrecordedOutcome = true;
-        }
-        busy = false; render(value);
+        busy = false;
+        if (originalPauseEnded) {
+          const last = value.last_recovery;
+          const refusal = value.last_recovery_refusal;
+          const originalResult = (last?.request?.pause_id || last?.pause_id) === machinePauseId ? last : null;
+          render({machine, observed_at:value.observed_at, pause:null, active:null, last_recovery:originalResult,
+            last_recovery_refusal:refusal?.pause_id === machinePauseId ? refusal : null});
+          title.textContent = value.pause ? "原暂停记录已更新" : "原暂停已结束";
+          guidance.textContent = value.pause ? "请返回总览核对最新暂停对应的账号，再从该账号行查看恢复。" : "这条记录无需继续恢复。";
+        } else render(value);
         notice.textContent = "";
         document.dispatchEvent?.(new Event("agent-monitor:recovery-state"));
       } catch (error) {
@@ -1370,7 +1385,7 @@
         delete request.source_digest;
         request.operation_id = state.account.login_recovery.operation_id;
       }
-      unrecordedOutcome = false;
+      unrecordedRequest = null;
       busy = true; read.disabled = probe.disabled = relogin.disabled = true;
       panel.setAttribute("aria-busy", "true");
       title.textContent = "正在准备出口确认";
@@ -1494,6 +1509,7 @@
     if (!table.children.length) table.textContent = '';
     const params = new URLSearchParams(window.location?.hash?.slice(1) || '');
     const requestedMachine = params.get('quota-recovery'), pauseId = params.get('pause');
+    const machinePauseId = params.get('machine-pause');
     const sourceFailure = pauseId && (rateLimits?.codex?.refresh_errors || []).find(f =>
       f.machine === requestedMachine && f.pause?.id === pauseId && accountPauseProfile(f));
     const knownMachine = requestedMachine && (
@@ -1501,22 +1517,23 @@
       (rateLimits?.codex?.refresh_errors || []).some(failure => failure.machine === requestedMachine));
     for (const body of Array.from(table.children)) {
       if (!body.quotaRecoveryMachine) continue;
-      if (body.quotaRecoveryMachine !== requestedMachine || body.quotaRecoveryPause !== pauseId ||
-          (body.staleQuotaRecoveryNotice && sourceFailure)) {
+      if (body.quotaRecoveryMachine !== requestedMachine || body.quotaRecoveryPause !== pauseId || (body.machinePauseId || null) !== machinePauseId ||
+          (body.staleQuotaRecoveryNotice && (sourceFailure || (machinePauseId && knownMachine)))) {
         body.quotaRecoveryPanel?.dispose();
         body.remove();
       }
     }
     if (knownMachine && (!pauseId || sourceFailure) && !Array.from(table.children).some(body =>
-        body.quotaRecoveryMachine === requestedMachine && body.quotaRecoveryPause === pauseId)) {
+        body.quotaRecoveryMachine === requestedMachine && body.quotaRecoveryPause === pauseId && body.machinePauseId === machinePauseId)) {
       const body = document.createElement('tbody'), row = document.createElement('tr'), cell = document.createElement('td');
       body.quotaRecoveryMachine = requestedMachine;
       body.quotaRecoveryPause = pauseId;
+      body.machinePauseId = machinePauseId;
       cell.colSpan = 10;
       const heading = document.createElement('h3');
       heading.textContent = sourceFailure ? `${requestedMachine} · ${sourceFailure.account_label} 的配额恢复` : `${requestedMachine} 当前查询状态与恢复`;
       const panel = createRecoveryPanel(requestedMachine, sourceFailure
-        ? {sourceFailure, profile:accountPauseProfile(sourceFailure), pauseScope:"profile"} : {});
+        ? {sourceFailure, profile:accountPauseProfile(sourceFailure), pauseScope:"profile"} : {machinePauseId});
       body.quotaRecoveryPanel = panel;
       body.dataset.quotaRecoveryTarget = requestedMachine;
       cell.append(heading, panel); row.appendChild(cell); body.appendChild(row); table.appendChild(body);
@@ -1527,13 +1544,16 @@
       const failures = rateLimits?.[provider.key]?.refresh_errors || [];
       if (failures.length || old) table.appendChild(quotaFailureDetails(provider, failures, old));
     });
-    if (requestedMachine && pauseId && !sourceFailure && !Array.from(table.children).some(body => body.quotaRecoveryPause === pauseId)) {
+    if (requestedMachine && ((pauseId && !sourceFailure) || (machinePauseId && !knownMachine)) &&
+        !Array.from(table.children).some(body => body.quotaRecoveryMachine === requestedMachine &&
+          body.quotaRecoveryPause === pauseId && (body.machinePauseId || null) === machinePauseId)) {
       const body = document.createElement("tbody"), row = document.createElement("tr"), cell = document.createElement("td");
       body.quotaRecoveryPause = pauseId;
       body.quotaRecoveryMachine = requestedMachine;
+      body.machinePauseId = machinePauseId;
       body.staleQuotaRecoveryNotice = true;
       cell.colSpan = 10;
-      cell.textContent = "这条账号暂停记录已更新。请在概览中查看该账号的最新配额与恢复入口。";
+      cell.textContent = "这条暂停记录已更新。请在概览中查看该账号的最新配额与恢复入口。";
       row.appendChild(cell); body.appendChild(row); table.prepend(body);
     }
     if (!table.children.length) table.textContent = '没有已记录的配额更新异常。';
@@ -1671,32 +1691,41 @@
     return body;
   }
 
+  function codexMachineNotes(provider, account, failures, concise) {
+    const notes = [];
+    for (const machine of account.machines || []) {
+      const state = quotaMachineStates.get(machine);
+      if (state?.pause) {
+        const settled = settledAccountQuota(state);
+        // Without event identity the recovery GET can return today's native login.
+        const original = settled || (state.pause.failure?.account_fingerprint && !state.account?.resolution_reason);
+        const source = original && failureAccountKey(provider, state.account || {});
+        const row = failureAccountKey(provider, account);
+        if (source && row && source === row) {
+          notes.push({machine, pauseId:state.pause.id, text: settled ? `此账号配额已复验；${machine} 自动查询仍暂停`
+            : `${machine} 自动查询已暂停，触发账号与此行一致`});
+        } else if (!concise) {
+          notes.push({text: `${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`});
+        }
+      } else if (!state && (quotaMachineStates.has(machine) || failures.some(f => f.machine === machine))) {
+        notes.push({text: `${machine} 暂停状态未核实`});
+      }
+    }
+    return notes;
+  }
+
+  function quotaAccountFailures(provider, account) {
+    const block = renderedQuotaRateLimits?.[provider.key];
+    return (block?.refresh_errors || []).filter(failure => quotaFailureMatchesAccount(failure, account, block?.accounts || []));
+  }
+
   function quotaRefreshNotice(provider, account, concise = false) {
     if (account.quota_status_reason) return account.quota_status_reason;
     const block = renderedQuotaRateLimits?.[provider.key];
-    const failures = (block?.refresh_errors || []).filter((failure) => quotaFailureMatchesAccount(
-      failure, account, block?.accounts || []));
+    const failures = quotaAccountFailures(provider, account);
     if (quotaPresence(account) !== "in_use") return null;
     if (provider.key === "codex") {
-      const notes = [];
-      for (const machine of account.machines || []) {
-        const state = quotaMachineStates.get(machine);
-        const history = failures.some(failure => failure.machine === machine);
-        if (state?.pause) {
-          const settled = settledAccountQuota(state);
-          // Without event identity the recovery GET can return today's native login.
-          const original = settled || (state.pause.failure?.account_fingerprint && !state.account?.resolution_reason);
-          const source = original && failureAccountKey(provider, state.account || {});
-          const row = failureAccountKey(provider, account);
-          if (source && row && source === row) {
-            notes.push(settled ? `此账号配额已复验；${machine} 自动查询仍暂停`
-              : `${machine} 自动查询已暂停，触发账号与此行一致`);
-          } else if (!concise) {
-            notes.push(`${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`);
-          }
-        }
-        else if ((history || quotaMachineStates.has(machine)) && !state) notes.push(`${machine} 暂停状态未核实`);
-      }
+      const notes = codexMachineNotes(provider, account, failures, concise).map(item => item.text);
       if (concise) return notes.join("；") || null;
       const times = (account.machines || []).flatMap(machine => {
         const state = quotaMachineStates.get(machine);
@@ -2564,8 +2593,20 @@
         }
       }
       if (refreshNotice) {
-        const currentNotice = quotaRefreshNotice(provider, account, true);
-        if (currentNotice) note(currentNotice);
+        if (provider.key === "codex" && !account.quota_status_reason) {
+          for (const item of codexMachineNotes(provider, account, quotaAccountFailures(provider, account), true)) {
+            if (item.machine && item.pauseId) {
+              const link = document.createElement("a");
+              link.className = "quota-history-note";
+              link.textContent = item.text + " · 查看恢复";
+              link.href = collectionUrl("#" + new URLSearchParams({"quota-recovery":item.machine, "machine-pause":item.pauseId}));
+              cell.appendChild(link);
+            } else note(item.text);
+          }
+        } else {
+          const currentNotice = quotaRefreshNotice(provider, account, true);
+          if (currentNotice) note(currentNotice);
+        }
         const cause = document.createElement("span");
         cause.className = "quota-history-note";
         cause.textContent = refreshNotice;

@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 # Transport setup must not impose a shorter cutoff than the existing 120s
 # account send phase. Original RPC/probe deadlines remain authoritative.
 CONNECT_SECONDS = 120
+APPROVAL_TTL_SECONDS = 120
 POLL_SECONDS = 15
 CONTROL_SECONDS = CONNECT_SECONDS + POLL_SECONDS
 LEASE_SECONDS = CONTROL_SECONDS + 5
@@ -157,7 +158,7 @@ class ApprovalStore:
             if len(self._receipts) >= 64:
                 raise NetworkError("待确认的预览过多，请关闭旧窗口后稍候再试。", 429)
             token = secrets.token_urlsafe(32)
-            self._receipts[token] = (now + 120, action, selected, expected)
+            self._receipts[token] = (now + APPROVAL_TTL_SECONDS, action, selected, expected)
             return token
 
     def consume(self, token, action, scope, expected):
@@ -524,7 +525,7 @@ class Route:
             preview = preview if preview is not None else self.preview_context
             if preview is not None:
                 confirmation(preview)
-            self.receipts[token] = (now + 120, action, frozenset(selected), expected, copy.deepcopy(preview))
+            self.receipts[token] = (now + APPROVAL_TTL_SECONDS, action, frozenset(selected), expected, copy.deepcopy(preview))
             return token
 
     def consume(self, token, selected, expected, action="batch-start"):

@@ -644,6 +644,8 @@ class Handler(BaseHTTPRequestHandler):
                         result["approval_action"] = approval_action
                     elif selected:
                         result["confirmation"] = route.issue(selected, payload.get("expected_batch_id"), preview=result)
+                if result.get("confirmation"):
+                    result["confirmation_ttl_seconds"] = client_network.APPROVAL_TTL_SECONDS
             elif path == "/api/codex-accounts/confirm-browser-callback":
                 route = client_network.hub.browser_route(payload.get("connection"))
                 pid, operation = payload.get("id"), payload.get("approval_expected")

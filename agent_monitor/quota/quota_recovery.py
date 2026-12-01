@@ -163,6 +163,9 @@ def local_status(*, profile=None, pause_scope=None):
         {**failure, **({"account_profile": profile} if pause_scope else {})}, exporter.ROOT, **({"discovered": True} if scoped_file else {}))
     from agent_monitor.quota import codex_quota
     replacement_available = False
+    if (not pause_scope and account and failure.get("source_digest")
+            and failure["source_digest"] != codex_quota.recovery_source_digest(auth)):
+        account, resolution_reason = None, "source_changed"
     if scoped_file and state.get("pause"):
         if (not auth or failure.get("account_profile") != profile
                 or failure.get("source_digest") != codex_quota.recovery_source_digest(auth)):

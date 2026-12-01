@@ -377,7 +377,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             quota_identity(provider, account.account_id, account.label).encode()).hexdigest()
         if automatic_profile and source_at_start:
             facts["source_digest"] = source_at_start
-        elif pause_scope == "account" and source_digest:
+        elif probe_pause_id and source_digest:
             facts["source_digest"] = source_digest
         if account_profile is not None:
             facts["account_profile"] = account_profile

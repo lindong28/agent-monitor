@@ -20,7 +20,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
   const followRunning = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-running");
   const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
-  let receipt = null;
+  let receipt = null, deadline = null, expiryTimer;
   const dialog = node("dialog", undefined, "account-egress-dialog");
   dialog.setAttribute("aria-labelledby", "account-egress-title");
   const title = node("h2", needsApproval ? `${actionLabel}前确认出口` : "查看账号请求出口");
@@ -36,6 +36,10 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   confirm.type = "button";
   confirm.disabled = true;
   if (needsApproval) controls.append(confirm);
+  const repreview = node("button", "重新预览出口", "btn btn-primary");
+  repreview.type = "button";
+  repreview.hidden = true;
+  if (needsApproval) controls.append(repreview);
   dialog.append(title, status, results,
     node("p", "分别探测 ChatGPT 业务与认证域名，不携带账号凭据。以下是探测时的出口；后续连接、其他目标或代理切换仍可能改变出口。", "quota-scope"));
   if (["refresh", "refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {
@@ -99,6 +103,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     function finish(value) {
       if (settled) return;
       settled = true;
+      clearTimeout(expiryTimer);
       signal.removeEventListener("abort", abort);
       if (dialog.open) dialog.close(value ? "send" : "");
       dialog.remove();
@@ -114,6 +119,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     // Chrome may defer the native close event until a background tab is visible.
     // Only the enabled confirmation button can hand the preview receipt to the caller.
     confirm.addEventListener("click", () => {
+      if (deadline !== null && Date.now() >= deadline) { expire(); return; }
       if (dialog.open && needsApproval && !confirm.disabled && receipt && !signal.aborted) finish(receipt);
     });
     dialog.addEventListener("close", abort, { once: true });
@@ -123,47 +129,76 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   if (!dialog.open) return closed;
   // Do not await the probe before returning the close promise: Cancel/Escape
   // must remain immediate, and late results must not reopen a dismissed dialog.
-  request("egress-preview", sending ? {...payload, post_send_reread: true} : payload).then(data => {
+  function expire() {
     if (!dialog.open) return;
-    if (!Array.isArray(data.targets) || !data.targets.length) throw new Error("未取得出口信息");
-    if (needsApproval && !data.confirmation) throw new Error("服务未返回本轮出口确认，请重新预览");
-    receipt = data.confirmation || null;
-    status.textContent = `出站设备：${data.checked_host} · 探测不会登录、发送消息或读取额度。`;
-    const oldDevice = data.network_context?.device;
-    const currentDevice = data.network_device;
-    const deviceLabel = device => device ? `${device.label || "未命名设备"}（临时连接 ${String(device.id).slice(0, 8)}）` : "未知";
-    if (payload.recovery_request) {
-      results.append(node("p", oldDevice
-        ? `原任务出站设备：${deviceLabel(oldDevice)} → 本次：${deviceLabel(currentDevice)}`
-        : `原任务未记录网络设备，本次将使用 ${deviceLabel(currentDevice)}。`, "quota-scope"));
-      results.append(node("p", "连接 ID 标识临时网络连接，不是物理机器身份；以下旧值与新值均为预览观测。", "quota-scope"));
-    }
-    for (const target of data.targets) {
-      const row = node("section", undefined, "account-egress-target");
-      row.append(node("h3", target.host === "chatgpt.com" ? "ChatGPT 业务 · chatgpt.com" : "认证 · auth.openai.com"));
-      row.append(node("p", `${target.ip || "IP 未知"} · ${countryName(target.country_code)}`,
-        target.country_code === "CN" ? "account-egress-address is-china" : "account-egress-address"));
-      const previous = data.network_context?.preview?.targets?.find(item => item.host === target.host);
-      if (payload.recovery_request) row.append(node("p", `原预览：${previous?.ip || "IP 未知"} · ${countryName(previous?.country_code)} → 本次预览：${target.ip || "IP 未知"} · ${countryName(target.country_code)}`, "quota-scope"));
-      if (target.country_code === "CN") row.append(node("p", sending ? "出口地区为中国，请确认后再发送。" : "出口地区为中国，请核对后再继续。", "is-china"));
-      if (target.error) row.append(node("p", target.error, "quota-scope"));
-      const observed = new Date(target.observed_at * 1000);
-      row.append(node("p", `观测于 ${Number.isFinite(observed.getTime()) ? observed.toLocaleString("zh-CN") : "未知时间"}${target.cached ? " · 缓存结果" : ""}；${target.retry_after_seconds} 秒后可重新探测。`, "quota-scope"));
-      results.append(row);
-    }
-    const incomplete = data.targets.some(target => !target.ip || !target.country_code);
-    confirm.textContent = incomplete ? `出口信息不完整，仍然${actionLabel}` : `确认${actionLabel}`;
-    if (data.route_change) confirm.textContent = `确认改用 ${deviceLabel(currentDevice)} 并${actionLabel}`;
-    confirm.disabled = false;
-  }).catch(error => {
-    if (!dialog.open) return;
-    const detail = String(error?.message || "出口预览失败").replace(/[。！？；：]+$/u, "");
-    const prefix = payload.recovery_request ? "所选设备的 Agent Monitor 路由桥出口预览未完成"
-      : ["quota-recovery", "quota-auth-recovery", "quota-login-recovery", "quota-settings"].includes(payload.approval_action)
-        ? "目标机器的 Agent Monitor 路由桥出口预览未完成" : "出口 IP 和地区未知";
-    status.textContent = `${prefix}：${detail}；${operationPending}。`;
-    confirm.textContent = "未能确认设备出口，请关闭后重试";
+    clearTimeout(expiryTimer);
+    receipt = null;
     confirm.disabled = true;
+    confirm.hidden = true;
+    repreview.hidden = false;
+    status.textContent = `出口确认已到期，${operationPending}。请重新预览出口后确认。`;
+  }
+  function loadPreview() {
+    deadline = null;
+    confirm.disabled = true;
+    confirm.hidden = false;
+    repreview.hidden = true;
+    results.replaceChildren();
+    status.textContent = `正在探测出口，${operationPending}…`;
+    const started = Date.now();
+    request("egress-preview", sending ? {...payload, post_send_reread: true} : payload).then(data => {
+      if (!dialog.open) return;
+      if (!Array.isArray(data.targets) || !data.targets.length) throw new Error("未取得出口信息");
+      if (needsApproval && !data.confirmation) throw new Error("服务未返回本轮出口确认，请重新预览");
+      receipt = data.confirmation || null;
+      status.textContent = `出站设备：${data.checked_host} · 探测不会登录、发送消息或读取额度。`;
+      const oldDevice = data.network_context?.device;
+      const currentDevice = data.network_device;
+      const deviceLabel = device => device ? `${device.label || "未命名设备"}（临时连接 ${String(device.id).slice(0, 8)}）` : "未知";
+      if (payload.recovery_request) {
+        results.append(node("p", oldDevice
+          ? `原任务出站设备：${deviceLabel(oldDevice)} → 本次：${deviceLabel(currentDevice)}`
+          : `原任务未记录网络设备，本次将使用 ${deviceLabel(currentDevice)}。`, "quota-scope"));
+        results.append(node("p", "连接 ID 标识临时网络连接，不是物理机器身份；以下旧值与新值均为预览观测。", "quota-scope"));
+      }
+      for (const target of data.targets) {
+        const row = node("section", undefined, "account-egress-target");
+        row.append(node("h3", target.host === "chatgpt.com" ? "ChatGPT 业务 · chatgpt.com" : "认证 · auth.openai.com"));
+        row.append(node("p", `${target.ip || "IP 未知"} · ${countryName(target.country_code)}`,
+          target.country_code === "CN" ? "account-egress-address is-china" : "account-egress-address"));
+        const previous = data.network_context?.preview?.targets?.find(item => item.host === target.host);
+        if (payload.recovery_request) row.append(node("p", `原预览：${previous?.ip || "IP 未知"} · ${countryName(previous?.country_code)} → 本次预览：${target.ip || "IP 未知"} · ${countryName(target.country_code)}`, "quota-scope"));
+        if (target.country_code === "CN") row.append(node("p", sending ? "出口地区为中国，请确认后再发送。" : "出口地区为中国，请核对后再继续。", "is-china"));
+        if (target.error) row.append(node("p", target.error, "quota-scope"));
+        const observed = new Date(target.observed_at * 1000);
+        row.append(node("p", `观测于 ${Number.isFinite(observed.getTime()) ? observed.toLocaleString("zh-CN") : "未知时间"}${target.cached ? " · 缓存结果" : ""}；${target.retry_after_seconds} 秒后可重新探测。`, "quota-scope"));
+        results.append(row);
+      }
+      const incomplete = data.targets.some(target => !target.ip || !target.country_code);
+      confirm.textContent = incomplete ? `出口信息不完整，仍然${actionLabel}` : `确认${actionLabel}`;
+      if (data.route_change) confirm.textContent = `确认改用 ${deviceLabel(currentDevice)} 并${actionLabel}`;
+      confirm.disabled = false;
+      if (needsApproval && Number.isFinite(data.confirmation_ttl_seconds)) {
+        // Starting at dispatch also covers time spent returning the receipt to the browser.
+        deadline = started + data.confirmation_ttl_seconds * 1000;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) expire();
+        else expiryTimer = setTimeout(expire, remaining);
+      }
+    }).catch(error => {
+      if (!dialog.open) return;
+      const detail = String(error?.message || "出口预览失败").replace(/[。！？；：]+$/u, "");
+      const prefix = payload.recovery_request ? "所选设备的 Agent Monitor 路由桥出口预览未完成"
+        : ["quota-recovery", "quota-auth-recovery", "quota-login-recovery", "quota-settings"].includes(payload.approval_action)
+          ? "目标机器的 Agent Monitor 路由桥出口预览未完成" : "出口 IP 和地区未知";
+      status.textContent = `${prefix}：${detail}；${operationPending}。`;
+      confirm.textContent = "未能确认设备出口，请关闭后重试";
+      confirm.disabled = true;
+    });
+  }
+  repreview.addEventListener("click", () => {
+    if (dialog.open && !repreview.hidden) loadPreview();
   });
+  loadPreview();
   return closed;
 }

@@ -399,28 +399,41 @@ async function render(changes={}, error=false) {
     assert.equal(saved,1);
     assert.match(visibleText(resumable),/未发出上游请求/);
   }
-  for (const scenario of ['matched','missing','still-paused']) {
+  for (const [scenario, pinned] of [['matched',false],['missing',false],['still-paused',false],
+      ['matched',true],['missing',true],['still-paused',true],['replaced',true]]) {
     let current={...base}, posts=0, continued=0;
     const recovery=require('./web/quota.js')({platform:{document:{createElement:node,dispatchEvent(){}},
       window:{AgentMonitor:{onPageCleanup(){},previewUpstream:async()=>"fixture-confirmation"},confirm:()=>true},fetch:async(url,options)=>{
         if(options?.method==='POST') {
           posts++;
-          current={...base,pause:scenario==='still-paused'?base.pause:null,
+          current={...base,pause:scenario==='still-paused'?base.pause:scenario==='replaced'?{id:'other-pause'}:null,
+            active:scenario==='replaced'?{id:'other-active'}:null,
             last_recovery:scenario==='matched'?{ok:true,request:{pause_id:base.pause.id}}:null};
           throw Error('lost response');
         }
         return {ok:true,json:async()=>current};
       }},formatDate:String});
-    p=recovery.createRecoveryPanel('self',{onContinue:()=>continued++}); await settle();
+    p=recovery.createRecoveryPanel(pinned ? base.machine : 'self', {onContinue:()=>continued++,
+      ...(pinned ? {machinePauseId:base.pause.id} : {})}); await settle();
     await action(p,'probe').click();
     await action(p,'read').click();
     if(scenario==='still-paused') {
       assert.match(p.textContent,/本次检查结果尚未确认/);
       assert(action(p,'continue').hidden); assert(action(p,'probe').disabled);
     } else {
-      assert.match(p.textContent,/当前没有通道暂停/);
+      assert.match(p.textContent, pinned ? (scenario==='replaced' ? /原暂停记录已更新/ : /原暂停已结束/) : /当前没有通道暂停/);
       assert(!action(p,'continue').hidden); await action(p,'continue').click(); assert.equal(continued,1);
-      if(scenario==='missing') assert.match(p.textContent,/未取得该次结果记录/);
+      if(scenario==='missing' || scenario==='replaced') assert.match(p.textContent,/未取得该次结果记录/);
+      if(scenario==='matched') assert.match(p.textContent,/当次成功/);
+      if(pinned && ['missing','replaced'].includes(scenario)) {
+        current.last_recovery = {ok:true, request:{pause_id:'unrelated'}};
+        await action(p,'read').click();
+        assert.match(p.textContent,/未取得该次结果记录/);
+        current.last_recovery = {ok:true, request:{pause_id:base.pause.id}};
+        await action(p,'read').click();
+        assert.match(p.textContent,/当次成功/);
+        assert.doesNotMatch(p.textContent,/未取得该次结果记录/);
+      }
     }
     assert.equal(posts,1,'neither state reconciliation nor continuation repeats a probe');
   }

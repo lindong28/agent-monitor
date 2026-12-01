@@ -97,6 +97,7 @@ class AccountHttpTests(unittest.TestCase):
                 'approval_expected': 'pause-id', 'approval_machine': 'fixture'})
             self.assertEqual(status, 200)
             self.assertTrue(value['confirmation'])
+            self.assertEqual(value['confirmation_ttl_seconds'], server.client_network.APPROVAL_TTL_SECONDS)
             preview.assert_called_once_with(machine)
 
     def test_remote_quota_preview_uses_owning_machine_bridge(self):
