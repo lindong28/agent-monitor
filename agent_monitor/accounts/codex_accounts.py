@@ -1707,6 +1707,8 @@ class Manager:
         failure = {"stage": "account_check" if op["stage"] == "checking" else "quota_read",
             "rpc_code": facts.get("rpc_error_code"), "upstream_code": facts.get("rpc_error_reason"),
             "kind": "rpc_error", **facts.get("rpc_failure", {})}
+        if op["stage"] == "sending":
+            failure["stage"] = "sending"
         if op["stage"] == "login" and (facts.get("login_completion") or {}).get("success") is False:
             failure = {"stage": "browser_login" if op.get("login_method") == "browser" else "device_login", "kind": "invalid_result"}
         lease.pause(reason, failure={**failure,

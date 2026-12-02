@@ -186,6 +186,18 @@ def local_status(*, profile=None, pause_scope=None):
         reader = codex_accounts.manager if codex_accounts.manager.root == home.parent.parent else codex_accounts.Manager(home.parent.parent)
         try:
             record = reader.current_record(home.parent)
+            # Older releases tagged a failed message as a quota read. Bind the
+            # retained sending failure to this pause before projecting its stage.
+            pause = state.get("pause") or {}
+            source_event = pause.get("source") or {}
+            operation = record.get("operation") or {}
+            if (pause.get("reason") == "operationFailed" and failure.get("stage") == "quota_read"
+                    and source_event.get("action") == "send" and source_event.get("profile_id") == record["id"]
+                    and operation.get("id") and source_event.get("operation_id") == operation["id"]
+                    and (operation.get("failure") or {}).get("stage") == "sending"
+                    and operation.get("message_status") == "failed" and operation.get("quota_status") == "not_read"):
+                failure = {**failure, "stage": "sending"}
+                state = {**state, "pause": {**pause, "failure": failure}}
             if (record.get("operation") or {}).get("stage") == "interrupted":
                 state = codex_accounts.local_commit_state(record, state)
                 if (pause_scope and (shared.get("active") or {}).get("recovery_profile") == record["id"]

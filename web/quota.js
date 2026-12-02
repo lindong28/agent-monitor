@@ -644,6 +644,10 @@
     }
     const detail = failure?.failure || {};
     const reason = String(failure?.reason || "");
+    if (detail.stage === "sending") {
+      return {key: "sending", label: "消息发送阶段失败", summary: "发送后的配额未读取",
+        action: "在原账号查看发送记录，并将这次失败的诊断交给该机器的维护者。"};
+    }
     if (detail.kind === "account_mismatch" || reason.includes("登录账号已变化")) {
       return {
         key: "identity",
@@ -732,7 +736,7 @@
       ? "此前官方刷新未确认取得新凭据；本次使用已保存的同账号凭据复验，没有重新申请授权。此前恢复记录仍保留。"
       : "此前官方刷新未确认取得新凭据，之后才执行本次重新授权；此前恢复记录仍保留。");
     if (httpStatus) add(`Monitor HTTP：${httpStatus}（本地接口结果，不是供应商 HTTP 状态）`);
-    add(`停止阶段：${f.stage === "quota_read" ? "读取配额" : f.stage === "device_login" ? "设备授权" : f.stage === "recovery_commit" ? "本地保存与发布" : f.stage || "未记录"}；Codex RPC：${f.rpc_code ?? "未取得"}；上游 HTTP：${f.http_status ?? "未取得"}`);
+    add(`停止阶段：${f.stage === "quota_read" ? "读取配额" : f.stage === "sending" ? "发送消息" : f.stage === "device_login" ? "设备授权" : f.stage === "recovery_commit" ? "本地保存与发布" : f.stage || "未记录"}；Codex RPC：${f.rpc_code ?? "未取得"}；上游 HTTP：${f.http_status ?? "未取得"}`);
     if (f.error_type) add(`错误类别：${f.error_type}${f.errno != null ? ` · errno ${f.errno}` : ""}`);
     if (f.detail) add(`已记录的错误摘要：${f.detail}`);
     if (f.rpc_message && f.rpc_message !== f.detail) add(`RPC message（已脱敏${f.rpc_message_truncated ? "并截断" : ""}）：${f.rpc_message}`);
@@ -959,6 +963,7 @@
         : unchangedAfterRenewal ? "auth-unresolved"
         : lastMatchesPause ? "failed"
         : sourceMismatch ? "source-mismatch"
+        : failure?.stage === "sending" && pause.source?.action === "send" ? "send-failed"
         : failureGuidance?.key === "identity" ? "identity"
         : failureGuidance?.key === "upstream_auth" ? "upstream-auth"
         : failureGuidance?.key === "read_error" ? "read-error"
@@ -977,6 +982,7 @@
         "unknown-outcome": ["本次检查结果尚未确认", "先更新状态核对本次检查的结果，暂不再次提交，避免重复检查。"],
         active: ["已有操作正在进行", "等待当前操作结束后更新状态。已有发送结果和账号选择保留，请勿重复提交。"],
         ready: ["当前没有通道暂停", onContinue ? "可以返回账号操作，核对待完成的查询或发送。已有结果和选择保留，不会自动发起请求。" : "该机器的通道暂停已解除或当前不存在；其他机器和账号的可用性需分别查看。不会自动发送消息。"],
+        "send-failed": ["消息发送阶段失败，通道已暂停", "请在原账号查看该次发送记录。展开排查步骤，可将这次通道暂停交给维护者处理。"],
         "account-blocked": ["此账号有本地限制，不执行恢复查询", a.blocked_reason || "请在账号卡片核对状态；已停用账号不应作为其他账号继续查询的前置条件。"],
         unreadable: ["暂停记录无法读取", "发送仍暂停。先按排查步骤修复状态记录，再更新状态；不能直接清除暂停。"],
         "account-settled": ["账号配额已复验，机器自动查询仍暂停", `${a.account_label} 的原配额任务已完成。其他账号的自动查询和批量任务仍受 ${value?.machine} 的共享暂停保护。`],
@@ -1108,11 +1114,11 @@
       if (!reviewPause.hidden) {
         guidance.textContent = "原设备码轮询已经结束，原消息未发送，配额未读取。现有记录无法排除认证服务的共同故障。可先检查原设备出口，再核对这一笔共享暂停。";
       }
-      help.hidden = !reviewPause.hidden || !(mode === "account-blocked" && layeredPause) && !["local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
+      help.hidden = !reviewPause.hidden || !(mode === "account-blocked" && layeredPause) && !["send-failed", "local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
       resume.hidden = mode !== "ready" || !onContinue;
       read.disabled = busy;
       read.textContent = mode === "active" ? "更新进度" : "更新状态";
-      const primary = !reviewPause.hidden ? reviewPause : !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
+      const primary = !reviewPause.hidden ? reviewPause : !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["send-failed","local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
       for (const button of [read,probe,relogin,commit,reviewPause,help,resume]) button.className = "btn" + (button === primary ? " btn-primary" : "");
       steps.replaceChildren();
       const list = make("ol");
@@ -1130,6 +1136,10 @@
           ? `确认通道故障已处理后，在 ${host} 本机运行：${sharedResumeCommand}。这是既有的人工确认命令，只解除该通道暂停，不查询上游、不解除账号暂停，也不证明上游已恢复。`
           : "通道暂停标识无法核实，先修复状态记录；不能直接解除保护。",
         "处理后点击“更新状态”，按此卡片显示的下一步继续原配额查询。需要重新登录时，使用卡片提供的官方授权入口。"
+      ] : mode === "send-failed" ? [
+        "先在原账号核对消息结果，保留已有的发送前配额读数。重复发送可能再次消耗额度。",
+        "展开技术详情，复制诊断给这台机器的维护者，请其核对原发送记录和出站设备。",
+        sharedResumeCommand ? `维护者确认通道可以恢复后，在 ${host} 运行 ${sharedResumeCommand}，再点“更新状态”查看结果。` : "维护者核实暂停标识后，再决定是否恢复该通道。"
       ] : mode === "local-commit" ? [
         "本次配额复验已有候选结果，但本地核验、保存或正常配额页发布尚未结清，暂停仍保留。",
         !commit.hidden ? "点击“保存已有配额结果”只继续本地保存。若仍失败，保留诊断交由维护者修复，不先重复授权或查询。" : `由维护者核对 ${host} 上本次本地保存/发布错误与原任务的候选观测，修复后利用已有结果处理，不先重复授权或查询。`,

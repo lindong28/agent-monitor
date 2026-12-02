@@ -192,6 +192,10 @@ async function render(changes={}, error=false) {
   p=await render({pause:{id:'new-pause'},last_recovery:{ok:false,request:{pause_id:'old-pause',machine:'fixture-host',account_id:'fixture-id'},failure:{upstream_code:'token_revoked',http_status:401}}});
   assert.doesNotMatch(visibleText(p),/上游认证响应需要核对/);
   assert.match(visibleText(p),/Codex 请求已暂停/);
+  p=await render({pause:{...base.pause,source:{action:'send'},failure:{stage:'sending',kind:'rpc_error'}}});
+  assert.match(visibleText(p),/消息发送阶段失败/);
+  assert.equal(all(p).find(n=>n.attrs?.['data-recovery-action']==='probe').hidden,true);
+  assert.equal(all(p).find(n=>n.attrs?.['data-recovery-action']==='help').hidden,false);
   const failedRecovery = {ok:false,pause_id:'result-pause',
     request:{pause_id:'original-pause',machine:base.machine,account_id:base.account.account_id,account_label:base.account.account_label,profile:'monitor-managed-fixture'},
     failure:{stage:'quota_read',upstream_code:'token_revoked',http_status:401}};

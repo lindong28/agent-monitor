@@ -1670,6 +1670,38 @@ class ReauthorizationTests(unittest.TestCase):
         self.assertEqual(saved["last_quota"], failed["operation"]["candidate_quota"])
         self.assertEqual(json.loads((directory / "profile.json").read_text())["operation"], saved["operation"])
 
+    def test_failed_send_projects_its_bound_stage_without_rewriting_an_old_pause(self):
+        from agent_monitor import diagnostics
+        from agent_monitor.accounts import codex_accounts as ca
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        service_root = self.root
+        self.manager = ca.Manager(service_root / "state/codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, _ = self.seed()
+        directory = self.manager.directory(account["id"])
+        record = self.manager.read(directory)
+        operation = record["operation"]
+        operation.update(refresh_only=False, login_only=False, stage="sending", message_status="failed",
+                         quota_status="not_read", failure={"stage": "sending", "category": "unknown"})
+        lease = mock.Mock()
+        self.manager.pause_operation(lease, record, None, "operationFailed")
+        written = lease.pause.call_args.kwargs
+        self.assertEqual(diagnostics.safe_failure(written["failure"])["stage"], "sending")
+        operation["stage"] = "failed"
+        self.manager.save(directory, record)
+        state = self.manager.controls.read("codex")
+        pause = state["pause"]
+        pause.update(reason="operationFailed", source=written["source"],
+                     failure={**written["failure"], "stage": "quota_read"})
+        with mock.patch.object(exporter, "ROOT", service_root), mock.patch.object(ca, "manager", self.manager):
+            for operation_id, expected in [(operation["id"], "sending"), ("different", "quota_read")]:
+                with self.subTest(operation_id=operation_id):
+                    pause["source"]["operation_id"] = operation_id
+                    self.manager.controls._save("codex", state)
+                    self.assertEqual(quota_recovery.local_status()["pause"]["failure"]["stage"], expected)
+                    self.assertEqual(self.manager.controls.read("codex")["pause"]["failure"]["stage"], "quota_read")
+
     def test_shared_recovery_after_child_exit_requires_its_own_closed_peer_and_probe(self):
         from contextlib import nullcontext
         from agent_monitor.accounts import codex_accounts as ca
