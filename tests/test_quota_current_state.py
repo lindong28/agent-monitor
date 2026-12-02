@@ -55,6 +55,15 @@ const assert=require('node:assert/strict');
   ui.renderQuotaDiagnostics(data);
   assert.equal(flatten(table).find(n=>n.className==='quota-recovery-panel'),panel);
   assert.equal(calls.length,1,'snapshot refresh must not restart checks or discard the card');
+  ui.updateQuotaMachineState('held machine',null);
+  const unknownCell=ui.quotaUpdatedCell({key:'codex'},account,false,ui.quotaRefreshNotice({key:'codex'},account));
+  const diagnostic=flatten(unknownCell).find(n=>n.tag==='a' && n.textContent.includes('查看状态与诊断'));
+  assert(diagnostic,'failed machine read must leave an actionable link on the affected row');
+  const query=new URLSearchParams(new URL(diagnostic.href,'http://fixture').hash.slice(1));
+  assert.equal(query.get('quota-recovery'),'held machine');assert.equal(query.size,1);
+  state={...state,pause:null};
+  await panel.refresh();
+  assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),null);
   const event='7'.repeat(32);
   state={...state, pause:{id:event,probe_attempt:{id:'used'}},account:{account_id:'a',account_label:'one@example.test'},
     settled_account_quota:{shared_pause_id:event,observed_at:account.updated_at,seven_day_used_pct:68,five_hour_used_pct:null}};

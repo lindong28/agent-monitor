@@ -326,6 +326,14 @@ def local_status(*, profile=None, pause_scope=None):
 def read_status(machine, *, profile=None, pause_scope=None):
     if machine.is_self:
         return local_status(**({"profile": profile, "pause_scope": pause_scope} if pause_scope is not None else {}))
+    if getattr(machine, "quota_device_fingerprint", None):
+        from agent_monitor.quota import device_recovery
+        route, identity, _ = device_recovery.connected(machine)
+        options = {}
+        if pause_scope is not None:
+            validate_selection(profile, pause_scope)
+            options = {"profile": profile, "pause_scope": pause_scope}
+        return device_recovery.exchange(route, identity, "status", options, 15)
     command = "~/.local/bin/agent-monitor quota-recover --status"
     if pause_scope is not None:
         validate_selection(profile, pause_scope)
@@ -368,7 +376,7 @@ def preview_egress(machine):
 
 
 
-def local_recovery(value, *, network_route=None):
+def local_recovery(value, *, network_route=None, pinned_endpoint=None):
     from agent_monitor.snapshots import exporter
     from agent_monitor.quota import quota_service
     from agent_monitor.snapshots import generation
@@ -390,7 +398,9 @@ def local_recovery(value, *, network_route=None):
         selected_controls = account_holds.controls(exporter.ROOT / "state", value["account_id"], value["account_label"])
     try:
         # Scope observations without choosing a different endpoint or proxy policy.
-        if network_route:
+        if pinned_endpoint:
+            route = pinned_endpoint
+        elif network_route:
             network_route.require()
             with network_policy.using_route(network_route.endpoint):
                 route = network_policy.child_environment(os.environ, scope=uuid.uuid4().hex)[network_policy.INTERNAL]
@@ -440,12 +450,20 @@ def local_recovery(value, *, network_route=None):
     return receipt
 
 
-def run(machine, value, *, network_route=None):
+def run(machine, value, *, network_route=None, device_confirmation=None):
     """Configured machine only; uncertain remote outcomes are never retried."""
     from agent_monitor.snapshots import sync
     validate_request(value)
     if machine.name != value["machine"]:
         raise ValueError("目标机器不一致")
+    if not machine.is_self and getattr(machine, "quota_device_fingerprint", None):
+        from agent_monitor.quota import device_recovery
+        route, identity, _ = device_recovery.connected(machine)
+        if not device_confirmation or route is not device_confirmation[0]:
+            raise device_recovery.DeviceUnavailable("设备连接已变化，请重新预览出口并确认。")
+        return device_recovery.exchange(route, identity, "recover", {"request": value, "ticket": device_confirmation[1]}, 70)
+    if device_confirmation:
+        raise ValueError("设备登记已变化，请重新确认。")
     if machine.is_self:
         return local_recovery(value, **({"network_route": network_route} if network_route else {}))
     if network_route:

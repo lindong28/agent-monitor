@@ -46,6 +46,18 @@ class MachineConfigTests(unittest.TestCase):
                     with self.assertRaises(MachineConfigError):
                         load_machine_config(path)
 
+    def test_device_enrollment_requires_unique_valid_fingerprints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "machines.json"
+            rows = [{"name": name, "ssh_host": name, "self": name == "local",
+                     "quota_device_fingerprint": digit * 64} for name, digit in [("local", "a"), ("remote", "b")]]
+            for key, error in [("short", "SHA-256"), ("a" * 64, "duplicate quota device")]:
+                with self.subTest(key=key):
+                    rows[1]["quota_device_fingerprint"] = key
+                    path.write_text(json.dumps({"machines": rows, "retired_names": []}))
+                    with self.assertRaisesRegex(MachineConfigError, error):
+                        load_machine_config(path)
+
     def test_public_default_config_declares_only_local_machine(self):
         source = Path(__file__).resolve().parents[1] / "config/machines.json"
         with tempfile.TemporaryDirectory() as tmp:

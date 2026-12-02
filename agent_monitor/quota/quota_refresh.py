@@ -367,8 +367,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         if provider == "codex" and child is not None:
             route = env.get(network_policy.INTERNAL, "")
             username = urlsplit(route).username or ""
-            scoped = username.removeprefix("agent-monitor.")
-            if route and (automatic_batch or (len(scoped) == 32 and all(c in "0123456789abcdef" for c in scoped))):
+            scoped = username.startswith("agent-monitor.") and network_policy.is_operation_scope(username.removeprefix("agent-monitor."))
+            if route and (automatic_batch or scoped):
                 facts["network"] = {**diagnostics.safe_network(network_policy.observations(route)),
                     "scope": "automatic_batch" if automatic_batch else "recovery_operation"}
             else:

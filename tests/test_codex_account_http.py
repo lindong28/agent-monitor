@@ -100,6 +100,16 @@ class AccountHttpTests(unittest.TestCase):
             self.assertEqual(value['confirmation_ttl_seconds'], server.client_network.APPROVAL_TTL_SECONDS)
             preview.assert_called_once_with(machine)
 
+    def test_unavailable_legacy_preview_cannot_issue_approval(self):
+        from agent_monitor.quota import quota_recovery
+        machine = SimpleNamespace(name="fixture", is_self=False)
+        with mock.patch.object(server.sync, "load_machine_config", return_value=SimpleNamespace(by_name={"fixture": machine})), \
+                mock.patch.object(quota_recovery, "preview_egress", side_effect=quota_recovery.EgressPreviewError("fixture unavailable")):
+            status, result = self.request("/egress-preview", {"approval_action": "quota-recovery",
+                "approval_scope": ["fixture", "account"], "approval_expected": "pause-id", "approval_machine": "fixture"})
+            self.assertEqual(status, 503)
+            self.assertNotIn("confirmation", result)
+
     def test_remote_quota_preview_uses_owning_machine_bridge(self):
         machine = SimpleNamespace(name='macbook', ssh_host='macbook', is_self=False)
         config = SimpleNamespace(by_name={'macbook': machine})

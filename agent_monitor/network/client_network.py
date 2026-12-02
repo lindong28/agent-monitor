@@ -146,7 +146,7 @@ class ApprovalStore:
         self._lock = threading.RLock()
         self._receipts = {}
 
-    def issue(self, action, scope, expected):
+    def issue(self, action, scope, expected, *, context=None):
         if not isinstance(action, str) or not action or not isinstance(scope, (list, tuple, set)):
             raise NetworkError("出口确认范围无效。", 400)
         selected = frozenset(scope)
@@ -158,14 +158,15 @@ class ApprovalStore:
             if len(self._receipts) >= 64:
                 raise NetworkError("待确认的预览过多，请关闭旧窗口后稍候再试。", 429)
             token = secrets.token_urlsafe(32)
-            self._receipts[token] = (now + APPROVAL_TTL_SECONDS, action, selected, expected)
+            self._receipts[token] = (now + APPROVAL_TTL_SECONDS, action, selected, expected, context)
             return token
 
     def consume(self, token, action, scope, expected):
         with self._lock:
             receipt = self._receipts.pop(token, None) if isinstance(token, str) else None
-            if not receipt or receipt[0] <= time.monotonic() or receipt[1:] != (action, frozenset(scope), expected):
+            if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, frozenset(scope), expected):
                 raise NetworkError("出口确认已失效或与本次操作不符，请重新查看出口并确认。")
+            return receipt[4]
 
 
 def authority(value):
@@ -256,6 +257,8 @@ class Route:
         self.egress_cache, self.egress_lock = {}, threading.Lock()
         self.capabilities = set(capabilities)
         self.preview_context = None
+        self.quota_machine = None
+        self.quota_report = None
         self.facts = {"policy": "chromium-system", "coverage": "unavailable", "events": []}
         route = self
 
@@ -437,6 +440,11 @@ class Route:
                     revoked.ready.set()
                 return
             item = self.pending.get(channel)
+            if item and item.kind == "quota-recovery-device-v1" and not item.done.is_set():
+                if self.quota_machine and isinstance(value, dict):
+                    item.observation = value
+                item.ready.set()
+                return
             if item and item.kind == "browser_callback" and not item.done.is_set():
                 if isinstance(value, str) and value in {"ready", "busy", "unavailable", "identity", "closed"}:
                     item.observation = value
@@ -491,6 +499,8 @@ class Route:
                 value = {"channel": item.id, "target": item.target, "scope": item.scope}
                 if item.kind == "browser_callback":
                     return {"type": item.kind, "channel": item.id, "callback": item.confirmation}
+                if item.kind == "quota-recovery-device-v1":
+                    return {"type": item.kind, "channel": item.id, "quota": item.confirmation}
                 if item.kind in {"observe", "configuration"}:
                     value["type"] = item.kind
                 if item.confirmation:
@@ -638,7 +648,11 @@ def handle(handler):
             if not isinstance(capabilities, list) or len(capabilities) > 8 or any(not isinstance(x, str) for x in capabilities):
                 raise NetworkError("连接端能力标识无效。", 400)
             route = hub.register(data.get("label"), capabilities, data.get("recovery_device_key"))
+            if isinstance(data.get("quota_machine"), str) and data.get("recovery_device_key"):
+                from agent_monitor.quota import device_recovery
+                device_recovery.accept_registration(data["quota_machine"], route)
             handler._send_json({"id": route.id, "control": route.control,
+                                **({"quota_machine": route.quota_machine} if route.quota_machine else {}),
                                 **({"recovery_device_registered": True} if data.get("recovery_device_key") else {}),
                                 "connection": {"id": route.id, "capability": route.browser, "label": route.label}})
             return True
@@ -648,9 +662,17 @@ def handle(handler):
         route = hub.get(handler.headers.get("X-Connection-ID"), authorization[7:], control=True)
         if handler.command == "POST" and path == "/api/client-network/next":
             handler._send_json(route.next())
+        elif handler.command == "POST" and path == "/api/client-network/quota-status":
+            from agent_monitor.quota import device_recovery
+            length = int(handler.headers.get("Content-Length", "0"))
+            if not route.quota_machine or not 0 < length <= 1024:
+                raise NetworkError("设备未登记或上报内容无效。", 403)
+            device_recovery.receive_report(route, json.loads(handler.rfile.read(length)))
+            handler._send_json({"received": True})
         elif handler.command == "POST" and path in ("/api/client-network/observed", "/api/client-network/failed"):
             length = int(handler.headers.get("Content-Length", "0"))
-            if not 0 < length <= 32768:
+            limit = 512 * 1024 if route.quota_machine and path.endswith("/observed") else 32768
+            if not 0 < length <= limit:
                 raise NetworkError("设备回执大小无效。", 400)
             data = json.loads(handler.rfile.read(length))
             if not isinstance(data, dict) or not isinstance(data.get("channel"), str):

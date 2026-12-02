@@ -195,11 +195,15 @@ def close():
 atexit.register(close)
 
 
+def is_operation_scope(scope):
+    return isinstance(scope, str) and re.fullmatch(r"(?:auto-)?[a-f0-9]{32}", scope) is not None
+
+
 def child_environment(base, scope=None):
     env = dict(base)
     route = endpoint()
     if scope is not None:
-        if not re.fullmatch(r"(?:auto-)?[a-f0-9]{32}", scope):
+        if not is_operation_scope(scope):
             raise ValueError("invalid network operation scope")
         address = urllib.parse.urlsplit(route)
         if (address.username or "").startswith("agent-monitor.auto-"):

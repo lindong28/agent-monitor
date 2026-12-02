@@ -133,7 +133,7 @@
           const timer = setTimeout(abort, 20000);
           const read = beginQuotaMachineRead(machine);
           try {
-            const response = await fetch(`/api/quota-recovery?${new URLSearchParams({machine})}`,
+            const response = await fetch(`/api/quota-recovery?${new URLSearchParams({machine, summary:"1"})}`,
               {headers:{"X-Agent-Monitor":"action"}, signal:attempt.signal});
             if (!response.ok) throw new Error("状态读取失败");
             const value = await response.json();
@@ -973,7 +973,7 @@
         prior_connections_only: "路由桥仅记录到此前的连接，轮询中断原因尚未确认。由维护者核对原出站设备和 Hub 的连接记录；需要重新授权时，由账号本人完成官方授权。",
       })[a.login_transport_evidence] || "";
       const copyText = {
-        unknown: ["暂时无法确认恢复状态", "先更新状态。读取失败期间不能检查配额；下方技术详情可能是此前的记录。"],
+        unknown: ["暂时无法确认恢复状态", `点击“更新状态”只重新读取 ${machine} 的本地记录。若仍失败，可在“技术详情与复制诊断”中把机器和失败阶段交给维护者。连接恢复后在这里更新，即可查看是否有需要处理的暂停。`],
         "unknown-outcome": ["本次检查结果尚未确认", "先更新状态核对本次检查的结果，暂不再次提交，避免重复检查。"],
         active: ["已有操作正在进行", "等待当前操作结束后更新状态。已有发送结果和账号选择保留，请勿重复提交。"],
         ready: ["当前没有通道暂停", onContinue ? "可以返回账号操作，核对待完成的查询或发送。已有结果和选择保留，不会自动发起请求。" : "该机器的通道暂停已解除或当前不存在；其他机器和账号的可用性需分别查看。不会自动发送消息。"],
@@ -1111,7 +1111,7 @@
       help.hidden = !reviewPause.hidden || !(mode === "account-blocked" && layeredPause) && !["local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
       resume.hidden = mode !== "ready" || !onContinue;
       read.disabled = busy;
-      read.textContent = ["unknown", "unknown-outcome"].includes(mode) ? "重新读取状态" : mode === "active" ? "更新进度" : "更新状态";
+      read.textContent = mode === "active" ? "更新进度" : "更新状态";
       const primary = !reviewPause.hidden ? reviewPause : !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
       for (const button of [read,probe,relogin,commit,reviewPause,help,resume]) button.className = "btn" + (button === primary ? " btn-primary" : "");
       steps.replaceChildren();
@@ -1708,7 +1708,7 @@
           notes.push({text: `${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`});
         }
       } else if (!state && (quotaMachineStates.has(machine) || failures.some(f => f.machine === machine))) {
-        notes.push({text: `${machine} 暂停状态未核实`});
+        notes.push({machine, text: `${machine} 暂停状态未核实`});
       }
     }
     return notes;
@@ -2595,11 +2595,13 @@
       if (refreshNotice) {
         if (provider.key === "codex" && !account.quota_status_reason) {
           for (const item of codexMachineNotes(provider, account, quotaAccountFailures(provider, account), true)) {
-            if (item.machine && item.pauseId) {
+            if (item.machine) {
               const link = document.createElement("a");
               link.className = "quota-history-note";
-              link.textContent = item.text + " · 查看恢复";
-              link.href = collectionUrl("#" + new URLSearchParams({"quota-recovery":item.machine, "machine-pause":item.pauseId}));
+              link.textContent = item.text + (item.pauseId ? " · 查看恢复" : " · 查看状态与诊断");
+              const target = new URLSearchParams({"quota-recovery":item.machine});
+              if (item.pauseId) target.set("machine-pause", item.pauseId);
+              link.href = collectionUrl("#" + target);
               cell.appendChild(link);
             } else note(item.text);
           }

@@ -158,7 +158,7 @@ class Manager:
             raise ValueError("目标机器身份变化，未采纳状态；请先重新采集确认来源。")
         return {**status, "machine": machine.name}
 
-    def recover(self, machine, value, *, network_route=None):
+    def recover(self, machine, value, *, network_route=None, device_confirmation=None):
         """Admit and persist one recovery receipt while recovery_scope is held."""
         from agent_monitor.snapshots import generation
         from agent_monitor.quota import quota_recovery
@@ -180,7 +180,8 @@ class Manager:
         if (before.get("blocked_reason") or status.get("active") or (status.get("pause") or {}).get("probe_attempt")
                 or (status.get("pause") or {}).get("id") != value["pause_id"]):
             return {"ok": False, "error": before.get("blocked_reason") or "暂停状态已变化或仍有操作，请重新读取状态。"}, 409
-        receipt = quota_recovery.run(machine, value, **({"network_route": network_route} if network_route else {}))
+        receipt = quota_recovery.run(machine, value, **({"network_route": network_route} if network_route else {}),
+                                     **({"device_confirmation": device_confirmation} if device_confirmation else {}))
         if receipt.get("ok"):
             block = receipt.get("block") or {}
             if (receipt.get("source_host_identity") != meta["source_host_identity"]

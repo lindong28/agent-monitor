@@ -1,7 +1,8 @@
-"""Connector on the browser device; no account files are read."""
+"""Browser-device network connector, with optional owner-enrolled quota recovery."""
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,6 +11,7 @@ import re
 import signal
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import os
@@ -86,6 +88,10 @@ class Connector:
         self.sockets, self.workers = set(), set()
         self.reports = queue.Queue(maxsize=16)
         self.registration = None
+        self.quota_machine = None
+        self.quota_fingerprint = None
+        self.quota_approvals = client_network.ApprovalStore()
+        self.egress_cache, self.egress_lock = {}, threading.Lock()
         self.hub_forward = None
         self.browser_callbacks = browser_callback_transport.CallbackForwards(self.server)
         ssh_target = browser_callback_transport.configured_ssh_target(self.server)
@@ -102,12 +108,18 @@ class Connector:
                 *([client_network.BROWSER_CALLBACK_CAPABILITY] if callback_supported else []),
                 *([client_network.RECOVERY_DEBUG_CAPABILITY] if recovery_debug else [])]}
             direct_secure = parsed.scheme == "https" or parsed.hostname in ("127.0.0.1", "::1", "localhost")
+            from agent_monitor.quota import device_recovery
+            fingerprint = hashlib.sha256(device_key.encode()).hexdigest() if device_key else None
+            local_machine = device_recovery.enrolled_local(fingerprint)
+            privileged = {**data, "recovery_device_key": device_key}
+            if local_machine:
+                privileged.update(quota_machine=local_machine, capabilities=[*data["capabilities"], device_recovery.CAPABILITY])
             if device_key and not direct_secure and ssh_target:
                 # A LAN HTTP route carries no long-lived device proof. SSH is
                 # the same verified Mac-to-Hub route used for official callbacks.
                 try:
                     self.hub_forward = browser_callback_transport.HubForward(ssh_target, parsed.port or 80)
-                    self.registration = self.request("register", {**data, "recovery_device_key": device_key})
+                    self.registration = self.request("register", privileged)
                 except (OSError, client_network.NetworkError):
                     if self.hub_forward:
                         self.hub_forward.close()
@@ -115,13 +127,23 @@ class Connector:
                     # Other tasks can still use the ordinary unprivileged pairing.
             if not self.registration:
                 if device_key and direct_secure:
-                    data["recovery_device_key"] = device_key
+                    data = privileged
                 self.registration = self.request("register", data)
+            if local_machine and (self.hub_forward or direct_secure) and self.registration.get("quota_machine") == local_machine:
+                self.quota_machine, self.quota_fingerprint = local_machine, fingerprint
         except BaseException:
             if self.hub_forward:
                 self.hub_forward.close()
             self.pair_server.server_close()
             raise
+
+    @property
+    def endpoint(self):
+        return self.local_route
+
+    def require(self):
+        if self.stopped.is_set() or not self.quota_machine:
+            raise client_network.NetworkError("设备配额连接已关闭。")
 
     def headers(self):
         if not self.registration:
@@ -354,6 +376,14 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
     def forward(self, task):
         upstream = tunnel = None
         try:
+            if task.get("type") == "quota-recovery-device-v1":
+                from agent_monitor.quota import device_recovery
+                try:
+                    answer = {"value": device_recovery.execute(self, task.get("quota"))}
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, client_network.NetworkError):
+                    answer = {"refused": True}
+                self.request("observed", {"channel": task["channel"], "observation": answer})
+                return
             if task.get("type") == "browser_callback":
                 result = self.browser_callbacks.command(task.get("callback"), self.registration["id"])
                 self.request("observed", {"channel": task["channel"], "observation": result})
@@ -436,7 +466,17 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
         print(f"设备网络已连接到 {self.server}。可回到账号页面点击「开始新一轮」，页面会自动准备连接。", flush=True)
         print("批次发送及其出口预览使用本机网络。前台模式需保持命令运行。", flush=True)
         try:
+            next_report = 0
             while not self.stopped.is_set():
+                if self.quota_machine and time.monotonic() >= next_report:
+                    from agent_monitor.quota import device_recovery
+                    next_report = time.monotonic() + device_recovery.REPORT_INTERVAL
+                    if device_recovery.enrolled_local(self.quota_fingerprint) == self.quota_machine:
+                        try:
+                            self.request("quota-status", device_recovery.local_report())
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, client_network.NetworkError):
+                            # Existing pairing work continues; stale quota reports expire at the Hub.
+                            pass
                 task = self.request("next")
                 if not task:
                     continue

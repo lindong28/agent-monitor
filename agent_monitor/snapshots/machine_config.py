@@ -26,9 +26,13 @@ class Machine:
     name: str
     ssh_host: str
     is_self: bool
+    quota_device_fingerprint: str | None = None
 
     def as_config_dict(self):
-        return {"name": self.name, "ssh_host": self.ssh_host, "self": self.is_self}
+        result = {"name": self.name, "ssh_host": self.ssh_host, "self": self.is_self}
+        if self.quota_device_fingerprint:
+            result["quota_device_fingerprint"] = self.quota_device_fingerprint
+        return result
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,9 @@ def load_machine_config(path=DEFAULT_CONFIG_PATH, *, retirement_root=_DEFAULT_RE
     names = [machine.name for machine in machines]
     if len(set(names)) != len(names):
         raise MachineConfigError("duplicate machine name")
+    devices = [m.quota_device_fingerprint for m in machines if m.quota_device_fingerprint]
+    if len(set(devices)) != len(devices):
+        raise MachineConfigError("duplicate quota device fingerprint")
     ssh_hosts = [machine.ssh_host.casefold() for machine in machines]
     if len(set(ssh_hosts)) != len(ssh_hosts):
         raise MachineConfigError("duplicate ssh_host pull target")
@@ -111,7 +118,7 @@ def load_machine_config(path=DEFAULT_CONFIG_PATH, *, retirement_root=_DEFAULT_RE
             f"persistently retired machine name cannot be active: {sorted(persistently_reused)}"
         )
     if local is not None:
-        machines = tuple(Machine(m.name, m.ssh_host, m.name == local)
+        machines = tuple(Machine(m.name, m.ssh_host, m.name == local, m.quota_device_fingerprint)
                          for m in machines if m.name in hub_names)
     if sum(machine.is_self for machine in machines) != 1:
         raise MachineConfigError("machine config must contain exactly one self machine")
@@ -242,7 +249,7 @@ def persisted_retired_names(root):
 
 def machine_config_fingerprint(machine):
     canonical_json = json.dumps(
-        machine.as_config_dict(),
+        {"name": machine.name, "ssh_host": machine.ssh_host, "self": machine.is_self},
         ensure_ascii=False,
         separators=(",", ":"),
         sort_keys=True,
@@ -262,7 +269,7 @@ def admit_machine(config, name, recorded_fingerprint):
 def _parse_machine(payload, index):
     if not isinstance(payload, dict):
         raise MachineConfigError(f"machines[{index}] must be an object")
-    unknown_fields = set(payload) - _MACHINE_FIELDS
+    unknown_fields = set(payload) - _MACHINE_FIELDS - {"quota_device_fingerprint"}
     missing_fields = _MACHINE_FIELDS - set(payload)
     if unknown_fields:
         raise MachineConfigError(f"unknown machine fields at index {index}: {sorted(unknown_fields)}")
@@ -274,7 +281,11 @@ def _parse_machine(payload, index):
     is_self = payload["self"]
     if type(is_self) is not bool:
         raise MachineConfigError(f"machines[{index}].self must be a boolean")
-    return Machine(name=name, ssh_host=ssh_host, is_self=is_self)
+    fingerprint = payload.get("quota_device_fingerprint")
+    if "quota_device_fingerprint" in payload and (
+            not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)):
+        raise MachineConfigError("quota_device_fingerprint must be a SHA-256 fingerprint")
+    return Machine(name=name, ssh_host=ssh_host, is_self=is_self, quota_device_fingerprint=fingerprint)
 
 
 def _validated_name(value, field):

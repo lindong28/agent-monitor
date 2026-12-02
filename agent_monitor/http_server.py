@@ -23,6 +23,7 @@ from socketserver import TCPServer
 from agent_monitor.accounts import codex_accounts
 from agent_monitor.network import account_egress
 from agent_monitor.network import client_network
+from agent_monitor.quota import device_recovery
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
@@ -602,6 +603,7 @@ class Handler(BaseHTTPRequestHandler):
                             and isinstance(scope[3], str) and scope[3].startswith("monitor-") and "profile" not in scope[4:]):
                         raise codex_accounts.ActionError("Monitor 账号恢复需要确认原任务的设备网络，请更新页面。", 409)
                     expected = payload.get("approval_expected")
+                    device_ticket = None
                     if (not isinstance(scope, list) or not scope or
                             any(not isinstance(item, str) or not item for item in scope)):
                         raise codex_accounts.ActionError("预览确认范围无效。")
@@ -614,13 +616,22 @@ class Handler(BaseHTTPRequestHandler):
                         if machine is None:
                             raise codex_accounts.ActionError("预览目标机器未配置。")
                         from agent_monitor.quota import quota_recovery
-                        try:
-                            result = quota_recovery.preview_egress(machine)
-                        except quota_recovery.EgressPreviewError as exc:
-                            raise codex_accounts.ActionError(str(exc), 503) from exc
+                        if approval_action in recovery_actions and not machine.is_self and getattr(machine, "quota_device_fingerprint", None):
+                            route, identity, _ = device_recovery.connected(machine)
+                            result = device_recovery.exchange(route, identity, "preview", {
+                                "action": approval_action, "scope": scope, "pause": expected}, 25)
+                            device_ticket = result.pop("device_confirmation")
+                            expected = [expected, scope, route.id, device_ticket]
+                        else:
+                            try:
+                                result = quota_recovery.preview_egress(machine)
+                            except quota_recovery.EgressPreviewError as exc:
+                                raise codex_accounts.ActionError(str(exc), 503) from exc
                     else:
                         result = account_egress.preview()
                     result["confirmation"] = UPSTREAM_APPROVALS.issue(approval_action, scope, expected)
+                    if device_ticket:
+                        result["confirmation"] += "." + device_ticket
                     result["approval_action"] = approval_action
                     result["approval_scope"] = scope
                 else:
@@ -851,6 +862,7 @@ class Handler(BaseHTTPRequestHandler):
             scope = quota_recovery.approval_scope(value)
             route = None
             context = None
+            device_confirmation = None
             if quota_recovery.is_monitor_recovery(value.get("profile"), value.get("pause_scope")):
                 if not machine.is_self or not hub.is_hub():
                     raise ValueError("配对设备恢复只支持账号所在 Hub。")
@@ -861,7 +873,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 if raw.get("connection"):
                     raise ValueError("此来源的恢复须使用账号所在机器的网络。")
-                UPSTREAM_APPROVALS.consume(raw.get("confirmation"), quota_recovery.approval_action(value), scope, value["pause_id"])
+                token = raw.get("confirmation")
+                expected = value["pause_id"]
+                if not machine.is_self and getattr(machine, "quota_device_fingerprint", None):
+                    device, _, _ = device_recovery.connected(machine)
+                    if not isinstance(token, str) or token.count(".") != 1:
+                        raise client_network.NetworkError("请先预览并确认该设备的出口。", 409)
+                    token, ticket = token.split(".")
+                    expected = [expected, scope, device.id, ticket]
+                    device_confirmation = (device, ticket)
+                UPSTREAM_APPROVALS.consume(token, quota_recovery.approval_action(value), scope, expected)
         except codex_accounts.ActionError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=exc.status)
             return
@@ -906,7 +927,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True, "login_pending": True, "account": account}, status=202)
                     return
                 submitted = True
-                receipt, status = QUOTA_REFRESH.recover(machine, value, **({"network_route": route} if route else {}))
+                receipt, status = QUOTA_REFRESH.recover(machine, value, **({"network_route": route} if route else {}),
+                                                        **({"device_confirmation": device_confirmation} if device_confirmation else {}))
                 self._send_json(receipt, status=status)
             except (codex_accounts.ActionError, client_network.NetworkError, ValueError) as exc:
                 if not submitted or isinstance(exc, codex_accounts.RecoveryNotStarted):
@@ -1069,10 +1091,19 @@ class Handler(BaseHTTPRequestHandler):
                     profile, pause_scope = _first(query, "profile", ""), _first(query, "pause_scope", "")
                     quota_recovery.validate_selection(profile, pause_scope)
                     options = {"profile": profile, "pause_scope": pause_scope}
+                if not options and not machine.is_self and getattr(machine, "quota_device_fingerprint", None) and _first(query, "summary", "") == "1":
+                    _, identity, report = device_recovery.connected(machine)
+                    if report["clear"]:
+                        self._send_json({"machine": machine.name, "source_host_identity": identity,
+                                         "observed_at": report["observed_at"], "pause": None, "active": None}, send_body=send_body)
+                        return
                 self._send_json(QUOTA_REFRESH.recovery_status(machine, **options), send_body=send_body)
+            except device_recovery.DeviceUnavailable as exc:
+                diagnostics.monitor.record_failure("admission", exc)
+                self._send_json({"error": str(exc)}, status=503, send_body=send_body)
             except Exception as exc:
                 diagnostics.monitor.record_failure("admission", exc)
-                self._send_json({"error": "未取得可核验的当前状态；暂停未解除，未发出上游请求。"}, status=503, send_body=send_body)
+                self._send_json({"error": f"未取得 {machine.name} 可核验的当前状态。请维护者检查该设备的连接和采集身份，再更新状态。此次读取未发出上游请求。"}, status=503, send_body=send_body)
             return
         if parsed.path == "/api/codex-accounts":
             self._handle_codex_accounts(parsed.path, send_body=send_body)

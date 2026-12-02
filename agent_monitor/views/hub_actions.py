@@ -30,7 +30,7 @@ def forward(method, path, query, payload, *, target, session_factory=None):
     if not supports(method, path):
         return 404, {'error': '未找到此操作。'}
     keys = ({'ack', 'approval'} if path == '/api/refresh' else
-            {'machine', 'profile', 'pause_scope'} if method == 'GET' and path == '/api/quota-recovery' else
+            {'machine', 'profile', 'pause_scope', 'summary'} if method == 'GET' and path == '/api/quota-recovery' else
             {'machine'} if method == 'GET' and path == '/api/quota-settings' else set())
     if set(query) - keys:
         return 400, {'error': '操作参数无效；未发出请求。'}

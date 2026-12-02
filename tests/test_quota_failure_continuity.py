@@ -15,7 +15,7 @@ from parsers import accounts, RateLimits
 
 class FailureContinuityTests(unittest.TestCase):
     def test_batch_facts_survive_pause_but_are_not_account_observations(self):
-        for mode in ("failed", "unavailable", "success", "unscoped", "missing_route", "missing_batch_route"):
+        for mode in ("failed", "device_recovery", "unavailable", "success", "unscoped", "missing_route", "missing_batch_route"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 route = "http://agent-monitor.auto-" + "a" * 32 + ":SECRET_ROUTE@127.0.0.1:9"
@@ -32,6 +32,8 @@ class FailureContinuityTests(unittest.TestCase):
                      "route": "PROXY 127.0.0.1:8000", "result": "connected"}]}
                 if mode == "unavailable":
                     observations = {"coverage": "unavailable"}
+                if mode == "device_recovery":
+                    batch = None
                 if mode == "unscoped":
                     batch = None
                     env[network_policy.INTERNAL] = "http://agent-monitor:SECRET_ROUTE@127.0.0.1:9"
@@ -60,7 +62,7 @@ class FailureContinuityTests(unittest.TestCase):
                     self.assertEqual(facts["network"]["coverage"], "unavailable")
                 else:
                     observe.assert_called_once_with(route)
-                    self.assertEqual(facts["network"]["scope"], "automatic_batch")
+                    self.assertEqual(facts["network"]["scope"], "recovery_operation" if mode == "device_recovery" else "automatic_batch")
                     self.assertEqual(facts["network"]["coverage"], observations["coverage"])
                 if mode == "failed":
                     self.assertEqual(facts["network"]["events"][0]["target"], "https://fixture.test")
