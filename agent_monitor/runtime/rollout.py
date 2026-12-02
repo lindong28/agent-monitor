@@ -22,6 +22,18 @@ from agent_monitor.snapshots.machine_config import load_machine_config
 ROOT = PROJECT_ROOT
 check_reservation = rollout_node.check_reservation
 
+# SSH's noninteractive python3 may be older than the installed Monitor runtime.
+# Resolve the installed CLI independently of the release payload, also on older nodes.
+_REMOTE_PYTHON = """\
+import os
+from pathlib import Path
+import sys
+entry = Path('~/.local/bin/agent-monitor').expanduser().resolve()
+runtime = entry.parent / '.venv/bin/python'
+python = str(runtime) if runtime.is_file() and os.access(runtime, os.X_OK) else sys.executable
+os.execv(python, [python, '-c', *sys.argv[1:]])
+"""
+
 
 def topology():
     config = load_machine_config()
@@ -52,7 +64,7 @@ def node(machine, action, *, revision=None, release_id=None, observed=None):
             raise ValueError('Invalid SSH destination in machine configuration.')
         command = ['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                    '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2', machine.ssh_host,
-                   shlex.join(['python3', '-c', script, encoded])]
+                   shlex.join(['python3', '-c', _REMOTE_PYTHON, script, encoded])]
     try:
         result = subprocess.run(command, capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL, timeout=1900 if action == 'apply' else 60)

@@ -2,16 +2,58 @@
 from contextlib import ExitStack, redirect_stdout
 import copy
 import io
+import os
+import shlex
 import json
 from pathlib import Path
 import tempfile
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
 from agent_monitor.runtime import deploy, rollout, rollout_node
 from agent_monitor.snapshots.machine_config import Machine, MachineConfig
 from agent_monitor.snapshots.machine_config import _config_json
+
+
+class RemoteRuntimeTests(unittest.TestCase):
+    def test_release_uses_installed_interpreter_or_system_for_minimal_exporter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            checkout = home / 'monitor install'
+            checkout.mkdir()
+            entry = checkout / 'agent-monitor'
+            entry.touch()
+            cli = home / '.local/bin/agent-monitor'
+            cli.parent.mkdir(parents=True)
+            cli.symlink_to(entry)
+            runtime = checkout / '.venv/bin/python'
+            runtime.parent.mkdir(parents=True)
+            # Replace only the SSH hop. Exercise the coordinator's command and receipt.
+            node_script = home / 'inspect.py'
+            node_script.write_text(
+                "import json, sys\n"
+                "request = json.loads(sys.argv[1])\n"
+                "print('AGENT_MONITOR_RELEASE_RESULT=' + json.dumps({"
+                "'ok': True, 'observed': [sys.executable, request['action']]}))\n")
+            run = subprocess.run
+
+            def local_transport(command, **kwargs):
+                self.assertEqual(command[0], 'ssh')
+                return run(shlex.split(command[-1]), env={**os.environ, 'HOME': directory}, **kwargs)
+
+            system_python = subprocess.check_output(
+                ['python3', '-c', 'import sys; print(sys.executable)'], text=True).strip()
+            machine = Machine('device', 'device', False)
+            with mock.patch.object(rollout_node, '__file__', str(node_script)), \
+                    mock.patch.object(rollout.subprocess, 'run', side_effect=local_transport):
+                for installed in (False, True):
+                    with self.subTest(installed=installed):
+                        if installed:
+                            runtime.symlink_to(sys.executable)
+                        self.assertEqual(rollout.node(machine, 'inspect'),
+                                         [str(runtime) if installed else system_python, 'inspect'])
 
 
 class GitPredicateTests(unittest.TestCase):
