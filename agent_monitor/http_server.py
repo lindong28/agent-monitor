@@ -616,7 +616,7 @@ class Handler(BaseHTTPRequestHandler):
                         if machine is None:
                             raise codex_accounts.ActionError("预览目标机器未配置。")
                         from agent_monitor.quota import quota_recovery
-                        if approval_action in recovery_actions and not machine.is_self and getattr(machine, "quota_device_fingerprint", None):
+                        if approval_action in recovery_actions and getattr(machine, "quota_device_fingerprint", None) and not machine.is_self:
                             route, identity, _ = device_recovery.connected(machine)
                             result = device_recovery.exchange(route, identity, "preview", {
                                 "action": approval_action, "scope": scope, "pause": expected}, 25)
@@ -875,7 +875,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("此来源的恢复须使用账号所在机器的网络。")
                 token = raw.get("confirmation")
                 expected = value["pause_id"]
-                if not machine.is_self and getattr(machine, "quota_device_fingerprint", None):
+                if getattr(machine, "quota_device_fingerprint", None) and not machine.is_self:
                     device, _, _ = device_recovery.connected(machine)
                     if not isinstance(token, str) or token.count(".") != 1:
                         raise client_network.NetworkError("请先预览并确认该设备的出口。", 409)
@@ -1091,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
                     profile, pause_scope = _first(query, "profile", ""), _first(query, "pause_scope", "")
                     quota_recovery.validate_selection(profile, pause_scope)
                     options = {"profile": profile, "pause_scope": pause_scope}
-                if not options and not machine.is_self and getattr(machine, "quota_device_fingerprint", None) and _first(query, "summary", "") == "1":
+                if not options and getattr(machine, "quota_device_fingerprint", None) and not machine.is_self and _first(query, "summary", "") == "1":
                     _, identity, report = device_recovery.connected(machine)
                     if report["clear"]:
                         self._send_json({"machine": machine.name, "source_host_identity": identity,

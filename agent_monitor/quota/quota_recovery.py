@@ -456,7 +456,7 @@ def run(machine, value, *, network_route=None, device_confirmation=None):
     validate_request(value)
     if machine.name != value["machine"]:
         raise ValueError("目标机器不一致")
-    if not machine.is_self and getattr(machine, "quota_device_fingerprint", None):
+    if getattr(machine, "quota_device_fingerprint", None) and not machine.is_self:
         from agent_monitor.quota import device_recovery
         route, identity, _ = device_recovery.connected(machine)
         if not device_confirmation or route is not device_confirmation[0]:
