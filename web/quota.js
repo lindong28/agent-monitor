@@ -787,7 +787,7 @@
       && !state.account?.account_quota_pause ? result : null;
   }
 
-  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
+  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
     const scoped = discoveredProfile || pauseScope === "account";
@@ -1211,6 +1211,8 @@
       add("本地身份记录不证明上游登录有效。状态更新只读本地记录，不查询上游。检查配额使用本次确认的出站路径，不会发送或重发消息。");
       if (pause) {
         add(`当前暂停：${pause.id}；已记录的错误摘要：${pause.failure?.detail || "未记录，原因未核实"}`);
+        const routeNote = quotaPauseRouteNote?.(pause);
+        if (routeNote) add(routeNote);
         describeDiagnosticSummary(add, pause.failure?.detail);
       }
       add("诊断包含账号、机器、路径和地址。对外分享前请核对接收者及内容，不要直接公开发布。");

@@ -902,13 +902,14 @@ assert(nodes["#codex-account-notice"].textContent.includes("当前没有配额�
 window.location.search = "";
 const pauses = {id:"shared", source:{profile_id:"a"}};
 const origin = {id:"b", email:"b@example.test", account_id:"workspace-b", eligible:true};
-let returnToWork, focused = null, reads = 0, failRead = false;
+let returnToWork, routeNote, focused = null, reads = 0, failRead = false;
 Node.prototype.focus = function() {focused = this;};
 window.AgentMonitor.ensureTimezone = async () => {};
 window.AgentMonitor.createRecoveryPanel = (machine, options) => {
   assert.equal(machine, "self");
   assert.equal(options.profile, undefined, "checking the shared pause must not target the blocked card");
   returnToWork = options.onContinue;
+  routeNote = options.quotaPauseRouteNote;
   return new Node();
 };
 draftStore.clear();
@@ -945,10 +946,26 @@ async function checkCardReturn() {
   assert(nodes["#codex-account-notice"].textContent.includes("更新本地状态"));
 
   failRead = false;
-  currentAccounts = [origin];
+  const at = "2026-12-03T09:42:05Z";
+  const event = {scope:"b".repeat(32), target:"https://chatgpt.com", result:"confirmed_generation_changed", at};
+  const trace = {last_request:"account/rateLimits/read", last_request_at:at, rpc_failure:{stage:"quota_read", rpc_code:-32603},
+    network:{coverage:"recent_connections_only", events:[event]}};
+  currentAccounts = [{...origin, last_failure:{id:"last-failed", stage:"failed", diagnostics:trace}}];
   currentBatch = {id:"original", items:[{profile_id:"b", operation:{stage:"failed"}}]};
   view.update({accounts:currentAccounts, quota_batch:currentBatch, upstream_pause:pauses});
   nodes["#codex-pause-recovery"].listeners.click();
+  const failurePause = {source:{profile_id:"b", operation_id:"last-failed"}};
+  assert.match(routeNote(failurePause), /出口确认已失效/);
+  assert(text(list).includes("出口确认已失效"), "the original account also shows its saved observation");
+  assert(!routeNote({source:{profile_id:"b", operation_id:"different"}}));
+  for (const bad of [{...event, at:"2026-12-02T00:00:00Z"}, {...event, target:"https://auth.openai.com"},
+                     {...event, scope:""}]) {
+    trace.network.events = [bad];
+    assert(!routeNote(failurePause), "unrelated connections must not explain the quota failure");
+  }
+  trace.network.events = [event, {...event, scope:"different"}];
+  assert(!routeNote(failurePause));
+  trace.network.events = [event];
   await returnToWork();
   assert.equal(focused, nodes["#codex-quota-retry"], "pending work still leads to continuation");
   currentBatch.items[0].operation.stage = "succeeded";

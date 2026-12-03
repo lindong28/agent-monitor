@@ -34,7 +34,7 @@ const ui = require('./web/quota.js')({platform:{document:{createElement:node,dis
   }},formatDate:String});
 async function render(changes={}, error=false) {
   value={...base,...changes};fail=error;
-  const p=ui.createRecoveryPanel();
+  const p=ui.createRecoveryPanel("self", {quotaPauseRouteNote:pause=>pause.id==="fixture-pause" ? "本次操作的路由桥记录：出口确认已失效。" : ""});
   await new Promise(r=>setImmediate(r));
   return p;
 }
@@ -74,6 +74,7 @@ async function render(changes={}, error=false) {
   assert.match(report.value,/fixture-host/);
   assert.match(report.value,/-32603/);
   assert.match(report.value,/本次未自动补读配额：原配额查询已到截止时间/);
+  assert.match(report.value,/出口确认已失效/);
   assert.doesNotMatch(report.value,/原始原因|原始失败/);
   assert.match(report.value,/512/);
   assert.match(report.value,/公开/);

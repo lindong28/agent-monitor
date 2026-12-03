@@ -151,9 +151,24 @@ function element(tag, text, className) {
   return node;
 }
 
+function quotaRouteNote(diag) {
+  if (diag?.last_request !== "account/rateLimits/read" || diag.rpc_failure?.stage !== "quota_read") return "";
+  const network = diag.network;
+  const events = network?.events;
+  if (network?.coverage !== "recent_connections_only" || network.scope === "automatic_batch" || !Array.isArray(events)) return "";
+  const scope = events[0]?.scope;
+  if (!/^[a-f0-9]{32}$/.test(scope) || !events.every(event => event?.scope === scope)) return "";
+  const requestedAt = Date.parse(diag.last_request_at);
+  const changed = events.some(event => event.target === "https://chatgpt.com"
+    && event.result === "confirmed_generation_changed" && Date.parse(event.at) >= requestedAt);
+  return changed ? "配额读取发出后，本次操作的路由桥记录到 ChatGPT 业务连接的出口确认已失效。可在通道恢复面板重新核对原设备的出口。" : "";
+}
+
 function appendRpcFailure(section, diag, label = "请求错误") {
   const rpc = diag?.rpc_failure;
   const retry = diag?.quota_retry;
+  const note = quotaRouteNote(diag);
+  if (note) section.append(element("p", note, "quota-scope"));
   if (rpc?.quota_retry_blocked) section.append(element("p", `本次未自动补读配额：${rpc.quota_retry_blocked}。`, "quota-scope"));
   if (retry) section.append(element("p", retry.outcome === "quota_confirmed"
     ? "本次已通过一次有限复读取得配额；首次错误仍保留供维护者调查。"
@@ -586,6 +601,13 @@ export function init({ autoLoad = true } = {}) {
       panel = window.AgentMonitor.createRecoveryPanel?.("self", {
         ...(selectedId ? {profile: `monitor-${selectedId}`, pauseScope: "account", appendLoginControls} : {}),
         getConnection: () => actions.requireDevice(),
+        quotaPauseRouteNote: pause => {
+          const source = pause?.source;
+          if (!source?.profile_id || !source.operation_id) return "";
+          const account = accounts.find(item => item.id === source.profile_id);
+          const op = [account?.last_failure, account?.operation].find(item => item?.id === source.operation_id);
+          return quotaRouteNote(op?.diagnostics);
+        },
         onSaved: () => load(), onContinue: async () => {
         const origin = recoveryOrigin;
         const batchId = recoveryBatchId;
