@@ -61,7 +61,7 @@ async function render(changes={}, error=false) {
   const sent = await render({pause:{...base.pause, reason:"quotaReadFailed", source:{action:"send"}}});
   assert.match(visibleText(sent),/消息已完成，发送后的配额读取失败/);
   assert.match(visibleText(sent),/只补读该账号的配额/);
-  p=await render();
+  p=await render({pause:{...base.pause, failure:{...base.pause.failure, quota_retry_blocked:"原配额查询已到截止时间"}}});
   assert.match(visibleText(p),/检查只查询一次配额/);
   assert.match(p.textContent,/不会.*发送|不.*重发/);
   const copy=all(p).find(n=>n.tag==='button' && n.textContent==='复制诊断信息');
@@ -73,6 +73,7 @@ async function render(changes={}, error=false) {
   assert(report && !report.hidden && report.selected,'clipboard-unavailable fallback is selectable');
   assert.match(report.value,/fixture-host/);
   assert.match(report.value,/-32603/);
+  assert.match(report.value,/本次未自动补读配额：原配额查询已到截止时间/);
   assert.doesNotMatch(report.value,/原始原因|原始失败/);
   assert.match(report.value,/512/);
   assert.match(report.value,/公开/);

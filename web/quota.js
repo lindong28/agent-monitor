@@ -739,6 +739,7 @@
     add(`停止阶段：${f.stage === "quota_read" ? "读取配额" : f.stage === "sending" ? "发送消息" : f.stage === "device_login" ? "设备授权" : f.stage === "recovery_commit" ? "本地保存与发布" : f.stage || "未记录"}；Codex RPC：${f.rpc_code ?? "未取得"}；上游 HTTP：${f.http_status ?? "未取得"}`);
     if (f.error_type) add(`错误类别：${f.error_type}${f.errno != null ? ` · errno ${f.errno}` : ""}`);
     if (f.detail) add(`已记录的错误摘要：${f.detail}`);
+    if (f.quota_retry_blocked) add(`本次未自动补读配额：${f.quota_retry_blocked}。`);
     if (f.rpc_message && f.rpc_message !== f.detail) add(`RPC message（已脱敏${f.rpc_message_truncated ? "并截断" : ""}）：${f.rpc_message}`);
     if (f.rpc_data !== undefined) add(`RPC error.data（脱敏文本投影${f.rpc_data_truncated ? "，已截断" : ""}）：${f.rpc_data}`);
     if (f.client_version) add(`当时的 Codex 客户端：${f.client_version}`);

@@ -304,7 +304,7 @@ class ManagedTransportTests(unittest.TestCase):
         self.assertEqual(self.manager.controls.read("codex")["pause"]["id"], pause["id"])
 
     def test_unknown_data_and_proactive_auth_window_keep_single_rpc(self):
-        for scenario, expiry in (("bounded_unknown", 4102444800), ("bounded_expiring", time.time() + 60)):
+        for scenario, expiry in (("bounded_unknown", 4102444800), ("bounded_expiring", int(time.time()) + 60)):
             with self.subTest(scenario=scenario):
                 self.manager.close()
                 self.manager = ca.Manager(self.root / scenario / "profiles")
@@ -312,8 +312,15 @@ class ManagedTransportTests(unittest.TestCase):
                 result = self.start_case(scenario, expires=expiry)
                 self.assertEqual(result["operation"]["stage"], "failed")
                 self.assertEqual([c["method"] for c in self.calls(result)].count("account/rateLimits/read"), 1)
+                facts = result["last_failure"]["diagnostics"]["rpc_failure"]
                 if scenario == "bounded_unknown":
-                    self.assertIn("fixture-data", result["last_failure"]["diagnostics"]["rpc_failure"]["rpc_data"])
+                    self.assertIn("fixture-data", facts["rpc_data"])
+                    self.assertNotIn("quota_retry_blocked", facts)
+                else:
+                    reason = "凭据可能在本次查询期间进入刷新窗口"
+                    self.assertEqual(facts.get("quota_retry_blocked"), reason)
+                    pause = self.manager.controls.read("codex")["pause"]
+                    self.assertEqual(pause["failure"].get("quota_retry_blocked"), reason)
 
 
 class NativeTransportTests(unittest.TestCase):

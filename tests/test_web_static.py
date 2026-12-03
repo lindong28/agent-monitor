@@ -912,14 +912,16 @@ window.AgentMonitor.createRecoveryPanel = (machine, options) => {
   return new Node();
 };
 draftStore.clear();
+for (const id of ["#codex-pause-recovery", "#codex-quota-retry", "#codex-operation-history", "#codex-quota-batch-status"]) nodes[id] = new Node();
 const view = reload();
+let currentBatch = null;
 let currentAccounts = [values[0], origin];
 global.fetch = async (url, options) => {
   assert.equal(url, "/api/codex-accounts");
   assert.equal(options.method, "GET");
   reads++;
   if (failRead) throw Error("fixture unavailable");
-  return {ok:true, json:async () => ({accounts:currentAccounts})};
+  return {ok:true, json:async () => ({accounts:currentAccounts, quota_batch:currentBatch})};
 };
 async function checkCardReturn() {
   view.update({accounts:currentAccounts, upstream_pause:pauses});
@@ -941,6 +943,23 @@ async function checkCardReturn() {
   await returnToWork();
   assert.equal(focused, null, "a failed read must not navigate using stale account data");
   assert(nodes["#codex-account-notice"].textContent.includes("更新本地状态"));
+
+  failRead = false;
+  currentAccounts = [origin];
+  currentBatch = {id:"original", items:[{profile_id:"b", operation:{stage:"failed"}}]};
+  view.update({accounts:currentAccounts, quota_batch:currentBatch, upstream_pause:pauses});
+  nodes["#codex-pause-recovery"].listeners.click();
+  await returnToWork();
+  assert.equal(focused, nodes["#codex-quota-retry"], "pending work still leads to continuation");
+  currentBatch.items[0].operation.stage = "succeeded";
+  await returnToWork();
+  assert(nodes["#codex-operation-history"].open, "finishing the batch must reveal its receipt");
+  assert.equal(focused, nodes["#codex-quota-batch-status"]);
+  assert(focused.textContent.includes("1/1 已完成"));
+  focused = null;
+  currentBatch = {...currentBatch, id:"replacement"};
+  assert((await returnToWork()).includes("批次已变化"));
+  assert.equal(focused, null, "do not redirect to the replacement batch");
 }
 checkCardReturn().catch(error => {console.error(error); process.exitCode = 1;});
 

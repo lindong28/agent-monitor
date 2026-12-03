@@ -180,7 +180,7 @@ def safe_failure(value):
         if item is not None:
             result[key] = item[:2048]
             result[key + "_truncated"] = bool(value.get(key + "_truncated")) or len(item) > 2048
-    for key, limit in (("client_diagnostics", 512), ("client_version", 256)):
+    for key, limit in (("client_diagnostics", 512), ("client_version", 256), ("quota_retry_blocked", 160)):
         item = safe_upstream_detail(value.get(key), limit=limit + 1)
         if item is not None:
             result[key] = item[:limit]

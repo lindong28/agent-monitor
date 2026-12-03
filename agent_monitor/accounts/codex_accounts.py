@@ -1918,6 +1918,8 @@ class Manager:
                             "operation_id": record["operation"]["id"], "at": now(), **receipt}
                         if rpc.diagnostics.get("rpc_failure"):
                             rpc.diagnostics["rpc_failure"]["quota_retry"] = receipt
+                    elif retry.get("blocked"):
+                        rpc.diagnostics.setdefault("rpc_failure", {})["quota_retry_blocked"] = retry["blocked"]
                 self.observe_permission(directory, record, after, explicit=True)
                 self.update(directory, record, stage="succeeded", quota_status="observed", after=after,
                             detail="已读取服务端配额，本次未发送消息。")

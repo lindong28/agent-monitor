@@ -154,6 +154,7 @@ function element(tag, text, className) {
 function appendRpcFailure(section, diag, label = "请求错误") {
   const rpc = diag?.rpc_failure;
   const retry = diag?.quota_retry;
+  if (rpc?.quota_retry_blocked) section.append(element("p", `本次未自动补读配额：${rpc.quota_retry_blocked}。`, "quota-scope"));
   if (retry) section.append(element("p", retry.outcome === "quota_confirmed"
     ? "本次已通过一次有限复读取得配额；首次错误仍保留供维护者调查。"
     : "本次有限复查机会已使用，仍未取得配额；请由维护者按当前保护状态排查。", "quota-scope"));
@@ -567,9 +568,11 @@ export function init({ autoLoad = true } = {}) {
   const recoveryBody = root.querySelector("#codex-recovery-body");
   let recoveryPauseId, recoveryAccountId = null;
   let recoveryOrigin = null;
+  let recoveryBatchId = null;
   function openRecovery(scroll = true, account = null, origin = null) {
     if (!recoveryBody) return;
     recoveryOrigin = origin;
+    recoveryBatchId = quotaBatch?.id ?? null;
     let panel = recoveryBody.querySelector(".quota-recovery-panel");
     const selectedId = account?.id || null;
     if (panel && selectedId !== recoveryAccountId) {
@@ -585,6 +588,7 @@ export function init({ autoLoad = true } = {}) {
         getConnection: () => actions.requireDevice(),
         onSaved: () => load(), onContinue: async () => {
         const origin = recoveryOrigin;
+        const batchId = recoveryBatchId;
         const refreshed = await load();
         if (!current() || origin !== recoveryOrigin) return;
         if (!refreshed) return notice.textContent || "请先更新本地状态，再返回账号操作。";
@@ -593,8 +597,15 @@ export function init({ autoLoad = true } = {}) {
           if (original && original.eligible !== false && openAccount(original.id, true)) return;
           return "原账号已移除或身份已变化，请在账号列表核对当前账号。";
         }
+        if ((quotaBatch?.id ?? null) !== batchId) return "配额查询批次已变化，请在最近操作记录中核对当前批次。";
         setBatchMode(true);
-        const next = quotaBatch ? (quotaRetry && !quotaRetry.hidden ? quotaRetry : refreshSelected)
+        if (quotaBatch && (quotaRetry.hidden || quotaRetry.disabled)) {
+          operationHistory.open = true;
+          quotaStatus.scrollIntoView({block: "center"});
+          quotaStatus.focus({preventScroll: true});
+          return;
+        }
+        const next = quotaBatch ? quotaRetry
           : !batchRetry.hidden && !batchRetry.disabled ? batchRetry : batch ? batchNext : batchStart;
         next.scrollIntoView({block: "center"});
         if (!next.disabled) next.focus({preventScroll: true});
