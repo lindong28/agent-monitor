@@ -196,7 +196,7 @@ export function init({ autoLoad = true } = {}) {
     pauseRecovery: root.querySelector("#codex-pause-recovery"),
   };
   let timer;
-  let loading = false;
+  let loading = null;
   let reloadPending = false;
   let accounts = [];
   let batch = null;
@@ -366,25 +366,32 @@ export function init({ autoLoad = true } = {}) {
 
   async function load() {
     if (!current()) return;
-    if (loading) { reloadPending = true; return; }
-    if (document.hidden) { schedule(); return; }
-    loading = true;
+    if (loading) { reloadPending = true; return loading; }
+    if (document.hidden) { schedule(); return false; }
+    loading = readSnapshot().then(ok => {
+      loading = null;
+      if (reloadPending) { reloadPending = false; return load(); }
+      schedule();
+      return ok;
+    });
+    return loading;
+  }
+
+  async function readSnapshot() {
     try {
       const [data] = await Promise.all([request(), window.AgentMonitor.ensureTimezone()]);
       if (!current()) return;
       update(data);
+      return true;
     } catch (error) {
       if (current() && error.name !== "AbortError") {
         recoveryBody?.querySelector(".quota-recovery-panel")?.setRecoveryAccount?.(null);
-        notice.textContent = error.message + " 可点击“重读本地状态”重试。";
+        notice.textContent = error.message + " 可点击“更新本地状态”重试。";
         batchStatus.textContent = hasSnapshot
-          ? (lastBatchStatus ? lastBatchStatus + " · " : "") + "刷新失败，当前展示为上次记录；点击“重读本地状态”可重试。"
-          : "账号读取失败；点击“重读本地状态”可重试。";
+          ? (lastBatchStatus ? lastBatchStatus + " · " : "") + "刷新失败，当前展示为上次记录；点击“更新本地状态”可重试。"
+          : "账号读取失败；点击“更新本地状态”可重试。";
       }
-    } finally {
-      loading = false;
-      if (reloadPending) { reloadPending = false; load(); }
-      else schedule();
+      return false;
     }
   }
 
@@ -559,8 +566,10 @@ export function init({ autoLoad = true } = {}) {
   const recoveryHistory = root.querySelector("#codex-recovery-history");
   const recoveryBody = root.querySelector("#codex-recovery-body");
   let recoveryPauseId, recoveryAccountId = null;
-  function openRecovery(scroll = true, account = null) {
+  let recoveryOrigin = null;
+  function openRecovery(scroll = true, account = null, origin = null) {
     if (!recoveryBody) return;
+    recoveryOrigin = origin;
     let panel = recoveryBody.querySelector(".quota-recovery-panel");
     const selectedId = account?.id || null;
     if (panel && selectedId !== recoveryAccountId) {
@@ -575,7 +584,15 @@ export function init({ autoLoad = true } = {}) {
         ...(selectedId ? {profile: `monitor-${selectedId}`, pauseScope: "account", appendLoginControls} : {}),
         getConnection: () => actions.requireDevice(),
         onSaved: () => load(), onContinue: async () => {
-        await load();
+        const origin = recoveryOrigin;
+        const refreshed = await load();
+        if (!current() || origin !== recoveryOrigin) return;
+        if (!refreshed) return notice.textContent || "请先更新本地状态，再返回账号操作。";
+        if (origin) {
+          const original = accounts.find(item => completeIdentity(item) && identity(item) === identity(origin));
+          if (original && original.eligible !== false && openAccount(original.id, true)) return;
+          return "原账号已移除或身份已变化，请在账号列表核对当前账号。";
+        }
         setBatchMode(true);
         const next = quotaBatch ? (quotaRetry && !quotaRetry.hidden ? quotaRetry : refreshSelected)
           : !batchRetry.hidden && !batchRetry.disabled ? batchRetry : batch ? batchNext : batchStart;
@@ -827,6 +844,13 @@ export function init({ autoLoad = true } = {}) {
         repair.disabled = false;
         controls.append(repair);
       }
+      if (upstreamPause && !account.account_quota_pause && !account.disabled && account.eligible !== false) {
+        const recovery = element("button", "查看通道恢复操作", "btn");
+        recovery.type = "button";
+        recovery.dataset.readerState = `codex-account:${account.id}:shared-recovery`;
+        recovery.addEventListener("click", () => openRecovery(true, null, account));
+        controls.append(recovery);
+      }
       if (account.eligible !== false) {
         const send = element("button", "发送一条消息", "btn");
         send.type = "button";
@@ -886,12 +910,14 @@ export function init({ autoLoad = true } = {}) {
     filterAccounts();
   }
 
-  function openAccount(id) {
+  function openAccount(id, preserveVisibleFilters = false) {
     const card = Array.from(list.children).find(node => node.dataset.id === id);
     if (!current() || !card) return false;
-    if (searchInput) searchInput.value = "";
-    if (stateFilter) stateFilter.value = "all";
-    filterAccounts();
+    if (!preserveVisibleFilters || card.hidden) {
+      if (searchInput) searchInput.value = "";
+      if (stateFilter) stateFilter.value = "all";
+      filterAccounts();
+    }
     root.open = true;
     card.tabIndex = -1;
     card.scrollIntoView({ block: "center" });

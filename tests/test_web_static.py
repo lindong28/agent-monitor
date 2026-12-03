@@ -898,6 +898,53 @@ reload();
 assert.equal(openedPanels.length, 1, "a cleared pause must not open another recovery");
 assert(nodes["#codex-account-notice"].textContent.includes("当前没有配额暂停"));
 
+// A shared pause can block a different account from the one that must be checked.
+window.location.search = "";
+const pauses = {id:"shared", source:{profile_id:"a"}};
+const origin = {id:"b", email:"b@example.test", account_id:"workspace-b", eligible:true};
+let returnToWork, focused = null, reads = 0, failRead = false;
+Node.prototype.focus = function() {focused = this;};
+window.AgentMonitor.ensureTimezone = async () => {};
+window.AgentMonitor.createRecoveryPanel = (machine, options) => {
+  assert.equal(machine, "self");
+  assert.equal(options.profile, undefined, "checking the shared pause must not target the blocked card");
+  returnToWork = options.onContinue;
+  return new Node();
+};
+draftStore.clear();
+const view = reload();
+let currentAccounts = [values[0], origin];
+global.fetch = async (url, options) => {
+  assert.equal(url, "/api/codex-accounts");
+  assert.equal(options.method, "GET");
+  reads++;
+  if (failRead) throw Error("fixture unavailable");
+  return {ok:true, json:async () => ({accounts:currentAccounts})};
+};
+async function checkCardReturn() {
+  view.update({accounts:currentAccounts, upstream_pause:pauses});
+  const blocked = list.children.find(card => card.dataset.id === "b");
+  const repair = cardButtons(blocked).find(b => b.textContent === "查看通道恢复操作");
+  assert(repair && !repair.disabled, "a card with blocked controls must offer a usable recovery entry");
+  repair.listeners.click();
+  assert.equal(reads, 0, "opening the recovery panel does not run an account operation");
+  await returnToWork();
+  assert.equal(focused?.dataset.id, "b");
+  assert(!cardButtons(focused).some(b => b.textContent === "查看通道恢复操作"));
+  assert(nodes["#codex-batch-panel"].hidden, "a single account task stays out of batch mode");
+  focused = null;
+  currentAccounts = [values[0], {...origin, account_id:"different-workspace"}];
+  const changed = await returnToWork();
+  assert.equal(focused, null, "a replacement must not inherit the original action");
+  assert(changed.includes("原账号"));
+  failRead = true;
+  await returnToWork();
+  assert.equal(focused, null, "a failed read must not navigate using stale account data");
+  assert(nodes["#codex-account-notice"].textContent.includes("更新本地状态"));
+}
+checkCardReturn().catch(error => {console.error(error); process.exitCode = 1;});
+
+
 
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)

@@ -1326,7 +1326,10 @@
       notice.textContent = message;
     });
     help.addEventListener("click", () => { steps.hidden = !steps.hidden; help.textContent = steps.hidden ? "查看排查步骤" : "收起排查步骤"; });
-    resume.addEventListener("click", () => onContinue?.());
+    resume.addEventListener("click", async () => {
+      const message = await onContinue?.();
+      if (typeof message === "string" && !controller.signal.aborted) notice.textContent = message;
+    });
     copy.addEventListener("click", async () => {
       const text = ["Agent Monitor 恢复诊断", state ? "当前状态读取于 " + state.observed_at : "当前状态未核实；以下可能含历史记录", title.textContent, guidance.textContent, target.textContent, result.textContent, notice.textContent, context.textContent, details.textContent].join("\n\n");
       report.value = text; report.hidden = true;
