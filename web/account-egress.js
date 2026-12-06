@@ -20,7 +20,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
   const followRunning = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-running");
   const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
-  let receipt = null, deadline = null, expiryTimer;
+  let receipt = null, deadline = null, expiryTimer, retryTimer;
+  let retryAt = 0;
   const dialog = node("dialog", undefined, "account-egress-dialog");
   dialog.setAttribute("aria-labelledby", "account-egress-title");
   const title = node("h2", needsApproval ? `${actionLabel}前确认出口` : "查看账号请求出口");
@@ -39,7 +40,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const repreview = node("button", "重新预览出口", "btn btn-primary");
   repreview.type = "button";
   repreview.hidden = true;
-  if (needsApproval) controls.append(repreview);
+  controls.append(repreview);
   dialog.append(title, status, results,
     node("p", "分别探测 ChatGPT 业务与认证域名，不携带账号凭据。以下是探测时的出口；后续连接、其他目标或代理切换仍可能改变出口。", "quota-scope"));
   if (["refresh", "refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {
@@ -104,6 +105,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(expiryTimer);
+      clearTimeout(retryTimer);
       signal.removeEventListener("abort", abort);
       if (dialog.open) dialog.close(value ? "send" : "");
       dialog.remove();
@@ -127,6 +129,14 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     if (signal.aborted) abort();
   });
   if (!dialog.open) return closed;
+  function updateRepreview() {
+    clearTimeout(retryTimer);
+    const remaining = retryAt - performance.now();
+    repreview.disabled = remaining > 0;
+    if (remaining > 0) {
+      retryTimer = setTimeout(updateRepreview, Math.min(remaining, 2147483647));
+    }
+  }
   // Do not await the probe before returning the close promise: Cancel/Escape
   // must remain immediate, and late results must not reopen a dismissed dialog.
   function expire() {
@@ -136,10 +146,15 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     confirm.disabled = true;
     confirm.hidden = true;
     repreview.hidden = false;
+    updateRepreview();
     status.textContent = `出口确认已到期，${operationPending}。请重新预览出口后确认。`;
   }
   function loadPreview() {
+    clearTimeout(expiryTimer);
+    clearTimeout(retryTimer);
+    receipt = null;
     deadline = null;
+    retryAt = 0;
     confirm.disabled = true;
     confirm.hidden = false;
     repreview.hidden = true;
@@ -175,6 +190,13 @@ export async function previewEgress(request, targets, signal, payload = {}) {
         results.append(row);
       }
       const incomplete = data.targets.some(target => !target.ip || !target.country_code);
+      if (incomplete) {
+        const cooldown = Math.max(0, ...data.targets.map(target => Number(target.retry_after_seconds) || 0));
+        retryAt = performance.now() + cooldown * 1000;
+        repreview.hidden = false;
+        updateRepreview();
+        results.append(node("p", "若连接失败或未收到响应头，请出站设备维护者按域名和时间检查原网络或代理。若已收到响应，请先核对上方 HTTP 状态或缺失的出口信息。处理后可在此重新进行匿名探测。", "quota-scope"));
+      }
       confirm.textContent = incomplete ? `出口信息不完整，仍然${actionLabel}` : `确认${actionLabel}`;
       if (data.route_change) confirm.textContent = `确认改用 ${deviceLabel(currentDevice)} 并${actionLabel}`;
       confirm.disabled = false;
@@ -197,7 +219,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     });
   }
   repreview.addEventListener("click", () => {
-    if (dialog.open && !repreview.hidden) loadPreview();
+    if (dialog.open && !repreview.hidden && performance.now() >= retryAt) loadPreview();
   });
   loadPreview();
   return closed;

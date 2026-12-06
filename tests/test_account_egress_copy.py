@@ -114,6 +114,42 @@ actions[1].listeners.click();
 await tick();
 assert.deepEqual(answers,['receipt-2']);
 Date.now = realNow;
+// An incomplete preview may be checked from the same dialog, without consuming
+// the account approval or bypassing the longer anonymous target cooldown.
+for (const payload of [{approval_action:'quota-recovery'}, {}]) {
+  const control = new AbortController(), calls = [], results = [];
+  let clock = realNow();
+  let elapsed = 0;
+  Date.now = () => clock;
+  Object.defineProperty(performance, 'now', {configurable: true, value: () => elapsed});
+  previewEgress(async (action, request) => {
+    calls.push([action,request]);
+    return {checked_host:'original', confirmation:'preview-'+calls.length, confirmation_ttl_seconds:120,
+      targets:[{host:'chatgpt.com',ip:null,country_code:null,retry_after_seconds:60},
+        {host:'auth.openai.com',ip:null,country_code:null,retry_after_seconds:180}]};
+  }, [], control.signal, payload).then(v=>results.push(v));
+  await tick();
+  const item = body.children.at(-1), buttons = item.children.at(-1).children;
+  const again = buttons.find(b=>b.textContent==='重新预览出口');
+  assert(again && !again.hidden, 'incomplete preview should expose a recheck');
+  assert(again.disabled);
+  clock += 1800000;  // Wall clock jumps forward while only 121 seconds elapse.
+  elapsed += 121000;
+  if (payload.approval_action) buttons[1].listeners.click();
+  again.listeners.click();
+  assert.equal(calls.length,1);
+  assert.deepEqual(results,[]);
+  elapsed += 60000;
+  again.listeners.click();
+  await tick();
+  assert.deepEqual(calls,[['egress-preview',payload],['egress-preview',payload]]);
+  assert.deepEqual(results,[]);
+  control.abort();
+  await tick();
+  assert.deepEqual(results,[null]);
+  Date.now = realNow;
+  delete performance.now;
+}
 const aborted=new AbortController();aborted.abort();
 assert.equal(await previewEgress(()=>assert.fail('aborted previews must not start'),[],aborted.signal,{}),null);
 

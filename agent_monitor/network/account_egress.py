@@ -51,6 +51,7 @@ def probe(host):
     # supplies the shared bridge; the entire child also has a wall-clock budget.
     from ip_check.http_response import require_success
     import requests
+    from urllib3.exceptions import ReadTimeoutError
     delay = []
     try:
         with network_policy.session() as client:
@@ -58,10 +59,17 @@ def probe(host):
                             allow_redirects=False, stream=True,
                             headers={"Accept-Encoding": "identity"}) as response:
                 require_success(response, on_retry_after=delay.append)
-                body = response.raw.read(8193, decode_content=False)
+                try:
+                    body = response.raw.read(8193, decode_content=False)
+                except ReadTimeoutError:
+                    return unknown(host, f"已收到 HTTP {response.status_code} 响应头，读取出口信息正文超时。")
                 if len(body) > 8192:
                     raise ValueError("response too large")
                 result = parse_trace(body, host)
+    except requests.ConnectTimeout:
+        result = unknown(host, "建立连接超时，未取得 HTTP 响应头。")
+    except requests.ReadTimeout:
+        result = unknown(host, "等待出口探测超时，未取得 HTTP 响应头。")
     except requests.Timeout:
         result = unknown(host, "出口探测超时，未重试")
     except requests.RequestException:

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import requests
+from urllib3.exceptions import ReadTimeoutError
 from agent_monitor.network import account_egress as egress
 from agent_monitor.network import client_network
 
@@ -62,6 +63,30 @@ class EgressTests(unittest.TestCase):
             result = egress._run_probe('chatgpt.com', {'SAFE': 'env'})
         self.assertIn('15秒', result['error']); self.assertNotIn('SECRET', str(result))
         self.assertEqual(run.call_args.kwargs['timeout'], 15)
+
+    def test_probe_reports_the_observed_timeout_stage(self):
+        for exc, received_headers, evidence in [
+            (requests.ConnectTimeout("SECRET"), False, "建立连接超时"),
+            (requests.ReadTimeout("SECRET"), False, "未取得 HTTP 响应头"),
+            (ReadTimeoutError(None, "SECRET", "timeout"), True, "HTTP 200"),
+        ]:
+            with self.subTest(evidence=evidence):
+                client = mock.MagicMock()
+                client.__enter__.return_value = client
+                response = mock.MagicMock(status_code=200)
+                response.__enter__.return_value = response
+                if received_headers:
+                    client.get.return_value = response
+                    response.raw.read.side_effect = exc
+                else:
+                    client.get.side_effect = exc
+                with mock.patch.object(egress.network_policy, "session", return_value=client):
+                    result = egress.probe("chatgpt.com")
+                self.assertIn(evidence, result["error"])
+                self.assertNotIn("SECRET", str(result))
+                self.assertIsNone(result["ip"])
+                self.assertIsNone(result["country_code"])
+                client.get.assert_called_once()
 
     def test_concurrent_previews_share_success_and_failure_cache(self):
         calls = []
