@@ -308,6 +308,11 @@ class CollectionCoordinator:
             except Exception:
                 logger.exception("statistics completed but query view is unavailable")
         outcome = normalize_sync_outcomes({name: result}, (name,))[name]
+        if not statistics_only and outcome["kind"] != "success":
+            facts = getattr(result, "failure", None) or {"stage": "snapshot_sync"}
+            if outcome["kind"] == "malformed":
+                facts = {"stage": "snapshot_sync", "kind": "invalid_result"}
+            diagnostics.monitor.snapshot_sync_failure(name, facts)
         attempted_at = utc_timestamp()
         with self._lock:
             previous = self._state["observations"].get(name)

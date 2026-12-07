@@ -19,6 +19,7 @@ from agent_monitor.runtime import process_identity
 class Outcome:
     success: bool
     error: object = None
+    failure: dict = None
 
 
 _lock = threading.Lock()
@@ -185,8 +186,9 @@ def watch_parent():
 
 
 def _outcome(value):
-    if (not isinstance(value, dict) or set(value) != {"success", "error"}
+    if (not isinstance(value, dict) or set(value) not in ({"success", "error"}, {"success", "error", "failure"})
             or type(value["success"]) is not bool
+            or ("failure" in value and (value["success"] or not isinstance(value["failure"], dict)))
             or (value["success"] and value["error"] is not None)
             or (not value["success"] and not isinstance(value["error"], str))):
         raise ValueError("invalid sync worker outcome")
@@ -245,7 +247,8 @@ def _worker():
         has_generation = result.generation is not None
         if has_generation == (result.error is not None):
             raise ValueError("sync result has no unambiguous outcome")
-        return {"success": has_generation, "error": result.error}
+        return {"success": has_generation, "error": result.error,
+                **({"failure": result.failure} if result.failure is not None else {})}
 
     def emit(message):
         with output_lock:

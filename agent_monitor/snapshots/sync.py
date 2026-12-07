@@ -6,10 +6,12 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from agent_monitor import diagnostics
 from agent_monitor.snapshots import exporter
 from agent_monitor.snapshots import generation
 from agent_monitor.snapshots import staging
@@ -128,7 +130,9 @@ REMOTE_CLEANUP_TIMEOUT = 10
 
 
 class SyncError(RuntimeError):
-    pass
+    def __init__(self, message, *, stage="snapshot_sync"):
+        super().__init__(message)
+        self.stage = stage
 
 
 class TransferValidationError(SyncError):
@@ -139,6 +143,17 @@ class TransferValidationError(SyncError):
 class SyncResult:
     generation: object = None
     error: str = None
+    failure: dict = None
+
+
+@contextmanager
+def _failure_stage(stage):
+    try:
+        yield
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if getattr(exc, "stage", "snapshot_sync") == "snapshot_sync":
+            exc.stage = stage
+        raise
 
 
 def sync_machine(
@@ -174,12 +189,13 @@ def sync_machine(
                 raise SyncError(
                     "self machine does not use SSH trust on first use"
                 )
-            source_manifest = exporter.export_bundle(
-                db_path,
-                local_bundle,
-                source_host_identity=local_identity,
-                **export_kwargs,
-            )
+            with _failure_stage("local_export"):
+                source_manifest = exporter.export_bundle(
+                    db_path,
+                    local_bundle,
+                    source_host_identity=local_identity,
+                    **export_kwargs,
+                )
             accept_first_use = True
         else:
             current = generation.read_current_generation(machine.name, root=root)
@@ -199,13 +215,14 @@ def sync_machine(
                 **({"automatic_quota": True} if automatic_quota else {}),
             )
             accept_first_use = accept_first_use_ssh_target
-        return install_export_bundle(
-            machine,
-            local_bundle,
-            expected_manifest=source_manifest,
-            accept_first_use=accept_first_use,
-            root=root,
-        )
+        with _failure_stage("snapshot_admission"):
+            return install_export_bundle(
+                machine,
+                local_bundle,
+                expected_manifest=source_manifest,
+                accept_first_use=accept_first_use,
+                root=root,
+            )
 
 
 def sync_all(
@@ -246,10 +263,6 @@ def sync_all(
                 finally:
                     current.close()
                 current = updated
-        except subprocess.TimeoutExpired as exc:
-            return SyncResult(error=_timeout_reason(exc))
-        except subprocess.CalledProcessError as exc:
-            return SyncResult(error=_command_failure_reason(exc))
         except (
             OSError,
             ValueError,
@@ -258,7 +271,17 @@ def sync_all(
             exporter.ExportError,
             generation.GenerationError,
         ) as exc:
-            return SyncResult(error=str(exc))
+            if isinstance(exc, subprocess.TimeoutExpired):
+                reason, kind = _timeout_reason(exc), "timeout"
+            elif isinstance(exc, subprocess.CalledProcessError):
+                reason, kind = _command_failure_reason(exc), "process_exit"
+            else:
+                reason = str(exc)
+                kind = "invalid_result" if isinstance(exc, TransferValidationError) else "exception"
+            cause = exc.__cause__ or exc
+            # Child error text and argv belong to the immediate result only.
+            facts = diagnostics.failure_details(cause, stage=getattr(exc, "stage", "snapshot_sync"), kind=kind)
+            return SyncResult(error=reason, failure=facts)
         else:
             return SyncResult(generation=current)
     # Each worker targets a distinct host and publishes only that host's generation.
@@ -352,7 +375,7 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
         )
         remote_temp = created.stdout.strip()
         if not _REMOTE_TEMP.fullmatch(remote_temp):
-            raise SyncError("remote mktemp returned an unsafe path")
+            raise SyncError("remote mktemp returned an unsafe path", stage="remote_prepare")
         exported = _run(
             runner,
             [
@@ -375,9 +398,9 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
         try:
             source_manifest = json.loads(exported.stdout)
         except (TypeError, ValueError) as exc:
-            raise SyncError("remote exporter did not return one JSON manifest") from exc
+            raise SyncError("remote exporter did not return one JSON manifest", stage="remote_export") from exc
         if not isinstance(source_manifest, dict):
-            raise SyncError("remote exporter did not return one JSON manifest")
+            raise SyncError("remote exporter did not return one JSON manifest", stage="remote_export")
         return source_manifest
     finally:
         if remote_temp is not None and _REMOTE_TEMP.fullmatch(remote_temp):
@@ -392,11 +415,10 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 if not primary_failed:
-                    raise SyncError("remote export cleanup failed") from exc
+                    raise SyncError("remote export cleanup failed", stage="cleanup") from exc
 
 
 def _timeout_reason(exc):
-    from agent_monitor import diagnostics
     return "同步超时：" + diagnostics.failure_summary(diagnostics.failure_details(
         exc, stage=getattr(exc, "stage", "unknown"), kind="timeout"))
 
@@ -407,7 +429,7 @@ def _run(runner, args, deadline, *, stage="unknown"):
         if remaining <= 0:
             raise subprocess.TimeoutExpired(args, 0)
         return runner(args, check=True, capture_output=True, text=True, timeout=remaining)
-    except subprocess.TimeoutExpired as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         exc.stage = stage
         raise
 

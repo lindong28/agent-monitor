@@ -5,10 +5,12 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 from agent_monitor import http_server as server
+from agent_monitor import diagnostics
 from agent_monitor.snapshots import sync_process
 
 
@@ -64,6 +66,48 @@ sync_process._worker()
                     with self.assertRaises((ValueError, RuntimeError)):
                         sync_process.sync_all()
                 self.assertFalse(sync_process._active)
+
+    def test_machine_failure_remains_in_diagnostic_journal_after_success(self):
+        body = '''
+from types import SimpleNamespace
+from agent_monitor.snapshots import sync, sync_process
+import subprocess, time
+sync.load_machine_config = lambda *a, **k: SimpleNamespace(machines=[
+    SimpleNamespace(name="first"), SimpleNamespace(name="second")])
+def collect(machine, **kwargs):
+    if kwargs["quota_refresh"]:
+        def fail(command, **options):
+            if machine.name == "first":
+                raise subprocess.CalledProcessError(23, command, stderr="private stderr and account")
+            raise subprocess.TimeoutExpired(command, 42, stderr="private stderr and account")
+        sync._run(fail, ["private argv"], time.monotonic() + 60,
+                  stage="transfer" if machine.name == "first" else "remote_prepare")
+    return SimpleNamespace(close=lambda: None)
+sync.sync_machine = collect
+sync_process._worker()
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            monitor = diagnostics.Monitor()
+            monitor.path = Path(folder)
+            self.addCleanup(monitor.close)
+            with mock.patch.object(diagnostics, "monitor", monitor), mock.patch.object(
+                    sync_process.subprocess, "Popen", side_effect=lambda *a, **k: self.launch_fixture(body, *a, **k)):
+                for fail in (True, False):
+                    sync_process.sync_all(quota_refresh=fail, on_complete=server.COLLECTION.machine_completed)
+                    monitor.tick()
+            raw = (monitor.path / "events.jsonl").read_text()
+            failures = [row for line in raw.splitlines() if (row := json.loads(line))["kind"] == "snapshot_sync_failure"]
+            self.assertEqual(len(failures), 2)
+            facts = {row["machine"]: row["failure"] for row in failures}
+            self.assertEqual(facts["first"]["stage"], "transfer")
+            self.assertEqual(facts["first"]["returncode"], 23)
+            self.assertEqual(facts["second"]["stage"], "remote_prepare")
+            self.assertEqual(facts["second"]["timeout_seconds"], 42)
+            self.assertTrue(any(frame["file"] == "sync.py" for frame in facts["first"]["frames"]))
+            self.assertNotIn("private stderr", raw)
+            self.assertNotIn("private argv", raw)
+            self.assertTrue(all(row["last_attempt_outcome"] == "success"
+                                for row in server.COLLECTION.snapshot()["observations"].values()))
 
     def test_parent_eof_stops_worker_when_parent_instance_disappears(self):
         # A separate watchdog thread cannot run while a C extension holds GIL.

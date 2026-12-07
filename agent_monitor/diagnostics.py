@@ -23,13 +23,15 @@ from urllib.parse import unquote_plus, urlsplit
 _STAGES = {"unknown", "account_api", "admission", "child_start", "child_result",
            "credentials", "profile_read", "quota_read", "initialize", "account_check",
            "quota_parse", "cleanup", "remote_prepare", "remote_export", "transfer",
-           "network_start", "quota_worker", "pause_save", "recovery_commit", "device_login", "browser_login", "sending"}
+           "network_start", "quota_worker", "pause_save", "recovery_commit", "device_login", "browser_login", "sending",
+           "snapshot_sync", "local_export", "snapshot_admission"}
 _KINDS = {"exception", "rpc_error", "http_error", "timeout", "process_exit",
           "invalid_result", "account_missing", "account_mismatch", "missing_windows"}
 _ERROR_TYPES = {"Exception", "RuntimeError", "GenerationError", "RefreshError", "NotSignedIn", "LocalUnavailable",
                 "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "TimeoutExpired",
                 "CalledProcessError", "HTTPError", "URLError", "JSONDecodeError", "ValueError",
-                "KeyError", "TypeError", "BrokenPipeError", "ConnectionError", "ConnectionResetError"}
+                "KeyError", "TypeError", "BrokenPipeError", "ConnectionError", "ConnectionResetError",
+                "ExportError", "SyncError", "TransferValidationError"}
 _SOURCE_PATHS = {PROJECT_ROOT / relative for relative in (
     "agent_monitor/http_server.py", "agent_monitor/accounts/codex_accounts.py",
     "agent_monitor/accounts/upstream_controls.py", "agent_monitor/quota/quota_refresh.py",
@@ -317,6 +319,13 @@ class Monitor:
         if len(self.events) == self.limit:
             self.events_dropped += 1
         self.events.append({"instance_id": self.instance_id, "at": time.time(), **event})
+
+    def snapshot_sync_failure(self, machine, facts):
+        # The live error can include remote stderr. Journal only typed execution facts.
+        fields = ("stage", "kind", "error_type", "errno", "returncode", "timeout_seconds", "frames")
+        failure = safe_failure({key: facts[key] for key in fields if key in facts})
+        with self.lock:
+            self._event({"kind": "snapshot_sync_failure", "machine": machine, "failure": failure})
 
     def record_failure(self, operation, exc):
         failure_id = uuid.uuid4().hex
