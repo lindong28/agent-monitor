@@ -108,6 +108,33 @@ class CostTests(unittest.TestCase):
             self.assertIsNone(resolve_model_key("missing", lookup(["missing"])))
             self.assertEqual(fetch.call_count, 3)
 
+    def test_failed_cold_and_expired_refreshes_back_off_without_using_stale_rates(self):
+        for expired in (False, True):
+            with self.subTest(expired=expired), tempfile.TemporaryDirectory() as tmp:
+                cache = Path(tmp) / "state" / "prices.json"
+                clock = [10 * 86400]
+                if expired:
+                    cache.parent.mkdir()
+                    cache.write_text(json.dumps({"fetched_at": 1, "data": {"expired-only": {}}}))
+                original = cache.read_bytes() if expired else None
+                new_rates = {"new-model": {"input_cost_per_token": 0.01}}
+                fetch = mock.Mock(side_effect=[OSError("offline"), new_rates])
+
+                def lookup(*, persist=True):
+                    return get_pricing(cache, fetcher=fetch, now=lambda: clock[0],
+                                       persist=persist, required_models=["new-model"])
+
+                self.assertNotIn("expired-only", lookup())
+                self.assertEqual(cache.read_bytes() if cache.exists() else None, original)
+                clock[0] += 3599
+                self.assertNotIn("new-model", lookup())
+                self.assertNotIn("new-model", lookup(persist=False))
+                self.assertEqual(fetch.call_count, 1)
+                clock[0] += 1
+                self.assertIn("new-model", lookup())
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual(json.loads(cache.read_text())["fetched_at"], clock[0])
+
     def test_fresh_cache_is_supplemented_by_bundled_glm_estimates(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

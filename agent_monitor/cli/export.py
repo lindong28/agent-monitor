@@ -1,9 +1,13 @@
 """CLI adapter extracted from the public agent-monitor command."""
 
 
+OFFER_ENV = "AGENT_MONITOR_PUBLIC_PRICING_OFFERED_AT"
+
+
 def main():
     import argparse
     import json
+    import os
     import sys
 
     import agent_monitor.snapshots.exporter as exporter
@@ -11,6 +15,7 @@ def main():
     parser = argparse.ArgumentParser(prog="agent-monitor export")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", help="create an export bundle directory")
+    mode.add_argument("--receive-pricing", nargs=2, help=argparse.SUPPRESS)
     mode.add_argument("--quota-only", action="store_true", help="refresh quota without exporting statistics")
     mode.add_argument(
         "--version",
@@ -28,7 +33,15 @@ def main():
         parser.error("--cached-state requires --out and cannot use quota refresh options")
 
     try:
-        if args.version:
+        if args.receive_pricing:
+            from agent_monitor import hub_config
+            from agent_monitor.accounting import public_pricing
+            from agent_monitor.snapshots import generation
+            stamp, expected_identity = args.receive_pricing
+            if (hub_config.enabled() and not hub_config.is_hub()
+                    and expected_identity == generation.self_certified_host_identity()):
+                public_pricing.receive(sys.stdin, float(stamp))
+        elif args.version:
             print(exporter.exporter_version())
         elif args.quota_only:
             exclusions = json.loads(args.quota_exclusions) if args.quota_exclusions else None
@@ -41,6 +54,15 @@ def main():
         else:
             manifest = exporter.export_bundle(output_path=args.out, quota_refresh=not args.cached_quota, gui_quota=args.gui_quota, **({"automatic_quota": True} if args.automatic_quota else {}))
             print(json.dumps(manifest, sort_keys=True))
+            offered_at = os.environ.get(OFFER_ENV)
+            if offered_at:
+                from agent_monitor import hub_config
+                from agent_monitor.accounting import public_pricing
+                try:
+                    if hub_config.enabled() and not hub_config.is_hub() and public_pricing.needs_offer(float(offered_at)):
+                        print(public_pricing.NEEDED, file=sys.stderr)
+                except (OSError, ValueError, TypeError):
+                    pass  # An unusable hint cannot invalidate a completed export.
     except exporter.ExportError as exc:
         print("Export refused: %s" % exc, file=sys.stderr)
         raise SystemExit(2)

@@ -1,4 +1,6 @@
 import json
+import logging
+from collections import Counter
 import copy
 import re
 import shlex
@@ -15,7 +17,8 @@ from agent_monitor import diagnostics
 from agent_monitor.snapshots import exporter
 from agent_monitor.snapshots import generation
 from agent_monitor.snapshots import staging
-from agent_monitor.accounting import rollup
+from agent_monitor.accounting import public_pricing, rollup
+from agent_monitor.cli.export import OFFER_ENV
 from agent_monitor.snapshots.machine_config import DEFAULT_CONFIG_PATH; from agent_monitor.snapshots.machine_config import load_machine_config; from agent_monitor.snapshots.machine_config import machine_config_fingerprint
 
 
@@ -167,6 +170,7 @@ def sync_machine(
     quota_refresh=True,
     automatic_quota=False,
     accept_first_use_ssh_target=False,
+    pricing_offer=None,
 ):
     root = Path(root)
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -199,6 +203,10 @@ def sync_machine(
             accept_first_use = True
         else:
             current = generation.read_current_generation(machine.name, root=root)
+            if (pricing_offer is not None and (current is None
+                    or current.meta["source_host_identity"] != pricing_offer[0]
+                    or current.meta["machine_config_fingerprint"] != machine_config_fingerprint(machine))):
+                pricing_offer = None
             if current is not None:
                 try:
                     local_bundle.mkdir()
@@ -212,6 +220,7 @@ def sync_machine(
                 runner=runner,
                 transfer_runner=temporary.transfer_runner(runner),
                 quota_refresh=quota_refresh,
+                **({"pricing_offer": pricing_offer} if pricing_offer is not None else {}),
                 **({"automatic_quota": True} if automatic_quota else {}),
             )
             accept_first_use = accept_first_use_ssh_target
@@ -240,6 +249,19 @@ def sync_all(
     on_statistics=None,
 ):
     config = load_machine_config(config_path, retirement_root=root)
+    from agent_monitor import hub_config as hub
+    offer = public_pricing.read_offer() if hub.is_hub() else None
+    eligible = {}
+    if offer is not None:
+        # A configured peer needs a unique, existing pin. Its current generation
+        # and SSH target are checked inside the usual per-machine sync below.
+        for peer in config.machines:
+            try:
+                eligible[peer.name] = (Path(root) / peer.name / ".source-identity").read_text().strip()
+            except (OSError, ValueError):
+                continue
+        counts = Counter(eligible.values())
+        eligible = {name: pin for name, pin in eligible.items() if counts[pin] == 1}
     results = {}
     def collect(machine):
         try:
@@ -250,6 +272,8 @@ def sync_all(
                 timeout=timeout,
                 runner=runner,
                 quota_refresh=quota_refresh and not progressive,
+                **({"pricing_offer": (eligible[machine.name], offer)}
+                   if machine.name in eligible and not machine.is_self else {}),
                 **({"automatic_quota": True} if automatic_quota else {}),
                 accept_first_use_ssh_target=machine.name
                 in (accept_first_use_ssh_targets or ()),
@@ -354,7 +378,7 @@ def _command_failure_reason(exc):
     )
 
 
-def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refresh=True, transfer_runner=None, automatic_quota=False):
+def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refresh=True, transfer_runner=None, automatic_quota=False, pricing_offer=None):
     from agent_monitor import hub_config as hub
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError("sync timeout must be positive")
@@ -376,12 +400,16 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
         remote_temp = created.stdout.strip()
         if not _REMOTE_TEMP.fullmatch(remote_temp):
             raise SyncError("remote mktemp returned an unsafe path", stage="remote_prepare")
+        hint = ""
+        if pricing_offer is not None:
+            expected_identity, offer = pricing_offer
+            hint = OFFER_ENV + "=" + shlex.quote(str(offer.fetched_at)) + " "
         exported = _run(
             runner,
             [
                 *_SSH_PREFIX,
                 ssh_host,
-                _remote_python(
+                hint + _remote_python(
                     _REMOTE_EXPORT_SCRIPT, remote_temp,
                     max(0, deadline - time.monotonic()),
                     "~/.local/bin/agent-monitor", "export", "--out", remote_temp + "/bundle",
@@ -401,6 +429,17 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
             raise SyncError("remote exporter did not return one JSON manifest", stage="remote_export") from exc
         if not isinstance(source_manifest, dict):
             raise SyncError("remote exporter did not return one JSON manifest", stage="remote_export")
+        if (pricing_offer is not None and source_manifest.get("source_host_identity") == expected_identity
+                and public_pricing.NEEDED in (exported.stderr or "").splitlines()):
+            args = shlex.join(["export", "--receive-pricing", str(offer.fetched_at), expected_identity])
+            try:
+                # The statistics transfer is already complete. Give the optional
+                # one-way delivery a separate timeout and preserve the export.
+                runner(["ssh", "-TC", *_SSH_PREFIX[2:], ssh_host, "~/.local/bin/agent-monitor " + args],
+                       input=offer.payload, text=True, capture_output=True, check=True,
+                       timeout=10)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                logging.getLogger(__name__).warning("Public pricing transfer failed; retaining statistics export")
         return source_manifest
     finally:
         if remote_temp is not None and _REMOTE_TEMP.fullmatch(remote_temp):

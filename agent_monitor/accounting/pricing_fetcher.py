@@ -1,6 +1,8 @@
+import fcntl
 import json
 import logging
 import math
+import os
 import ssl
 import tempfile
 import time
@@ -35,12 +37,22 @@ def get_pricing(cache_path=CACHE_PATH, fetcher=None, now=None, persist=True, *, 
     timestamp = now_fn()
     cached = _read_fresh_cache(cache_path, timestamp)
     if cached is not None:
-        table, fetched_at, checked_at = cached
+        table, _, checked_at = cached
         merged = _with_bundled_supplements(table)
         if (not persist or timestamp - checked_at < MISSING_MODEL_RECHECK_SECONDS
                 or all(resolve_model_key(model, merged) is not None
                        for model in required_models if model and model != "unknown")):
             return merged
+
+    # A failed check has no tariff date. Track its retry window separately so
+    # an offline collector cannot replace a catalog another process just fetched.
+    failed_check = cache_path.with_name(cache_path.name + ".last-failure")
+    try:
+        failure_age = timestamp - failed_check.stat().st_mtime
+    except OSError:
+        failure_age = None
+    if failure_age is not None and 0 <= failure_age < MISSING_MODEL_RECHECK_SECONDS:
+        return merged if cached is not None else _fallback_pricing()
 
     fetch = fetcher or _fetch_litellm_pricing
     try:
@@ -49,12 +61,19 @@ def get_pricing(cache_path=CACHE_PATH, fetcher=None, now=None, persist=True, *, 
             raise ValueError("empty or invalid pricing catalog")
         data = PricingTable(data, {key: LITELLM_URL if fetcher is None else "configured" for key in data})
         if persist:
-            _write_cache(cache_path, data, now_fn())
+            _write_cache(cache_path, data, now_fn(), now=now_fn)
         return _with_bundled_supplements(data)
     except Exception as exc:
+        if persist:
+            try:
+                failed_check.parent.mkdir(parents=True, exist_ok=True)
+                failed_check.touch(mode=0o600)
+                checked_at = now_fn()
+                os.utime(failed_check, (checked_at, checked_at))
+            except OSError:
+                logger.warning("Could not record failed pricing check at %s", failed_check)
         if cached is not None:
             logger.warning("Pricing refresh failed, retaining cached rates: %s", exc)
-            _write_cache(cache_path, table, fetched_at, checked_at=now_fn())
             return merged
         logger.warning("Pricing fetch failed, using bundled fallback: %s", exc)
         return _fallback_pricing()
@@ -209,7 +228,7 @@ def _read_fresh_cache(cache_path, now):
         return None
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return None
 
     if not isinstance(payload, dict) or "fetched_at" not in payload or "data" not in payload:
@@ -217,19 +236,17 @@ def _read_fresh_cache(cache_path, now):
 
     fetched_at = payload["fetched_at"]
     checked_at = payload.get("checked_at", fetched_at)
-    if (not all(isinstance(value, (float, int)) and math.isfinite(value)
+    if (not all(type(value) in (float, int) and math.isfinite(value)
                 for value in (fetched_at, checked_at))
-            or now - fetched_at > TTL_SECONDS or not isinstance(payload["data"], dict)):
+            or not 0 <= now - fetched_at <= TTL_SECONDS or not isinstance(payload["data"], dict)):
         return None
     data = payload["data"]
     table = PricingTable(data, payload.get("sources") or {key: "cached_catalog" for key in data})
     return table, fetched_at, checked_at
 
 
-def _write_cache(cache_path, data, fetched_at, *, checked_at=None):
+def _write_cache(cache_path, data, fetched_at, *, now=time.time):
     payload = {"fetched_at": fetched_at, "data": data, "sources": getattr(data, "sources", {})}
-    if checked_at is not None:
-        payload["checked_at"] = checked_at
     temporary = None
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -237,9 +254,21 @@ def _write_cache(cache_path, data, fetched_at, *, checked_at=None):
                                          encoding="utf-8") as stream:
             temporary = Path(stream.name)
             stream.write(json.dumps(payload, sort_keys=True))
-        temporary.replace(cache_path)
+        # Fetches and Hub deliveries can finish out of order. Recheck the
+        # current retrieval date under the same short lock for both writers.
+        with cache_path.with_name(cache_path.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current_time = now()
+            if not 0 <= current_time - fetched_at <= TTL_SECONDS:
+                return False
+            existing = _read_fresh_cache(cache_path, current_time)
+            if existing is not None and existing[1] >= fetched_at:
+                return False
+            temporary.replace(cache_path)
+            return True
     except OSError:
         logger.warning("Could not write pricing cache to %s", cache_path)
+        return False
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
