@@ -51,7 +51,7 @@ def probe(host):
     # supplies the shared bridge; the entire child also has a wall-clock budget.
     from ip_check.http_response import require_success
     import requests
-    from urllib3.exceptions import ReadTimeoutError
+    from urllib3.exceptions import ProtocolError, ReadTimeoutError, SSLError as BodySSLError
     delay = []
     try:
         with network_policy.session() as client:
@@ -63,6 +63,10 @@ def probe(host):
                     body = response.raw.read(8193, decode_content=False)
                 except ReadTimeoutError:
                     return unknown(host, f"已收到 HTTP {response.status_code} 响应头，读取出口信息正文超时。")
+                except BodySSLError:
+                    return unknown(host, f"已收到 HTTP {response.status_code} 响应头，读取出口信息正文时 TLS 失败。")
+                except ProtocolError:
+                    return unknown(host, f"已收到 HTTP {response.status_code} 响应头，出口信息正文传输中断或不完整。")
                 if len(body) > 8192:
                     raise ValueError("response too large")
                 result = parse_trace(body, host)
@@ -72,6 +76,12 @@ def probe(host):
         result = unknown(host, "等待出口探测超时，未取得 HTTP 响应头。")
     except requests.Timeout:
         result = unknown(host, "出口探测超时，未重试")
+    except requests.exceptions.SSLError:
+        result = unknown(host, "出口探测的 TLS 连接失败，未取得 HTTP 响应头；具体原因未核实。")
+    except requests.exceptions.ProxyError:
+        result = unknown(host, "代理连接或隧道失败，未取得 HTTP 响应头。")
+    except requests.ConnectionError:
+        result = unknown(host, "连接中断或无法建立，未取得 HTTP 响应头。")
     except requests.RequestException:
         result = unknown(host, "无法连接探测目标，未重试")
     except (ValueError, KeyError, UnicodeError):

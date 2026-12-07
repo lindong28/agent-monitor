@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import requests
-from urllib3.exceptions import ReadTimeoutError
+from urllib3.exceptions import ProtocolError, ReadTimeoutError, SSLError as BodySSLError
 from agent_monitor.network import account_egress as egress
 from agent_monitor.network import client_network
 
@@ -87,6 +87,38 @@ class EgressTests(unittest.TestCase):
                 self.assertIsNone(result["ip"])
                 self.assertIsNone(result["country_code"])
                 client.get.assert_called_once()
+
+    def test_probe_preserves_safe_transport_stages_without_retrying(self):
+        secret = "https://user:SECRET@192.0.2.7/trace?token=SECRET"
+        cases = [
+            (requests.exceptions.SSLError(secret), False, "TLS 连接失败"),
+            (requests.exceptions.ProxyError(secret), False, "代理连接或隧道失败"),
+            (requests.ConnectionError(secret), False, "连接中断或无法建立"),
+            (BodySSLError(secret), True, "正文时 TLS 失败"),
+            (ProtocolError(secret), True, "正文传输中断或不完整"),
+        ]
+        for host in egress.TARGETS:
+            for exc, received_headers, evidence in cases:
+                with self.subTest(host=host, kind=type(exc).__name__, headers=received_headers):
+                    client = mock.MagicMock(); client.__enter__.return_value = client
+                    response = mock.MagicMock(status_code=200, headers={})
+                    response.__enter__.return_value = response
+                    if received_headers:
+                        client.get.return_value = response
+                        response.raw.read.side_effect = exc
+                    else:
+                        client.get.side_effect = exc
+                    with mock.patch.object(egress.network_policy, "session", return_value=client):
+                        result = egress.probe(host)
+                    self.assertIn(evidence, result["error"])
+                    self.assertIn("已收到 HTTP 200" if received_headers else "未取得 HTTP 响应头", result["error"])
+                    for sensitive in ("SECRET", "192.0.2.7", "token=", "user:"):
+                        self.assertNotIn(sensitive, str(result))
+                    self.assertEqual((result["ip"], result["country_code"]), (None, None))
+                    self.assertEqual(result["host"], host)
+                    client.get.assert_called_once()
+                    if received_headers:
+                        response.raw.read.assert_called_once_with(8193, decode_content=False)
 
     def test_concurrent_previews_share_success_and_failure_cache(self):
         calls = []
