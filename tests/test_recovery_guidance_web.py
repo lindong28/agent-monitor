@@ -25,9 +25,10 @@ const all = n => [n, ...n.children.flatMap(all)];
 const base = {machine:'fixture-host',observed_at:'2026-10-28T00:00:00Z',active:null,
   account:{account_id:'fixture-id',account_label:'fixture@example.test',source:'default'},
   pause:{id:'fixture-pause',failure:{stage:'quota_read',rpc_code:-32603,detail:'fixture error'}}};
-let value, fail=false, calls=[];
+let value, fail=false, calls=[], confirmationRequests=0;
 const ui = require('./web/quota.js')({platform:{document:{createElement:node,dispatchEvent() {}},
-  window:{AgentMonitor:{onPageCleanup() {}},navigator:{}},fetch:async(url,opts)=>{
+  window:{AgentMonitor:{onPageCleanup() {},previewUpstream(){confirmationRequests++;return null;}},
+    confirm(){confirmationRequests++;return false;},navigator:{}},fetch:async(url,opts)=>{
     calls.push([url,opts?.method || 'GET']);
     if(fail) throw Error('fixture state unavailable');
     return {ok:true,json:async()=>value};
@@ -157,8 +158,15 @@ async function render(changes={}, error=false) {
     assert.match(claude.quotaDiagnostics.entries[0].note.textContent,/agent-monitor upstream-holds status claude/);
     assert.doesNotMatch(claude.quotaDiagnostics.summary.textContent,/身份未确认/);
   }
-  const historicalClaude = ui.quotaFailureDetails({key:'claude',label:'Claude'},[
-    {machine:'fixture-claude',query_state:'paused',reason:'HTTPError http_status=403',pause:{id:'claude-pause'}}]);
+  const claudeProvider = {key:'claude',label:'Claude'};
+  const pausedClaude = [{machine:'fixture-claude',query_state:'paused',reason:'HTTPError http_status=403',pause:{id:'claude-pause'}}];
+  const beforeClaude = calls.length;
+  const beforeConfirmations = confirmationRequests;
+  const historicalClaude = ui.quotaFailureDetails(claudeProvider, pausedClaude);
+  const repeatedClaude = ui.quotaFailureDetails(claudeProvider, pausedClaude, historicalClaude);
+  assert.equal(repeatedClaude.quotaDiagnostics.entries.length,1);
+  assert.equal(confirmationRequests,beforeConfirmations,'opening or refreshing the recorded hold must not ask for approval');
+  assert(calls.slice(beforeClaude).every(([,method]) => method === 'GET'),'reading the same hold must not submit an action');
   const claudeEntry = historicalClaude.quotaDiagnostics.entries[0];
   assert.match(claudeEntry.note.textContent,/自动配额查询.*已留存用量/);
   assert.match(claudeEntry.note.textContent,/维护者.*原账号.*出口/);
