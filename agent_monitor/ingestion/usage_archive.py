@@ -184,6 +184,37 @@ class UsageArchive:
         conn.execute("DELETE FROM legacy_observation_paths_v2 WHERE path=?", (path,))
 
     @staticmethod
+    def _replace_observations(conn, path, entries, affected):
+        source = conn.execute("SELECT file_id FROM source_files_v2 WHERE path=?", (path,)).fetchone()
+        if source is None:
+            if not entries:
+                return
+            file_id = conn.execute("INSERT INTO source_files_v2(path) VALUES (?)", (path,)).lastrowid
+            previous = {}
+        else:
+            file_id = source[0]
+            previous = {position: (key, payload) for position, key, payload in conn.execute(
+                "SELECT position, dedup_key, entry FROM file_observations_v2 WHERE file_id=?", (file_id,))}
+        changed = []
+        for position, entry in enumerate(entries):
+            key, payload = entry.dedup_key, json.dumps(_encode(entry))
+            old = previous.pop(position, None)
+            if old == (key, payload):
+                continue
+            if old is not None:
+                affected.add(old[0])
+            affected.add(key)
+            changed.append((file_id, position, key, payload))
+        conn.executemany("INSERT INTO file_observations_v2 VALUES (?, ?, ?, ?) ON CONFLICT(file_id, position) "
+                         "DO UPDATE SET dedup_key=excluded.dedup_key, entry=excluded.entry", changed)
+        if previous:
+            affected.update(key for key, _ in previous.values())
+            conn.executemany("DELETE FROM file_observations_v2 WHERE file_id=? AND position=?",
+                             ((file_id, position) for position in previous))
+        if not entries:
+            conn.execute("DELETE FROM source_files_v2 WHERE file_id=?", (file_id,))
+
+    @staticmethod
     def _replay(existing, observations):
         errors = []
         seen = False
@@ -200,7 +231,7 @@ class UsageArchive:
 
     def collect(self, paths, parser, signature_for, source_errors, bucket_timezone,
                 force_reload=False, now=None, session_metadata=(), session_metadata_transform=None,
-                *, prepare=None):
+                *, prepare=None, deferred_paths=()):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=30)) as conn:
             with conn:
@@ -217,7 +248,7 @@ class UsageArchive:
                 authority = conn.execute("SELECT value FROM archive_meta WHERE key='history_authoritative_from'").fetchone()[0]
                 affected = {row[0] for row in conn.execute("SELECT dedup_key FROM archive_pending_merge")}
                 active_paths = sorted({Path(path) for path in paths})
-                active = {str(path) for path in active_paths}
+                active = {str(path) for path in active_paths} | {str(path) for path in deferred_paths}
                 cached_files = dict(conn.execute("SELECT path, signature FROM parsed_files"))
                 dictionary_paths = {row[0] for row in conn.execute("SELECT path FROM source_files_v2")}
                 legacy_paths = {row[0] for row in conn.execute("SELECT path FROM legacy_observation_paths_v2")}
@@ -253,13 +284,9 @@ class UsageArchive:
                         self._forget_observations(conn, key, affected)
                         conn.execute("UPDATE parsed_files SET signature=NULL WHERE path=?", (key,))
                     else:
-                        self._forget_observations(conn, key, affected)
-                        if entries:
-                            file_id = conn.execute("INSERT INTO source_files_v2(path) VALUES (?)", (key,)).lastrowid
-                            rows = [(file_id, position, entry.dedup_key, json.dumps(_encode(entry)))
-                                    for position, entry in enumerate(entries)]
-                            affected.update(row[2] for row in rows)
-                            conn.executemany("INSERT INTO file_observations_v2 VALUES (?, ?, ?, ?)", rows)
+                        if key in legacy_paths:
+                            self._forget_observations(conn, key, affected)
+                        self._replace_observations(conn, key, entries, affected)
                         conn.execute("INSERT INTO parsed_files VALUES (?, ?, '[]') ON CONFLICT(path) DO UPDATE SET signature=excluded.signature, entries=excluded.entries", (key, tagged))
                     parse_errors.extend((key, -1, error) for error in source_errors[error_count:])
                     del source_errors[error_count:]

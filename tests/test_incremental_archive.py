@@ -61,6 +61,17 @@ class IncrementalArchiveTests(ArtifactTestCase):
                 self.parser.assert_not_called()
                 self.assertEqual(self.rows("SELECT DISTINCT entries FROM parsed_files"), [("[]",)])
 
+    def test_growing_rollout_replays_only_new_or_corrected_observations(self):
+        for size in (12, 120):
+            entries = [replace(self.entry, message_id=str(i)) for i in range(size)]
+            name = "history-" + str(size)
+            self.source(name, entries)
+            self.collect(prepare=self.consume)
+            self.source(name, entries + [replace(self.entry, message_id="new-" + name)])
+            with mock.patch.object(UsageArchive, "_replay", wraps=UsageArchive._replay) as replay:
+                self.assertEqual(len(self.collect(prepare=self.consume)), 1)
+                self.assertEqual(replay.call_count, 2)
+
     def test_changed_duplicate_only_decodes_affected_candidates(self):
         a = self.source("a", [self.entry])
         b = self.source("b", [replace(self.entry, model="later")])

@@ -11,7 +11,7 @@ from agent_monitor.ingestion.usage_archive import _decode
 from agent_monitor.snapshots import statistics_snapshot as statistics
 
 
-def _open_collection(readers, db_path, max_age, *, optimistic=False):
+def _open_collection(readers, db_path, max_age, *, optimistic=False, requested_at=None):
     """Pin both SQLite transactions only if their collection receipts agree."""
     with ExitStack() as candidate:
         aggregates = candidate.enter_context(storage.read_connection(db_path))
@@ -30,9 +30,17 @@ def _open_collection(readers, db_path, max_age, *, optimistic=False):
         if receipt["rollup_ts"] != values.get("last_rollup_ts"):
             return None
         observed = datetime.fromisoformat(receipt["observed_at"])
-        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        now = datetime.now(timezone.utc)
+        age = (now - observed).total_seconds()
         if max_age is not None and not 0 <= age <= max_age:
-            return None
+            # A long collection can already be overdue when committed. Deliver
+            # it once available without moving the observation clock forward.
+            completed = datetime.fromisoformat(receipt.get("completed_at", receipt["observed_at"]))
+            elapsed = (completed - observed).total_seconds()
+            since_completion = (now - completed).total_seconds()
+            finished_while_waiting = requested_at is not None and completed >= requested_at
+            if not (0 <= since_completion <= max_age and (elapsed >= max_age or finished_while_waiting)):
+                return None
         archive = db_path.with_name("usage_archive.sqlite3")
         if not archive.is_file():
             return None
@@ -51,6 +59,7 @@ def _open_collection(readers, db_path, max_age, *, optimistic=False):
 
 def write_snapshot(db_path, snapshot_path, max_age):
     """Only missing/stale collections collect sources. Encoding never takes the rollup lock."""
+    requested_at = datetime.now(timezone.utc)
     with ExitStack() as readers:
         try:
             saved = _open_collection(readers, db_path, max_age, optimistic=True)
@@ -61,7 +70,7 @@ def write_snapshot(db_path, snapshot_path, max_age):
         if saved is None:
             with rollup.rollup_lock(db_path):
                 # A scheduled collector may have finished while we waited for its lock.
-                saved = _open_collection(readers, db_path, max_age)
+                saved = _open_collection(readers, db_path, max_age, requested_at=requested_at)
                 if saved is None:
                     rollup.run(db_path=db_path)
                     saved = _open_collection(readers, db_path, None)

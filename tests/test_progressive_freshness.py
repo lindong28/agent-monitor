@@ -90,6 +90,30 @@ function status(quota, gen, syncing) {return {instance_id: "one", syncing,
         reset_collection()
         self.addCleanup(reset_collection)
 
+    def test_collector_busy_keeps_contact_without_claiming_a_new_observation(self):
+        deferred = agent_monitor.collection.sync_process.Outcome(False, "采集锁正在使用", {"kind": "collector_busy"})
+        contacted = "2026-09-28T00:00:00Z"
+        finished = "2026-09-28T00:02:59Z"
+        later = agent_monitor.collection.sync_process.Outcome(True)
+
+        def collect(*, on_complete, **kwargs):
+            on_complete("slow", deferred)
+            observed = server.COLLECTION.snapshot()["observations"]["slow"]
+            self.assertEqual((observed["contact_status"], observed["last_attempt_outcome"]), ("reachable", "collector_busy"))
+            clock.return_value = finished
+            on_complete("later", later)
+            return {"slow": deferred, "later": later}
+        with mock.patch("agent_monitor.collection.sync_process.sync_all", side_effect=collect), \
+                mock.patch.object(server.COLLECTION, "remember_accounts"), \
+                mock.patch("agent_monitor.http_server.hub.enabled", return_value=True), \
+                mock.patch("agent_monitor.collection.utc_timestamp", return_value=contacted) as clock:
+            server.COLLECTION.run_round(("slow", "later"))
+        observed = server.COLLECTION.snapshot()["observations"]["slow"]
+        self.assertEqual((observed["contact_status"], observed["last_attempt_outcome"]), ("reachable", "collector_busy"))
+        self.assertEqual(observed["last_attempt_ts"], contacted)
+        self.assertEqual(observed["last_successful_contact_ts"], contacted)
+        self.assertEqual(server.COLLECTION.snapshot()["observations"]["later"]["last_attempt_ts"], finished)
+
     def test_hub_interval_is_start_to_start_even_after_a_slow_or_failed_round(self):
         server.COLLECTION._state.update(started_at="2026-09-28T00:00:00Z", completed_at="2026-09-28T00:01:10Z")
         with mock.patch("agent_monitor.http_server.hub.enabled", return_value=True), mock.patch("agent_monitor.http_server.hub.interval", return_value=120):

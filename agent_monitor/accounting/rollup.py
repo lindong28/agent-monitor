@@ -280,6 +280,7 @@ def _run_locked(window_days, db_path, entries_loader, now):
             else:
                 receipt = {"projection": projection, "rollup_ts": current.isoformat(),
                            "observed_at": loaded_entries.collected_observed_at,
+                           "completed_at": datetime.now(timezone.utc).isoformat(),
                            "scan_complete": loaded_entries.scan_complete,
                            "source_error_count": len(loaded_entries.source_errors),
                            "blocked_source_count": len(blocked_sources),

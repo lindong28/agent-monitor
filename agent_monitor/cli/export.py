@@ -2,6 +2,8 @@
 
 
 OFFER_ENV = "AGENT_MONITOR_PUBLIC_PRICING_OFFERED_AT"
+BUSY_EXIT = 75
+BUSY_RESPONSE = "AGENT_MONITOR_ROLLUP_BUSY"
 SCHEDULED_ENV = "AGENT_MONITOR_COLLECTION_MAX_AGE_SECONDS"
 
 
@@ -29,6 +31,7 @@ def main():
     parser.add_argument("--automatic-quota", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gui-quota", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--quota-exclusions", help=argparse.SUPPRESS)
+    from agent_monitor.storage import RollupLockTimeout
     args = parser.parse_args()
     if args.cached_state and (not args.out or args.automatic_quota or args.gui_quota or args.quota_exclusions is not None):
         parser.error("--cached-state requires --out and cannot use quota refresh options")
@@ -67,6 +70,11 @@ def main():
                         print(public_pricing.NEEDED, file=sys.stderr)
                 except (OSError, ValueError, TypeError):
                     pass  # An unusable hint cannot invalidate a completed export.
+    except RollupLockTimeout:
+        if SCHEDULED_ENV not in os.environ:
+            raise
+        print(BUSY_RESPONSE, file=sys.stderr)
+        raise SystemExit(BUSY_EXIT)
     except exporter.ExportError as exc:
         print("Export refused: %s" % exc, file=sys.stderr)
         raise SystemExit(2)

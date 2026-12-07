@@ -35,6 +35,10 @@ class RollupLockNotHeld(RuntimeError):
     pass
 
 
+class RollupLockTimeout(TimeoutError):
+    """The shared collection lock remained occupied throughout its wait budget."""
+
+
 class _RollupLockUnavailable(BlockingIOError):
     pass
 
@@ -392,9 +396,9 @@ def _acquire_thread_lock(path_lock, blocking, deadline):
         return path_lock.acquire(blocking=False)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError("timed out acquiring in-process rollup lock")
+        raise RollupLockTimeout("timed out acquiring in-process rollup lock")
     if not path_lock.acquire(timeout=remaining):
-        raise TimeoutError("timed out acquiring in-process rollup lock")
+        raise RollupLockTimeout("timed out acquiring in-process rollup lock")
     return True
 
 
@@ -411,7 +415,7 @@ def _acquire_file_lock(lock_fd, normalized_path, blocking, deadline):
                     normalized_path,
                 )
             if time.monotonic() >= deadline:
-                raise TimeoutError("timed out acquiring rollup lock for %s" % normalized_path)
+                raise RollupLockTimeout("timed out acquiring rollup lock for %s" % normalized_path)
             sleep_for = 0.05
             sleep_for = min(sleep_for, max(0, deadline - time.monotonic()))
             time.sleep(sleep_for)

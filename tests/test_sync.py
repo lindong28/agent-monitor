@@ -267,6 +267,43 @@ class SyncTests(unittest.TestCase):
         self.assertIn("TimeoutExpired", results["dgx"].error)
         self.assertIn("timeout_seconds=30", results["dgx"].error)
 
+    def test_verified_export_lock_contention_is_distinct_from_unreachable(self):
+        import contextlib
+        import io
+        import os
+        import sys
+        from agent_monitor.cli import export
+        from agent_monitor.snapshots import exporter, sync
+        from agent_monitor.storage import RollupLockTimeout
+
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {export.SCHEDULED_ENV: "120"}), \
+                mock.patch.object(sys, "argv", ["export", "--out", "unused"]), \
+                mock.patch.object(exporter, "export_bundle", side_effect=RollupLockTimeout()), \
+                contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exited:
+            export.main()
+        self.assertEqual(exited.exception.code, export.BUSY_EXIT)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machines = ["local", "busy", "network", "other"]
+            config = root / "config.json"
+            config.write_text(json.dumps({"machines": [{"name": n, "ssh_host": n, "self": n == "local"}
+                for n in machines], "retired_names": []}))
+            def fail(machine, **kwargs):
+                if machine.is_self:
+                    exc = RollupLockTimeout()
+                    exc.stage = "local_export"
+                else:
+                    exc = subprocess.CalledProcessError(255 if machine.name == "network" else exited.exception.code,
+                        ["ssh"], stderr=stderr.getvalue() if machine.name != "other" else "another failure")
+                    exc.stage = "remote_export"
+                raise exc
+            with mock.patch.object(sync, "sync_machine", side_effect=fail):
+                outcomes = sync.sync_all(config_path=config, root=root / "generations", collection_max_age=120)
+            self.assertEqual({name: result.failure["kind"] for name, result in outcomes.items()},
+                {"local": "collector_busy", "busy": "collector_busy", "network": "process_exit", "other": "process_exit"})
+
     def test_sync_all_reports_the_remote_exporter_stderr_as_the_failure_reason(self):
         """`str(CalledProcessError)` is the command line plus an exit status; the
         reason the exporter refused is on stderr. The production reading was a

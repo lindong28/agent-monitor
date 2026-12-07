@@ -520,6 +520,10 @@ for (const route of ["/", "/explore", "/sessions"]) {
   window.AgentMonitor.renderSyncStatus({machines: [{...machine, stale: true}]});
   assert(!nodes["#spend-coverage"].hidden, "cost completeness remains beside the figures without a sync panel");
   assert(nodes["#spend-coverage"].textContent.includes("fixture"));
+  const oldObservation = "2020-04-03T00:00:00Z";
+  window.AgentMonitor.renderSyncStatus({machines: [{...machine, stale: true, generated_at: "2025-04-03T00:00:00Z",
+    statistics: {observed_at: oldObservation}, last_attempt_outcome: "collector_busy"}]});
+  assert(nodes["#spend-coverage"].textContent.includes("2020"));
   nodes["#refresh-status"].dataset.pending = "true";
   window.AgentMonitor.renderSyncStatus({syncing: true, machines: [machine]});
   assert.equal(nodes["#refresh-status"].textContent, "已受理 · 后台更新中");

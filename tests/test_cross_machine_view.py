@@ -1083,6 +1083,19 @@ class AdmissionStatusTests(unittest.TestCase):
             self.assertTrue(node_c["stale"])
             self.assertEqual(node_c["reason"], "ssh timeout")
 
+    def test_hub_reports_source_age_even_after_republishing_or_contact(self):
+        from agent_monitor.snapshots import statistics_snapshot
+        machine = Machine("node-b", "node-b", True)
+        now = datetime(2026, 8, 4, 12, tzinfo=timezone.utc)
+        admission = self.fake_admission(machine, now.isoformat())
+        admission.admitted[0].db_path = "synthetic"
+        for age, stale in ((60, False), (6 * 3600, True)):
+            observed = (now - timedelta(seconds=age)).isoformat()
+            with mock.patch.object(server.hub, "enabled", return_value=True), \
+                    mock.patch.object(statistics_snapshot, "read_metadata", return_value={"observed_at": observed}):
+                actual = server.COLLECTION.status(now=now, admission=admission)["machines"][0]
+            self.assertEqual((actual["stale"], actual["statistics"]["observed_at"]), (stale, observed))
+
     def test_g4_syncing_and_recent_failure_are_orthogonal_to_stale(self):
         machine = Machine("node-b", "node-b", True)
         old = self.fake_admission(machine, "2026-08-04T05:59:59Z")
@@ -1998,6 +2011,10 @@ const unknown = base("node-c");
 Object.assign(unknown, { availability: "unknown", last_attempt_outcome: "unknown_since_restart", last_attempt_ts: null });
 window.AgentMonitor.renderSyncStatus({ coverage: { admitted: 1, declared: 1 }, all_machines: ["node-c"], syncing: false, machines: [unknown] });
 const unchecked = nodes["#sync-machines"].innerHTML;
+const busy = {...base("node-b"), last_attempt_outcome: "collector_busy", reason: "正在采集"};
+window.AgentMonitor.renderSyncStatus({ coverage: { admitted: 1, declared: 1 }, all_machines: ["node-b"], syncing: false, machines: [busy] });
+require("node:assert").match(nodes["#sync-machines"].innerHTML, /显示上次快照/);
+require("node:assert").doesNotMatch(nodes["#sync-machines"].innerHTML, /数据已更新/);
 window.AgentMonitor.renderSyncStatus({ coverage: { admitted: 1, declared: 1 }, all_machines: ["node-b"], syncing: false, machines: [base("node-b")] });
 const healthy = { coverage: nodes["#sync-coverage"].textContent, summary: nodes["#sync-summary"].textContent, html: nodes["#sync-machines"].innerHTML };
 const legacy = base("node-b");

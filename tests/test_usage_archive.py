@@ -262,7 +262,7 @@ print(json.dumps([sum(entry.input_tokens for entry in entries), len(entries), en
             self.assertEqual({entry.model for entry in self.load()}, {"gpt-5"})
             self.assertEqual(parse.call_count, 2)
 
-    def test_valid_empty_mapping_is_cacheable_but_missing_is_not(self):
+    def test_empty_missing_and_restored_mapping_preserve_usage_signatures(self):
         self.session()
         conn = self.models_db()
         conn.execute("DELETE FROM threads")
@@ -275,10 +275,10 @@ print(json.dumps([sum(entry.input_tokens for entry in entries), len(entries), en
             self.metadata.unlink()
             self.load()
             self.load()
-            self.assertEqual(parse.call_count, 3)
+            self.assertEqual(parse.call_count, 1)
             self.models_db("restored-model").close()
             self.assertEqual(self.load()[0].model, "gpt-5")
-            self.assertEqual(parse.call_count, 4)
+            self.assertEqual(parse.call_count, 1)
 
     def test_source_change_reparses_with_unchanged_mapping(self):
         self.session(tokens=100)
@@ -333,6 +333,25 @@ print(json.dumps([sum(entry.input_tokens for entry in entries), len(entries), en
                 finally:
                     conn.close()
 
+    def test_activity_after_a_consistent_metadata_read_does_not_invalidate_rollouts(self):
+        files = [self.session(name) for name in ("a", "b", "c")]
+        connection = self.models_db()
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE activity (value INTEGER)")
+        read = usage_loader.codex._load_thread_models
+        def read_then_update(*args, **kwargs):
+            result = read(*args, **kwargs)
+            with connection:
+                connection.execute("INSERT INTO activity VALUES (1)")
+            return result
+        with mock.patch.object(usage_loader.codex, "_load_thread_models", side_effect=read_then_update), \
+             mock.patch.object(USAGE_LOADER, "parse_usage_file", wraps=USAGE_LOADER.parse_usage_file) as parse:
+            self.assertEqual(len(self.load()), len(files))
+            self.assertEqual(len(self.load()), len(files))
+            self.assertEqual(parse.call_count, len(files))
+            with sqlite3.connect(self.archive_path) as archive:
+                self.assertEqual(archive.execute("SELECT count(*) FROM parsed_files WHERE signature IS NULL").fetchone()[0], 0)
+
     def test_metadata_change_during_read_cannot_become_success_cache(self):
         self.session()
         self.models_db().close()
@@ -381,20 +400,20 @@ print(json.dumps([sum(entry.input_tokens for entry in entries), len(entries), en
         self.assertTrue(recovered.scan_complete)
         self.assertEqual([(e.model, e.input_tokens) for e in recovered], [("gpt-5", 200)])
 
-    def test_missing_and_broken_metadata_retry_existing_source(self):
+    def test_missing_and_broken_metadata_retry_metadata_without_forgetting_rollouts(self):
         self.session()
         with mock.patch.object(USAGE_LOADER, "parse_usage_file", wraps=USAGE_LOADER.parse_usage_file) as parse:
             self.load()
             self.load()
-            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(parse.call_count, 1)
             self.metadata.write_text("not sqlite")
             self.assertFalse(self.load().scan_complete)
             self.load()
-            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(parse.call_count, 1)
             self.metadata.unlink()
             self.models_db("resolved-model").close()
             self.assertEqual(self.load()[0].model, "gpt-5")
-            self.assertEqual(parse.call_count, 3)
+            self.assertEqual(parse.call_count, 1)
 
     def test_read_only_and_diagnostic_do_not_write_archive(self):
         path = self.session()

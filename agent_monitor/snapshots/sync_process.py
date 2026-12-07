@@ -229,7 +229,7 @@ def sync_all(*, on_complete=None, on_statistics=None, **kwargs):
         code = process.wait()
         if code != 0 or result is None:
             raise RuntimeError("sync worker exited without a complete result (exit %s)" % code)
-    if any(not value.success for value in result.values()):
+    if any(not value.success and (value.failure or {}).get("kind") != "collector_busy" for value in result.values()):
         diagnostics.monitor.outcome("source_failure")
     return result
 

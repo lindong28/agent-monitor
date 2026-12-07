@@ -18,7 +18,8 @@ from agent_monitor.snapshots import exporter
 from agent_monitor.snapshots import generation
 from agent_monitor.snapshots import staging
 from agent_monitor.accounting import public_pricing, rollup
-from agent_monitor.cli.export import OFFER_ENV, SCHEDULED_ENV
+from agent_monitor.cli.export import BUSY_EXIT, BUSY_RESPONSE, OFFER_ENV, SCHEDULED_ENV
+from agent_monitor.storage import RollupLockTimeout
 from agent_monitor.snapshots.machine_config import DEFAULT_CONFIG_PATH; from agent_monitor.snapshots.machine_config import load_machine_config; from agent_monitor.snapshots.machine_config import machine_config_fingerprint
 
 
@@ -301,7 +302,13 @@ def sync_all(
             exporter.ExportError,
             generation.GenerationError,
         ) as exc:
-            if isinstance(exc, subprocess.TimeoutExpired):
+            stage = getattr(exc, "stage", None)
+            local_busy = stage == "local_export" and isinstance(exc, RollupLockTimeout)
+            remote_busy = (stage == "remote_export" and isinstance(exc, subprocess.CalledProcessError)
+                           and exc.returncode == BUSY_EXIT and BUSY_RESPONSE in (exc.stderr or "").splitlines())
+            if collection_max_age is not None and (local_busy or remote_busy):
+                reason, kind = "本机采集锁正在使用，等待下一轮同步。", "collector_busy"
+            elif isinstance(exc, subprocess.TimeoutExpired):
                 reason, kind = _timeout_reason(exc), "timeout"
             elif isinstance(exc, subprocess.CalledProcessError):
                 reason, kind = _command_failure_reason(exc), "process_exit"

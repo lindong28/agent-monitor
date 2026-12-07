@@ -25,7 +25,7 @@ _STAGES = {"unknown", "account_api", "admission", "child_start", "child_result",
            "quota_parse", "cleanup", "remote_prepare", "remote_export", "transfer",
            "network_start", "quota_worker", "pause_save", "recovery_commit", "device_login", "browser_login", "sending",
            "snapshot_sync", "local_export", "snapshot_admission"}
-_KINDS = {"exception", "rpc_error", "http_error", "timeout", "process_exit",
+_KINDS = {"collector_busy", "exception", "rpc_error", "http_error", "timeout", "process_exit",
           "invalid_result", "account_missing", "account_mismatch", "missing_windows"}
 _ERROR_TYPES = {"Exception", "RuntimeError", "GenerationError", "RefreshError", "NotSignedIn", "LocalUnavailable",
                 "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "TimeoutExpired",

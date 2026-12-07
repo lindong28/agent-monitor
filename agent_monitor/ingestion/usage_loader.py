@@ -98,17 +98,19 @@ class UsageLoader:
         fingerprint = self.parser_fingerprint()
         contexts = {}
         sessions = []
+        deferred_paths = set()
         roots = codex_profiles.sources(source_errors)
         # Sessions and archived_sessions in one home share their ancestry/model DB.
         homes = {}
         for root, state_db, account in roots:
             homes.setdefault(state_db, ([], account))[0].extend(path for path in paths if path.is_relative_to(root))
         for state_db, (source_paths, account) in homes.items():
-            accepted, models, history, signature = self.codex_source_context(source_paths, state_db, source_errors)
+            accepted, models, history = self.codex_source_context(source_paths, state_db, source_errors)
             rejected = set(source_paths) - set(accepted)
+            deferred_paths.update(rejected)
             paths = [path for path in paths if path not in rejected]
             for path in accepted:
-                contexts[path] = (models, history, signature)
+                contexts[path] = (models, history)
             metadata = codex.session_metadata(history, models)
             for row in metadata:
                 row["account"] = None if links.excludes(row["session_id"]) else account
@@ -118,9 +120,7 @@ class UsageLoader:
             file_stat = path.stat()
             metadata = None
             if path in contexts:
-                codex_models, history, metadata_signature = contexts[path]
-                if metadata_signature is None:
-                    return None
+                _, history = contexts[path]
                 # Historical usage models come from source records, not the
                 # mutable threads.model mapping. Metadata is refreshed above.
                 dependencies = history.signature(path)
@@ -145,37 +145,21 @@ class UsageLoader:
             return self.deduped(list(entries) + retained, source_errors), authority
         return archive.collect(paths, parse, signature_for, source_errors, USAGE_TIMEZONE,
                                force_reload=force_reload, session_metadata=sessions,
-                               session_metadata_transform=links.apply, prepare=prepare)
+                               session_metadata_transform=links.apply, prepare=prepare, deferred_paths=deferred_paths)
 
     def codex_source_context(self, paths, state_db, source_errors):
-        metadata_signature = None
-        codex_models = {}
+        models = {}
         if paths:
             before_errors = len(source_errors)
-            try:
-                metadata_signature = codex._metadata_signature(Path(state_db))
-            except FileNotFoundError:
-                # The existing parser permits metadata absence and falls back to
-                # session/default model; absence never qualifies for cache reuse.
-                pass
-            except OSError as exc:
-                self.append_source_error(source_errors, state_db, "metadata", exc)
-            codex_models = codex._load_thread_models(
+            models = codex._load_thread_models(
                 state_db, immutable=True, source_errors=source_errors,
             )
             if len(source_errors) != before_errors:
-                # Failed metadata is not evidence that every recorded model became
-                # the default. Retain archived Codex events until the next good read.
+                # Retry metadata next round. A discovered rollout in a temporarily
+                # unreadable profile has not been removed from the filesystem.
                 paths = []
-            try:
-                after = codex._metadata_signature(Path(state_db))
-            except OSError:
-                after = None
-            if len(source_errors) != before_errors or after != metadata_signature:
-                metadata_signature = None
 
-        history = codex.HistoryResolver(paths)
-        return paths, codex_models, history, metadata_signature
+        return paths, models, codex.HistoryResolver(paths)
 
     def deduped(self, entries, source_errors=None):
         unique = {}

@@ -22,9 +22,11 @@ def normalize_sync_outcomes(results, round_machines):
     outcomes = {}
     for name in sorted(set(round_machines) | set(results)):
         result = results.get(name)
+        failure = getattr(result, "failure", None) or {}
+        failure_kind = "collector_busy" if isinstance(failure, dict) and failure.get("kind") == "collector_busy" else "failure"
         if isinstance(result, sync_process.Outcome):
             outcomes[name] = {
-                "kind": "success" if result.success else "failure",
+                "kind": "success" if result.success else failure_kind,
                 "generation": None,
                 "reason": result.error,
             }
@@ -46,7 +48,7 @@ def normalize_sync_outcomes(results, round_machines):
             }
         elif has_error and not has_generation:
             outcomes[name] = {
-                "kind": "failure",
+                "kind": failure_kind,
                 "generation": None,
                 "reason": str(result.error),
             }
@@ -57,6 +59,12 @@ def normalize_sync_outcomes(results, round_machines):
                 "reason": "同步结果没有明确结论，或结论互相冲突。",
             }
     return outcomes
+
+
+def busy_observation(attempted_at, reason):
+    return {"contact_status": "reachable", "last_attempt_outcome": "collector_busy",
+            "last_attempt_ts": attempted_at, "last_successful_contact_ts": attempted_at,
+            "reason": reason}
 
 
 def failed_observation(previous, attempted_at, reason):
@@ -301,6 +309,7 @@ class CollectionCoordinator:
 
 
     def machine_completed(self, name, result, *, statistics_only=False):
+        attempted_at = utc_timestamp()
         if self.query_view is not None:
             # Keep terminal/progress notifications behind query-view publication.
             try:
@@ -308,12 +317,11 @@ class CollectionCoordinator:
             except Exception:
                 logger.exception("statistics completed but query view is unavailable")
         outcome = normalize_sync_outcomes({name: result}, (name,))[name]
-        if not statistics_only and outcome["kind"] != "success":
+        if not statistics_only and outcome["kind"] not in ("success", "collector_busy"):
             facts = getattr(result, "failure", None) or {"stage": "snapshot_sync"}
             if outcome["kind"] == "malformed":
                 facts = {"stage": "snapshot_sync", "kind": "invalid_result"}
             diagnostics.monitor.snapshot_sync_failure(name, facts)
-        attempted_at = utc_timestamp()
         with self._lock:
             previous = self._state["observations"].get(name)
             if outcome["kind"] == "success":
@@ -322,6 +330,8 @@ class CollectionCoordinator:
                     "last_attempt_ts": attempted_at, "last_successful_contact_ts": attempted_at,
                     "reason": None,
                 }
+            elif outcome["kind"] == "collector_busy":
+                observation = busy_observation(attempted_at, outcome["reason"])
             elif outcome["kind"] == "failure":
                 observation = failed_observation(previous, attempted_at, outcome["reason"])
             else:
@@ -338,6 +348,7 @@ class CollectionCoordinator:
                 )
             if not self._state["statistics_pending"] and self._state["round_quota_refresh"]:
                 self._state["phase"] = "quota"
+        return attempted_at
 
 
     @diagnostics.measured("statistics.sync_round")
@@ -347,6 +358,11 @@ class CollectionCoordinator:
         completed_round_machines = tuple(round_machines)
         completed_at = None
         observations = None
+        contact_times = {}
+
+        def record_completion(name, result):
+            contact_times[name] = self.machine_completed(name, result)
+
         quota_ticket = self.quota_refresh.status()["requested"] if hub.enabled() else 0
         try:
             with self._lock:
@@ -359,32 +375,35 @@ class CollectionCoordinator:
                 **({"collection_max_age": hub.interval()} if automatic and hub.enabled() else {}),
                 **({"automatic_quota": True} if automatic and not hub.enabled() else {}),
                 on_statistics=lambda name, result: self.machine_completed(name, result, statistics_only=True),
-                on_complete=self.machine_completed,
+                on_complete=record_completion,
             )
             outcomes = normalize_sync_outcomes(results, round_machines)
-            if any(outcome["kind"] != "success" for outcome in outcomes.values()):
+            if any(outcome["kind"] not in ("success", "collector_busy") for outcome in outcomes.values()):
                 diagnostics.monitor.outcome("source_failure")
             completed_round_machines = tuple(sorted(outcomes))
             completed_at = utc_timestamp()
             with self._lock:
                 observations = dict(self._state["observations"])
             for name, outcome in outcomes.items():
-                if outcome["kind"] == "failure":
+                attempted_at = contact_times.get(name, completed_at)
+                if outcome["kind"] == "collector_busy":
+                    observations[name] = busy_observation(attempted_at, outcome["reason"])
+                elif outcome["kind"] == "failure":
                     observations[name] = failed_observation(
-                        observations.get(name), completed_at, outcome["reason"]
+                        observations.get(name), attempted_at, outcome["reason"]
                     )
                 elif outcome["kind"] == "success":
                     observations[name] = {
                         "contact_status": "reachable",
                         "last_attempt_outcome": "success",
-                        "last_attempt_ts": completed_at,
-                        "last_successful_contact_ts": completed_at,
+                        "last_attempt_ts": attempted_at,
+                        "last_successful_contact_ts": attempted_at,
                         "reason": None,
                     }
                 else:
                     observations[name] = attempt_failure_observation(
                         observations.get(name),
-                        completed_at,
+                        attempted_at,
                         outcome["reason"],
                         outcome="malformed_result",
                     )
@@ -396,6 +415,8 @@ class CollectionCoordinator:
             with self._lock:
                 observations = dict(self._state["observations"])
             for name in round_machines:
+                if name in contact_times:
+                    continue
                 observations[name] = attempt_failure_observation(
                     observations.get(name), completed_at, reason
                 )
@@ -588,6 +609,9 @@ class CollectionCoordinator:
             details = {current.host: statistics_snapshot.read_metadata(current.db_path) for current in admission.admitted}
             for row in machine_rows:
                 detail = details.get(row["name"], {"state": "not_collected"})
+                observed = parse_timestamp(detail.get("observed_at"))
+                if observed is not None:
+                    row["stale"] = (current_time - observed).total_seconds() >= STALE_AFTER_SECONDS
                 row["statistics"] = {key: detail.get(key) for key in (
                     "state", "observed_at", "history_authoritative_from", "scan_complete",
                     "source_error_count", "blocked_source_count", "usage_quality_counts",

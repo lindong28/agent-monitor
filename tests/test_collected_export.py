@@ -2,6 +2,7 @@
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 import sqlite3
 import unittest
 from unittest import mock
@@ -104,9 +105,22 @@ class CollectedExportTests(ArtifactTestCase):
         statistics_snapshot.ensure_retained(self.root / "manual/snapshot.db",
                                             self.root / "after-manual/snapshot.db")
 
+    def test_recent_slow_collection_exports_without_changing_observation_time(self):
+        self.at -= timedelta(minutes=5)
+        rollup.run(db_path=self.db)
+        with mock.patch.object(rollup, "rollup_lock", side_effect=AssertionError("duplicate collection")):
+            result = self.export("recent-slow", collection_max_age=120)
+        self.assertEqual(datetime.fromisoformat(result["observed_at"]), self.at)
+        self.assertFalse(result["scan_complete"])
+        self.assertEqual(self.scheduled_scan.call_count, 1)
+
     def test_expired_observation_recollects_and_writes_from_a_pinned_generation(self):
         self.at -= timedelta(minutes=5)
         rollup.run(db_path=self.db)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            receipt = json.loads(conn.execute("SELECT value FROM rollup_meta WHERE key='collected_statistics_v1'").fetchone()[0])
+            receipt["completed_at"] = self.at.isoformat()
+            conn.execute("UPDATE rollup_meta SET value=? WHERE key='collected_statistics_v1'", (json.dumps(receipt),))
         self.at += timedelta(minutes=5)
         original_write = statistics_snapshot._write_encoded_content
         def update_sources(*args, **kwargs):

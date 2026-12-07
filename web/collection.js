@@ -88,11 +88,10 @@
       note.textContent = "";
       return;
     }
-    const clauses = behind.map((machine) =>
-      machine.generated_at
-        ? `${machine.name}（数据截至 ${formatDate(machine.generated_at)}）`
-        : `${machine.name}（尚无数据）`
-    );
+    const clauses = behind.map((machine) => {
+      const observedAt = machine.statistics?.observed_at || machine.generated_at;
+      return observedAt ? `${machine.name}（数据截至 ${formatDate(observedAt)}）` : `${machine.name}（尚无数据）`;
+    });
     const listed =
       clauses.length > 1
         ? `${clauses.slice(0, -1).join("、")}和${clauses[clauses.length - 1]}`
@@ -111,7 +110,9 @@
     if (!machine.admitted) {
       chips.push(statusChip("bad", "未纳入"));
     }
-    if (machine.syncing) {
+    if (machine.last_attempt_outcome === "collector_busy" && !machine.statistics_syncing) {
+      chips.push(statusChip("info", machine.admitted ? "采集忙 · 显示上次快照" : "采集忙 · 等待首份快照"));
+    } else if (machine.syncing) {
       chips.push(statusChip("info", machine.statistics_syncing === false ? "统计已更新 · 查询配额中" : (machine.statistics?.observed_at || machine.generated_at ? "刷新中 · 显示上次快照" : "刷新中 · 等待首份快照")));
     }
     if (machine.availability === "unreachable" || refreshAttemptFailed) {
@@ -150,6 +151,8 @@
     } else if (machine.availability === "unreachable") {
       const age = machine.stale ? "（已过期）" : "";
       consequence = `用的是上次的数据${age}。检查这台机器的连接和采集状态，恢复后返回业务页更新统计与配额。`;
+    } else if (machine.last_attempt_outcome === "collector_busy") {
+      consequence = "上次快照继续计入统计，下一轮会重试。";
     } else if (refreshAttemptFailed) {
       const age = machine.stale ? "（已过期）" : "";
       consequence = `用的是上次的数据${age}。查看采集详情，处理后返回业务页更新统计与配额。`;
