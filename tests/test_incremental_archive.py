@@ -151,6 +151,64 @@ class IncrementalArchiveTests(ArtifactTestCase):
         self.collect()
         self.parser.assert_not_called()
 
+    def test_partial_codex_archive_reuses_observations_and_rechecks_changed_input(self):
+        from parsers import codex
+        from tests.test_codex_forks import event, usage
+
+        path = self.source("child.jsonl", [])
+        rows = [{"type": "session_meta", "payload": {
+            "id": "child", "forked_from_id": "parent", "subagent_history_start_ordinal": 2}},
+            {"type": "turn_context", "payload": {"model": "model"}},
+            {"type": "turn_context", "payload": {"model": "model"}},
+            event(usage(1000, 0, 0)), event(usage(1030, 0, 0))]
+        def write():
+            path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+        def parse(source):
+            return codex.parse_file(source, models={}, source_errors=self.errors)
+        write()
+        self.parser.side_effect = parse
+        self.assertEqual([entry.input_tokens for entry in self.collect()], [30])
+        diagnostic = self.errors.copy()
+        self.assertEqual(len(diagnostic), 1)
+        self.archive = UsageArchive(self.archive.path)
+        self.parser.reset_mock()
+        self.assertEqual([entry.input_tokens for entry in self.collect()], [30])
+        self.parser.assert_not_called()
+        self.assertEqual(self.errors, diagnostic)
+
+        for invalidate in (lambda: self.versions.update({path: self.versions[path] + 1}),
+                           lambda: path.chmod(0o400)):
+            invalidate()
+            self.parser.reset_mock()
+            self.collect()
+            self.parser.assert_called_once_with(path)
+            self.assertEqual(self.errors, diagnostic)
+        self.parser.reset_mock()
+        self.collect(force_reload=True)
+        self.parser.assert_called_once_with(path)
+        if os.geteuid() != 0:
+            path.chmod(0)
+            try:
+                for _ in range(2):
+                    self.parser.reset_mock()
+                    self.assertEqual([e.input_tokens for e in self.collect()], [30])
+                    self.parser.assert_called_once_with(path)
+                    self.assertIn("PermissionError", self.errors[0]["error"])
+            finally:
+                path.chmod(0o600)
+            self.parser.reset_mock()
+            self.collect()
+            self.parser.assert_called_once_with(path)
+            self.assertEqual(self.errors, diagnostic)
+        path.chmod(0o600)
+        rows[0]["payload"].pop("subagent_history_start_ordinal")
+        rows[0]["payload"].pop("forked_from_id")
+        write()
+        self.parser.reset_mock()
+        self.assertEqual(sorted(e.input_tokens for e in self.collect()), [30, 1000])
+        self.parser.assert_called_once_with(path)
+        self.assertEqual(self.errors, [])
+
     def test_prepare_failure_rolls_back_raw_cache_dirty_and_counts(self):
         self.source("a", [self.entry])
         self.collect(prepare=self.consume)

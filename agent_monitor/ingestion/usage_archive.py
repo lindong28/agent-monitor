@@ -1,6 +1,8 @@
 """Local retained usage statistics; never stores transcript content."""
 
 import json
+import os
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -8,6 +10,46 @@ from pathlib import Path
 
 from agent_monitor.contracts.usage import UsageEntry, complete_usage_observation
 from agent_monitor.contracts.session import merge_metadata
+
+
+_COUNTER_GAP = "inherited subagent history has no measurable counter"
+_PARTIAL_PREFIX = "observations-counter-gap-v1:"
+
+
+def _file_identity(path, *, verify_access=False):
+    try:
+        if verify_access:
+            with path.open("rb") as source:
+                stat = os.fstat(source.fileno())
+        else:
+            stat = path.stat()
+        return [stat.st_dev, stat.st_ino, stat.st_ctime_ns]
+    except OSError:
+        return None
+
+
+def _cached_counter_gap(cached, signature, path):
+    if not cached or not cached.startswith(_PARTIAL_PREFIX):
+        return None
+    line, _, identity = cached[len(_PARTIAL_PREFIX):].partition(":")
+    stamp = _file_identity(path, verify_access=True)
+    if stamp is not None and line.isdecimal() and identity == json.dumps([signature, stamp]):
+        return {"path": str(path), "stage": "parse", "error": f"line {line}: ValueError: {_COUNTER_GAP}"}
+    return None
+
+
+def _counter_gap_signature(errors, signature, path, before):
+    # Only Codex's missing first inherited counter is determined by unchanged
+    # input. Unavailable dependencies, I/O and mixed failures must be retried.
+    if signature is None or before is None or len(errors) != 1:
+        return None
+    error = errors[0]
+    if error.get("path") != str(path) or error.get("stage") != "parse":
+        return None
+    match = re.fullmatch(r"line ([1-9][0-9]*): ValueError: " + _COUNTER_GAP, error.get("error", ""))
+    if match and _file_identity(path) == before:
+        return _PARTIAL_PREFIX + match[1] + ":" + json.dumps([signature, before])
+    return None
 
 
 def _encode(entry):
@@ -172,12 +214,21 @@ class UsageArchive:
                         # Old code must reparse rather than trust the empty
                         # compatibility payload; old-format writes invalidate us.
                         tagged = "observations-v2:" + signature if signature is not None else None
-                        if not force_reload and key not in legacy_paths and tagged is not None and cached_files.get(key) == tagged:
-                            continue
+                        if not force_reload and key not in legacy_paths and tagged is not None:
+                            cached = cached_files.get(key)
+                            if cached == tagged:
+                                continue
+                            error = _cached_counter_gap(cached, signature, path)
+                            if error is not None:
+                                parse_errors.append((key, -1, error))
+                                continue
+                        before = _file_identity(path)
                         entries = list(parser(path))
                         after = signature_for(path)
-                        if len(source_errors) != error_count or after != signature:
+                        if after != signature:
                             tagged = None
+                        elif len(source_errors) != error_count:
+                            tagged = _counter_gap_signature(source_errors[error_count:], signature, path, before)
                     except Exception as exc:
                         source_errors.append({"path": key, "stage": "archive_parse", "error": "%s: %s" % (type(exc).__name__, exc)})
                         self._forget_observations(conn, key, affected)
