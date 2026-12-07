@@ -9,7 +9,7 @@
   let latestTrend = null;
 
   function missingPrices(coverage) {
-    return coverage?.unknown > 0 ? `${integer(coverage.unknown)} 条记录未计价` : "";
+    return coverage?.unknown > 0 ? `历史汇总中 ${integer(coverage.unknown)} 条记录未计价` : "";
   }
 
   function renderOverview(data, selectedRange) {

@@ -544,6 +544,49 @@ for (const route of ["/", "/explore", "/sessions"]) {
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_collection_keeps_source_scan_completeness_separate_from_sync_success(self):
+        script = r'''
+const assert = require('node:assert/strict');
+const nodes = Object.fromEntries(['#sync-coverage','#sync-summary','#sync-machines','#refresh-status'].map(id=>[id,{textContent:'',innerHTML:'',dataset:{}}]));
+const ui = require('./web/collection.js')({
+  platform:{window:{},document:{}},qs:key=>nodes[key]||null,qsa:()=>[],
+  onServerInstance(){},integer:String,formatDate:String,escapeHtml:String,
+});
+const stamp='2026-12-07T10:22:11Z';
+const base={name:'source-machine',admitted:true,availability:'reachable',last_attempt_outcome:'success',
+  generated_at:stamp,statistics:{observed_at:stamp,scan_complete:false,source_error_count:340}};
+function render(machine){
+  nodes['#refresh-status'].dataset.pending='true';
+  ui.renderSyncStatus({syncing:false,coverage:{admitted:1,declared:1},machines:[machine]});
+  return nodes['#sync-machines'].innerHTML;
+}
+const partial=render(base);
+assert.match(partial,/源扫描不完整/);
+assert.match(partial,/快照可读/);
+assert.doesNotMatch(partial,/刷新失败/);
+assert.match(partial,/340 条源错误/);
+assert.match(partial,/不是失败调用次数或缺失用量条数/);
+assert.match(partial,/统计可能不完整/);
+assert(partial.includes(stamp));
+assert.match(partial,/agent-monitor rollup --check/);
+assert.match(nodes['#sync-summary'].textContent,/需要关注/);
+assert.match(nodes['#refresh-status'].textContent,/部分机器需关注/);
+const failed=render({...base,availability:'unreachable',reason:'saved transport diagnostic'});
+assert.match(failed,/刷新失败/);assert.match(failed,/源扫描不完整/);
+assert.match(failed,/saved transport diagnostic/);
+assert.match(failed,/用的是上次的数据/);
+const unknownCount=render({...base,statistics:{observed_at:stamp,scan_complete:false}});
+assert.match(unknownCount,/源错误条数未提供/);
+assert.doesNotMatch(unknownCount,/0 条源错误/);
+for(const statistics of [{observed_at:stamp,scan_complete:true,source_error_count:0},undefined]){
+  const clean=render({...base,statistics});
+  assert.doesNotMatch(clean,/源扫描不完整|条源错误|rollup --check/);
+  assert.equal(nodes['#sync-summary'].textContent,'使用已采集数据 · 自动更新');
+}
+'''
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_collection_navigation_preserves_dates_and_diagnostics_keep_all_machines(self):
         script = r'''
 const fs = require("fs"), assert = require("assert");
@@ -2687,6 +2730,7 @@ function makeNode(tagName = "div") {
     className: "", dataset: {}, attributes: {}, children: [], hidden: false,
     style: { setProperty() {} },
     appendChild(child) { node.children.push(child); child.parent = node; return child; },
+    append(...children) { children.forEach(child => node.appendChild(child)); },
     removeChild(child) { node.children = node.children.filter((c) => c !== child); },
     remove() { if (node.parent) node.parent.removeChild(node); },
     setAttribute(name, value) { node.attributes[name] = String(value); },

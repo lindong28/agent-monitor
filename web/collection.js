@@ -5,6 +5,9 @@
 })(typeof window === "undefined" ? globalThis : window, function createCollection(dependencies) {
   const { platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance } = dependencies;
   const { window, document } = platform;
+  function sourceScanIncomplete(machine) {
+    return machine.statistics?.scan_complete === false;
+  }
   function renderSyncStatus(status) {
     renderQuotaRefreshStatus(status?.quota_refresh);
     if (!status) return;
@@ -15,6 +18,7 @@
         machine.stale ||
         machine.availability === "unreachable" ||
         machine.availability === "unknown" ||
+        sourceScanIncomplete(machine) ||
         ["failure", "cleanup_failed", "malformed_result"].includes(machine.last_attempt_outcome)
     );
     const refreshStatus = qs("#refresh-status");
@@ -124,6 +128,8 @@
     if (!chips.length) {
       chips.push(statusChip("ok", "快照可读"));
     }
+    const incompleteScan = sourceScanIncomplete(machine);
+    if (incompleteScan) chips.push(statusChip("warn", "源扫描不完整"));
     const facts = [];
     const observedAt = machine.statistics?.observed_at || machine.generated_at;
     facts.push(observedAt ? updatedText(observedAt) : "尚无数据");
@@ -156,6 +162,11 @@
     } else if (machine.reason && !machine.syncing) {
       consequence = "数据已更新，另有提示，见采集详情。";
     }
+    if (incompleteScan) consequence += `${consequence ? " " : ""}已采集数据保留；该快照的源扫描不完整，统计可能不完整。`;
+    const errorCount = machine.statistics?.source_error_count;
+    const scanDetail = incompleteScan
+      ? `<p>${Number.isInteger(errorCount) && errorCount >= 0 ? `本次快照报告 ${integer(errorCount)} 条源错误` : "本次快照的源错误条数未提供"}；这是源诊断条数，不是失败调用次数或缺失用量条数。</p><p>需要核对完整统计时，请由该机维护者运行 <code>agent-monitor rollup --check</code> 查看本机源诊断（会重新扫描源文件）。按具体错误处理后，再核对此处的新快照时间与源扫描状态；仅重新读取本页不会补回源记录。</p>`
+      : "";
     const consequenceElement = consequence
       ? `<div class="sync-machine-reason">${escapeHtml(consequence)}</div>`
       : "";
@@ -163,7 +174,7 @@
       <div class="sync-machine-title"><strong>${escapeHtml(machine.name)}</strong><span class="sync-chips">${chips.join("")}</span></div>
       <div class="sync-machine-time">${facts.join(" · ")}</div>
       ${consequenceElement}
-      <details class="note-disclosure" data-machine="${escapeHtml(machine.name)}" ${expanded ? "open" : ""}><summary>采集详情</summary>${observedAt ? `<p>数据更新于 ${formatDate(observedAt)}</p>` : ""}<p>${qualityDetail}。结束标记不保证最终用量完整。</p>${machine.data_start_date ? `<p>历史自 ${escapeHtml(machine.data_start_date)}</p>` : ""}${machine.reason ? `<p>${escapeHtml(machine.reason)}</p>` : ""}</details>
+      <details class="note-disclosure" data-machine="${escapeHtml(machine.name)}" ${expanded ? "open" : ""}><summary>采集详情</summary>${observedAt ? `<p>数据更新于 ${formatDate(observedAt)}</p>` : ""}${scanDetail}<p>${qualityDetail}。结束标记不保证最终用量完整。</p>${machine.data_start_date ? `<p>历史自 ${escapeHtml(machine.data_start_date)}</p>` : ""}${machine.reason ? `<p>${escapeHtml(machine.reason)}</p>` : ""}</details>
     </article>`;
   }
 

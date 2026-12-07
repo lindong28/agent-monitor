@@ -288,7 +288,7 @@ async function run() {
   env.overview.today.cost_coverage = {known: 2, unknown: 5};
   env.overview.cost_over_time.rows[0].cost_coverage = {codex: {known: 2, unknown: 5}};
   await [...env.intervals][0].handler();
-  assert.equal(ui.qs('#today-pricing').textContent, '5 条记录未计价');
+  assert.equal(ui.qs('#today-pricing').textContent, '历史汇总中 5 条记录未计价');
   assert.equal(ui.qs('#today-pricing').hidden, false);
   assert.equal(env.window.ttWebCharts.dailyCost.config.data.datasets[0].data[0], 3200);
   costButton.listeners.click();
