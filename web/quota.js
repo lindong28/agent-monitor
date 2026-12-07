@@ -1646,6 +1646,28 @@
           details.appendChild(record.rawText);
           entry.appendChild(details);
         }
+        const copy = document.createElement("button"), copied = document.createElement("p"), report = document.createElement("textarea");
+        copy.type = "button"; copy.textContent = "复制采集诊断";
+        copied.setAttribute("role", "status");
+        report.hidden = true; report.readOnly = true;
+        report.setAttribute("aria-label", "采集诊断信息");
+        copy.addEventListener("click", async () => {
+          const text = [`${record.machine} · ${provider.label} 采集诊断`,
+            "以下为上次采集记录，不是当前暂停状态；错误摘要可能已脱敏或截断。",
+            record.note.textContent, record.accounts.textContent,
+            record.failure.pause?.id ? `暂停标识：${record.failure.pause.id}` : "未记录暂停标识",
+            (record.sourceText || record.rawText).textContent].join("\n\n");
+          report.value = text; report.hidden = true;
+          try {
+            if (!window.navigator?.clipboard?.writeText) throw new Error("clipboard unavailable");
+            await window.navigator.clipboard.writeText(text);
+            copied.textContent = "采集诊断已复制。";
+          } catch (_) {
+            report.hidden = false; report.focus(); report.select();
+            copied.textContent = "浏览器未允许自动复制；已选中下方信息，请手动复制。";
+          }
+        });
+        entry.append(copy, copied, report);
       }
       record.key = group.key; record.kind = group.kind; record.failure = failure;
       if (record.open) {
@@ -1677,13 +1699,23 @@
         if (failure.refresh_skip?.checked_at) {
           record.sourceText.textContent += `\n出口检查时间：${failure.refresh_skip.checked_at}（不是额度观测时间）。`;
         }
+        for (const target of failure.refresh_skip?.targets || []) {
+          const country = target.country_code || "地区未知";
+          const date = typeof target.observed_at === "number" ? new Date(target.observed_at * 1000) : null;
+          const observed = date && Number.isFinite(date.getTime())
+            ? ` · 观测于 ${formatDate(date.toISOString())}` : "";
+          record.sourceText.textContent += `\n${target.host || "目标未记录"}：${country}${target.error ? " · " + target.error : ""}${observed}`;
+        }
         const guidance = quotaFailureGuidance(failure);
         record.note.dataset.failureCategory = guidance.key;
         record.note.textContent = failure.machine + "：上次配额采集" + statusText + "；"
           + (group.scope !== "machine" ? "下列凭据来源有账号级暂停记录。关联的采集记录：" : group.kind === "paused" ? "下列账号受该机器暂停影响，不代表每个账号均查询失败。暂停关联的采集记录：" : "") + guidance.summary + "。" + guidance.action;
       } else {
         record.note.textContent = `${failure.machine}：上次配额采集记录；当前暂停状态需另行核对。`
-          + (provider.key === "claude" && failure.machine ? "只读核对：agent-monitor upstream-holds status claude。" : "");
+          + (provider.key === "claude" && failure.machine
+            ? (group.kind === "paused" ? "暂停影响这台机器的 Claude 自动配额查询；" : "本次未取得新的 Claude 配额；")
+              + "已留存用量仍可查看。请由该机器的维护者在原设备运行 agent-monitor upstream-holds status claude，只读取本地保护记录。若仍暂停，将下方诊断交给维护者核对原账号、访问权限与既定出口；不要仅凭旧错误重新登录或解除保护。恢复后从总览更新统计与配额，核对新的额度观测时间。"
+            : "");
         record.rawText.textContent = [...new Set(group.failures.map(f => f.reason))].join("；");
       }
       if (provider.key === "codex" && failure.pause?.id) {

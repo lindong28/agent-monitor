@@ -157,6 +157,35 @@ async function render(changes={}, error=false) {
     assert.match(claude.quotaDiagnostics.entries[0].note.textContent,/agent-monitor upstream-holds status claude/);
     assert.doesNotMatch(claude.quotaDiagnostics.summary.textContent,/身份未确认/);
   }
+  const historicalClaude = ui.quotaFailureDetails({key:'claude',label:'Claude'},[
+    {machine:'fixture-claude',query_state:'paused',reason:'HTTPError http_status=403',pause:{id:'claude-pause'}}]);
+  const claudeEntry = historicalClaude.quotaDiagnostics.entries[0];
+  assert.match(claudeEntry.note.textContent,/自动配额查询.*已留存用量/);
+  assert.match(claudeEntry.note.textContent,/维护者.*原账号.*出口/);
+  const handoff = all(claudeEntry.entry).find(n=>n.tag==='button' && n.textContent==='复制采集诊断');
+  assert(handoff, 'provider without web recovery still needs a local diagnostic handoff');
+  const beforeHandoff = calls.length;
+  await handoff.click();
+  assert.equal(calls.length,beforeHandoff,'copying collection evidence never queries a provider');
+  const handoffText = all(claudeEntry.entry).find(n=>n.tag==='textarea');
+  assert(!handoffText.hidden && handoffText.selected);
+  assert.match(handoffText.value,/fixture-claude.*Claude/);
+  assert.match(handoffText.value,/403/);
+  assert.match(handoffText.value,/暂停标识：claude-pause/);
+  const unpausedClaude = ui.quotaFailureDetails({key:'claude',label:'Claude'},[{machine:'fixture-claude',query_state:'failed',reason:'local read unavailable'}]);
+  assert.match(unpausedClaude.quotaDiagnostics.entries[0].note.textContent,/本次未取得新的 Claude 配额/);
+  assert.doesNotMatch(unpausedClaude.quotaDiagnostics.entries[0].note.textContent,/暂停影响/);
+  assert.match(handoffText.value,/上次采集记录.*不是当前暂停状态/);
+  const skipped = ui.quotaFailureDetails(provider,[{machine:'fixture-egress',query_state:'skipped',
+    reason:'无法确认模型服务出口地区',refresh_skip:{reason:'unknown',checked_at:'2026-12-07T08:00:00Z',targets:[
+      {host:'chatgpt.com',country_code:null,error:'无法连接探测目标，未重试'},
+      {host:'auth.openai.com',country_code:'SG',observed_at:1796630000}
+    ]}}]);
+  const skipEntry = skipped.quotaDiagnostics.entries[0];
+  assert.match(skipEntry.sourceText.textContent,/chatgpt.com.*地区未知.*无法连接探测目标/);
+  assert.match(skipEntry.sourceText.textContent,/auth.openai.com.*SG/);
+  assert(!all(skipEntry.entry).some(n=>n.tag==='button' && n.textContent==='查看当前状态与恢复'));
+  assert.match(skipEntry.note.textContent,/下一个正常采集周期/);
   const classified = ui.quotaFailureDetails(provider, [
     {machine:'macbook',reason:'登录账号已变化，等待统计同步确认',query_state:'paused'},
     {machine:'macmini',reason:'配额读取失败，stage=quota_read，kind=rpc_error',query_state:'paused',
