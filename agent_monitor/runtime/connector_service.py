@@ -92,7 +92,7 @@ def atomic_json(path, value):
             os.unlink(name)
 
 
-def record(path, stage, *, server, instance_id=None, failure=None):
+def record(path, stage, *, server, instance_id=None, failure=None, recovery_failure=None):
     if not path:
         return
     previous = read_state(path)
@@ -102,6 +102,10 @@ def record(path, stage, *, server, instance_id=None, failure=None):
         value["last_failure"] = dict(failure, observed_at=value["observed_at"])
     elif previous.get("last_failure"):
         value["last_failure"] = previous["last_failure"]
+    if recovery_failure:
+        value["last_recovery_failure"] = recovery_failure
+    elif previous.get("server") == server and previous.get("last_recovery_failure"):
+        value["last_recovery_failure"] = previous["last_recovery_failure"]
     atomic_json(path, value)
 
 
@@ -209,7 +213,27 @@ def show_status(value, as_json=False):
     if value.get("observation"):
         print("手动恢复的已核实日志通知例外：" +
               ("已启用" if value["observation"].get("recovery_debug") is True else "未启用"))
+    recovery = (value.get("observation") or {}).get("quota_recovery") or {}
+    recovery_messages = {
+        "not_enrolled": "连接端未读到本机设备登记。已办理登记时，请核对连接服务的状态目录及设备密钥权限。",
+        "device_key_unavailable": "连接端无法读取本机设备登记，将自动重试。请核对连接服务的文件权限。",
+        "ssh_not_configured": "未找到与当前 Hub 匹配的已配置 SSH 目标。请核对这台设备的 Hub 配置。",
+        "ssh_unavailable": "已配置的 SSH 通道尚未建立，将自动重试。持续失败时请核对原 SSH 目标、主机密钥及无人值守认证。",
+        "registration_failed": "未通过原 SSH 通道完成 Hub 注册，将自动重试。请核对 Hub 服务是否可用及是否已达连接数上限。",
+        "control_lost": "受保护连接已中断，将自动重连。已发出的账号操作请先查原结果。",
+        "local_enrollment_unconfirmed": "本机配额设备登记未匹配。需要此功能时请核对本机的配额设备指纹。",
+        "hub_enrollment_unconfirmed": "Hub 未确认这台配额设备。请核对两端已生效的设备登记。",
+        "local_enrollment_changed": "本机配额设备登记已变更，当前连接已停止上报。请核对两端配置。",
+        "awaiting_report": "Hub 已确认设备登记，正在等待首次状态上报。",
+        "reported": "Hub 已收到本机配额状态。可在总览的设备诊断中更新状态。",
+        "report_read_failed": "已取得设备连接，读取本机配额状态失败。请核对本机状态文件及权限。",
+        "report_send_failed": "已取得设备连接，Hub 尚未确认本次状态上报。请核对设备时钟及 Hub 状态。",
+    }
+    if recovery.get("state") in recovery_messages:
+        print("配额恢复通道：" + recovery_messages[recovery["state"]])
     previous = value["last_status"]
+    if previous.get("last_recovery_failure"):
+        print("最近一次受保护连接故障：" + json.dumps(previous["last_recovery_failure"], ensure_ascii=False))
     if previous.get("last_failure"):
         print("最近失败诊断（历史记录，不代表当前仍失败）：" + json.dumps(previous["last_failure"], ensure_ascii=False))
     print("本次只检查内网连接；未检查上游账号或公网出口。")

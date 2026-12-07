@@ -188,14 +188,17 @@ class HubForward:
 
     def request(self, action, data, headers):
         from agent_monitor.network.process_observer import UnixConnection
-        connection = UnixConnection(self.path, client_network.CONTROL_SECONDS)
+        timeout = PROBE_SECONDS if action == "close" else client_network.CONTROL_SECONDS
+        connection = UnixConnection(self.path, timeout)
         try:
             connection.request("POST", "/api/client-network/" + action, json.dumps(data or {}),
                                {**headers, "Content-Type": "application/json"})
-            response = connection.getresponse()
-            if response.status != 200:
-                raise ValueError("原 Hub 拒绝了本次设备请求。")
-            value = json.loads(response.read(128 * 1024))
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    error = client_network.NetworkError("原 Hub 拒绝了本次设备请求。", response.status)
+                    error.failure = {"stage": action, "http_status": response.status}
+                    raise error
+                value = json.loads(response.read(128 * 1024))
             if not isinstance(value, dict):
                 raise ValueError("原 Hub 返回无效的设备响应。")
             return value

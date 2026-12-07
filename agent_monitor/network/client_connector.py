@@ -27,6 +27,9 @@ from agent_monitor.runtime import service_runtime
 from agent_monitor.runtime.connector_service import RECOVERY_DEBUG_OPTION, connector_signature, recovery_device_key
 from agent_monitor.paths import PROJECT_ROOT
 
+RECOVERY_RETRY_SECONDS = 30
+MAX_RECOVERY_RETRY_SECONDS = 300
+
 BOOT_DEPLOYMENT_SIGNATURE = service_runtime.signature(PROJECT_ROOT)
 
 
@@ -63,9 +66,8 @@ def connect_via(route, target, *, scheme="https", scope=None, confirmation=None)
         raise
 
 
-class Connector:
-    def __init__(self, server, label, local_route, pair_port=39002, state_file=None, *, recovery_debug=False,
-                 recovery_debug_configured=False):
+class ConnectorRoute:
+    def __init__(self, server, label, local_route, *, recovery_debug=False):
         parsed = urlsplit(server)
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             raise client_network.NetworkError("--server 必须是服务的 http(s) 根地址。", 400)
@@ -73,69 +75,21 @@ class Connector:
         self.address = parsed
         self.local_route = local_route
         self.label = label
-        self.state_file = state_file
         self.recovery_debug = recovery_debug
-        self.deployment_signature = connector_signature(
-            BOOT_DEPLOYMENT_SIGNATURE, self.server, state_file, recovery_debug_configured)
-        self.instance_id = uuid.uuid4().hex
         self.last_contact = 0
         self.stopped = threading.Event()
         self.guard = threading.Lock()
-        self.process_report_lock = threading.Lock()
-        from agent_monitor.network.process_probe import ProbeCache
-        self.process_probe_cache = ProbeCache()
-        self.process_probe_tickets = {}
+        self.closing = False
         self.sockets, self.workers = set(), set()
         self.reports = queue.Queue(maxsize=16)
         self.registration = None
+        self.quota_report_state = None
         self.quota_machine = None
         self.quota_fingerprint = None
         self.quota_approvals = client_network.ApprovalStore()
         self.egress_cache, self.egress_lock = {}, threading.Lock()
         self.hub_forward = None
         self.browser_callbacks = browser_callback_transport.CallbackForwards(self.server)
-        ssh_target = browser_callback_transport.configured_ssh_target(self.server)
-        callback_supported = ssh_target is not None
-        try:
-            self.pair_server = ThreadingHTTPServer(("127.0.0.1", pair_port), self.pair_handler())
-        except OSError as exc:
-            exc.failure = {"stage": "pair_listen", "error_type": type(exc).__name__, "errno": exc.errno}
-            raise
-        try:
-            device_key = recovery_device_key(self.server, state_file)
-            data = {"label": label, "capabilities": [
-                client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
-                *([client_network.BROWSER_CALLBACK_CAPABILITY] if callback_supported else []),
-                *([client_network.RECOVERY_DEBUG_CAPABILITY] if recovery_debug else [])]}
-            direct_secure = parsed.scheme == "https" or parsed.hostname in ("127.0.0.1", "::1", "localhost")
-            from agent_monitor.quota import device_recovery
-            fingerprint = hashlib.sha256(device_key.encode()).hexdigest() if device_key else None
-            local_machine = device_recovery.enrolled_local(fingerprint)
-            privileged = {**data, "recovery_device_key": device_key}
-            if local_machine:
-                privileged.update(quota_machine=local_machine, capabilities=[*data["capabilities"], device_recovery.CAPABILITY])
-            if device_key and not direct_secure and ssh_target:
-                # A LAN HTTP route carries no long-lived device proof. SSH is
-                # the same verified Mac-to-Hub route used for official callbacks.
-                try:
-                    self.hub_forward = browser_callback_transport.HubForward(ssh_target, parsed.port or 80)
-                    self.registration = self.request("register", privileged)
-                except (OSError, client_network.NetworkError):
-                    if self.hub_forward:
-                        self.hub_forward.close()
-                        self.hub_forward = None
-                    # Other tasks can still use the ordinary unprivileged pairing.
-            if not self.registration:
-                if device_key and direct_secure:
-                    data = privileged
-                self.registration = self.request("register", data)
-            if local_machine and (self.hub_forward or direct_secure) and self.registration.get("quota_machine") == local_machine:
-                self.quota_machine, self.quota_fingerprint = local_machine, fingerprint
-        except BaseException:
-            if self.hub_forward:
-                self.hub_forward.close()
-            self.pair_server.server_close()
-            raise
 
     @property
     def endpoint(self):
@@ -175,178 +129,6 @@ class Connector:
             error = client_network.NetworkError("无法连接服务；设备转发已停止，请检查网络后重新运行连接命令。")
             error.failure = {"stage": action, "error_type": type(exc).__name__}
             raise error from None
-
-    def pair_handler(self):
-        connector = self
-
-        class Pair(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                pass
-
-            def do_POST(self):
-                expected = 'http://127.0.0.1:' + str(self.server.server_port)
-                try:
-                    length = int(self.headers.get('Content-Length', '0'))
-                    if (self.path != '/process-network-probe' or self.headers.get('Host') != expected[7:]
-                            or self.headers.get('Origin') != expected or self.headers.get('Content-Type') != 'application/json'
-                            or not 0 < length <= 1024 or connector.stopped.is_set() or not connector.registration):
-                        raise ValueError()
-                    data = json.loads(self.rfile.read(length))
-                    with connector.guard:
-                        ticket = connector.process_probe_tickets.pop(data.get('ticket'), None)
-                    if not ticket or time.monotonic() > ticket[0]: raise ValueError()
-                except (ValueError, TypeError, AttributeError):
-                    self.send_error(403); return
-                if not connector.process_report_lock.acquire(blocking=False):
-                    result = {'error': '本机已有采集正在执行，请稍候重试。'}
-                else:
-                    try:
-                        result = {'probe': connector.process_probe_cache.read(ticket[1], ticket[2], ticket[3])}
-                    finally:
-                        connector.process_report_lock.release()
-                body = json.dumps(result).encode()
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers(); self.wfile.write(body)
-
-            def do_GET(self):
-                expected_host = "127.0.0.1:" + str(self.server.server_port)
-                if self.path == "/health" and self.headers.get("Host") == expected_host:
-                    body = json.dumps({"service": "com.agent-monitor.connector",
-                        "source_root": str(PROJECT_ROOT), "pid": os.getpid(),
-                        "deployment_signature": connector.deployment_signature,
-                        "recovery_debug": connector.recovery_debug,
-                        "browser_recovery_device_registered": bool((connector.registration or {}).get("recovery_device_registered")),
-                        "server": connector.server, "label": connector.label,
-                        "instance_id": connector.instance_id,
-                        "connected": bool(connector.registration and not connector.stopped.is_set()
-                            and time.monotonic() - connector.last_contact < client_network.LEASE_SECONDS)}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                query = parse_qs(urlsplit(self.path).query)
-                origin, nonce = query.get("origin", [""])[0], query.get("nonce", [""])[0]
-                action = urlsplit(self.path).path
-                if (action not in ("/pair", "/process-network", "/process-network-probe") or self.headers.get("Host") != expected_host
-                        or not re.fullmatch(r"[a-f0-9]{32}", nonce)
-                        or connector.stopped.is_set() or not connector.registration):
-                    self.send_error(403)
-                    return
-                if origin != connector.server and (action != '/pair' or not connector.local_pair_origin(origin)):
-                    self.send_error(403)
-                    return
-                # Exact configured origin; a hostile website cannot redirect the
-                # capability to itself. Credentials never enter query parameters.
-                if action == '/process-network-probe':
-                    pid, instance = query.get('pid', [''])[0], query.get('instance', [''])[0]
-                    kind = query.get('kind', ['provider'])[0]
-                    if kind not in ('provider', 'third_party'):
-                        self.send_error(400); return
-                    if not pid.isascii() or not pid.isdecimal() or len(pid) > 10 or not re.fullmatch(r'[0-9]+:[0-9.]+', instance) or len(instance) > 80:
-                        self.send_error(400); return
-                    ticket = uuid.uuid4().hex
-                    with connector.guard:
-                        connector.process_probe_tickets = {key: value for key, value in connector.process_probe_tickets.items() if value[0] > time.monotonic()}
-                        if len(connector.process_probe_tickets) >= 32:
-                            self.send_error(429); return
-                        connector.process_probe_tickets[ticket] = (time.monotonic() + 30, int(pid), instance, kind)
-                    # GET cannot trigger an upstream request. The configured Hub
-                    # opener must acknowledge this exact popup before same-origin
-                    # POST can redeem its one-use ticket. A query-string origin
-                    # alone is not authorization to perform an external probe.
-                    config = json.dumps({'origin': connector.server, 'nonce': nonce, 'ticket': ticket}).replace('<', '\\u003c')
-                    body = ('''<!doctype html><meta charset=utf-8><title>本机代理诊断</title><p>等待发起页面确认；仅探测固定目标，不发送账号认证。</p><script>
-const c=''' + config + ''';
-window.addEventListener('message',async function ack(e){
- if(e.source!==window.opener||e.origin!==c.origin||e.data?.type!=='agent-monitor-probe-ack'||e.data?.nonce!==c.nonce)return;
- window.removeEventListener('message',ack);
- let result;try{const r=await fetch('/process-network-probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:c.ticket})});if(!r.ok)throw Error();result=await r.json()}catch{result={error:'本机探测未完成，请重新读取进程后重试。'}}
- window.opener.postMessage({type:'agent-monitor-process-network-probe',nonce:c.nonce,...result},c.origin);window.close();
-});
-window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.origin);
-</script>''').encode()
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/html; charset=utf-8')
-                    self.send_header('Content-Length', str(len(body)))
-                    self.send_header('Cache-Control', 'no-store')
-                    self.send_header('Referrer-Policy', 'no-referrer')
-                    self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
-                    self.end_headers(); self.wfile.write(body); return
-                message = {"type": "agent-monitor-network", "nonce": nonce,
-                           "connection": connector.registration["connection"]}
-                if action == "/process-network":
-                    message = {"type": "agent-monitor-process-network", "nonce": nonce}
-                    if not connector.process_report_lock.acquire(blocking=False):
-                        message['error'] = '本机已有采集正在执行，请稍候重新检测。'
-                    else:
-                        try:
-                            from agent_monitor.network.process_network import read_report
-                            message['report'] = read_report()
-                        finally:
-                            connector.process_report_lock.release()
-                payload = json.dumps(message).replace("<", "\\u003c")
-                target = json.dumps(origin).replace("<", "\\u003c")
-                body = ("<!doctype html><meta charset=utf-8><title>连接本机网络</title>"
-                        "<p>正在将本机网络信息交回发起页面。完成后可关闭此窗口。</p>"
-                        f"<script>if(window.opener){{window.opener.postMessage({payload},{target});window.close();}}</script>").encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Referrer-Policy", "no-referrer")
-                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; frame-ancestors 'none'")
-                self.end_headers()
-                self.wfile.write(body)
-        return Pair
-
-    def local_pair_origin(self, origin):
-        """Only the live dashboard recorded by this installation is an alias.
-
-        A caller-controlled loopback server's runtime JSON is not an identity
-        proof. First bind to our saved port and owned process, then verify the
-        dashboard still routes accounts to this connector's configured server.
-        """
-        from agent_monitor.runtime import process_identity
-        state = PROJECT_ROOT / 'state'
-        try:
-            port = int((state / 'port').read_text().strip())
-            if not 0 < port < 65536 or origin != f'http://127.0.0.1:{port}':
-                return False
-            owned = process_identity.read_owned(state, PROJECT_ROOT)
-            if owned is None:
-                return False
-
-            def read(path):
-                # Fixed literal loopback only; no environment proxy or redirects.
-                connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
-                try:
-                    connection.request('GET', path)
-                    response = connection.getresponse()
-                    data = response.read(16385)
-                    if response.status != 200 or len(data) > 16384:
-                        raise ValueError('local_dashboard_unavailable')
-                    value = json.loads(data)
-                    if not isinstance(value, dict):
-                        raise ValueError('local_dashboard_invalid')
-                    return value
-                finally:
-                    connection.close()
-
-            health = read('/api/health?asset_watch=1')
-            context = read('/api/runtime-context')
-            return (health.get('pid') == owned[0] and health.get('source_root') == str(PROJECT_ROOT)
-                    and context.get('local_network') is True
-                    and context.get('statistics_source') == 'hub'
-                    and context.get('hub_url') == self.server
-                    and process_identity.read_owned(state, PROJECT_ROOT) == owned)
-        except (OSError, ValueError, http.client.HTTPException, process_identity.IdentityUnknown):
-            return False
 
     def observe(self, scope=None):
         """Read generation, resolve fixed origins locally, then read fresh scoped facts."""
@@ -458,50 +240,401 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
             with contextlib.suppress(client_network.NetworkError):
                 self.request("report", report)
 
-    def run(self):
-        threading.Thread(target=self.pair_server.serve_forever, daemon=True).start()
+    def poll(self):
         threading.Thread(target=self.report_loop, daemon=True).start()
-        from agent_monitor.runtime.connector_service import record
-        record(self.state_file, "connected", server=self.server, instance_id=self.instance_id)
-        print(f"设备网络已连接到 {self.server}。可回到账号页面点击「开始新一轮」，页面会自动准备连接。", flush=True)
-        print("批次发送及其出口预览使用本机网络。前台模式需保持命令运行。", flush=True)
-        try:
-            next_report = 0
-            while not self.stopped.is_set():
-                if self.quota_machine and time.monotonic() >= next_report:
-                    from agent_monitor.quota import device_recovery
-                    next_report = time.monotonic() + device_recovery.REPORT_INTERVAL
-                    if device_recovery.enrolled_local(self.quota_fingerprint) == self.quota_machine:
-                        try:
-                            self.request("quota-status", device_recovery.local_report())
-                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, client_network.NetworkError):
-                            # Existing pairing work continues; stale quota reports expire at the Hub.
-                            pass
-                task = self.request("next")
-                if not task:
-                    continue
-                with self.guard:
-                    if len(self.workers) >= 16:
-                        raise client_network.NetworkError("设备转发连接已满，已停止接收；请等待操作结束后重新连接。")
-                    thread = threading.Thread(target=self.forward, args=(task,), daemon=True)
-                    self.workers.add(thread)
-                    thread.start()
-        finally:
-            self.close()
+        next_report = 0
+        while not self.stopped.is_set():
+            if self.quota_machine and time.monotonic() >= next_report:
+                from agent_monitor.quota import device_recovery
+                next_report = time.monotonic() + device_recovery.REPORT_INTERVAL
+                if device_recovery.enrolled_local(self.quota_fingerprint) == self.quota_machine:
+                    try:
+                        stage = "report_read_failed"
+                        report = device_recovery.local_report()
+                        stage = "report_send_failed"
+                        self.request("quota-status", report)
+                        self.quota_report_state = "reported"
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, client_network.NetworkError):
+                        # Existing pairing work continues; stale quota reports expire at the Hub.
+                        self.quota_report_state = stage
+                else:
+                    self.quota_report_state = "local_enrollment_changed"
+            task = self.request("next")
+            if self.stopped.is_set():
+                return
+            if not task:
+                continue
+            with self.guard:
+                if len(self.workers) >= 16:
+                    raise client_network.NetworkError("设备转发连接已满，已停止接收；请等待操作结束后重新连接。")
+                thread = threading.Thread(target=self.forward, args=(task,), daemon=True)
+                self.workers.add(thread)
+                thread.start()
 
-    def close(self):
+    def revoke(self):
         self.stopped.set()
         self.browser_callbacks.close()
         with self.guard:
             for sock in self.sockets:
                 client_network.close_socket(sock)
+
+    def close(self):
+        self.revoke()
+        self.close_transport()
+
+    def close_transport(self):
+        with self.guard:
+            if self.closing:
+                return
+            self.closing = True
         with contextlib.suppress(Exception):
             if self.registration:
                 self.request("close")
         if self.hub_forward:
             self.hub_forward.close()
+
+
+class Connector(ConnectorRoute):
+    # Kept separate from the ordinary route: its previously issued browser and
+    # control capabilities must never gain authenticated device privileges.
+    protected_peer = None
+
+    def __init__(self, server, label, local_route, pair_port=39002, state_file=None, *, recovery_debug=False,
+                 recovery_debug_configured=False):
+        super().__init__(server, label, local_route, recovery_debug=recovery_debug)
+        self.state_file = state_file
+        self.deployment_signature = connector_signature(
+            BOOT_DEPLOYMENT_SIGNATURE, self.server, state_file, recovery_debug_configured)
+        self.instance_id = uuid.uuid4().hex
+        self.process_report_lock = threading.Lock()
+        from agent_monitor.network.process_probe import ProbeCache
+        self.process_probe_cache = ProbeCache()
+        self.process_probe_tickets = {}
+        self.recovery_stage = "not_enrolled"
+        self.recovery_failure = None
+        self.recovery_thread = None
+        self.retry_peer = None
+        try:
+            self.pair_server = ThreadingHTTPServer(("127.0.0.1", pair_port), self.pair_handler())
+        except OSError as exc:
+            exc.failure = {"stage": "pair_listen", "error_type": type(exc).__name__, "errno": exc.errno}
+            raise
+        try:
+            target = browser_callback_transport.configured_ssh_target(self.server)
+            if not self.register_device(self, target):
+                self.registration = self.request("register", self.registration_data(target))
+        except BaseException:
+            if self.hub_forward:
+                self.hub_forward.close()
+            self.pair_server.server_close()
+            raise
+
+    def registration_data(self, ssh_target):
+        return {"label": self.label, "capabilities": [
+            client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
+            *([client_network.BROWSER_CALLBACK_CAPABILITY] if ssh_target else []),
+            *([client_network.RECOVERY_DEBUG_CAPABILITY] if self.recovery_debug else [])]}
+
+    def register_device(self, peer, ssh_target):
+        from agent_monitor.quota import device_recovery
+        direct_secure = self.address.scheme == "https" or self.address.hostname in ("localhost", "127.0.0.1", "::1")
+        try:
+            device_key = recovery_device_key(self.server, self.state_file)
+        except OSError as exc:
+            if direct_secure:
+                raise
+            self.recovery_failed("device_key_unavailable", exc)
+            return False
+        if not device_key:
+            self.recovery_stage = "not_enrolled"
+            return False
+        if not direct_secure and not ssh_target:
+            self.recovery_stage = "ssh_not_configured"
+            return False
+        fingerprint = hashlib.sha256(device_key.encode()).hexdigest()
+        machine = device_recovery.enrolled_local(fingerprint)
+        data = self.registration_data(ssh_target)
+        data["recovery_device_key"] = device_key
+        if machine:
+            data.update(quota_machine=machine, capabilities=[*data["capabilities"], device_recovery.CAPABILITY])
+        stage = "ssh_unavailable"
+        try:
+            if not direct_secure:
+                forward = browser_callback_transport.HubForward(ssh_target, self.address.port or 80)
+                with peer.guard:
+                    if peer.stopped.is_set():
+                        forward.close()
+                        return False
+                    peer.hub_forward = forward
+            stage = "registration_failed"
+            peer.registration = peer.request("register", data)
+        except (OSError, client_network.NetworkError) as exc:
+            if direct_secure:
+                raise
+            if peer is self and peer.hub_forward:
+                peer.hub_forward.close()
+                peer.hub_forward = None
+            self.recovery_failed(stage, exc)
+            return False
+        if machine and peer.registration.get("quota_machine") == machine:
+            peer.quota_machine, peer.quota_fingerprint = machine, fingerprint
+            peer.quota_report_state = self.recovery_stage = "awaiting_report"
+        else:
+            self.recovery_stage = "hub_enrollment_unconfirmed" if machine else "local_enrollment_unconfirmed"
+        return True
+
+    def recovery_failed(self, stage, exc):
+        if self.stopped.is_set():
+            return
+        self.recovery_stage = stage
+        failure = {"stage": stage}
+        for key in ("http_status", "error_type"):
+            if key in getattr(exc, "failure", {}):
+                failure[key] = exc.failure[key]
+        if isinstance(exc, OSError):
+            failure["error_type"] = type(exc).__name__
+            if exc.errno is not None:
+                failure["errno"] = exc.errno
+        if not self.recovery_failure or failure != self.recovery_failure["detail"]:
+            self.recovery_failure = {"detail": failure, "observed_at": time.time()}
+            if self.registration:
+                self.record_connection()
+
+    def record_connection(self):
+        from agent_monitor.runtime.connector_service import record
+        record(self.state_file, "connected", server=self.server, instance_id=self.instance_id,
+               recovery_failure=self.recovery_failure)
+
+    def pairing_route(self):
+        peer = self.protected_peer
+        return peer if peer and not peer.stopped.is_set() else self
+
+    def recovery_status(self):
+        return {"state": self.pairing_route().quota_report_state or self.recovery_stage,
+                "last_failure": self.recovery_failure}
+
+    def retry_protected_route(self):
+        delay = RECOVERY_RETRY_SECONDS
+        while not self.stopped.wait(delay):
+            peer = ConnectorRoute(self.server, self.label, self.local_route, recovery_debug=self.recovery_debug)
+            self.retry_peer = peer
+            try:
+                if self.stopped.is_set():
+                    return
+                target = browser_callback_transport.configured_ssh_target(self.server)
+                if self.register_device(peer, target):
+                    self.protected_peer = peer
+                    if self.stopped.is_set():
+                        return
+                    delay = RECOVERY_RETRY_SECONDS
+                    peer.poll()
+                elif self.recovery_stage == "not_enrolled":
+                    return
+                else:
+                    delay = min(2 * delay, MAX_RECOVERY_RETRY_SECONDS)
+            except (OSError, client_network.NetworkError) as exc:
+                self.recovery_failed("control_lost", exc)
+            finally:
+                self.protected_peer = None
+                peer.close()
+                self.retry_peer = None
+
+    def run(self):
+        threading.Thread(target=self.pair_server.serve_forever, daemon=True).start()
+        self.record_connection()
+        if self.recovery_stage in ("ssh_unavailable", "registration_failed", "ssh_not_configured", "device_key_unavailable"):
+            self.recovery_thread = threading.Thread(target=self.retry_protected_route, daemon=True)
+            self.recovery_thread.start()
+        print(f"设备网络已连接到 {self.server}。可回到账号页面点击「开始新一轮」，页面会自动准备连接。", flush=True)
+        print("批次发送及其出口预览使用本机网络。前台模式需保持命令运行。", flush=True)
+        try:
+            self.poll()
+        finally:
+            self.close()
+
+    def close(self):
+        self.revoke()
+        peer = self.retry_peer
+        if peer:
+            peer.close()
+        self.close_transport()
         self.pair_server.shutdown()
         self.pair_server.server_close()
+        if self.recovery_thread:
+            self.recovery_thread.join()
+
+    def pair_handler(self):
+        connector = self
+
+        class Pair(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                expected = 'http://127.0.0.1:' + str(self.server.server_port)
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if (self.path != '/process-network-probe' or self.headers.get('Host') != expected[7:]
+                            or self.headers.get('Origin') != expected or self.headers.get('Content-Type') != 'application/json'
+                            or not 0 < length <= 1024 or connector.stopped.is_set() or not connector.registration):
+                        raise ValueError()
+                    data = json.loads(self.rfile.read(length))
+                    with connector.guard:
+                        ticket = connector.process_probe_tickets.pop(data.get('ticket'), None)
+                    if not ticket or time.monotonic() > ticket[0]: raise ValueError()
+                except (ValueError, TypeError, AttributeError):
+                    self.send_error(403); return
+                if not connector.process_report_lock.acquire(blocking=False):
+                    result = {'error': '本机已有采集正在执行，请稍候重试。'}
+                else:
+                    try:
+                        result = {'probe': connector.process_probe_cache.read(ticket[1], ticket[2], ticket[3])}
+                    finally:
+                        connector.process_report_lock.release()
+                body = json.dumps(result).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+
+            def do_GET(self):
+                expected_host = "127.0.0.1:" + str(self.server.server_port)
+                if self.path == "/health" and self.headers.get("Host") == expected_host:
+                    body = json.dumps({"service": "com.agent-monitor.connector",
+                        "source_root": str(PROJECT_ROOT), "pid": os.getpid(),
+                        "deployment_signature": connector.deployment_signature,
+                        "recovery_debug": connector.recovery_debug,
+                        "browser_recovery_device_registered": bool(connector.pairing_route().registration.get("recovery_device_registered")),
+                        "quota_recovery": connector.recovery_status(),
+                        "server": connector.server, "label": connector.label,
+                        "instance_id": connector.instance_id,
+                        "connected": bool(connector.registration and not connector.stopped.is_set()
+                            and time.monotonic() - connector.last_contact < client_network.LEASE_SECONDS)}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                query = parse_qs(urlsplit(self.path).query)
+                origin, nonce = query.get("origin", [""])[0], query.get("nonce", [""])[0]
+                action = urlsplit(self.path).path
+                if (action not in ("/pair", "/process-network", "/process-network-probe") or self.headers.get("Host") != expected_host
+                        or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+                        or connector.stopped.is_set() or not connector.registration):
+                    self.send_error(403)
+                    return
+                if origin != connector.server and (action != '/pair' or not connector.local_pair_origin(origin)):
+                    self.send_error(403)
+                    return
+                # Exact configured origin; a hostile website cannot redirect the
+                # capability to itself. Credentials never enter query parameters.
+                if action == '/process-network-probe':
+                    pid, instance = query.get('pid', [''])[0], query.get('instance', [''])[0]
+                    kind = query.get('kind', ['provider'])[0]
+                    if kind not in ('provider', 'third_party'):
+                        self.send_error(400); return
+                    if not pid.isascii() or not pid.isdecimal() or len(pid) > 10 or not re.fullmatch(r'[0-9]+:[0-9.]+', instance) or len(instance) > 80:
+                        self.send_error(400); return
+                    ticket = uuid.uuid4().hex
+                    with connector.guard:
+                        connector.process_probe_tickets = {key: value for key, value in connector.process_probe_tickets.items() if value[0] > time.monotonic()}
+                        if len(connector.process_probe_tickets) >= 32:
+                            self.send_error(429); return
+                        connector.process_probe_tickets[ticket] = (time.monotonic() + 30, int(pid), instance, kind)
+                    # GET cannot trigger an upstream request. The configured Hub
+                    # opener must acknowledge this exact popup before same-origin
+                    # POST can redeem its one-use ticket. A query-string origin
+                    # alone is not authorization to perform an external probe.
+                    config = json.dumps({'origin': connector.server, 'nonce': nonce, 'ticket': ticket}).replace('<', '\\u003c')
+                    body = ('''<!doctype html><meta charset=utf-8><title>本机代理诊断</title><p>等待发起页面确认；仅探测固定目标，不发送账号认证。</p><script>
+const c=''' + config + ''';
+window.addEventListener('message',async function ack(e){
+ if(e.source!==window.opener||e.origin!==c.origin||e.data?.type!=='agent-monitor-probe-ack'||e.data?.nonce!==c.nonce)return;
+ window.removeEventListener('message',ack);
+ let result;try{const r=await fetch('/process-network-probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticket:c.ticket})});if(!r.ok)throw Error();result=await r.json()}catch{result={error:'本机探测未完成，请重新读取进程后重试。'}}
+ window.opener.postMessage({type:'agent-monitor-process-network-probe',nonce:c.nonce,...result},c.origin);window.close();
+});
+window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.origin);
+</script>''').encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Referrer-Policy', 'no-referrer')
+                    self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+                    self.end_headers(); self.wfile.write(body); return
+                message = {"type": "agent-monitor-network", "nonce": nonce,
+                           "connection": connector.pairing_route().registration["connection"]}
+                if action == "/process-network":
+                    message = {"type": "agent-monitor-process-network", "nonce": nonce}
+                    if not connector.process_report_lock.acquire(blocking=False):
+                        message['error'] = '本机已有采集正在执行，请稍候重新检测。'
+                    else:
+                        try:
+                            from agent_monitor.network.process_network import read_report
+                            message['report'] = read_report()
+                        finally:
+                            connector.process_report_lock.release()
+                payload = json.dumps(message).replace("<", "\\u003c")
+                target = json.dumps(origin).replace("<", "\\u003c")
+                body = ("<!doctype html><meta charset=utf-8><title>连接本机网络</title>"
+                        "<p>正在将本机网络信息交回发起页面。完成后可关闭此窗口。</p>"
+                        f"<script>if(window.opener){{window.opener.postMessage({payload},{target});window.close();}}</script>").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; frame-ancestors 'none'")
+                self.end_headers()
+                self.wfile.write(body)
+        return Pair
+
+    def local_pair_origin(self, origin):
+        """Only the live dashboard recorded by this installation is an alias.
+
+        A caller-controlled loopback server's runtime JSON is not an identity
+        proof. First bind to our saved port and owned process, then verify the
+        dashboard still routes accounts to this connector's configured server.
+        """
+        from agent_monitor.runtime import process_identity
+        state = PROJECT_ROOT / 'state'
+        try:
+            port = int((state / 'port').read_text().strip())
+            if not 0 < port < 65536 or origin != f'http://127.0.0.1:{port}':
+                return False
+            owned = process_identity.read_owned(state, PROJECT_ROOT)
+            if owned is None:
+                return False
+
+            def read(path):
+                # Fixed literal loopback only; no environment proxy or redirects.
+                connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+                try:
+                    connection.request('GET', path)
+                    response = connection.getresponse()
+                    data = response.read(16385)
+                    if response.status != 200 or len(data) > 16384:
+                        raise ValueError('local_dashboard_unavailable')
+                    value = json.loads(data)
+                    if not isinstance(value, dict):
+                        raise ValueError('local_dashboard_invalid')
+                    return value
+                finally:
+                    connection.close()
+
+            health = read('/api/health?asset_watch=1')
+            context = read('/api/runtime-context')
+            return (health.get('pid') == owned[0] and health.get('source_root') == str(PROJECT_ROOT)
+                    and context.get('local_network') is True
+                    and context.get('statistics_source') == 'hub'
+                    and context.get('hub_url') == self.server
+                    and process_identity.read_owned(state, PROJECT_ROOT) == owned)
+        except (OSError, ValueError, http.client.HTTPException, process_identity.IdentityUnknown):
+            return False
 
 
 def main():
