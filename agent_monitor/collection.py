@@ -356,6 +356,7 @@ class CollectionCoordinator:
             collect = sync_process.sync_all if hub.enabled() else sync.sync_all
             results = collect(
                 quota_refresh=quota and not hub.enabled(), progressive=False,
+                **({"collection_max_age": hub.interval()} if automatic and hub.enabled() else {}),
                 **({"automatic_quota": True} if automatic and not hub.enabled() else {}),
                 on_statistics=lambda name, result: self.machine_completed(name, result, statistics_only=True),
                 on_complete=self.machine_completed,

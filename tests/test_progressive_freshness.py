@@ -126,8 +126,9 @@ function status(quota, gen, syncing) {return {instance_id: "one", syncing,
         server.COLLECTION._state.update(running=True, round_quota_refresh=True, round_refresh=1,
                                   refresh_requested=1, pending_machines=("fast", "slow"),
                                   statistics_pending=("fast", "slow"), phase="statistics")
-        def collect(*, quota_refresh, progressive, on_complete, on_statistics):
+        def collect(*, quota_refresh, progressive, on_complete, on_statistics, collection_max_age):
             events.append(quota_refresh)
+            self.assertEqual(collection_max_age, server.hub.interval())
             self.assertFalse(progressive)
             self.assertEqual(server.COLLECTION._state["refresh_completed"], 0)
             self.assertEqual(server.COLLECTION._state["phase"], "statistics")

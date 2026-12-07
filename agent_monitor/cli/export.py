@@ -2,6 +2,7 @@
 
 
 OFFER_ENV = "AGENT_MONITOR_PUBLIC_PRICING_OFFERED_AT"
+SCHEDULED_ENV = "AGENT_MONITOR_COLLECTION_MAX_AGE_SECONDS"
 
 
 def main():
@@ -52,7 +53,10 @@ def main():
             manifest = exporter.export_cached_bundle(output_path=args.out)
             print(json.dumps(manifest, sort_keys=True))
         else:
-            manifest = exporter.export_bundle(output_path=args.out, quota_refresh=not args.cached_quota, gui_quota=args.gui_quota, **({"automatic_quota": True} if args.automatic_quota else {}))
+            manifest = exporter.export_bundle(output_path=args.out, quota_refresh=not args.cached_quota, gui_quota=args.gui_quota,
+                                              **({"automatic_quota": True} if args.automatic_quota else {}),
+                                              **({"collection_max_age": int(os.environ[SCHEDULED_ENV])}
+                                                 if SCHEDULED_ENV in os.environ else {}))
             print(json.dumps(manifest, sort_keys=True))
             offered_at = os.environ.get(OFFER_ENV)
             if offered_at:

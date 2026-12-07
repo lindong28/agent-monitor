@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -62,6 +63,24 @@ def _encode(entry):
 
 def _decode(value):
     return UsageEntry(**dict(value, timestamp=datetime.fromisoformat(value["timestamp"])))
+
+
+def _bind_collected_projection(conn, result, observed_at):
+    """Invalidate the join identity on writes, including writes by older collectors."""
+    key = "collected_projection_id_v1"
+    saved = conn.execute("SELECT value FROM archive_meta WHERE key=?", (key,)).fetchone()
+    if saved is None:
+        for table in ("usage_events", "prepared_usage", "usage_sessions"):
+            for operation in ("INSERT", "UPDATE", "DELETE"):
+                conn.execute(f"CREATE TRIGGER IF NOT EXISTS collected_{table}_{operation} "
+                             f"AFTER {operation} ON {table} BEGIN "
+                             f"DELETE FROM archive_meta WHERE key='{key}'; END")
+        identity = uuid.uuid4().hex
+        conn.execute("INSERT INTO archive_meta VALUES (?, ?)", (key, identity))
+    else:
+        identity = saved[0]
+    result.collected_projection_id = identity
+    result.collected_observed_at = observed_at.isoformat()
 
 
 class UsageArchive:
@@ -273,4 +292,6 @@ class UsageArchive:
                 conn.executemany("INSERT INTO usage_sessions VALUES (?, ?, ?) ON CONFLICT(agent_id, session_id) DO UPDATE SET metadata=excluded.metadata WHERE metadata != excluded.metadata",
                                  [(row["agent_id"], row["session_id"], json.dumps(row, sort_keys=True)) for row in self.session_metadata])
                 result = (prepare(conn), authority) if prepare is not None else self._read(conn)
+                if prepare is not None and hasattr(result[0], "scan_complete"):
+                    _bind_collected_projection(conn, result[0], current)
             return result

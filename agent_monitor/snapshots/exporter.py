@@ -138,6 +138,7 @@ def export_bundle(
     quota_refresh=True,
     gui_quota=False,
     automatic_quota=False,
+    collection_max_age=None,
 ):
     db_path = Path(db_path)
     if output_path is None:
@@ -154,19 +155,23 @@ def export_bundle(
     try:
         snapshot_path = staging / "snapshot.db"
         loaded_entries = None
-        with rollup.rollup_lock(db_path):
-            if refresh:
-                loaded_entries = (entries_loader or rollup.load_all_entries)()
-                kwargs = {"entries_loader": lambda: loaded_entries}
-                if rollup_now is not None:
-                    kwargs["now"] = rollup_now
-                rollup.run(db_path=db_path, **kwargs)
-            _vacuum_into_locked(db_path, snapshot_path)
+        if collection_max_age is not None and refresh:
+            from agent_monitor.snapshots import collected
+            collected.write_snapshot(db_path, snapshot_path, collection_max_age)
+        else:
+            with rollup.rollup_lock(db_path):
+                if refresh:
+                    loaded_entries = (entries_loader or rollup.load_all_entries)()
+                    kwargs = {"entries_loader": lambda: loaded_entries}
+                    if rollup_now is not None:
+                        kwargs["now"] = rollup_now
+                    rollup.run(db_path=db_path, **kwargs)
+                _vacuum_into_locked(db_path, snapshot_path)
 
         if loaded_entries is not None:
             statistics_snapshot._write_snapshot_content(
                 snapshot_path, loaded_entries,
-                observed_at=generated_at,
+                observed_at=generated_at or getattr(loaded_entries, "collected_observed_at", None),
             )
 
         signature = _snapshot_signature(snapshot_path)
@@ -238,7 +243,7 @@ def _validate_manifest_shape(manifest):
 
 def _validated_snapshot_stats(snapshot_path):
     try:
-        statistics_snapshot.validate_snapshot(snapshot_path)
+        statistics_snapshot.read_snapshot(snapshot_path, validate_only=True)
     except statistics_snapshot.StatisticsSnapshotError as exc:
         raise ExportError("statistics extension is invalid") from exc
     return generation.snapshot_stats(snapshot_path)

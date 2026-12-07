@@ -274,6 +274,18 @@ def _run_locked(window_days, db_path, entries_loader, now):
                 """,
                 (current.isoformat(),),
             )
+            projection = getattr(loaded_entries, "collected_projection_id", None)
+            if projection is None:
+                conn.execute("DELETE FROM rollup_meta WHERE key='collected_statistics_v1'")
+            else:
+                receipt = {"projection": projection, "rollup_ts": current.isoformat(),
+                           "observed_at": loaded_entries.collected_observed_at,
+                           "scan_complete": loaded_entries.scan_complete,
+                           "source_error_count": len(loaded_entries.source_errors),
+                           "blocked_source_count": len(blocked_sources),
+                           "history_authoritative_from": history_authoritative_from}
+                conn.execute("INSERT OR REPLACE INTO rollup_meta VALUES ('collected_statistics_v1', ?)",
+                             (json.dumps(receipt),))
 
     return {
         "db_path": str(db_path),

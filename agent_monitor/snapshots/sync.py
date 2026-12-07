@@ -18,7 +18,7 @@ from agent_monitor.snapshots import exporter
 from agent_monitor.snapshots import generation
 from agent_monitor.snapshots import staging
 from agent_monitor.accounting import public_pricing, rollup
-from agent_monitor.cli.export import OFFER_ENV
+from agent_monitor.cli.export import OFFER_ENV, SCHEDULED_ENV
 from agent_monitor.snapshots.machine_config import DEFAULT_CONFIG_PATH; from agent_monitor.snapshots.machine_config import load_machine_config; from agent_monitor.snapshots.machine_config import machine_config_fingerprint
 
 
@@ -171,11 +171,14 @@ def sync_machine(
     automatic_quota=False,
     accept_first_use_ssh_target=False,
     pricing_offer=None,
+    collection_max_age=None,
 ):
     root = Path(root)
     root.parent.mkdir(parents=True, exist_ok=True)
     generation.recover_generation_state(machine.name, root=root)
     export_kwargs = dict(export_kwargs or {})
+    if collection_max_age is not None:
+        export_kwargs["collection_max_age"] = collection_max_age
     if automatic_quota:
         export_kwargs["automatic_quota"] = True
     if not quota_refresh:
@@ -219,6 +222,7 @@ def sync_machine(
                 timeout=timeout,
                 runner=runner,
                 transfer_runner=temporary.transfer_runner(runner),
+                **({"collection_max_age": collection_max_age} if collection_max_age is not None else {}),
                 quota_refresh=quota_refresh,
                 **({"pricing_offer": pricing_offer} if pricing_offer is not None else {}),
                 **({"automatic_quota": True} if automatic_quota else {}),
@@ -247,6 +251,7 @@ def sync_all(
     on_complete=None,
     progressive=False,
     on_statistics=None,
+    collection_max_age=None,
 ):
     config = load_machine_config(config_path, retirement_root=root)
     from agent_monitor import hub_config as hub
@@ -272,6 +277,7 @@ def sync_all(
                 timeout=timeout,
                 runner=runner,
                 quota_refresh=quota_refresh and not progressive,
+                **({"collection_max_age": collection_max_age} if collection_max_age is not None else {}),
                 **({"pricing_offer": (eligible[machine.name], offer)}
                    if machine.name in eligible and not machine.is_self else {}),
                 **({"automatic_quota": True} if automatic_quota else {}),
@@ -378,7 +384,7 @@ def _command_failure_reason(exc):
     )
 
 
-def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refresh=True, transfer_runner=None, automatic_quota=False, pricing_offer=None):
+def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refresh=True, transfer_runner=None, automatic_quota=False, pricing_offer=None, collection_max_age=None):
     from agent_monitor import hub_config as hub
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError("sync timeout must be positive")
@@ -400,10 +406,11 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
         remote_temp = created.stdout.strip()
         if not _REMOTE_TEMP.fullmatch(remote_temp):
             raise SyncError("remote mktemp returned an unsafe path", stage="remote_prepare")
-        hint = ""
+        # Older exporters ignore this process-local hint during a rolling upgrade.
+        hint = SCHEDULED_ENV + "=" + str(int(collection_max_age)) + " " if collection_max_age is not None else ""
         if pricing_offer is not None:
             expected_identity, offer = pricing_offer
-            hint = OFFER_ENV + "=" + shlex.quote(str(offer.fetched_at)) + " "
+            hint += OFFER_ENV + "=" + shlex.quote(str(offer.fetched_at)) + " "
         exported = _run(
             runner,
             [

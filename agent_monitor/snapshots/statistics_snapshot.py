@@ -111,6 +111,10 @@ def _write_snapshot_content(snapshot_path, loaded_entries, *, observed_at=None):
         # encoded form rather than all dictionaries plus a second JSON batch.
         usage.append(json.dumps(row, allow_nan=False, sort_keys=True))
     _validate_meta(meta)
+    _write_encoded_content(snapshot_path, meta, usage, sessions)
+
+
+def _write_encoded_content(snapshot_path, meta, usage, sessions):
     with closing(sqlite3.connect(str(snapshot_path))) as conn, conn:
         for name in sorted(LEGACY_TABLES - TABLES):
             conn.execute(f"DROP TABLE IF EXISTS {name}")
@@ -188,13 +192,15 @@ def _parse_timestamp(value):
     return result
 
 
-def read_snapshot(snapshot_path):
+def read_snapshot(snapshot_path, *, validate_only=False):
     """Validate and return statistics; legacy snapshots explicitly lack coverage."""
     try:
         with closing(sqlite3.connect(Path(snapshot_path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             conn.execute("BEGIN")
             objects = conn.execute("SELECT name, type FROM sqlite_master WHERE name LIKE 'statistics_%'").fetchall()
             if not objects:
+                if validate_only:
+                    return
                 return {"state": "not_collected", "observed_at": None, "usage_entries": [],
                         "history_authoritative_from": None}
             present = {name for name, _ in objects}
@@ -205,7 +211,8 @@ def read_snapshot(snapshot_path):
                 columns = conn.execute(f"PRAGMA table_info({name})").fetchall()
                 if [(row[1], row[2], row[3], row[5]) for row in columns] != [("position", "INTEGER", 0, 1), ("payload", "TEXT", 1, 0)]:
                     raise ValueError("unsupported statistics table")
-                rows[name] = [json.loads(row[0]) for row in conn.execute(f"SELECT payload FROM {name} ORDER BY position")]
+                if name != "statistics_usage":
+                    rows[name] = [json.loads(row[0]) for row in conn.execute(f"SELECT payload FROM {name} ORDER BY position")]
             if len(rows["statistics_meta"]) != 1:
                 raise ValueError("invalid statistics metadata")
             meta = rows["statistics_meta"][0]
@@ -214,13 +221,22 @@ def read_snapshot(snapshot_path):
             if {name for name, _ in objects} != expected_tables:
                 raise ValueError("statistics version/table mismatch")
             meta.pop("gateway", None)  # v1 raw Gateway rows are retired; outer digest still binds them.
-            entries = [_usage_entry(row, version=meta["version"]) for row in rows["statistics_usage"]]
-            if meta["version"] >= 3 and meta["usage_quality_counts"] != usage_quality_counts(entries):
+            payloads = (row[0] for row in conn.execute("SELECT payload FROM statistics_usage ORDER BY position"))
+            counts = dict.fromkeys(USAGE_QUALITIES, 0)
+            entries = []
+            for entry in _iter_usage_payloads(payloads, meta["version"]):
+                if entry.agent_id == "claude-code":
+                    counts[entry.usage_quality] += 1
+                if not validate_only:
+                    entries.append(entry)
+            if meta["version"] >= 3 and meta["usage_quality_counts"] != counts:
                 raise ValueError("usage quality counts disagree with retained observations")
             meta.setdefault("usage_quality_counts", None)
             sessions = [validate_session(row) for row in rows.get("statistics_sessions", [])]
             if len({(r["agent_id"], r["session_id"]) for r in sessions}) != len(sessions):
                 raise ValueError("duplicate session metadata")
+            if validate_only:
+                return
             return {**meta, "state": "available", "usage_entries": entries, "session_metadata": sessions}
     except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
         raise StatisticsSnapshotError("Statistics snapshot is invalid or unavailable") from exc
@@ -306,6 +322,10 @@ def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None
 
 
 def decode_usage_payloads(payloads, version):
+    return list(_iter_usage_payloads(payloads, version))
+
+
+def _iter_usage_payloads(payloads, version):
     """Fully validate selected payloads, retaining only this read's metadata memo."""
     previous_metadata = None
 
@@ -321,8 +341,8 @@ def decode_usage_payloads(payloads, version):
             validate_usage_metadata(row)
             previous_metadata = metadata
 
-    return [_usage_entry(json.loads(payload), version=version, metadata_validator=validate_metadata)
-            for payload in payloads]
+    for payload in payloads:
+        yield _usage_entry(json.loads(payload), version=version, metadata_validator=validate_metadata)
 
 
 @diagnostics.measured("statistics.read_usage")

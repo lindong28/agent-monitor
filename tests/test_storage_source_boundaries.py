@@ -50,7 +50,9 @@ class StorageSourceBoundaryTests(unittest.TestCase):
             ("agent_monitor/storage.py", "_private_read_copy", "locked_source_private_copy_recovery"),
             ("agent_monitor/ingestion/usage_archive.py", "read", "retained_usage_read_only"),
             ("agent_monitor/ingestion/usage_archive.py", "collect", "retained_usage_transaction_write"),
-            ("agent_monitor/snapshots/statistics_snapshot.py", "_write_snapshot_content", "unpublished_statistics_write"),
+            ("agent_monitor/snapshots/statistics_snapshot.py", "_write_encoded_content", "unpublished_statistics_write"),
+            ("agent_monitor/snapshots/collected.py", "_open_collection", "retained_usage_read_only"),
+            ("agent_monitor/snapshots/collected.py", "write_snapshot", "unpublished_rollup_copy"),
             # Read-only stats, locked live compaction, and the private backup
             # target share this CLI-only opener; lifecycle tests cover each mode.
             ("agent_monitor/cli/archive_maintenance.py", "_connect", "explicit_archive_maintenance_and_backup"),
