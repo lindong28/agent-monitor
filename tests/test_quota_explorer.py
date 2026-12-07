@@ -235,6 +235,11 @@ const currentSnapshot = {codex:{accounts:[currentAccount],refresh_errors:['alpha
   machine, account_id:'current',account_label:'current@example.test',query_state:'paused',reason:'old pause',pause:{id:'old'}}))}};
 ui.updateCodexQuotaReadings([{id:'profile-current',account_id:'current',email:'current@example.test',quota_query_allowed:true,restrictions:{quota:{}}}]);
 ui.renderQuotaAccounts(currentSnapshot);
+const waitingRow = table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='current');
+assert(waitingRow.textContent.includes('等待核对暂停状态'));
+assert(!waitingRow.textContent.includes('暂停状态未核实'));
+assert(!descendants(waitingRow).some(n=>n.tagName==='A' && n.textContent.includes('查看状态与诊断')));
+assert(descendants(waitingRow).some(n=>n.tagName==='SPAN' && n.getAttribute('role')==='status'));
 ui.updateQuotaMachineState('alpha', {machine:'alpha',observed_at:new Date().toISOString(),pause:{id:'still-held'},active:null});
 ui.updateQuotaMachineState('beta', {machine:'beta',observed_at:new Date().toISOString(),pause:null,active:null});
 let currentRow = () => table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='current');

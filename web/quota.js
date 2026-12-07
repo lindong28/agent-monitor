@@ -45,6 +45,7 @@
   let codexSharedPause = null;
   let quotaMachineStates = new Map();
   let quotaMachineReads = new Map();
+  let quotaMachinePending = new Set();
   let quotaStateController = new AbortController();
   let quotaStatePending = null;
   let quotaStateReadAt = 0;
@@ -98,6 +99,7 @@
   function beginQuotaMachineRead(machine) {
     const read = Symbol(machine);
     quotaMachineReads.set(machine, read);
+    quotaMachinePending.add(machine);
     return read;
   }
 
@@ -106,6 +108,7 @@
     if (value?.pause_scope === "account") return;
     if (read && quotaMachineReads.get(machine) !== read) return;
     if (!read) beginQuotaMachineRead(machine);
+    quotaMachinePending.delete(machine);
     const valid = value && value.machine === machine && Number.isFinite(Date.parse(value.observed_at))
       && Object.hasOwn(value, "active") && (value.pause === null
         || (typeof value.pause?.id === "string" && value.pause.id && value.pause.id !== "unreadable"));
@@ -122,6 +125,8 @@
     quotaStateTargets = targets;
     quotaStateReadAt = Date.now();
     const controller = quotaStateController;
+    const reads = new Map(machines.map(machine => [machine, beginQuotaMachineRead(machine)]));
+    if (renderedQuotaRateLimits) renderQuotaAccounts(renderedQuotaRateLimits);
     const pending = (async () => {
       let next = 0;
       await Promise.all(machines.slice(0, 8).map(async () => {
@@ -131,7 +136,7 @@
           const abort = () => attempt.abort();
           controller.signal.addEventListener("abort", abort, {once:true});
           const timer = setTimeout(abort, 20000);
-          const read = beginQuotaMachineRead(machine);
+          const read = reads.get(machine);
           try {
             const response = await fetch(`/api/quota-recovery?${new URLSearchParams({machine, summary:"1"})}`,
               {headers:{"X-Agent-Monitor":"action"}, signal:attempt.signal});
@@ -1237,6 +1242,7 @@
       panel.setAttribute("aria-busy", "true");
       notice.textContent = "正在读取状态，不查询上游…";
       const readVersion = !scoped ? beginQuotaMachineRead(machine) : null;
+      if (!scoped && renderedQuotaRateLimits) renderQuotaAccounts(renderedQuotaRateLimits);
       try {
         const query = new URLSearchParams({machine});
         if (scoped) { query.set("profile", profile); query.set("pause_scope", pauseScope); }
@@ -1743,6 +1749,8 @@
     const notes = [];
     for (const machine of account.machines || []) {
       const state = quotaMachineStates.get(machine);
+      const loading = quotaMachinePending.has(machine);
+      if (loading) notes.push({machine, loading:true, text: `${machine} 正在核对暂停状态…`});
       if (state?.pause) {
         const settled = settledAccountQuota(state);
         // Without event identity the recovery GET can return today's native login.
@@ -1755,8 +1763,9 @@
         } else if (!concise) {
           notes.push({text: `${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`});
         }
-      } else if (!state && (quotaMachineStates.has(machine) || failures.some(f => f.machine === machine))) {
-        notes.push({machine, text: `${machine} 暂停状态未核实`});
+      } else if (!state && !loading) {
+        if (quotaMachineStates.has(machine)) notes.push({machine, text: `${machine} 暂停状态未核实`});
+        else if (failures.some(f => f.machine === machine)) notes.push({machine, loading:true, text: `${machine} 等待核对暂停状态…`});
       }
     }
     return notes;
@@ -2643,7 +2652,13 @@
       if (refreshNotice) {
         if (provider.key === "codex" && !account.quota_status_reason) {
           for (const item of codexMachineNotes(provider, account, quotaAccountFailures(provider, account), true)) {
-            if (item.machine) {
+            if (item.loading) {
+              const progress = document.createElement("span");
+              progress.className = "quota-history-note";
+              progress.setAttribute("role", "status");
+              progress.textContent = item.text;
+              cell.appendChild(progress);
+            } else if (item.machine) {
               const link = document.createElement("a");
               link.className = "quota-history-note";
               link.textContent = item.text + (item.pauseId ? " · 查看恢复" : " · 查看状态与诊断");
@@ -2872,6 +2887,7 @@
     quotaStateController = new AbortController();
     quotaMachineStates = new Map();
     quotaMachineReads = new Map();
+    quotaMachinePending = new Set();
     quotaStatePending = null;
     quotaStateReadAt = 0;
     quotaStateTargets = "";

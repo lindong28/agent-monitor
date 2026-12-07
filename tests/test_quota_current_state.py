@@ -126,13 +126,18 @@ const assert = require('assert');
     }}});
   const account={account_state:'known',account_id:'account-a',account_label:'a@example.test',machines:['held','clear']};
   const data={codex:{accounts:[account,{...account,machines:['clear']}]}};
-  await Promise.all([ui.refreshQuotaMachineStates(data),ui.refreshQuotaMachineStates(data)]);
+  const firstRead=ui.refreshQuotaMachineStates(data);
+  assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),'held 正在核对暂停状态…；clear 正在核对暂停状态…');
+  await Promise.all([firstRead,ui.refreshQuotaMachineStates(data)]);
   assert.deepEqual(calls.sort(),['clear','held']);
   assert(ui.quotaRefreshNotice({key:'codex'},account).includes('held 自动查询已暂停'));
   assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),null);
   await ui.refreshQuotaMachineStates(data); assert.equal(calls.length,2);
   for(const nextMode of ['failed','http-error','wrong-machine','incomplete']) {
-    mode=nextMode; clock+=30001; await ui.refreshQuotaMachineStates(data);
+    mode=nextMode; clock+=30001; const retry=ui.refreshQuotaMachineStates(data);
+    assert.match(ui.quotaRefreshNotice({key:'codex'},account,true),/正在核对暂停状态/);
+    assert.doesNotMatch(ui.quotaRefreshNotice({key:'codex'},account,true),/未核实/);
+    await retry;
     assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),'held 暂停状态未核实；clear 暂停状态未核实',nextMode);
   }
   mode='ok'; clock+=30001; await ui.refreshQuotaMachineStates(data);
@@ -147,6 +152,7 @@ const assert = require('assert');
   assert(ui.quotaRefreshNotice({key:'codex'},account).includes('clear 自动查询已暂停'));
   mode='deferred'; clock+=30001;
   const cancelled=ui.refreshQuotaMachineStates(single); await tick();
+  assert.match(ui.quotaRefreshNotice({key:'codex'},account,true),/正在核对暂停状态/);
   ui.resetQuotaReadings(); await cancelled;
   assert.equal(inFlight,0); assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),null);
   mode='ok'; calls=[]; peak=0;
