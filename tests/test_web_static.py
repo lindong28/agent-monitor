@@ -642,6 +642,7 @@ const nodes = Object.fromEntries(["#codex-account-list", "#codex-account-notice"
 const root = new Node(); root.querySelector = id => nodes[id];
 global.document = {hidden: false, querySelector: () => root, addEventListener() {}, createElement: tag => new Node(tag), createTextNode: text => {const n=new Node();n.textContent=text;return n;}};
 global.window = {AgentMonitor: {pageScope: () => () => true, onPageCleanup() {}, formatDate: x => x, latestCodexQuotaReading: () => null}};
+Object.assign(window.AgentMonitor, require("./web/quota.js")({platform:{window,document}, qs:()=>null, fmtAbs:String,formatDate:String}));
 const draftStore = new Map();
 nodes["#codex-account-draft-status"] = new Node();
 window.sessionStorage = {getItem: k => draftStore.get(k) ?? null, setItem: (k,v) => draftStore.set(k,v), removeItem: k => draftStore.delete(k)};

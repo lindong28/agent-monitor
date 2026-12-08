@@ -164,9 +164,14 @@ def sync_status_endpoint(_query):
     return COLLECTION.status()
 
 
-def collection_endpoint(_query):
+def collection_endpoint(query):
     """Read existing collection and quota observations without usage aggregation."""
     with COLLECTION.admission() as admission:
+        if _first(query, "scope", "") == "codex-accounts":
+            limits = QUOTA_VIEW.live_from_admission(admission)
+            codex = {"codex": limits["codex"]}
+            QUOTA_VIEW.merge_remembered(codex)
+            return {"accounts": codex["codex"]["accounts"]}
         status = COLLECTION.status(admission=admission)
         limits = QUOTA_VIEW.live_from_admission(admission, sync_status=status)
         QUOTA_VIEW.apply_applicability(limits)

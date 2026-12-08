@@ -54,6 +54,15 @@ export function accountSendBlocked(account) {
     || Object.keys(account.restrictions || {}).some(key => key !== "quota" || !expiredQuotaHold(account)));
 }
 
+function usage(value) {
+  const result = window.AgentMonitor.quotaUsage(value);
+  return result.known ? `${result.used}%` : "未知";
+}
+
+function usageSummary(reading) {
+  return `5 小时 ${usage(reading.five_hour_used_pct)} · 7 天 ${usage(reading.seven_day_used_pct)}`;
+}
+
 function quotaWindowExpired(reading) {
   return ["five_hour_resets_at", "seven_day_resets_at"].some(key =>
     reading?.[key] != null && reading[key] * 1000 <= Date.now());
@@ -215,6 +224,9 @@ export function init({ autoLoad = true } = {}) {
   let loading = null;
   let reloadPending = false;
   let accounts = [];
+  let overviewQuotaRows = null;
+  let overviewReadFailed = false;
+  let overviewPending = null;
   let batch = null;
   let quotaBatch = null;
   let upstreamPause = null;
@@ -307,7 +319,7 @@ export function init({ autoLoad = true } = {}) {
 
   function schedule() {
     clearTimeout(timer);
-    if (current() && accounts.some((account) => account.busy)) timer = setTimeout(load, 1000);
+    if (current() && accounts.some((account) => account.busy)) timer = setTimeout(() => load(false), 1000);
   }
 
   function update(data) {
@@ -381,10 +393,30 @@ export function init({ autoLoad = true } = {}) {
       && quotaBatch?.items.some(item => item.profile_id === a.id && item.operation?.stage !== "succeeded"));
   }
 
-  async function load() {
+  function readOverviewQuota() {
+    if (overviewPending) return;
+    overviewPending = fetch("/api/collection?scope=codex-accounts", {method:"GET", signal:controller.signal})
+      .then(async response => {
+        if (!response.ok) throw new Error("配额快照不可用");
+        const {accounts: rows} = await response.json();
+        if (!Array.isArray(rows)) throw new Error("配额快照无效");
+        overviewQuotaRows = rows;
+        overviewReadFailed = false;
+      })
+      .catch(() => { overviewReadFailed = true; })
+      .finally(() => {
+        overviewPending = null;
+        if (current() && accounts.length) render();
+      });
+  }
+
+  async function load(readOverview = true) {
     if (!current()) return;
     if (loading) { reloadPending = true; return loading; }
     if (document.hidden) { schedule(); return false; }
+    // Reuse the saved overview during one-second operation polls. Its optional
+    // read must never delay local account status, actions or their confirmations.
+    if (readOverview !== false) readOverviewQuota();
     loading = readSnapshot().then(ok => {
       loading = null;
       if (reloadPending) { reloadPending = false; return load(); }
@@ -736,12 +768,16 @@ export function init({ autoLoad = true } = {}) {
     for (const [index, account] of ordered.entries()) {
       const batchItem = batch?.items.find((item) => item.profile_id === account.id);
       const ownReading = operationReading(account);
-      const latestReading = [ownReading, account.last_quota]
-        .filter(reading => Number.isFinite(Date.parse(reading?.observed_at)))
-        .sort((a, b) => Date.parse(b.observed_at) - Date.parse(a.observed_at))[0];
+      const display = window.AgentMonitor.accountCardQuota(account, overviewQuotaRows);
+      if (overviewReadFailed) display.note = overviewQuotaRows
+        ? [display.note, "本次未能更新总览记录"].filter(Boolean).join(" · ")
+        : "总览读取失败，可更新本地状态重试";
+      const latestReading = display.reading;
       const resetLabel = window.AgentMonitor.formatQuotaReset?.(latestReading?.seven_day_resets_at);
       const windowExpired = quotaWindowExpired(latestReading);
-      const signature = JSON.stringify([account, batchItem, resetLabel, windowExpired, actions.busy, upstreamPause, accounts.some(a => a.busy)]);
+      const duplicateEmail = accounts.some((other) => other.id !== account.id && other.email.toLowerCase() === account.email.toLowerCase());
+      const signature = JSON.stringify([account, batchItem, display, resetLabel, windowExpired, duplicateEmail,
+        actions.busy, upstreamPause, accounts.some(a => a.busy)]);
       const old = existing.get(account.id);
       existing.delete(account.id);
       if (old?.dataset.signature === signature) {
@@ -821,7 +857,6 @@ export function init({ autoLoad = true } = {}) {
       const technicalDetail = element("section", undefined, "account-detail-section");
       const managementDetail = element("section", undefined, "account-detail-section");
       if (account.eligible === false) card.append(element("p", "已不在当前登录记录中；保留本轮结果，不纳入下一轮或继续发送。", "quota-scope"));
-      const duplicateEmail = accounts.some((other) => other.id !== account.id && other.email.toLowerCase() === account.email.toLowerCase());
       if (account.account_id) (duplicateEmail ? card : managementDetail).append(element("p", `工作区：${account.account_id}`, "quota-scope codex-workspace"));
 
       if (batchItem) {
@@ -854,25 +889,26 @@ export function init({ autoLoad = true } = {}) {
         if (diag?.thread_id) technicalDetail.append(element("p", `Thread：${diag.thread_id}${diag.turn_id ? " · Turn：" + diag.turn_id : ""}`, "quota-scope"));
         if (diag?.interrupt) technicalDetail.append(element("p", `超时中止：${diag.interrupt === "acknowledged" ? "CLI 已确认" : "未取得确认"}；不代表消息未消耗额度。`, "quota-scope"));
         if (op.stage === "login") appendLoginControls(card, account);
-        if (latestReading) {
-          const reading = element("dl", undefined, "codex-account-reading");
-          reading.append(element("dt", "7 天配额窗口重置"), element("dd", `${resetLabel || "重置时间未知"} · ${timestamp(latestReading.seven_day_resets_at, true)}`));
-          const used = latestReading.seven_day_used_pct;
-          reading.append(element("dt", "7 天窗口已用"), element("dd", used == null ? "服务端未返回" : `${used}%`));
-          reading.append(element("dt", latestReading === ownReading ? "本次操作的最近观测" : "最近成功配额观测"), element("dd", timestamp(latestReading.observed_at)));
-          if (op.before?.seven_day_resets_at != null) quotaDetail.append(element("p", `${op.refresh_only ? "查询前" : "发送前"}的重置时间：${timestamp(op.before.seven_day_resets_at, true)}`, "quota-scope"));
-          quotaDetail.append(reading);
-          if (latestReading.seven_day_resets_at != null && latestReading.seven_day_resets_at * 1000 <= Date.now()) quotaDetail.append(element("p", `这份重置时间已过去，不代表额度已恢复。${upstreamPause ? "请先查看本页的通道暂停与检查。" : accountRefreshBlocked(account) ? "请先处理此账号的其他限制。" : "请刷新配额获取当前读数。"}`, "quota-scope"));
+        if (ownReading) {
+          historyDetail.append(element("p", `本次操作的最近观测：${timestamp(ownReading.observed_at)} · ${usageSummary(ownReading)}`, "quota-scope"));
         }
+        if (op.before?.seven_day_resets_at != null) historyDetail.append(element("p", `${op.refresh_only ? "查询前" : "发送前"}的重置时间：${timestamp(op.before.seven_day_resets_at, true)}`, "quota-scope"));
       }
       const failureExplanation = quotaFailureExplanation(account, upstreamPause, accounts);
       if (failureExplanation) card.append(element("p", failureExplanation, "quota-scope"));
       const summary = element("p", undefined, "quota-scope account-quota-summary");
-      const usage = key => latestReading?.[key] == null ? "未知" : `${latestReading[key]}%`;
-      summary.textContent = latestReading ? `${windowExpired ? "上次窗口已用" : "已用"}：5 小时 ${usage("five_hour_used_pct")} · 7 天 ${usage("seven_day_used_pct")}` : "配额未知：尚无观测";
+      summary.textContent = latestReading ? `${windowExpired ? "上次窗口已用" : "已用"}：${usageSummary(latestReading)}` : "配额未知：尚无观测";
       card.append(summary);
       if (latestReading) {
-        card.append(element("p", `观测于 ${timestamp(latestReading.observed_at)}${windowExpired ? " · 窗口已过期，读数待更新" : ""}`, "quota-scope"));
+        card.append(element("p", `观测于 ${timestamp(latestReading.observed_at)} · ${display.source}${display.note ? " · " + display.note : ""}${windowExpired ? " · 窗口已过期，读数待更新" : ""}`, "quota-scope"));
+        const reading = element("dl", undefined, "codex-account-reading");
+        reading.append(element("dt", "7 天配额窗口重置"), element("dd", `${resetLabel || "重置时间未知"} · ${timestamp(latestReading.seven_day_resets_at, true)}`));
+        reading.append(element("dt", "7 天窗口已用"), element("dd", usage(latestReading.seven_day_used_pct)));
+        reading.append(element("dt", "最近成功配额观测"), element("dd", timestamp(latestReading.observed_at)));
+        quotaDetail.append(reading);
+        if (latestReading.seven_day_resets_at != null && latestReading.seven_day_resets_at * 1000 <= Date.now()) quotaDetail.append(element("p", `这份重置时间已过去，不代表额度已恢复。${upstreamPause ? "请先查看本页的通道暂停与检查。" : accountRefreshBlocked(account) ? "请先处理此账号的其他限制。" : "请刷新配额获取当前读数。"}`, "quota-scope"));
+      } else if (display.note) {
+        card.append(element("p", display.note, "quota-scope"));
       }
       const controls = element("div", undefined, "codex-account-controls");
       if (account.account_quota_pause) {

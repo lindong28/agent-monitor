@@ -28,6 +28,20 @@ class CollectionPageTests(unittest.TestCase):
             sync.assert_called_once_with(admission=admitted)
             quota.assert_called_once_with(admitted, sync_status=status)
 
+    def test_account_quota_scope_reads_shared_snapshots_and_memory_without_refresh(self):
+        admitted = object()
+        codex = {"accounts": [{"account_id":"workspace", "seven_day_used_pct":60}]}
+        with mock.patch.object(server.COLLECTION, "admission", return_value=nullcontext(admitted)), \
+             mock.patch.object(server.QUOTA_VIEW, "live_from_admission", return_value={"codex":codex}) as quota, \
+             mock.patch.object(server.QUOTA_VIEW, "merge_remembered") as memory, \
+             mock.patch.object(server.COLLECTION, "status", side_effect=AssertionError("unrelated sync status")), \
+             mock.patch.object(server.COLLECTION, "request", side_effect=AssertionError("refresh")), \
+             mock.patch.object(server.QUOTA_VIEW, "remember", side_effect=AssertionError("write")):
+            result = server.ROUTES["/api/collection"]({"scope":["codex-accounts"]})
+        quota.assert_called_once_with(admitted)
+        memory.assert_called_once_with({"codex":codex})
+        self.assertEqual(result, {"accounts":codex["accounts"]})
+
     def test_cost_diagnostics_counts_records_and_respects_scope(self):
         from datetime import datetime, timezone
         from dataclasses import replace

@@ -60,8 +60,7 @@ function fixture({blocked = false, statusError = false, holdStatus = false, acco
     addEventListener() {}, removeEventListener() {}, createElement: tag => new Element(tag)};
   globalThis.window = {
     AgentMonitor: {pageScope: () => () => active, onPageCleanup: fn => cleanups.push(fn),
-      pageInterval() {}, ensureTimezone: async () => {}, formatDate: value => value,
-      latestCodexQuotaReading: () => null},
+      pageInterval() {}, ensureTimezone: async () => {}, formatDate: value => value},
     addEventListener(event, listener) {listeners.set(event, listener);},
     removeEventListener(event, listener) {if (listeners.get(event) === listener) listeners.delete(event);},
     open(url) {if (blocked) return null; const popup = {url, closed: false, close() {this.closed = true;}}; popups.push(popup); return popup;},
@@ -71,6 +70,7 @@ function fixture({blocked = false, statusError = false, holdStatus = false, acco
   globalThis.setInterval = fn => {intervals.set(++timerId, fn); return timerId;};
   globalThis.clearInterval = id => intervals.delete(id);
   globalThis.fetch = async (url, options) => {
+    if (url === '/api/collection?scope=codex-accounts' && options.method === 'GET') return {ok: true, json: async () => ({accounts: []})};
     const action = String(url).split('/api/codex-accounts')[1]?.replace(/^\//, '');
     const payload = options.body ? JSON.parse(options.body) : undefined;
     // Every transport is closed over this fixture; an unexpected endpoint fails.
@@ -92,6 +92,7 @@ function fixture({blocked = false, statusError = false, holdStatus = false, acco
     }
     return {ok: true, json: async () => data};
   };
+  Object.assign(window.AgentMonitor, require("../web/quota.js")({platform:{window,document,fetch}}));
   const controller = init({autoLoad: false});
   controller.update(snapshot);
   function message(overrides = {}) {

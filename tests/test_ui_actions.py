@@ -83,6 +83,48 @@ assert(fs.readFileSync('web/codex-accounts.js','utf8').includes('本次操作的
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_account_cards_match_overview_by_member_and_workspace(self):
+        script = r"""
+const assert = require("node:assert/strict");
+const quota = require("./web/quota.js")({platform:{}});
+const old = {observed_at:"2026-12-03T12:00:00Z", five_hour_used_pct:0, seven_day_used_pct:0};
+const a = {id:"a", account_id:"w1", email:"User@example.test", operation:{after:old}};
+const b = {...a, id:"b", account_id:"w2"};
+const member = {...a, id:"c", email:"second@example.test"};
+const first = {account_state:"known", account_id:"w1", account_label:"user@example.test",
+  updated_at:"2026-12-08T13:00:00Z", five_hour_used_pct:null, seven_day_used_pct:60,
+  quota_observation:{source:"active_query"}};
+const second = {...first, account_id:"w2", seven_day_used_pct:69};
+const third = {...first, account_label:member.email, seven_day_used_pct:91};
+const rows = [third, second, first];
+quota.updateCodexQuotaReadings([a,b,member]);
+for (const [profile, row] of [[a,first],[b,second],[member,third]]) {
+  const card = quota.accountCardQuota(profile, rows);
+  assert.equal(card.reading.seven_day_used_pct, quota.quotaDisplayReading({key:"codex"},row).seven_day_used_pct);
+  assert.equal(card.reading.five_hour_used_pct, null);
+  assert.equal(card.reading.observed_at, first.updated_at);
+  assert.equal(card.source, "主动查询");
+}
+assert.equal(quota.accountCardQuota({...a},rows).reading.seven_day_used_pct,60);
+const tie = {...first,updated_at:old.observed_at,seven_day_used_pct:42};
+assert.equal(quota.accountCardQuota(a,[tie]).reading.seven_day_used_pct,42);
+for (const mismatch of [null, [], [second,third], [{...first,account_id:null}], [first,first]]) {
+  const selected = quota.accountCardQuota(a,mismatch);
+  assert.equal(selected.reading,old);
+  assert(selected.note);
+}
+const duplicate = {...a,id:"duplicate",operation:{after:{...old,observed_at:"2026-12-12T12:00:00Z",seven_day_used_pct:88}}};
+quota.updateCodexQuotaReadings([a,duplicate]);
+assert.match(quota.accountCardQuota(a,rows).note,/唯一/);
+assert.equal(quota.quotaDisplayReading({key:"codex"},first).seven_day_used_pct,60);
+quota.updateCodexQuotaReadings([duplicate]);
+assert.equal(quota.quotaDisplayReading({key:"codex"},first,[first,first]).seven_day_used_pct,60);
+assert.equal(quota.accountCardQuota(duplicate,rows).reading.seven_day_used_pct,88);
+assert.equal(quota.accountCardQuota(duplicate,rows).source,"账号操作中的配额查询");
+"""
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_invalid_dates_invalidate_loaded_status_and_summary(self):
         script = r'''
 const fs=require('fs'), assert=require('assert');

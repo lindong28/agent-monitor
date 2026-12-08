@@ -176,6 +176,8 @@ def main():
                     rows = [dict(account_state='known', account_id=a['account_id'], account_label=a['email'],
                         updated_at='2026-11-01T00:00:00Z', five_hour_used_pct=12, seven_day_used_pct=23,
                         machines=['fixture-hub'] if args.profile_recovery else [], presence='in_use') for a in accounts]
+                    if path == '/api/collection' and parse_qs(urlsplit(self.path).query).get('scope') == ['codex-accounts']:
+                        return self.send({'accounts': rows})
                     return self.send(dict(today={'cost_usd': 12}, week={'cost_usd': 34}, range={'cost_usd': 56, 'total_tokens': 100},
                         rate_limits={'claude': {'accounts': []}, 'codex': {**quota()['codex'], 'accounts': rows}},
                         daily_cost_30d=[], top_projects_week=[], model_mix_month=[], sync=sync))
@@ -194,6 +196,8 @@ def main():
                 if self.path.endswith(('/device-connection.js', '/network.js')):
                     body = body.replace(b'127.0.0.1:39002', f'127.0.0.1:{pair.server_port}'.encode())
                 self.send(body, 'text/css' if self.path.endswith('.css') else 'text/javascript')
+            elif self.path == '/api/collection?scope=codex-accounts':
+                self.send({'accounts': []})
             elif self.path == '/api/codex-accounts':
                 visible = [dict(a, restrictions={'unknown': True} if state['restricted'] and a['id'] == '0' else {}) for a in accounts]
                 items = []

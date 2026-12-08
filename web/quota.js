@@ -156,9 +156,14 @@
     try { await pending; } finally { if (quotaStatePending === pending) quotaStatePending = null; }
   }
 
-  function codexProfile(account) {
-    const matches = codexQuotaReadings.filter(profile => profile.account_id === account.account_id
-      && profile.email.toLowerCase() === account.account_label?.toLowerCase());
+  function matchesCodexProfile(row, profile) {
+    return row.account_state === "known" && typeof row.account_id === "string" && row.account_id.trim() !== ""
+      && typeof row.account_label === "string" && row.account_label.trim() !== ""
+      && row.account_id === profile.account_id && row.account_label.toLowerCase() === profile.email?.toLowerCase();
+  }
+
+  function codexProfile(row) {
+    const matches = codexQuotaReadings.filter(profile => matchesCodexProfile(row, profile));
     return matches.length === 1 ? matches[0] : null;
   }
 
@@ -167,10 +172,10 @@
     return profile.quota_query_allowed && !codexSharedPause && !profile.busy;
   }
 
-  function quotaDisplayReading(provider, account) {
+  function quotaDisplayReading(provider, account, rows = renderedQuotaRateLimits?.codex?.accounts) {
     if (provider.key !== "codex" || account.account_state !== "known" || !account.account_label) return account;
-    const profile = codexQuotaReadings.find((item) => item.account_id === account.account_id
-      && item.email.toLowerCase() === account.account_label.toLowerCase());
+    const profile = codexProfile(account);
+    if (profile && rows?.filter(row => matchesCodexProfile(row, profile)).length > 1) return account;
     const reading = profile && latestCodexQuotaReading(profile);
     if (!reading || (Number.isFinite(Date.parse(account.updated_at)) && Date.parse(reading.observed_at) <= Date.parse(account.updated_at))) return account;
     const display = { ...account, updated_at: reading.observed_at, quota_source: "account_action",
@@ -186,6 +191,35 @@
     display.account_plan = display.reading_plan || display.credential_plan || null;
     display.plan_verification = display.account_plan ? null : "unverified";
     return display;
+  }
+
+  function quotaReadingSource(row) {
+    return row.quota_source === "account_action" ? "账号操作中的配额查询"
+      : {codex_session: "会话日志", active_query: "主动查询", claude_statusline: "状态栏"}[row.quota_observation?.source] || "旧记录未注明";
+  }
+
+  function accountCardQuota(profile, rows) {
+    const local = latestCodexQuotaReading(profile);
+    const matches = (rows || []).filter(row => matchesCodexProfile(row, profile));
+    let note = rows ? "总览未找到匹配的账号与工作区" : "总览配额尚未取得";
+    if (matches.length) {
+      if (matches.length !== 1 || !profile.id || codexProfile(matches[0])?.id !== profile.id) {
+        note = "无法唯一匹配总览账号与工作区";
+      } else {
+        const row = quotaDisplayReading({key:"codex"}, matches[0], rows);
+        if (Number.isFinite(Date.parse(row.updated_at))) {
+          const reading = {observed_at: row.updated_at};
+          for (const spec of QUOTA_COLUMNS) {
+            reading[spec.used] = row[spec.used];
+            reading[spec.reset] = row[spec.reset];
+          }
+          return {reading, source:quotaReadingSource(row),
+            note: row.quota_source !== "account_action" && row.presence === "remembered" ? "总览历史记录" : ""};
+        }
+        note = "总览未取得有效观测时间";
+      }
+    }
+    return {reading:local, source:"账号操作记录", note};
   }
 
   function quotaAccountDisabled(provider, account) {
@@ -2549,9 +2583,7 @@
     const observationTime = account.updated_at || account.last_observation?.observed_at;
     const knownTime = typeof observationTime === "string" && observationTime && Number.isFinite(Date.parse(observationTime));
     exact.textContent = knownTime ? `${historicalOnly ? "历史观测" : "观测时间"}：${formatDate(observationTime)}` : "未取得观测时间";
-    const sourceLabel = account.quota_source === "account_action" ? "账号操作中的配额查询"
-      : {codex_session: "会话日志", active_query: "主动查询", claude_statusline: "状态栏"}[account.quota_observation?.source];
-    exact.textContent += `；读数来源：${sourceLabel || "旧记录未注明"}`;
+    exact.textContent += `；读数来源：${quotaReadingSource(account)}`;
     if (account.reading_from && account.quota_source !== "account_action") exact.textContent += `；来源机器：${account.reading_from}`;
     details.appendChild(exact);
     const retry = account.quota_observation?.quota_retry;
@@ -2896,5 +2928,5 @@
     initialQuotaHistoryExpanded = Boolean(options.rememberedExpanded);
   }
   function quotaSnapshot() { return renderedQuotaRateLimits; }
-  return { updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaMeter, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
+  return { updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaMeter, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
 });
