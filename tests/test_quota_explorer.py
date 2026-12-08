@@ -701,7 +701,8 @@ for (const [sort,hidden] of [['default',true],['remaining',false],['reset',false
   const done = ui.refreshQuotaMachineStates(snapshot);
   assert.match(count(), /正在核对 2 台机器/);
   assert.doesNotMatch(table.textContent, /正在核对|等待核对/);
-  headers[2].click();
+  headers.find(button => button.dataset.quotaSort === 'usage'
+    && button.dataset.quotaWindow === 'seven_day').click();
   assert.deepEqual(rows().map(r => r.dataset.accountId), ['second','first']);
   search('second');
   assert.match(count(), /正在核对 1 台机器/);
