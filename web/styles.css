@@ -1986,7 +1986,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 #quota-accounts .quota-account-label { min-width: 0; overflow-wrap: anywhere; }
 
 @media (min-width: 901px) {
-  #quota-explorer .quota-mobile-sort { display: none; }
+  #quota-explorer .quota-mobile-sort { display: inline-flex; }
   #quota-accounts .quota-window-cell { min-width: 140px; }
   #quota-accounts .quota-machines-cell { min-width: 130px; }
   .quota-updated-cell .quota-observation-details[open] { min-width: 320px; }
@@ -2062,6 +2062,42 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-accounts .quota-window { min-width: 0; }
   #quota-accounts .quota-window-reason { max-width: none; }
   #sync-summary { overflow-wrap: anywhere; }
+}
+
+/* Quota selection starts with directly comparable windows. Supplementary
+   columns switch together, so they still align when comparing accounts. */
+.overview-quota-jump { font-size: 13px; white-space: nowrap; }
+.main #kpi-quota-title { scroll-margin-top: 16px; }
+.quota-list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
+.quota-list-toolbar .quota-scope { margin: 0; }
+.quota-search-label .visually-hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+#quota-explorer .quota-mobile-sort { align-items: center; gap: 4px; font-size: 12px; }
+#quota-explorer #quota-window-control[hidden] { display: none; }
+.quota-name-and-plan { flex: 1; min-width: 0; }
+.quota-identity-context { display: none; }
+#quota-accounts[data-extra="false"] { min-width: 0; }
+#quota-accounts[data-extra="false"] :is(thead th, tr.quota-row > td):nth-child(n+5) { display: none; }
+#quota-accounts[data-extra="false"] .quota-identity-context { display: block; color: var(--ink-muted); font: 400 12px/16px var(--font-sans); }
+#quota-accounts[data-extra="false"] .quota-window-usage { display: block; }
+#quota-accounts[data-extra="false"] :is(.quota-window-value, .quota-meter) { display: none; }
+#quota-accounts[data-extra="false"] .quota-window-remaining { color: var(--ink); font-size: 15px; line-height: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#quota-accounts[data-extra="false"] .quota-window-remaining[data-recency="passed"] { color: var(--ink-muted); font-size: 13px; font-weight: 400; }
+#quota-accounts[data-extra="true"] .quota-window-value::before { content: "已用 "; font-weight: 400; font-size: 12px; }
+#quota-accounts[data-extra="true"] .quota-window-usage { grid-template-columns: max-content 64px; }
+@media (max-width: 900px) {
+  .main #kpi-quota-title { scroll-margin-top: calc(var(--header-h) + 8px); }
+  #quota-explorer { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 8px; margin: 8px 0; align-items: center; }
+  #quota-explorer .quota-search-label { grid-row: 2; grid-column: 1 / -1; }
+  #quota-most-weekly { justify-self: end; }
+  #quota-explorer .quota-mobile-sort { display: flex; white-space: nowrap; }
+  #quota-window-control { justify-self: end; }
+  #quota-explorer select { min-width: 0; max-width: 100%; }
+  #quota-clear { grid-column: 1 / -1; justify-self: start; }
+  #quota-accounts[data-extra="false"] .quota-row > td { padding: 4px 8px; }
+  #quota-accounts[data-extra="false"] .quota-row { padding: 4px 0; }
+  #quota-accounts[data-extra="false"] :is(.quota-identity, .quota-updated-cell)::before { display: none; }
+  #quota-accounts[data-extra="false"] .quota-window-cell { text-align: left; }
+  #quota-accounts[data-extra="false"] .quota-window-line { justify-content: flex-start; }
 }
 
 /* Keep each source's explanation and destination together on narrow screens. */

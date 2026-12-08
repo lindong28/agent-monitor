@@ -38,7 +38,7 @@ function node(tag = 'div') {
   });
   return n;
 }
-const ids = ['quota-accounts','quota-explorer','quota-search','quota-most-weekly','quota-clear','quota-window','quota-window-control','quota-sort','quota-match-count','quota-signed-out','quota-machine-records','quota-machine-notice'];
+const ids = ['quota-accounts','quota-explorer','quota-more-columns','quota-search','quota-most-weekly','quota-clear','quota-window','quota-window-control','quota-sort','quota-match-count','quota-signed-out','quota-machine-records','quota-machine-notice'];
 const nodes = Object.fromEntries(ids.map(id=>['#'+id,node(id==='quota-accounts'?'table':'div')]));
 const buttons = ['all','claude','codex'].map(p=> {const b=node('button'); b.dataset.quotaProvider=p; return b;});
 nodes['#quota-explorer'].children=buttons;
@@ -222,8 +222,8 @@ ui.renderQuotaAccounts({claude:{accounts:[{...account('claude'),five_hour_used_p
 assert.deepEqual(table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId).map(r=>r.dataset.accountId),['codex','claude']);
 headers[0].click();
 assert.equal(ui.quotaFilter.sort,'remaining');
-assert.equal(headers[0].parentNode.getAttribute('aria-sort'),'descending');
-assert.equal(headers[0].children[0].textContent,'↓');
+assert.equal(headers[0].parentNode.getAttribute('aria-sort'),'ascending');
+assert.equal(headers[0].children[0].textContent,'↑');
 assert.deepEqual(table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId).map(r=>r.dataset.accountId),['claude','codex']);
 headers[4].click();
 assert.equal(ui.quotaFilter.window,'seven_day');
@@ -242,13 +242,20 @@ nodes['#quota-most-weekly'].click();
 assert.equal(ui.quotaFilter.sort,'remaining_desc');
 assert.equal(ui.quotaFilter.window,'seven_day');
 assert.equal(nodes['#quota-most-weekly'].attributes['aria-pressed'],'true');
-assert.equal(headers[1].parentNode.getAttribute('aria-sort'),'ascending');
+assert.equal(headers[1].parentNode.getAttribute('aria-sort'),'descending');
 ui.renderQuotaAccounts({codex:{accounts:[
   {...account('unknown'),seven_day_used_pct:null}, {...account('full'),seven_day_used_pct:100},
-  {...account('unused'),seven_day_used_pct:0}, {...account('expired'),seven_day_used_pct:60,seven_day_resets_at:1}]}});
+  {...account('unused'),seven_day_used_pct:60}, {...account('expired'),seven_day_used_pct:0,seven_day_resets_at:1},
+  {...account('uncertain-reset'),seven_day_used_pct:5,seven_day_resets_at:null}]}});
 const weeklyRows=table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId);
-assert.deepEqual(weeklyRows.map(r=>r.dataset.accountId),['unused','expired','full','unknown']);
-assert.deepEqual(weeklyRows.map(r=>r.cells[2].textContent),['0%剩余 100%','60%上次剩余 40%','100%剩余 0%','未知']);
+assert.deepEqual(weeklyRows.map(r=>r.dataset.accountId),['unused','full','uncertain-reset','expired','unknown']);
+assert.deepEqual(weeklyRows.map(r=>r.cells[2].textContent),['60%剩余 40%','100%剩余 0%','5%剩余 95%（重置时间未知）','0%上次剩余 100%','未知']);
+ui.quotaFilter.window='five_hour';
+ui.quotaFilter.sort='remaining';
+assert.deepEqual(ui.sortQuotaAccounts(provider,samples,now).map(a=>a.account_id),
+  ['full','soon','tie-more','later','no-reset','expired','unknown','invalid']);
+ui.quotaFilter.window='seven_day';
+ui.quotaFilter.sort='remaining_desc';
 const actionRow={...account('action','known','remembered'), seven_day_used_pct:3};
 const actionProfile={id:'my-action',account_id:'action',email:actionRow.account_label,last_quota:{
   observed_at:actionRow.updated_at,five_hour_used_pct:actionRow.five_hour_used_pct,five_hour_resets_at:actionRow.five_hour_resets_at,
@@ -380,6 +387,7 @@ const managedWithoutPlan = {...account('managed-without-plan'), account_plan:nul
 ui.renderQuotaAccounts({codex:{accounts:[managedWithoutPlan]}});
 const managedRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='managed-without-plan');
 assert.equal(managedRow.cells[5].textContent,'套餐未核实');
+assert(managedRow.cells[0].textContent.includes('套餐未核实'));
 
 // Confirmed lack of a subscription must not look like available current quota.
 const unsubscribed = {...account('unsubscribed'), quota_status:'no_subscription',
@@ -389,6 +397,8 @@ const unsubscribed = {...account('unsubscribed'), quota_status:'no_subscription'
 ui.renderQuotaAccounts({claude:{accounts:[unsubscribed]}});
 const unsubscribedRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='unsubscribed');
 assert(unsubscribedRow.cells[5].textContent.includes('无有效订阅'));
+assert(unsubscribedRow.cells[0].textContent.includes('无有效订阅'));
+assert(!unsubscribedRow.cells[0].textContent.includes('Pro'));
 assert.equal(unsubscribedRow.cells[2].textContent,'不适用');
 assert(unsubscribedRow.cells[3].textContent.includes('历史配额'));
 assert(unsubscribedRow.cells[3].textContent.includes('7%'));
@@ -537,7 +547,7 @@ for (const [source, label] of [['codex_session','会话日志'], ['active_query'
   const sample={...account('member'),account_profile:'work-profile',quota_observation:source==='codex_session' ? sessionEvidence('member') : {source}};
   const before=JSON.stringify(sample);
   ui.renderQuotaAccounts({codex:{accounts:[sample]}});
-  assert.equal(rows()[0].cells[0].textContent,'member@example.test');
+  assert.equal(descendants(rows()[0].cells[0]).find(n=>n.className==='quota-account-label').textContent,'member@example.test');
   assert(rows()[0].cells[3].textContent.includes(source ? '读数来源：'+label : '旧记录未注明可核实的账号来源'));
   assert(rows()[0].cells[3].textContent.includes('配置名：work-profile'));
   search('work-profile');

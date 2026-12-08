@@ -54,7 +54,7 @@
       </aside>
       <main class="main overview-main">
         <div class="page-toolbar">
-          <div class="page-location"><h1 class="page-title">总览</h1></div>
+          <div class="page-location"><h1 class="page-title">总览</h1><a class="overview-quota-jump" href="#kpi-quota-title">配额用量 ↓</a></div>
           <div class="toolbar">
             <select id="range" aria-label="时间范围">
               <option value="7d">近 7 天</option>
@@ -154,7 +154,7 @@
             </article>
           </section>
           <section class="kpi-group panel" aria-labelledby="kpi-quota-title">
-            <h2 id="kpi-quota-title" class="kpi-group-title">配额用量</h2>
+            <h2 id="kpi-quota-title" class="kpi-group-title" tabindex="-1">配额用量</h2>
             <p class="quota-scope">按账号展示当前配额窗口，不随页面日期变化。</p>
             <div id="quota-explorer" class="quota-explorer">
               <div class="quota-provider-filter" role="group" aria-label="配额服务商">
@@ -162,26 +162,26 @@
                 <button type="button" class="btn" data-quota-provider="claude" aria-pressed="false">Claude</button>
                 <button type="button" class="btn" data-quota-provider="codex" aria-pressed="false">Codex</button>
               </div>
-              <label class="quota-search-label" for="quota-search">搜索账号、套餐或机器
-                <input id="quota-search" type="search" autocomplete="off" placeholder="邮箱、Pro、机器名…">
+              <label class="quota-search-label" for="quota-search"><span class="visually-hidden">搜索账号、套餐或机器</span>
+                <input id="quota-search" type="search" autocomplete="off" placeholder="搜索账号、套餐或机器">
               </label>
               <button id="quota-most-weekly" type="button" class="btn" aria-pressed="false">周余量最多</button>
               <label class="quota-mobile-sort" for="quota-sort">排序 <select id="quota-sort"><option value="default">原始顺序</option><option value="remaining_desc">剩余额度多优先</option><option value="remaining">剩余额度少优先</option><option value="reset" selected>即将重置优先</option><option value="reset_desc">较晚重置优先</option><option value="observed">最近观测优先</option><option value="observed_asc">较早观测优先</option></select></label>
-              <label class="quota-mobile-sort" id="quota-window-control" for="quota-window">排序窗口 <select id="quota-window"><option value="five_hour">5 小时配额窗口</option><option value="seven_day" selected>7 天配额窗口</option></select></label>
+              <label class="quota-mobile-sort" id="quota-window-control" for="quota-window">窗口 <select id="quota-window" aria-label="排序窗口"><option value="five_hour">5 小时</option><option value="seven_day" selected>7 天</option></select></label>
               <button id="quota-clear" type="button" class="btn" hidden>重置筛选与排序</button>
             </div>
-            <p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p>
+            <div class="quota-list-toolbar"><p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p><button id="quota-more-columns" type="button" class="btn" aria-expanded="false" aria-controls="quota-accounts">更多列</button></div>
             <p id="quota-signed-out" class="quota-scope" hidden></p>
             <!-- Focusable and named: on narrower viewports this box is the only
                  way to reach the later columns, and a scroller a keyboard
                  cannot enter hides part of the ten-column comparison. -->
             <div class="quota-table-wrap" tabindex="0" role="region" aria-label="按账号的配额">
-            <table id="quota-accounts" class="quota-table">
+            <table id="quota-accounts" class="quota-table" data-extra="false">
               <thead>
                 <tr>
                   <th scope="col" class="quota-identity">账号</th>
-                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour">5 小时已用 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
-                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天已用 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour">5 小时余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
                   <th scope="col"><button type="button" class="quota-sort-button" data-quota-sort="observed">配额更新 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
                   <th scope="col">服务商</th>
                   <th scope="col">套餐记录</th>

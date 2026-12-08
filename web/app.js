@@ -362,13 +362,15 @@
   const charts = modules.charts({ platform, palette, OTHER_COLOR, qs });
   const { money, moneyPrecise, costCoverageText, costReading, integer, compactNumber, barValueLabels, shortText, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts, agentLabel } = charts;
 
-  const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, collectionUrl, updateSyncOverviewLink, formatDate });
+  const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, replaceCurrentUrl, collectionUrl, updateSyncOverviewLink, formatDate });
   const { latestCodexQuotaReading, updateCodexQuotaReadings, codexSessionAccountLabel, renderQuotaAccounts, renderQuotaSignedOut, formatQuotaReset, renderQuotaMachineRecords, quotaFilter, resetQuotaReadings } = quota;
 
   function currentPageUrl() {
     const query = params();
     if (window.location.pathname === "/") {
       for (const key of ["provider", "search", "window", "sort"]) query.set("quota_" + key, quotaFilter[key]);
+      if (qs("#quota-more-columns")?.getAttribute("aria-expanded") === "true") query.set("quota_columns", "all");
+      else query.delete("quota_columns");
       query.set("quota_history", String(Boolean(qs("#quota-past-accounts") && !qs("#quota-past-accounts").hidden)));
       query.set("account_actions", String(Boolean(qs("#codex-account-actions")?.open)));
       query.delete("quota_observation");
