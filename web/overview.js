@@ -408,6 +408,11 @@
         restoreQuotaReading = false;
         const open = new Set(restored.getAll("quota_observation"));
         qsa(".quota-observation-details").forEach(node => { if (open.has(node.dataset.observationKey)) node.open = true; });
+        const offset = restored.get("quota_offset");
+        const explorer = qs("#quota-explorer");
+        if (window.location.hash === "#quota-explorer" && offset !== null && Number.isFinite(Number(offset)) && explorer) {
+          window.scrollBy?.(0, explorer.getBoundingClientRect().top + Number(offset));
+        }
       }
       renderSyncStatus(data.sync);
       if (data.sync && data.sync.refresh_pending) {

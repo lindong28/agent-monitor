@@ -125,10 +125,10 @@
       const url = new URL(link.getAttribute("href"), window.location.origin);
       if (url.pathname === "/accounts") {
         ["range", "start", "end"].forEach(key => url.searchParams.delete(key));
-        if (window.location.pathname === "/") url.searchParams.set("return", currentPageUrl());
+        accountDestination(url);
       } else setLinkRange(url);
       if (url.pathname === "/collection" && window.location.pathname !== "/collection") url.searchParams.set("return", currentPageUrl());
-      link.href = url.pathname + url.search;
+      link.href = url.pathname + url.search + url.hash;
       const current = url.pathname === window.location.pathname;
       link.setAttribute("aria-current", current ? "page" : "false");
     });
@@ -205,7 +205,7 @@
         const range = getRange();
         const custom = range === "custom" && ["/explore", "/sessions", "/collection"].includes(url.pathname);
         if (url.pathname === "/accounts") {
-          if (window.location.pathname === "/") url.searchParams.set("return", currentPageUrl());
+          accountDestination(url);
         } else url.searchParams.set("range", range === "custom" && !custom ? "30d" : range);
         if (custom) ["start", "end"].forEach((key) => { if (params().get(key)) url.searchParams.set(key, params().get(key)); });
         if (url.pathname === "/collection" && window.location.pathname !== "/collection") url.searchParams.set("return", currentPageUrl());
@@ -378,6 +378,29 @@
     return window.location.pathname + search + (window.location.hash || "");
   }
 
+  // Measure relative to the list: charts above it can change height between visits.
+  function quotaReturnUrl(capturePosition = false) {
+    const url = new URL(currentPageUrl(), window.location.origin);
+    if (url.pathname !== "/") return url.pathname + url.search + url.hash;
+    url.hash = "quota-explorer";
+    url.searchParams.delete("quota_offset");
+    if (capturePosition) {
+      const explorer = qs("#quota-explorer");
+      const section = explorer?.closest?.("section")?.getBoundingClientRect?.();
+      if (section && section.bottom > 0 && section.top < window.innerHeight) {
+        url.searchParams.set("quota_offset", String(Math.round(-explorer.getBoundingClientRect().top)));
+      }
+    }
+    return url.pathname + url.search + url.hash;
+  }
+
+  function accountDestination(url, capturePosition = false) {
+    if (window.location.pathname === "/" && url.origin === window.location.origin && url.pathname === "/accounts") {
+      url.searchParams.set("return", quotaReturnUrl(capturePosition));
+    }
+    return url;
+  }
+
   function collectionUrl(hash = "") {
     const url = new URL("/collection", window.location.origin);
     for (const key of ["range", "start", "end", "machine", "agent", "model", "project"]) {
@@ -388,6 +411,14 @@
   }
 
   function updateSyncOverviewLink() {
+    if (window.location.pathname === "/") {
+      qsa('a[data-nav][href^="/accounts"]').forEach(link => {
+        const url = accountDestination(new URL(link.href, window.location.origin));
+        link.href = url.pathname + url.search + url.hash;
+      });
+      const batch = qs("#quota-batch-entry");
+      if (batch) batch.hidden = quotaFilter.provider === "claude";
+    }
     if (window.location.pathname === "/collection") return;
     qsa('[data-collection-link], a[data-nav][href^="/collection"]').forEach(link => { link.href = collectionUrl(new URL(link.href, window.location.origin).hash); });
   }
@@ -768,7 +799,7 @@
     const url = new URL('/accounts', window.location.origin);
     url.searchParams.set('profile', id);
     url.searchParams.set('task', task);
-    url.searchParams.set('return', currentPageUrl());
+    url.searchParams.set('return', quotaReturnUrl(true));
     return renderRoute(url, {push:true}).then(handled => { if (!handled) window.location.assign(url.href); });
   }
   async function refreshCodexAccount(profile, signal) {
@@ -948,15 +979,21 @@
       if (event.defaultPrevented || event.button !== 0) {
         return;
       }
-      // Modified clicks mean "open in a new tab"; swallowing them takes that away.
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-        return;
-      }
       const link = event.target.closest?.("a[href]");
       if (!link || link.target === "_blank" || link.hasAttribute("download")) {
         return;
       }
       const url = new URL(link.href, window.location.origin);
+      if (window.location.pathname === "/" && url.origin === window.location.origin && url.pathname === "/accounts") {
+        accountDestination(url, true);
+        link.href = url.pathname + url.search + url.hash;
+        if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+          const source = new URL(url.searchParams.get("return"), window.location.origin);
+          if (source.searchParams.has("quota_offset")) replaceCurrentUrl(source.pathname + source.search + source.hash);
+        }
+      }
+      // Keep native modified clicks and fragment navigation.
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       if (url.pathname === "/collection" && window.location.pathname !== "/collection"
           && link.id !== "sessions-diagnostics-return") {
         url.searchParams.set("return", currentPageUrl());

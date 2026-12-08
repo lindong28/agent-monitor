@@ -244,7 +244,32 @@ async function checkPivotBehavior(env, ui, enter) {
   console.log('pivot: 4 filters x 3 states; project labels on series/axis; 3 period dimensions + no-time; populated/empty/populated refresh');
 }
 
+function checkQuotaDeparture() {
+  const env = fixture();
+  const ui = createApp(env);
+  ui.initClientNavigation();
+  Object.assign(ui.quotaFilter, {provider: 'codex', search: 'fixture', window: 'seven_day', sort: 'remaining_desc'});
+  const explorer = ui.qs('#quota-explorer');
+  env.window.innerHeight = 900;
+  explorer.closest = () => ({getBoundingClientRect: () => ({top: -180, bottom: 400})});
+  explorer.getBoundingClientRect = () => ({top: -100});
+  const link = element('a');
+  link.href = '/accounts#account-query';
+  const target = {closest: selector => selector === 'a[href]' ? link : null};
+  for (const listener of env.documentEvents.get('click')) listener({button: 0, target});
+  const destination = new URL(link.href, env.window.location);
+  assert.equal(destination.hash, '#account-query');
+  const back = new URL(destination.searchParams.get('return'), env.window.location);
+  assert.equal(back.searchParams.get('quota_search'), 'fixture');
+  assert.equal(back.searchParams.get('quota_provider'), 'codex');
+  assert.equal(back.searchParams.get('quota_sort'), 'remaining_desc');
+  assert.equal(back.searchParams.get('quota_offset'), '100');
+  assert.equal(back.hash, '#quota-explorer');
+  assert.equal(env.window.location.href, back.href, 'browser Back must restore the same comparison');
+}
+
 async function run() {
+  checkQuotaDeparture();
   const env = fixture();
   let redirected;
   // Pivot's existing browser DOM references resolve through these ports.

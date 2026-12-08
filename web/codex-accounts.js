@@ -220,7 +220,8 @@ export function init({ autoLoad = true } = {}) {
   let upstreamPause = null;
   let unavailable = [];
   let selectedIds = new Set();
-  let batchMode = false;
+  const openBatchQuery = window.location?.hash === "#account-query";
+  let batchMode = openBatchQuery;
   const searchInput = root.querySelector("#codex-account-search");
   const stateFilter = root.querySelector("#codex-account-filter");
   const batchToggle = root.querySelector("#codex-batch-mode");
@@ -314,9 +315,9 @@ export function init({ autoLoad = true } = {}) {
       if (draft) {
         if (searchInput) searchInput.value = draft.search;
         if (stateFilter) stateFilter.value = draft.filter;
-        batchMode = draft.batchMode;
+        batchMode = batchMode || draft.batchMode;
         selectedBindings = new Map(draft.selected.map(a => [a.id, identity(a)]));
-        selectedIds = new Set(batchMode ? selectedBindings.keys() : []);
+        selectedIds = new Set(draft.batchMode ? selectedBindings.keys() : []);
         draft = null;
         renderBatchMode();
       }
@@ -709,6 +710,10 @@ export function init({ autoLoad = true } = {}) {
     saveDraft();
   }
   batchToggle?.addEventListener("click", () => setBatchMode(!batchMode));
+  if (openBatchQuery) {
+    renderBatchMode();
+    root.querySelector("#account-query")?.scrollIntoView({block: "nearest"});
+  }
 
   function render() {
     renderBatch();
