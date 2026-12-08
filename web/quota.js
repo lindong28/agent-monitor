@@ -2446,7 +2446,8 @@
 
     const remaining = document.createElement("span");
     remaining.className = "quota-window-remaining";
-    const priorWindow = quotaResetState(account[spec.reset], Date.now()) === "passed" || quotaPresence(account) === "remembered";
+    const priorWindow = quotaResetState(account[spec.reset], Date.now()) === "passed"
+      || (quotaPresence(account) === "remembered" && account.quota_source !== "account_action");
     remaining.textContent = `${priorWindow ? "上次剩余" : "剩余"} ${100 - used}%`;
     usage.appendChild(remaining);
     line.appendChild(usage);

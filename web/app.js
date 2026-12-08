@@ -379,7 +379,7 @@
   }
 
   // Measure relative to the list: charts above it can change height between visits.
-  function quotaReturnUrl(capturePosition = false) {
+  function quotaReturnUrl(capturePosition = false, visibleOnly = false) {
     const url = new URL(currentPageUrl(), window.location.origin);
     if (url.pathname !== "/") return url.pathname + url.search + url.hash;
     url.hash = "quota-explorer";
@@ -389,9 +389,17 @@
       const section = explorer?.closest?.("section")?.getBoundingClientRect?.();
       if (section && section.bottom > 0 && section.top < window.innerHeight) {
         url.searchParams.set("quota_offset", String(Math.round(-explorer.getBoundingClientRect().top)));
+      } else if (visibleOnly) {
+        url.hash = "";
+        return url.pathname + url.search;
       }
     }
     return url.pathname + url.search + url.hash;
+  }
+
+  function rememberQuotaDeparture(url) {
+    const source = new URL(url.searchParams.get("return"), window.location.origin);
+    if (source.searchParams.has("quota_offset")) replaceCurrentUrl(source.pathname + source.search + source.hash);
   }
 
   function accountDestination(url, capturePosition = false) {
@@ -800,6 +808,7 @@
     url.searchParams.set('profile', id);
     url.searchParams.set('task', task);
     url.searchParams.set('return', quotaReturnUrl(true));
+    rememberQuotaDeparture(url);
     return renderRoute(url, {push:true}).then(handled => { if (!handled) window.location.assign(url.href); });
   }
   async function refreshCodexAccount(profile, signal) {
@@ -984,21 +993,21 @@
         return;
       }
       const url = new URL(link.href, window.location.origin);
-      if (window.location.pathname === "/" && url.origin === window.location.origin && url.pathname === "/accounts") {
-        accountDestination(url, true);
-        link.href = url.pathname + url.search + url.hash;
-        if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-          const source = new URL(url.searchParams.get("return"), window.location.origin);
-          if (source.searchParams.has("quota_offset")) replaceCurrentUrl(source.pathname + source.search + source.hash);
+      const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+      if (url.origin === window.location.origin) {
+        const fromOverview = window.location.pathname === "/";
+        if (fromOverview && url.pathname === "/accounts") {
+          accountDestination(url, true);
+          link.href = url.pathname + url.search + url.hash;
+          if (!modified) rememberQuotaDeparture(url);
+        } else if (url.pathname === "/collection" && window.location.pathname !== "/collection"
+            && link.id !== "sessions-diagnostics-return") {
+          url.searchParams.set("return", fromOverview ? quotaReturnUrl(true, true) : currentPageUrl());
+          link.href = url.pathname + url.search + url.hash;
+          if (fromOverview && !modified) rememberQuotaDeparture(url);
         }
       }
-      // Keep native modified clicks and fragment navigation.
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      if (url.pathname === "/collection" && window.location.pathname !== "/collection"
-          && link.id !== "sessions-diagnostics-return") {
-        url.searchParams.set("return", currentPageUrl());
-        link.href = url.pathname + url.search + url.hash;
-      }
+      if (modified) return;
       if (!clientRouteFor(url)) {
         return;
       }

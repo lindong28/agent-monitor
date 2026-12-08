@@ -244,7 +244,7 @@ async function checkPivotBehavior(env, ui, enter) {
   console.log('pivot: 4 filters x 3 states; project labels on series/axis; 3 period dimensions + no-time; populated/empty/populated refresh');
 }
 
-function checkQuotaDeparture() {
+function checkQuotaDeparture(destinationPath, expectedHash) {
   const env = fixture();
   const ui = createApp(env);
   ui.initClientNavigation();
@@ -254,11 +254,11 @@ function checkQuotaDeparture() {
   explorer.closest = () => ({getBoundingClientRect: () => ({top: -180, bottom: 400})});
   explorer.getBoundingClientRect = () => ({top: -100});
   const link = element('a');
-  link.href = '/accounts#account-query';
+  link.href = destinationPath;
   const target = {closest: selector => selector === 'a[href]' ? link : null};
   for (const listener of env.documentEvents.get('click')) listener({button: 0, target});
   const destination = new URL(link.href, env.window.location);
-  assert.equal(destination.hash, '#account-query');
+  assert.equal(destination.hash, expectedHash);
   const back = new URL(destination.searchParams.get('return'), env.window.location);
   assert.equal(back.searchParams.get('quota_search'), 'fixture');
   assert.equal(back.searchParams.get('quota_provider'), 'codex');
@@ -269,7 +269,8 @@ function checkQuotaDeparture() {
 }
 
 async function run() {
-  checkQuotaDeparture();
+  checkQuotaDeparture('/accounts#account-query', '#account-query');
+  checkQuotaDeparture('/collection#quota-diagnostics', '#quota-diagnostics');
   const env = fixture();
   let redirected;
   // Pivot's existing browser DOM references resolve through these ports.

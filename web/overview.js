@@ -404,6 +404,7 @@
         error.remove();
       }
       renderOverview(data, selectedRange);
+      renderSyncStatus(data.sync);
       if (restoreQuotaReading) {
         restoreQuotaReading = false;
         const open = new Set(restored.getAll("quota_observation"));
@@ -411,10 +412,22 @@
         const offset = restored.get("quota_offset");
         const explorer = qs("#quota-explorer");
         if (window.location.hash === "#quota-explorer" && offset !== null && Number.isFinite(Number(offset)) && explorer) {
-          window.scrollBy?.(0, explorer.getBoundingClientRect().top + Number(offset));
+          const distance = () => explorer.getBoundingClientRect().top + Number(offset);
+          window.scrollBy?.(0, distance());
+          // A short first render can clamp scrolling before the machine notices arrive.
+          if (Math.abs(distance()) > 1 && typeof window.ResizeObserver === "function") {
+            let placedAt = window.scrollY;
+            const observer = new window.ResizeObserver(() => {
+              if (!pageCurrent() || window.scrollY !== placedAt) return observer.disconnect();
+              window.scrollBy(0, distance());
+              placedAt = window.scrollY;
+              if (Math.abs(distance()) <= 1) observer.disconnect();
+            });
+            observer.observe(explorer.closest("main"));
+            onPageCleanup(() => observer.disconnect());
+          }
         }
       }
-      renderSyncStatus(data.sync);
       if (data.sync && data.sync.refresh_pending) {
         // The click acknowledges a refresh request; this observer owns background
         // progress and must not keep the button waiting for remote collectors.
