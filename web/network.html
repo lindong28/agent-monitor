@@ -59,6 +59,7 @@
             <button id="refresh" class="icon-btn" type="button" title="检测网络" aria-busy="false">检测网络</button>
           </div>
         </div>
+        <a id="network-collection-return" href="/collection" hidden>返回采集与诊断</a>
         <p id="network-checked-host" class="scope-note">检测服务端系统网络；不代表 Agent 的连接或账号可用性。</p>
         <p class="scope-note">无结果或结果过期时自动请求公网诊断服务；也可手动检测。</p>
         <section id="network-banner" class="verdict-banner unknown" aria-live="polite">
@@ -67,27 +68,27 @@
         </section>
         <p id="network-refresh-status" class="scope-note" role="status" aria-live="polite"></p>
         <section id="network-error" class="network-error" role="alert" aria-live="assertive" hidden></section>
-        <section class="network-grid" aria-label="网络诊断">
+        <section id="network-evidence" class="network-grid" hidden aria-label="网络诊断">
           <article class="network-card network-card-conclusion">
-            <h2>结论</h2>
+            <h2>逐项检测结果</h2>
             <div id="network-conclusion" class="network-card-body"></div>
           </article>
-          <article class="network-card">
-            <h2>时区</h2>
+          <details class="network-card network-facts">
+            <summary><span class="network-fact-title">时区</span><span id="network-timezone-reading" class="network-fact-reading"></span></summary>
             <div id="network-timezone" class="network-card-body"></div>
-          </article>
-          <article class="network-card">
-            <h2>服务端本机</h2>
+          </details>
+          <details class="network-card network-facts">
+            <summary><span class="network-fact-title">服务端本机</span><span id="network-local-reading" class="network-fact-reading"></span></summary>
             <div id="network-local" class="network-card-body"></div>
-          </article>
-          <article class="network-card">
-            <h2>本次公网探测</h2>
+          </details>
+          <details class="network-card network-facts">
+            <summary><span class="network-fact-title">本次公网探测</span><span id="network-public-reading" class="network-fact-reading"></span></summary>
             <div id="network-public" class="network-card-body"></div>
-          </article>
-          <article class="network-card">
-            <h2>风险与代理信息</h2>
+          </details>
+          <details class="network-card network-facts">
+            <summary><span class="network-fact-title">风险与代理信息</span><span id="network-risk-reading" class="network-fact-reading"></span></summary>
             <div id="network-risk" class="network-card-body"></div>
-          </article>
+          </details>
         </section>
       </main>
     </div>

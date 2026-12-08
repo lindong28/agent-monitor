@@ -2618,7 +2618,10 @@ const provider = { key: "claude", label: "Claude", pill: "agent-claude-code", wi
         self.assertIn("检测服务端系统网络；不代表 Agent 的连接或账号可用性", html)
         self.assertIn('id="network-conclusion"', html)
         self.assertNotIn('id="process-network', html)
-        self.assertNotIn("<details", html)
+        for kind in ("timezone", "local", "public", "risk"):
+            self.assertIn(f'id="network-{kind}-reading"', html)
+            self.assertIn(f'id="network-{kind}"', html)
+        self.assertIn('<article class="network-card network-card-conclusion">', html)
         sessions = (ROOT / "web" / "sessions.html").read_text()
         self.assertIn("汇集已纳入机器的会话", sessions)
         self.assertIn('id="filter-machine"', sessions)

@@ -1095,6 +1095,10 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
 }
 .main > .panel + .panel { margin-top: var(--sp-7); }
 .collection-main > .panel { margin-top: var(--sp-7); }
+.collection-main .diagnostic-links { display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-6); }
+.collection-main .machine-quota-observations { border-top: 1px solid var(--line-soft); margin-top: var(--sp-5); padding-top: var(--sp-4); }
+.collection-main .machine-quota-observations h3 { margin: 0; font-size: 1em; }
+
 
 .panel-head {
   display: flex;
@@ -1512,6 +1516,12 @@ td.numeric {
      tallest left Timezone with 250px of empty card below three rows of text. */
   align-items: start;
 }
+
+#network-evidence[hidden] { display: none; }
+.network-facts > summary { cursor: pointer; }
+.network-fact-title { font-weight: 600; }
+.network-fact-reading { margin-inline-start: var(--sp-4); color: var(--ink-muted); overflow-wrap: anywhere; }
+.network-facts[open] > summary { margin-bottom: var(--sp-5); }
 
 /* The synthesised answer leads; the evidence cards support it. As the fifth
    item in the grid it landed alone on a second row, a quarter as wide as the

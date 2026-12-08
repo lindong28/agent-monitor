@@ -19,7 +19,7 @@
       if (!lastResult) {
         qs('#network-verdict').textContent = '正在检测';
         qs('#network-updated').textContent = '正在获取首次检测结果';
-        setNetworkCardsUnavailable('正在检测…');
+        setNetworkCardsUnavailable();
       }
       try {
         const data = await api("/api/network", force ? { force: "1" } : {});
@@ -48,6 +48,17 @@
       refresh.addEventListener("click", detect);
     }
     updateNavLinks();
+    const back = qs("#network-collection-return");
+    const raw = new URLSearchParams(window.location?.search || "").get("return");
+    if (raw && back) {
+      try {
+        const url = new URL(raw, window.location.origin);
+        if (url.origin === window.location.origin && url.pathname === "/collection") {
+          back.href = url.pathname + url.search + url.hash;
+          back.hidden = false;
+        }
+      } catch (_) { /* A malformed source leaves the ordinary navigation available. */ }
+    }
     try {
       const response = await platform.fetch('/api/network/cache');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -69,11 +80,11 @@
     renderNetworkBanner(data);
     if (data.installed === false) {
       renderNetworkError({
-        title: "ip-check 未安装，请在 agent-monitor 代码目录中运行 ./install.sh。",
-        message: data.hint || data.error || "使用 /network 前请先安装 ip-check。",
+        title: "ip-check 未安装",
+        message: data.hint || data.error || "请在 agent-monitor 代码目录中运行 ./install.sh，再重新检测。",
         docs: true,
       }, retry);
-      setNetworkCardsUnavailable("ip-check 未安装。");
+      setNetworkCardsUnavailable();
       return;
     }
     if (data.error) {
@@ -82,9 +93,12 @@
         message: data.error,
         retry: true,
       }, retry);
-      setNetworkCardsUnavailable("网络检查失败。");
+      setNetworkCardsUnavailable();
       return;
     }
+    const evidence = qs("#network-evidence");
+    evidence.hidden = false;
+    const openNotes = new Set(Array.from(evidence.querySelectorAll?.("details[data-network-note][open]") || [], node => node.dataset.networkNote));
     clearNetworkError();
     if (data.last_attempt?.error || data.last_attempt?.installed === false) {
       renderNetworkError({title: '本次检测失败，保留上次结果',
@@ -97,6 +111,19 @@
     renderRiskNetwork(data);
     renderTimezoneNetwork(data);
     renderConclusions(data);
+    for (const node of evidence.querySelectorAll?.("details[data-network-note]") || []) {
+      if (openNotes.has(node.dataset.networkNote)) node.open = true;
+    }
+    const pub = data.public;
+    const tz = data.tz_check;
+    qs("#network-timezone-reading").textContent = tz?.matched === true ? "一致" : tz?.matched === false ? "不一致" : "无法比较";
+    qs("#network-local-reading").textContent = data.local
+      ? (data.local.dns_has_cn ? "命中国内 DNS 服务名单" : data.local.dns?.length ? `已记录 ${data.local.dns.length} 个 DNS` : "DNS 未取得") : "未取得读数";
+    qs("#network-public-reading").textContent = pub && pub.ok !== false ? pub.country || pub.ip || "位置未知" : "未取得读数";
+    const riskSummary = data.risk?.score != null ? `风险分 ${data.risk.score}/100`
+      : (pub?.proxy === true ? "标记为代理" : pub?.hosting === true ? "标记为机房" : "风险分未取得");
+    qs("#network-risk-reading").textContent = data.spam?.score != null
+      ? `${riskSummary} · 滥用置信度 ${data.spam.score}%` : riskSummary;
   }
 
   function renderNetworkBanner(data) {
@@ -117,12 +144,12 @@
     const level = data.verdict || "unknown";
     banner.className = `verdict-banner ${level === "high" ? "high" : incomplete ? "unknown" : level === "low" ? "low" : level === "proxy-in-use" ? "proxy-in-use" : "unknown"}`;
     if (data.installed === false) {
-      verdict.textContent = "—";
-      updated.textContent = "原因：ip-check 未安装";
+      verdict.textContent = "暂无检测结果";
+      updated.textContent = "";
       return;
     } else if (data.error) {
-      verdict.textContent = "—";
-      updated.textContent = `原因：${data.error}`;
+      verdict.textContent = "暂无检测结果";
+      updated.textContent = "";
       return;
     } else if (level === "high") {
       const hits = (data.conclusions || []).filter(item => item.level === "bad").length;
@@ -169,11 +196,8 @@
     }
   }
 
-  function setNetworkCardsUnavailable(message) {
-    const html = `<div class="section-failure">${escapeHtml(message)}</div>`;
-    ["local", "public", "risk", "timezone", "conclusion"].forEach((id) => {
-      qs(`#network-${id}`).innerHTML = html;
-    });
+  function setNetworkCardsUnavailable() {
+    qs("#network-evidence").hidden = true;
   }
 
   function renderLocalNetwork(data) {
@@ -232,7 +256,7 @@
         else if (pub.ok === true && pub.ip && pub.proxy !== true && pub.hosting !== true) absent = "未查询：代理或机房标记不完整，未触发信誉查询。";
       }
       const raw = rawLines.length ? `<p class="scope-note">${rawLines.map(escapeHtml).join("<br>")}</p>` : "";
-      return `<div class="network-provider"><h3>${label}</h3>${rows.length ? rows.join("") : error || rawLines.length ? "" : `<p class="scope-note">${absent}</p>`}${rows.length && missing.length ? `<p class="scope-note">未取得：${missing.join("、")}</p>` : ""}${error ? `<p class="scope-note">${escapeHtml(error)}</p>` : ""}${raw && rows.length ? `<details class="note-disclosure"><summary>供应商返回文本</summary>${raw}</details>` : raw}</div>`;
+      return `<div class="network-provider"><h3>${label}</h3>${rows.length ? rows.join("") : error || rawLines.length ? "" : `<p class="scope-note">${absent}</p>`}${rows.length && missing.length ? `<p class="scope-note">未取得：${missing.join("、")}</p>` : ""}${error ? `<p class="scope-note">${escapeHtml(error)}</p>` : ""}${raw && rows.length ? `<details class="note-disclosure" data-network-note="${section}"><summary>供应商返回文本</summary>${raw}</details>` : raw}</div>`;
     };
     const riskRows = [];
     if (present(risk?.score)) riskRows.push(kvRow("风险分", score(risk)));
@@ -286,9 +310,9 @@
 
   function renderConclusions(data) {
     const items = (data.conclusions || []).slice().sort((a, b) => ({bad: 0, warn: 1, ok: 2}[a.level] ?? 3) - ({bad: 0, warn: 1, ok: 2}[b.level] ?? 3));
-    const note = '<p class="scope-note">「异常」仅表示命中本地规则，不等于网络故障。</p><details class="note-disclosure"><summary>规则与检测边界</summary><p><strong>异常条件</strong></p><p>本地规则将以下任一情况标为「异常」：</p><ul><li>取得本地 IPv6 路由源地址。</li><li>命中国内 DNS 服务静态名单。</li><li>proxycheck 风险分不低于 70（低于 30 为低，30–69 为中）。</li><li>服务端主机与公网 IP 的时区名称或 UTC 偏移比较不一致。</li></ul><p><strong>检测不完整</strong></p><ul><li>未命中上述规则，但缺少公网、DNS 名单归属或时区结果时，风险状态为未知。</li><li>公网 IP 被标记为代理或机房时才查询 proxycheck 和 stopforumspam；此时缺少风险分则标为部分检测。</li></ul><p><strong>结论范围</strong></p><p>本地源地址不证明公网泄漏，DNS 名单不证明实际解析地域，IP 分类不证明真实连接路线。</p></details>';
+    const note = '<p class="scope-note">「异常」仅表示命中本地规则，不等于网络故障。</p><details class="note-disclosure" data-network-note="rules"><summary>规则与检测边界</summary><p><strong>异常条件</strong></p><p>本地规则将以下任一情况标为「异常」：</p><ul><li>取得本地 IPv6 路由源地址。</li><li>命中国内 DNS 服务静态名单。</li><li>proxycheck 风险分不低于 70（低于 30 为低，30–69 为中）。</li><li>服务端主机与公网 IP 的时区名称或 UTC 偏移比较不一致。</li></ul><p><strong>检测不完整</strong></p><ul><li>未命中上述规则，但缺少公网、DNS 名单归属或时区结果时，风险状态为未知。</li><li>公网 IP 被标记为代理或机房时才查询 proxycheck 和 stopforumspam；此时缺少风险分则标为部分检测。</li></ul><p><strong>结论范围</strong></p><p>本地源地址不证明公网泄漏，DNS 名单不证明实际解析地域，IP 分类不证明真实连接路线。</p></details>';
     if (!items.length) {
-      qs("#network-conclusion").innerHTML = `<div class="empty-state">—</div>${note}`;
+      qs("#network-conclusion").innerHTML = `<div class="empty-state">未记录逐项规则结果。</div>${note}`;
       return;
     }
     qs("#network-conclusion").innerHTML = `<ul class="conclusion-list">${items.map((item) => {

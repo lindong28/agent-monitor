@@ -30,6 +30,19 @@ test('empty entry detects once and fresh cache entry stays local',async()=>{
     assert.match(f.qs('#network-checked-host').textContent,/fixture-server/);
   }
 });
+test('collapsed evidence distinguishes missing readings from measured zero', async () => {
+  const cached = {available:true, verdict:'low', coverage:{missing:[]}, conclusions:[]};
+  const known = await fixture({...cached, tz_check:{matched:false}, risk:{score:0}, spam:{score:0}});
+  assert.equal(known.qs('#network-evidence').hidden, false);
+  assert.equal(known.qs('#network-timezone-reading').textContent, '不一致');
+  assert.equal(known.qs('#network-risk-reading').textContent, '风险分 0/100 · 滥用置信度 0%');
+  const missing = await fixture(cached);
+  assert.equal(missing.qs('#network-timezone-reading').textContent, '无法比较');
+  assert.equal(missing.qs('#network-risk-reading').textContent, '风险分未取得');
+  const failed = await fixture({available:false}, false, false, () => ({error:'offline'}));
+  assert.equal(failed.qs('#network-evidence').hidden, true);
+  assert.match(failed.qs('#network-error').innerHTML, /offline/);
+});
 test('cache read failure still obtains a new result',async()=>{
   const f=await fixture(null,true); assert.equal(f.calls.length,2);
   assert.match(f.qs('#network-verdict').textContent,/未发现已知高风险信号/);

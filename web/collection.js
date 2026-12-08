@@ -134,6 +134,7 @@
     const facts = [];
     const observedAt = machine.statistics?.observed_at || machine.generated_at;
     facts.push(observedAt ? updatedText(observedAt) : "尚无数据");
+    facts.push(machine.data_start_date ? `历史自 ${escapeHtml(machine.data_start_date)}` : "历史起点未记录");
     const quality = machine.statistics?.usage_quality_counts;
     const qualityDetail = quality == null ? "Claude 用量记录完整性未知" :
       `留存 Claude 记录：有结束标记 ${integer(quality.observed)} · 不完整 ${integer(quality.incomplete)} · 未知 ${integer(quality.unknown)}`;
@@ -177,7 +178,7 @@
       <div class="sync-machine-title"><strong>${escapeHtml(machine.name)}</strong><span class="sync-chips">${chips.join("")}</span></div>
       <div class="sync-machine-time">${facts.join(" · ")}</div>
       ${consequenceElement}
-      <details class="note-disclosure" data-machine="${escapeHtml(machine.name)}" ${expanded ? "open" : ""}><summary>采集详情</summary>${observedAt ? `<p>数据更新于 ${formatDate(observedAt)}</p>` : ""}${scanDetail}<p>${qualityDetail}。结束标记不保证最终用量完整。</p>${machine.data_start_date ? `<p>历史自 ${escapeHtml(machine.data_start_date)}</p>` : ""}${machine.reason ? `<p>${escapeHtml(machine.reason)}</p>` : ""}</details>
+      <details class="note-disclosure" data-machine="${escapeHtml(machine.name)}" ${expanded ? "open" : ""}><summary>采集详情</summary>${observedAt ? `<p>数据更新于 ${formatDate(observedAt)}</p>` : ""}${scanDetail}<p>${qualityDetail}。结束标记不保证最终用量完整。</p>${machine.reason ? `<p>${escapeHtml(machine.reason)}</p>` : ""}</details>
     </article>`;
   }
 
@@ -320,7 +321,8 @@
       const query = costDiagnosticsQuery();
       for (const key of ["machine", "agent", "model"]) query.set(key, row[key]);
       query.set("cost_status", "unknown");
-      query.set("return", window.location.pathname + window.location.search + "#cost-diagnostics");
+      const returnSection = row.reason === "usage_incomplete" ? "#incomplete-cost-records" : "#cost-diagnostics";
+      query.set("return", window.location.pathname + window.location.search + returnSection);
       return `<tr><th scope="row">${escapeHtml(costReasonText(row.reason))}</th><td data-label="机器">${escapeHtml(row.machine)}</td><td data-label="Agent / 模型">${escapeHtml(agentLabel(row.agent))}<br>${escapeHtml(row.model)}</td><td data-label="记录数" class="numeric">${integer(row.entries)}</td><td data-label="明细"><a href="/sessions?${escapeHtml(query.toString())}">查看该模型未知记录</a></td></tr>`;
     }).join("");
     qs("#cost-diagnostics-body").innerHTML = rows(other);
@@ -339,7 +341,8 @@
       try { url = new URL(raw, window.location.origin); } catch (_) { url = new URL("/", window.location.origin); }
       if (url.origin === window.location.origin && (["/", "/explore", "/sessions", "/network", "/accounts"].includes(url.pathname) || GUIDE_ROUTES.has(url.pathname))) {
         back.href = url.pathname + url.search + url.hash;
-        back.textContent = "返回来源页（保留日期、筛选与详情）";
+        const source = {"/": "总览", "/explore": "透视", "/sessions": "会话", "/network": "网络", "/accounts": "账号管理"};
+        back.textContent = "返回" + (source[url.pathname] || "使用与接入");
       }
     }
     const query = costDiagnosticsQuery();
@@ -347,15 +350,23 @@
       ? `${query.get("start") || "未指定"} 至 ${query.get("end") || "未指定"}`
       : query.get("range") === "all" ? "全部历史" : `最近 ${query.get("range").replace("d", " 天")}`;
     const filters = ["machine", "agent", "model", "project"].flatMap(key => query.getAll(key));
-    qs("#collection-context").hidden = true;
     qs("#cost-diagnostics-scope").textContent = dates + (filters.length ? " · " + filters.join("、") : " · 全部来源");
+    let restoreIncomplete = window.location.hash === "#incomplete-cost-records";
     async function loadCosts() {
       const button = qs("#reload-cost-diagnostics");
       button.disabled = true;
       qs("#cost-diagnostics-status").textContent = "读取中…";
       try {
         const data = await api("/api/cost-diagnostics", Object.fromEntries([...new Set(query.keys())].map(key => [key, query.getAll(key)])));
-        if (current()) renderCostDiagnostics(data);
+        if (current()) {
+          renderCostDiagnostics(data);
+          const incomplete = qs("#incomplete-cost-records");
+          if (restoreIncomplete && !incomplete.hidden) {
+            incomplete.open = true;
+            incomplete.scrollIntoView();
+          }
+          restoreIncomplete = false;
+        }
       } catch (error) {
         if (current()) qs("#cost-diagnostics-status").textContent = `费用诊断读取失败：${error.message}。可重新读取。`;
       } finally { if (current()) button.disabled = false; }
@@ -377,6 +388,10 @@
       }
     }
     bindShell(load);
+    const networkLink = qs("#collection-network");
+    const networkUrl = new URL(networkLink.href, window.location.origin);
+    networkUrl.searchParams.set("return", window.location.pathname + window.location.search + window.location.hash);
+    networkLink.href = networkUrl.pathname + networkUrl.search;
     watchPageData(load);
     await load();
   }

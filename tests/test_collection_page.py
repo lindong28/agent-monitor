@@ -101,6 +101,8 @@ assert(nodes['#cost-diagnostics-status'].textContent.includes('5 条'));
 assert(nodes['#cost-diagnostics-body'].innerHTML.includes('unpriced'));
 assert(!nodes['#cost-diagnostics-body'].innerHTML.includes('missing'));
 assert(nodes['#incomplete-cost-body'].innerHTML.includes('missing'));
+const missingUrl=nodes['#incomplete-cost-body'].innerHTML.match(/href="([^"]+)"/)[1].replaceAll('&amp;','&');
+assert.equal(new URL(missingUrl,window.location.origin).searchParams.get('return'),'/collection'+window.location.search+'#incomplete-cost-records');
 assert(nodes['#incomplete-cost-summary'].textContent.includes('4'));
 assert.equal(nodes['#incomplete-cost-records'].hidden,false);
 nodes['#incomplete-cost-records'].open=true;
