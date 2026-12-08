@@ -144,26 +144,31 @@ class CrossMachineOverviewTests(unittest.TestCase):
         them shows one and hides the other — that was the reported bug, where a
         second machine's 89% stood in for this machine's 1%.
         """
+        def codex_query(observed, used, account_id):
+            block = self.limit(observed, used, account_id)
+            block["quota_observation"] = {"source": "active_query", "observed_at": observed}
+            return block
+
         admitted = (
             self.current(
                 "node-b",
                 {
                     "claude": self.limit("2026-08-04T10:00:00Z", 10, "claude-A"),
-                    "codex": self.limit("2026-08-04T12:00:00Z", 30, "codex-X"),
+                    "codex": codex_query("2026-08-04T12:00:00Z", 30, "codex-X"),
                 },
             ),
             self.current(
                 "node-c",
                 {
                     "claude": self.limit("2026-08-04T11:00:00Z", 20, "claude-A"),
-                    "codex": self.limit("2026-08-04T09:00:00Z", 40, "codex-Y"),
+                    "codex": codex_query("2026-08-04T09:00:00Z", 40, "codex-Y"),
                 },
             ),
             self.current(
                 "node-a",
                 {
                     "claude": self.limit("2026-08-04T10:30:00Z", 99, "claude-A"),
-                    "codex": self.limit("2026-08-04T13:00:00Z", 50, "codex-Y"),
+                    "codex": codex_query("2026-08-04T13:00:00Z", 50, "codex-Y"),
                 },
             ),
         )

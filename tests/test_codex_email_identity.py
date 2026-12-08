@@ -20,9 +20,11 @@ class CodexEmailIdentityTests(unittest.TestCase):
     write_memory = fixtures.AccountMemoryTests.write_memory
     remembered_record = staticmethod(fixtures.AccountMemoryTests.remembered_record)
 
-    def member(self, email, observed="2026-09-24T06:00:00Z", used=20):
+    def member(self, email, observed="2026-09-24T06:00:00Z", used=20, *, confirmed=True):
         block = self.limit(observed, used, "shared-workspace")
         block["account_label"] = email
+        if confirmed:
+            block["quota_observation"] = {"source": "active_query", "observed_at": observed}
         return block
 
     def read_members(self, *members):
@@ -41,28 +43,28 @@ class CodexEmailIdentityTests(unittest.TestCase):
         self.assertEqual(len(self.read_members()), 2)
 
     def test_remove_one_member_does_not_remove_or_block_another(self):
-        self.read_members(self.current("studio", codex=self.member("first@example.com")))
+        self.read_members(self.current("studio", codex=self.member("first@example.com", confirmed=False)))
         live = self.admission(self.current("mini", codex=self.member("second@example.com")))
         rows = server.QUOTA_VIEW.rate_limits(admission=live)["codex"]["accounts"]
         old = next(row for row in rows if row["presence"] == "remembered")
         live_limits = server.QUOTA_VIEW.live_from_admission(live)
-        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", old["updated_at"], live_limits)
+        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", old["last_observation"]["recorded_at"], live_limits)
         self.assertEqual(code, 409, "Legacy selector must reject ambiguous identities")
-        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", old["updated_at"],
+        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", old["last_observation"]["recorded_at"],
                                                 live_limits, account_label="second@example.com")
         self.assertEqual(code, 409, "The live member remains protected")
-        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", old["updated_at"],
+        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", old["last_observation"]["recorded_at"],
                                                 live_limits, account_label="first@example.com")
         self.assertEqual(code, 200)
         self.assertEqual([row["account_label"] for row in self.read_members()], ["second@example.com"])
 
     def test_missing_email_is_separate_and_null_removal_is_not_wildcard(self):
-        self.read_members(self.current("studio", codex=self.member(None)),
+        self.read_members(self.current("studio", codex=self.member(None, confirmed=False)),
                           self.current("mini", codex=self.member("first@example.com")))
         rows = self.read_members()
         self.assertEqual(len(rows), 2)
         unknown = next(row for row in rows if row["account_label"] is None)
-        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", unknown["updated_at"],
+        code, _ = server.ACCOUNT_MEMORY.remove("codex", "shared-workspace", unknown["last_observation"]["recorded_at"],
                                                 {}, account_label=None)
         self.assertEqual(code, 200)
         self.assertEqual([row["account_label"] for row in self.read_members()], ["first@example.com"])
