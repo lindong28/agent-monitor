@@ -1391,7 +1391,7 @@ process.stdout.write(JSON.stringify({
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>\s*</thead>", prose).group(1)
         self.assertEqual(
             [re.sub(r"<[^>]+>", "", cell).replace("↕", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
-            ["账号", "5 小时余量", "7 天余量", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间 ↑", "reset 额度", "机器"],
+            ["账号", "5 小时已用", "7 天已用", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间 ↑", "reset 额度", "机器"],
         )
         # Two files decide one thing. The header row is static markup; the cells
         # under it are emitted in QUOTA_COLUMNS order. Reorder one and every
@@ -1413,14 +1413,14 @@ process.stdout.write(JSON.stringify({
         self.assertIn("按账号展示当前配额窗口，不随页面日期变化。", prose)
 
     def test_overview_compares_remaining_quota_and_retains_consumption(self):
-        """Compare remaining quota directly and keep the usage figure in the expanded columns."""
+        """Show used percentages and bars alongside the remaining quota in the default table."""
         html = (ROOT / "web" / "index.html").read_text()
         js = app_source()
         prose = " ".join(html.split())
 
         self.assertIn("配额用量", prose)
-        self.assertIn("5 小时余量", prose)
-        self.assertIn("7 天余量", prose)
+        self.assertIn("5 小时已用", prose)
+        self.assertIn("7 天已用", prose)
         # The figure in the cell is the rounded source usage, not its inverse.
         self.assertIn("`${used}%`", js)
         self.assertIn("const used = Math.round(usedPct)", js)

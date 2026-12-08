@@ -170,18 +170,18 @@
               <label class="quota-mobile-sort" id="quota-window-control" for="quota-window">窗口 <select id="quota-window" aria-label="排序窗口"><option value="five_hour">5 小时</option><option value="seven_day" selected>7 天</option></select></label>
               <button id="quota-clear" type="button" class="btn" hidden>重置筛选与排序</button>
             </div>
-            <div class="quota-list-toolbar"><p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p><button id="quota-more-columns" type="button" class="btn" aria-expanded="false" aria-controls="quota-accounts">更多列</button></div>
+            <p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p>
             <p id="quota-signed-out" class="quota-scope" hidden></p>
             <!-- Focusable and named: on narrower viewports this box is the only
                  way to reach the later columns, and a scroller a keyboard
                  cannot enter hides part of the ten-column comparison. -->
             <div class="quota-table-wrap" tabindex="0" role="region" aria-label="按账号的配额">
-            <table id="quota-accounts" class="quota-table" data-extra="false">
+            <table id="quota-accounts" class="quota-table">
               <thead>
                 <tr>
                   <th scope="col" class="quota-identity">账号</th>
-                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour">5 小时余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
-                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour">5 小时已用 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天已用 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
                   <th scope="col"><button type="button" class="quota-sort-button" data-quota-sort="observed">配额更新 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
                   <th scope="col">服务商</th>
                   <th scope="col">套餐记录</th>

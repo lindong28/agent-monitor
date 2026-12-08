@@ -174,7 +174,9 @@
     ["控制台", "透视", "按目录、模型、机器分析成本和 token", "/explore"],
     ["控制台", "会话", "查找会话、筛选记录并查看明细", "/sessions"],
     ["控制台", "网络", "查看系统网络诊断", "/network"],
-    ["控制台", "配额与账号", "Claude / Codex 账号余量与更新时间", "/#quota-explorer"],
+    ["控制台", "配额用量", "比较 Claude / Codex 账号的 5 小时已用、7 天已用、剩余额度和 7 天重置时间", "/#quota-explorer"],
+    ["控制台", "批量查询 Codex 配额", "在账号管理选择账号并检查配额", "/accounts#account-query"],
+    ["控制台", "自动刷新与诊断", "查看机器配额更新、暂停原因和恢复入口", "/collection#quota-diagnostics"],
     ["使用与接入", "数据来源", "本地日志、服务商账号与服务端网络", "/guide/sources"],
     ["使用与接入", "采集状态", "检查已纳入机器与快照状态", "/guide/collection"],
     ["使用与接入", "首次接入", "安装、命令行 CLI 与多机配置", "/guide/setup"],
@@ -362,15 +364,14 @@
   const charts = modules.charts({ platform, palette, OTHER_COLOR, qs });
   const { money, moneyPrecise, costCoverageText, costReading, integer, compactNumber, barValueLabels, shortText, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts, agentLabel } = charts;
 
-  const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, replaceCurrentUrl, collectionUrl, updateSyncOverviewLink, formatDate });
+  const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, collectionUrl, updateSyncOverviewLink, formatDate });
   const { latestCodexQuotaReading, updateCodexQuotaReadings, codexSessionAccountLabel, renderQuotaAccounts, renderQuotaSignedOut, formatQuotaReset, renderQuotaMachineRecords, quotaFilter, resetQuotaReadings } = quota;
 
   function currentPageUrl() {
     const query = params();
     if (window.location.pathname === "/") {
       for (const key of ["provider", "search", "window", "sort"]) query.set("quota_" + key, quotaFilter[key]);
-      if (qs("#quota-more-columns")?.getAttribute("aria-expanded") === "true") query.set("quota_columns", "all");
-      else query.delete("quota_columns");
+      query.delete("quota_columns");
       query.set("quota_history", String(Boolean(qs("#quota-past-accounts") && !qs("#quota-past-accounts").hidden)));
       query.set("account_actions", String(Boolean(qs("#codex-account-actions")?.open)));
       query.delete("quota_observation");
@@ -1003,7 +1004,7 @@
           link.href = url.pathname + url.search + url.hash;
           if (!modified) rememberQuotaDeparture(url);
         } else if (url.pathname === "/collection" && window.location.pathname !== "/collection"
-            && link.id !== "sessions-diagnostics-return") {
+            && !["sessions-diagnostics-return", "network-collection-return"].includes(link.id)) {
           url.searchParams.set("return", fromOverview ? quotaReturnUrl(true, true) : currentPageUrl());
           link.href = url.pathname + url.search + url.hash;
           if (fromOverview && !modified) rememberQuotaDeparture(url);

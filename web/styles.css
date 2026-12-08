@@ -2064,26 +2064,27 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #sync-summary { overflow-wrap: anywhere; }
 }
 
-/* Quota selection starts with directly comparable windows. Supplementary
-   columns switch together, so they still align when comparing accounts. */
+/* Keep every quota field in the default comparison, including the reset
+   against which the weekly meter is read. */
 .overview-quota-jump { font-size: 13px; white-space: nowrap; }
 .main #kpi-quota-title { scroll-margin-top: 16px; }
-.quota-list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
-.quota-list-toolbar .quota-scope { margin: 0; }
 .quota-search-label .visually-hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 #quota-explorer .quota-mobile-sort { align-items: center; gap: 4px; font-size: 12px; }
 #quota-explorer #quota-window-control[hidden] { display: none; }
-.quota-name-and-plan { flex: 1; min-width: 0; }
-.quota-identity-context { display: none; }
-#quota-accounts[data-extra="false"] { min-width: 0; }
-#quota-accounts[data-extra="false"] :is(thead th, tr.quota-row > td):nth-child(n+5) { display: none; }
-#quota-accounts[data-extra="false"] .quota-identity-context { display: block; color: var(--ink-muted); font: 400 12px/16px var(--font-sans); }
-#quota-accounts[data-extra="false"] .quota-window-usage { display: block; }
-#quota-accounts[data-extra="false"] :is(.quota-window-value, .quota-meter) { display: none; }
-#quota-accounts[data-extra="false"] .quota-window-remaining { color: var(--ink); font-size: 15px; line-height: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
-#quota-accounts[data-extra="false"] .quota-window-remaining[data-recency="passed"] { color: var(--ink-muted); font-size: 13px; font-weight: 400; }
-#quota-accounts[data-extra="true"] .quota-window-value::before { content: "已用 "; font-weight: 400; font-size: 12px; }
-#quota-accounts[data-extra="true"] .quota-window-usage { grid-template-columns: max-content 64px; }
+@media (min-width: 901px) {
+  #quota-accounts { width: 100%; min-width: 940px; table-layout: fixed; }
+  #quota-accounts:has(.quota-observation-details[open]) { table-layout: auto; }
+  #quota-accounts :is(th, td) { min-width: 0; padding-inline: 6px; overflow-wrap: anywhere; }
+  #quota-accounts th:nth-child(1) { width: 18%; }
+  #quota-accounts th:nth-child(2), #quota-accounts th:nth-child(3) { width: 9%; }
+  #quota-accounts th:nth-child(5) { width: 6%; }
+  #quota-accounts th:nth-child(6), #quota-accounts th:nth-child(9) { width: 7%; }
+  #quota-accounts .quota-identity { min-width: 0; }
+  #quota-accounts .quota-window-usage { flex: 1; min-width: 0; grid-template-columns: max-content minmax(0, 1fr); gap: 4px; }
+  #quota-accounts .quota-window-line { width: 100%; }
+  #quota-accounts .quota-sort-button { white-space: normal; }
+  #quota-accounts :is(.quota-reset-time-trigger, .quota-window-reset, .quota-observation-details > summary) { white-space: normal; }
+}
 @media (max-width: 900px) {
   .main #kpi-quota-title { scroll-margin-top: calc(var(--header-h) + 8px); }
   #quota-explorer { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 8px; margin: 8px 0; align-items: center; }
@@ -2093,11 +2094,8 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-window-control { justify-self: end; }
   #quota-explorer select { min-width: 0; max-width: 100%; }
   #quota-clear { grid-column: 1 / -1; justify-self: start; }
-  #quota-accounts[data-extra="false"] .quota-row > td { padding: 4px 8px; }
-  #quota-accounts[data-extra="false"] .quota-row { padding: 4px 0; }
-  #quota-accounts[data-extra="false"] :is(.quota-identity, .quota-updated-cell)::before { display: none; }
-  #quota-accounts[data-extra="false"] .quota-window-cell { text-align: left; }
-  #quota-accounts[data-extra="false"] .quota-window-line { justify-content: flex-start; }
+  #quota-accounts .quota-row > td { padding: 5px 8px; }
+  #quota-accounts .quota-identity[data-label]::before { display: none; }
 }
 
 /* Keep each source's explanation and destination together on narrow screens. */

@@ -277,6 +277,22 @@ try {
     assert.deepEqual((await stats()).refreshes,['0']);
     assert(await read(`document.querySelector('${row}').innerText.includes('7%')`));
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
+    const visibleQuota = await read(`(() => {
+      const cells = [...document.querySelector('${row}').cells];
+      const field = label => cells.find(cell => cell.dataset.label === label);
+      const weekly = field('7 天已用');
+      const reset = field('7 天重置时间');
+      const provider = field('服务商');
+      return {
+        provider: provider?.checkVisibility() && provider.innerText.trim(),
+        providerInAccount: field('账号').innerText.includes(provider.innerText.trim()),
+        used: weekly?.querySelector('.quota-window-value')?.innerText,
+        meter: !!weekly?.querySelector('.quota-meter')?.offsetWidth,
+        reset: !!reset?.querySelector('button')?.checkVisibility(),
+      };
+    })()`);
+    assert.deepEqual(visibleQuota, {provider:'Codex', providerInAccount:false, used:'17%', meter:true, reset:true},
+      'the default overview separates provider, used quota and reset time');
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));

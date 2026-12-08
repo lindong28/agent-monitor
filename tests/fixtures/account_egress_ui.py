@@ -334,7 +334,7 @@ def main():
                 state['refreshes'].append(payload['id'])
                 account = next(a for a in accounts if a['id'] == payload['id'])
                 account['operation'] = dict(id='refresh-' + str(len(state['refreshes'])), refresh_only=True, stage='succeeded',
-                    detail='配额已更新', after=dict(observed_at='2026-11-11T08:00:00Z', five_hour_used_pct=7, seven_day_used_pct=17))
+                    detail='配额已更新', after=dict(observed_at='2026-11-11T08:00:00Z', five_hour_used_pct=7, seven_day_used_pct=17, seven_day_resets_at=1893456000))
                 self.send({})
             elif self.path == '/api/codex-accounts/set-disabled':
                 account = next(a for a in accounts if a['id'] == payload['id'])

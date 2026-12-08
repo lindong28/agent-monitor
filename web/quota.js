@@ -3,7 +3,7 @@
   if (typeof module === "object" && module.exports) module.exports = factory;
   else (root.AgentMonitorModules ||= {}).quota = factory;
 })(typeof window === "undefined" ? globalThis : window, function createQuota(dependencies) {
-  const { platform, fmtAbs, qs, api, currentPageUrl, replaceCurrentUrl, collectionUrl, updateSyncOverviewLink, formatDate } = dependencies;
+  const { platform, fmtAbs, qs, api, currentPageUrl, collectionUrl, updateSyncOverviewLink, formatDate } = dependencies;
   const { window, document } = platform;
   const fetch = (...args) => platform.fetch(...args);
   function resetText(epoch, nowMs = Date.now()) {
@@ -56,8 +56,6 @@
   const quotaFilter = { ...defaultQuotaFilter };
 
   function restoreQuotaFilter(params) {
-    const columns = qs("#quota-more-columns");
-    if (columns) columns.setAttribute("aria-expanded", String(params.get("quota_columns") === "all"));
     if (!params.has("quota_provider")) return;
     const provider = params.get("quota_provider");
     const window = params.get("quota_window");
@@ -336,7 +334,7 @@
       const directions = QUOTA_SORT_DIRECTIONS[button.dataset.quotaSort];
       const active = directions.includes(quotaFilter.sort)
         && (!button.dataset.quotaWindow || button.dataset.quotaWindow === quotaFilter.window);
-      const ascending = quotaFilter.sort === directions[button.dataset.quotaSort === "usage" ? 1 : 0];
+      const ascending = quotaFilter.sort === directions[0];
       button.parentNode.setAttribute("aria-sort", active ? (ascending ? "ascending" : "descending") : "none");
       button.querySelector(".quota-sort-icon").textContent = active ? (ascending ? "↑" : "↓") : "↕";
     });
@@ -346,12 +344,6 @@
     const explorer = qs("#quota-explorer");
     if (!explorer || boundQuotaExplorer === explorer) return;
     boundQuotaExplorer = explorer;
-    const columns = qs("#quota-more-columns");
-    columns?.addEventListener("click", () => {
-      columns.setAttribute("aria-expanded", String(columns.getAttribute("aria-expanded") !== "true"));
-      replaceCurrentUrl(currentPageUrl());
-      renderQuotaAccounts(renderedQuotaRateLimits);
-    });
     qs("#quota-most-weekly")?.addEventListener("click", () => {
       quotaFilter.window = "seven_day";
       quotaFilter.sort = "remaining_desc";
@@ -604,12 +596,6 @@
     renderedQuotaRateLimits = rateLimits;
     bindQuotaExplorer();
     syncQuotaSort();
-    const columns = qs("#quota-more-columns");
-    const expanded = columns?.getAttribute("aria-expanded") === "true";
-    if (columns) {
-      table.dataset.extra = String(expanded);
-      columns.textContent = expanded ? "收起更多列" : "更多列";
-    }
     const history = qs("#quota-past-accounts");
     const rememberedExpanded = options.rememberedExpanded ?? (history ? !history.hidden : initialQuotaHistoryExpanded);
     const focusedObservation = document.activeElement?.closest?.(".quota-observation-details")?.dataset.observationKey;
@@ -633,13 +619,13 @@
       const sourceAccounts = block?.accounts || [];
       if (!sourceAccounts.length) {
         unavailable.push(quotaUnavailableBody(provider, block?.refresh_errors?.length
-          ? "暂未取得配额读数，可点击刷新重试；原因见采集详情。" : block?.unavailable_reason, "不可用", columns && !expanded));
+          ? "暂未取得配额读数，可点击刷新重试；原因见采集详情。" : block?.unavailable_reason));
         return;
       }
       if (quotaFilter.provider !== "all" && quotaFilter.provider !== provider.key) return;
       if (!sourceAccounts.some((account) => account.account_state === "known")) {
         unavailable.push(quotaUnavailableBody(provider,
-          "机器观测见“采集与诊断”，不能据此选择可用账号。", "无已识别账号", columns && !expanded));
+          "机器观测见“采集与诊断”，不能据此选择可用账号。", "无已识别账号"));
         return;
       }
       sourceAccounts.filter((account) => account.account_state === "known" && quotaMatches(provider, account))
@@ -671,7 +657,7 @@
       const body = document.createElement("tbody");
       body.className = "quota-filter-empty";
       const cell = document.createElement("td");
-      cell.colSpan = columns && !expanded ? 4 : 10;
+      cell.colSpan = 10;
       cell.textContent = "没有匹配的账号，可清空筛选。";
       const row = document.createElement("tr");
       row.appendChild(cell);
@@ -1972,7 +1958,7 @@
     const summaryRow = document.createElement("tr");
     summaryRow.className = "quota-row quota-summary";
     const summaryCell = document.createElement("td");
-    summaryCell.colSpan = table.dataset?.extra === "false" ? 4 : 10;
+    summaryCell.colSpan = 10;
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "quota-toggle quota-past-toggle";
@@ -2034,7 +2020,7 @@
       row.classList.add("stale");
     }
 
-    row.appendChild(quotaAccountCell(provider, account, display));
+    row.appendChild(quotaAccountCell(provider, account));
     QUOTA_COLUMNS.forEach(spec => row.appendChild(quotaWindowCell(provider, spec, display)));
     row.appendChild(quotaUpdatedCell(provider, display, stale, quotaRefreshNotice(provider, account)));
     row.appendChild(quotaProviderCell(provider));
@@ -2043,7 +2029,7 @@
     row.appendChild(quotaResetCreditsCell(provider, display));
     row.appendChild(quotaMachinesCell(account));
     Array.from(row.children).forEach((cell, index) => {
-      cell.dataset.label = ["账号", "5 小时", "7 天", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间", "reset 额度", "机器"][index];
+      cell.dataset.label = ["账号", "5 小时已用", "7 天已用", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间", "reset 额度", "机器"][index];
     });
     return row;
   }
@@ -2157,34 +2143,35 @@
     return cell;
   }
 
-  function quotaPlanReading(account, provider) {
-    if (account.quota_status === "no_subscription") return {status: "无有效订阅"};
-    if (account.plan_verification === "unverified") return {status: "套餐未核实"};
-    if (!account.account_plan) return {};
-    const historical = (quotaPresence(account) === "remembered" && account.quota_source !== "account_action")
-      || (account.quota_status && account.quota_status !== "current");
-    const hasSource = [account.reading_plan, account.credential_plan].some(plan => typeof plan === "string" && plan);
-    const note = account.account_state !== "known" ? "" : historical ? "历史记录" : hasSource ? "" : "来源未记录";
-    return {label: quotaPlanLabel(account.account_plan, provider), note};
-  }
-
   function quotaPlanCell(account, provider = {}) {
     const cell = document.createElement("td");
-    const {label, note, status} = quotaPlanReading(account, provider);
-    if (!label) {
-      if (status) cell.className = "quota-plan-status";
-      cell.textContent = status || "—";
+    if (account.quota_status === "no_subscription") {
+      cell.className = "quota-plan-status";
+      cell.textContent = "无有效订阅";
+      return cell;
+    }
+    if (account.plan_verification === "unverified") {
+      cell.className = "quota-plan-status";
+      cell.textContent = "套餐未核实";
+      return cell;
+    }
+    if (!account.account_plan) {
+      cell.textContent = "—";
       return cell;
     }
     const plan = document.createElement("span");
     plan.className = "status-pill identity";
-    plan.textContent = label;
+    plan.textContent = quotaPlanLabel(account.account_plan, provider);
     cell.appendChild(plan);
-    if (note) {
+    if (account.account_state === "known") {
       const source = document.createElement("span");
       source.className = "quota-history-note";
-      source.textContent = note;
-      cell.appendChild(source);
+      source.textContent = (quotaPresence(account) === "remembered" && account.quota_source !== "account_action")
+        || (account.quota_status && account.quota_status !== "current") ? "历史记录"
+        : typeof account.reading_plan === "string" && account.reading_plan ? ""
+        : typeof account.credential_plan === "string" && account.credential_plan ? ""
+        : "来源未记录";
+      if (source.textContent) cell.appendChild(source);
     }
     return cell;
   }
@@ -2209,7 +2196,7 @@
     else note("保存的套餐来源未记录，不代表当前订阅。");
   }
 
-  function quotaAccountCell(provider, account, display = account) {
+  function quotaAccountCell(provider, account) {
     const cell = document.createElement("td");
     cell.className = "quota-identity";
     const wrap = document.createElement("div");
@@ -2219,15 +2206,7 @@
     name.className = "quota-account-label";
     name.textContent = account.account_state === "known" ? quotaAccountName(account)
       : account.account_state === "signed_out" ? "未登录" : "账号未知";
-    const identity = document.createElement("div");
-    identity.className = "quota-name-and-plan";
-    identity.appendChild(name);
-    wrap.appendChild(identity);
-    const context = document.createElement("small");
-    context.className = "quota-identity-context";
-    const plan = quotaPlanReading(display, provider);
-    context.textContent = [provider.label, plan.status || (!plan.note && plan.label)].filter(Boolean).join(" · ");
-    identity.appendChild(context);
+    wrap.appendChild(name);
     if (quotaAccountDisabled(provider, account)) {
       const status = document.createElement("span");
       status.className = "status-pill bad";
@@ -2961,13 +2940,13 @@
     return worst;
   }
 
-  function quotaUnavailableBody(provider, reason, statusLabel = "不可用", compact = false) {
+  function quotaUnavailableBody(provider, reason, statusLabel = "不可用") {
     const body = document.createElement("tbody");
     const row = document.createElement("tr");
     row.className = "quota-row unattributed";
 
     const head = document.createElement("td");
-    head.colSpan = compact ? 1 : 3;
+    head.colSpan = 3;
     const wrap = document.createElement("div");
     wrap.className = "quota-account-cell";
     wrap.appendChild(quotaProviderPill(provider));
@@ -2979,7 +2958,7 @@
     row.appendChild(head);
 
     const detail = document.createElement("td");
-    detail.colSpan = compact ? 3 : 7;
+    detail.colSpan = 7;
     detail.className = "quota-updated-cell";
     detail.textContent = reason || "无已纳入的数据源";
     row.appendChild(detail);
