@@ -51,9 +51,12 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     dialog.append(node("p", `将为以下 ${targets.length} 个账号各随机抽取并发送一条日常短消息（可能重复）：`));
     const identities = node("ul", undefined, "account-egress-identities");
     for (const account of targets) identities.append(node("li", `${account.email}（${account.account_id}）`));
-    dialog.append(identities, node("p", "会使用账号额度；这是新一轮，之前已发送的账号也会再次发送。暂停中的账号不会发送；发送不保证固定或重置额度窗口。", "quota-scope"));
+    const scope = payload.approval_action === "batch-retry"
+      ? "只继续本批未发送的账号；已发送、结果未知或发送失败的账号不会重发。"
+      : "这是新一轮，之前已发送的所选账号也会再次发送。";
+    dialog.append(identities, node("p", `${scope}发送会使用账号额度，暂停中的账号不会发送；发送不保证固定或重置额度窗口。`, "quota-scope"));
   } else if (needsApproval) {
-    dialog.append(node("p", `确认后将${actionLabel}。预览只读取匿名出口信息，不携带账号凭据；取消或无法确认所需网络路径时不会继续。IP 或地区未知会明确标出，预览不保证实际请求的公网出口。`, "quota-scope"));
+    dialog.append(node("p", `确认后将${actionLabel}。取消或无法确认所需网络路径时不会继续。未取得的 IP 或地区会标为未知。`, "quota-scope"));
     if (["refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {
       const settings = payload.approval_action === "quota-settings";
       const fixed = settings ? targets.filter(account => account.fixed) : targets;

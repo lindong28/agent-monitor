@@ -228,7 +228,9 @@ test('batch action freezes selection, waits for pairing and preview, and submits
 });
 test('standalone preview and retry also pair on their own user gesture', async () => {
   for (const action of ['preview', 'retry']) {
-    const f = fixture({batch: {id: 'original-batch', items: []}});
+    const f = fixture({accounts: [account('a')], batch: {
+      id: 'original-batch', items: [{profile_id: 'a', operation: {message_status: 'not_sent'}}],
+    }});
     const pending = action === 'preview' ? f.standalonePreview() : f.retry();
     assert.equal(f.popups.length, 1); assert.equal(f.calls.length, 0); f.message();
     if (action === 'preview') await f.preview();
@@ -237,6 +239,14 @@ test('standalone preview and retry also pair on their own user gesture', async (
     if (action === 'preview') assert.deepEqual(f.calls.map(call => call.action), ['network-status', 'egress-preview']);
     else {assert.equal(f.calls[1].action, 'egress-preview'); assert.equal(f.calls[2].action, 'batch-retry'); assert.equal(f.calls[2].payload.batch_id, 'original-batch');}
   }
+});
+test('a retry with no unsent targets opens no device or approval', async () => {
+  const f = fixture({accounts: [account('a')], batch: {
+    id: 'completed-batch', items: [{profile_id: 'a', operation: {message_status: 'succeeded'}}],
+  }});
+  await f.retry();
+  assert.equal(f.popups.length, 0);
+  assert.deepEqual(f.calls, []);
 });
 test('failed pairing and rejected exit confirmation never submit a batch', async () => {
   for (const cancelledPreview of [false, true]) {

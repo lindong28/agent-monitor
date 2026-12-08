@@ -720,13 +720,25 @@ export function init({ autoLoad = true } = {}) {
       const checkbox = card.querySelector(".codex-select-account");
       if (checkbox) checkbox.hidden = !batchMode;
     }
+    const eligible = accounts.filter(account => account.eligible !== false && !account.disabled);
+    root.querySelector("#codex-select-all").disabled = !eligible.some(matchesAccount);
+    root.querySelector("#codex-select-none").disabled = !selectedIds.size;
     const selection = root.querySelector("#codex-selection-count");
-    if (selection) selection.textContent = `已选 ${selectedIds.size} / ${accounts.filter(a => a.eligible !== false && !a.disabled).length} 个账号${selectedOutside ? `（筛选外 ${selectedOutside} 个）` : ""}`;
+    if (selection) selection.textContent = `已选 ${selectedIds.size} / ${eligible.length} 个账号${selectedOutside ? `（筛选外 ${selectedOutside} 个）` : ""}`;
     const count = root.querySelector("#codex-account-count");
     if (count) count.textContent = `显示 ${visible} / ${accounts.length} 个账号`;
+    const clear = root.querySelector("#codex-clear-filters");
+    if (clear) clear.hidden = !searchInput?.value && (!stateFilter || stateFilter.value === "all");
     const empty = root.querySelector("#codex-account-empty");
     if (empty) empty.hidden = visible > 0 || !accounts.length;
   }
+  root.querySelector("#codex-clear-filters")?.addEventListener("click", () => {
+    searchInput.value = "";
+    stateFilter.value = "all";
+    filterAccounts();
+    saveDraft();
+    searchInput.focus();
+  });
   searchInput?.addEventListener("input", () => { filterAccounts(); saveDraft(); });
   stateFilter?.addEventListener("change", () => { filterAccounts(); saveDraft(); });
   function renderBatchMode() {
@@ -761,6 +773,7 @@ export function init({ autoLoad = true } = {}) {
     const existing = new Map(Array.from(list.children).map((node) => [node.dataset.id, node]));
     if (!accounts.length) {
       list.replaceChildren(element("p", "尚无可操作账号；来源机器登录 Codex 并同步账号记录后会自动出现。", "quota-scope"));
+      filterAccounts();
       return;
     }
     const priority = (account) => account.operation?.stage === "login" ? 0 : account.busy ? 1 : 2;
@@ -774,9 +787,10 @@ export function init({ autoLoad = true } = {}) {
         : "总览读取失败，可更新本地状态重试";
       const latestReading = display.reading;
       const resetLabel = window.AgentMonitor.formatQuotaReset?.(latestReading?.seven_day_resets_at);
+      const fiveHourReset = window.AgentMonitor.formatQuotaReset?.(latestReading?.five_hour_resets_at);
       const windowExpired = quotaWindowExpired(latestReading);
       const duplicateEmail = accounts.some((other) => other.id !== account.id && other.email.toLowerCase() === account.email.toLowerCase());
-      const signature = JSON.stringify([account, batchItem, display, resetLabel, windowExpired, duplicateEmail,
+      const signature = JSON.stringify([account, batchItem, display, resetLabel, fiveHourReset, windowExpired, duplicateEmail,
         actions.busy, upstreamPause, accounts.some(a => a.busy)]);
       const old = existing.get(account.id);
       existing.delete(account.id);
@@ -874,10 +888,11 @@ export function init({ autoLoad = true } = {}) {
         }
       }
       if (op) {
-        if (op.stage === "succeeded" && !op.refresh_only) currentDetail.append(element("p", `最近${op.login_only ? "登录" : op.refresh_only ? "查询" : "发送"}已完成：${op.detail || "操作完成"}`, "quota-scope"));
+        const operationDetail = op.stage === "succeeded" ? historyDetail : currentDetail;
+        if (op.stage === "succeeded" && !op.refresh_only && op.detail) historyDetail.append(element("p", op.detail, "quota-scope"));
         if (op.stage !== "succeeded" && !(account.restriction_details || []).includes(op.detail)) currentDetail.append(element("p", `最近${op.login_only ? "登录" : op.refresh_only ? "配额查询" : "发送操作"}（${timestamp(op.started_at)}）：${op.detail}`));
-        if (!op.refresh_only && !op.login_only) currentDetail.append(element("p", `消息结果：${MESSAGE_STATUS[op.message_status]}`, "quota-scope"));
-        if (op.message) currentDetail.append(element("p", `本次抽取的消息：${op.message}`, "quota-scope"));
+        if (!op.refresh_only && !op.login_only && !(op.stage === "succeeded" && op.message_status === "succeeded")) operationDetail.append(element("p", `消息结果：${MESSAGE_STATUS[op.message_status]}`, "quota-scope"));
+        if (op.message) operationDetail.append(element("p", `本次抽取的消息：${op.message}`, "quota-scope"));
         if (op.failure) technicalDetail.append(element("p", `停止阶段：${STAGES[op.failure.stage] || op.failure.stage} · 错误类别：${op.failure.category}${op.failure.http_status ? " · HTTP " + op.failure.http_status : ""}`, "quota-scope"));
         const diag = op.recovery_pause_id && op.stage === "succeeded" ? null : op.diagnostics;
         appendRpcFailure(technicalDetail, diag);
@@ -889,7 +904,8 @@ export function init({ autoLoad = true } = {}) {
         if (diag?.thread_id) technicalDetail.append(element("p", `Thread：${diag.thread_id}${diag.turn_id ? " · Turn：" + diag.turn_id : ""}`, "quota-scope"));
         if (diag?.interrupt) technicalDetail.append(element("p", `超时中止：${diag.interrupt === "acknowledged" ? "CLI 已确认" : "未取得确认"}；不代表消息未消耗额度。`, "quota-scope"));
         if (op.stage === "login") appendLoginControls(card, account);
-        if (ownReading) {
+        if (ownReading && (!latestReading || ["observed_at", "five_hour_used_pct", "seven_day_used_pct",
+            "five_hour_resets_at", "seven_day_resets_at"].some(key => ownReading[key] !== latestReading[key]))) {
           historyDetail.append(element("p", `本次操作的最近观测：${timestamp(ownReading.observed_at)} · ${usageSummary(ownReading)}`, "quota-scope"));
         }
         if (op.before?.seven_day_resets_at != null) historyDetail.append(element("p", `${op.refresh_only ? "查询前" : "发送前"}的重置时间：${timestamp(op.before.seven_day_resets_at, true)}`, "quota-scope"));
@@ -902,9 +918,13 @@ export function init({ autoLoad = true } = {}) {
       if (latestReading) {
         card.append(element("p", `观测于 ${timestamp(latestReading.observed_at)} · ${display.source}${display.note ? " · " + display.note : ""}${windowExpired ? " · 窗口已过期，读数待更新" : ""}`, "quota-scope"));
         const reading = element("dl", undefined, "codex-account-reading");
-        reading.append(element("dt", "7 天配额窗口重置"), element("dd", `${resetLabel || "重置时间未知"} · ${timestamp(latestReading.seven_day_resets_at, true)}`));
-        reading.append(element("dt", "7 天窗口已用"), element("dd", usage(latestReading.seven_day_used_pct)));
-        reading.append(element("dt", "最近成功配额观测"), element("dd", timestamp(latestReading.observed_at)));
+        for (const [label, reset, relative] of [
+          ["5 小时", latestReading.five_hour_resets_at, fiveHourReset],
+          ["7 天", latestReading.seven_day_resets_at, resetLabel],
+        ]) {
+          const exact = reset == null ? "重置时间未知" : timestamp(reset, true);
+          reading.append(element("dt", label), element("dd", reset != null && relative ? `${relative} · ${exact}` : exact));
+        }
         quotaDetail.append(reading);
         if (latestReading.seven_day_resets_at != null && latestReading.seven_day_resets_at * 1000 <= Date.now()) quotaDetail.append(element("p", `这份重置时间已过去，不代表额度已恢复。${upstreamPause ? "请先查看本页的通道暂停与检查。" : accountRefreshBlocked(account) ? "请先处理此账号的其他限制。" : "请刷新配额获取当前读数。"}`, "quota-scope"));
       } else if (display.note) {
@@ -931,12 +951,12 @@ export function init({ autoLoad = true } = {}) {
         send.dataset.readerState = `codex-account:${account.id}:send`;
         send.disabled = actions.busy || accounts.some(a => a.busy) || Boolean(upstreamPause) || accountSendBlocked(account);
         send.addEventListener("click", () => actions.performBatch("batch-start", [account.id]));
-        controls.append(send);
+        (upstreamPause || account.disabled ? managementDetail : controls).append(send);
       }
       const refresh = button("刷新配额", "refresh", account);
       const restrictions = account.restrictions || {};
       refresh.disabled ||= accountRefreshBlocked(account) || Boolean(upstreamPause) || Boolean(account.account_quota_pause);
-      controls.append(refresh);
+      (upstreamPause || account.disabled ? managementDetail : controls).append(refresh);
       if (loginRequired && !account.disabled) {
         const login = button("单独登录", "login", account);
         login.disabled ||= Boolean(upstreamPause || account.account_quota_pause || restrictions.authentication || restrictions.unknown || restrictions.rate_limit || restrictions.login_rate_limit);
@@ -967,10 +987,21 @@ export function init({ autoLoad = true } = {}) {
           && (!upstreamPause.source || upstreamPause.source.profile_id === account.id && upstreamPause.source.operation_id === op.id)) {
         controls.append(button("确认仅此账号异常，解除本次通道暂停", "attribute-account-pause", account));
       }
-      for (const [section, label] of [[currentDetail, "当前状态与操作"], [quotaDetail, "最近配额观测"], [historyDetail, "历史记录"], [technicalDetail, "技术诊断"], [managementDetail, "账号维护"]]) {
+      for (const [section, label, disclosure] of [
+        [currentDetail, "当前状态与操作"], [quotaDetail, "配额重置时间"], [managementDetail, "账号维护"],
+        [historyDetail, "历史记录", "history"], [technicalDetail, "技术诊断", "diagnostics"],
+      ]) {
         if (!section.children.length) continue;
-        section.prepend(element("h4", label));
-        detailBody.append(section);
+        if (disclosure) {
+          const group = element("details", undefined, "note-disclosure");
+          group.dataset.section = disclosure;
+          group.open = Boolean(old?.querySelector(`details[data-section="${disclosure}"]`)?.open);
+          group.append(element("summary", label), section);
+          detailBody.append(group);
+        } else {
+          section.prepend(element("h4", label));
+          detailBody.append(section);
+        }
       }
       details.open = Boolean(old?.querySelector("details")?.open);
       const footer = element("div", undefined, "codex-account-footer");
@@ -1041,7 +1072,10 @@ export function createAccountActions(dependencies) {
         const item = getBatch()?.items?.find(row => row.profile_id === a.id);
         return item && (!item.operation || item.operation.message_status === "not_sent");
       });
-    if (action === "batch-start" && !targets.length) return;
+    if (!targets.length) {
+      notice.textContent = action === "batch-retry" ? "当前没有可继续发送的账号。" : "请先选择要发送的账号。";
+      return;
+    }
     submittingBatch = true;
     render();
     let failure = "";
@@ -1049,7 +1083,7 @@ export function createAccountActions(dependencies) {
     try {
       payload.connection = await requireDevice();
       if (action === "batch-start" || action === "batch-retry") {
-        if (targets.length) payload.profile_ids = targets.map(account => account.id);
+        payload.profile_ids = targets.map(account => account.id);
         payload.confirmation = await previewEgress(request, targets, controller.signal, payload);
         if (!payload.confirmation) return;
       }

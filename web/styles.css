@@ -560,6 +560,11 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
 .account-detail-section + .account-detail-section { margin-top: var(--sp-5); padding-top: var(--sp-5); border-top: 1px solid var(--line); }
 .account-detail-section > h4 { margin: 0 0 var(--sp-4); color: var(--ink); font-size: 13px; line-height: 21px; font-weight: 600; }
 .account-detail-section > .codex-account-controls { margin-top: var(--sp-4); }
+.account-detail-section > .btn { margin: 0 var(--sp-2) var(--sp-2) 0; }
+.codex-account-card .disclosure-body > details { margin-top: var(--sp-4); }
+.codex-account-card details[data-section] > section { padding: var(--sp-4) 0 var(--sp-2); }
+.codex-account-card .codex-account-reading { margin: 0; grid-template-columns: max-content minmax(0, 1fr); }
+.codex-account-card .codex-account-reading dd { margin: 0; }
 .account-detail-section > :last-child { margin-bottom: 0; }
 .recovery-diagnostic { margin-block: var(--sp-5); }
 .recovery-diagnostic > .disclosure-body { background: var(--surface); }
@@ -2139,6 +2144,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 }
 
 /* Account browsing is primary; selection is an explicit mode. */
+.account-page-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-5); }
 .account-list-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 16px; }
 .account-list-toolbar input { flex: 1 1 240px; min-width: 0; }
 .account-list-toolbar input, .account-list-toolbar select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }

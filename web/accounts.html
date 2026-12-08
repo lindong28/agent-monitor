@@ -53,8 +53,9 @@
         </nav>
       </aside>
       <main class="main">
-        <div class="page-toolbar"><h1 class="page-title">账号管理</h1><button id="accounts-reload" class="btn" type="button">更新本地状态</button></div>
-        <p><a id="accounts-return" href="/#quota-explorer">返回配额列表</a> · <a data-nav href="/collection">采集与诊断</a></p>
+        <div class="page-toolbar"><h1 class="page-title">账号管理</h1>
+          <div class="account-page-tools"><a id="accounts-return" href="/#quota-explorer">返回配额列表</a><button id="accounts-reload" class="btn" type="button">更新本地状态</button></div>
+        </div>
             <section id="codex-account-actions" class="codex-account-actions">
               <h2>Codex 账号</h2>
               <div id="codex-upstream-pause" class="quota-scope" hidden>
@@ -66,18 +67,17 @@
                 <label for="codex-account-search" class="sr-only">搜索账号</label><input id="codex-account-search" type="search" placeholder="搜索邮箱或工作区" autocomplete="off">
                 <label for="codex-account-filter" class="sr-only">账号状态</label><select id="codex-account-filter"><option value="all">全部状态</option><option value="login">需要登录</option><option value="restricted">有限制</option><option value="busy">操作中</option><option value="disabled">已停用</option></select>
                 <button id="codex-batch-mode" type="button" class="btn" aria-expanded="false" aria-controls="codex-batch-panel">批量操作</button>
+                <button id="codex-clear-filters" type="button" class="btn" hidden>清除筛选</button>
                 <span id="codex-account-count" class="quota-scope" role="status"></span>
               </div>
               <div id="codex-batch-panel" class="codex-batch-summary" hidden>
-              <div class="codex-account-controls"><button id="codex-select-all" type="button" class="btn">全选当前结果</button><button id="codex-select-none" type="button" class="btn">取消选择</button><span id="codex-selection-count" role="status"></span></div>
+              <div class="codex-account-controls"><button id="codex-select-all" type="button" class="btn">仅选当前结果</button><button id="codex-select-none" type="button" class="btn">清空全部选择</button><span id="codex-selection-count" role="status"></span></div>
                   <div id="account-query" class="codex-account-controls">
-                  <strong>刷新配额</strong>
                   <button id="codex-refresh-selected" type="button" class="btn" disabled>刷新所选配额</button>
                   <button id="codex-quota-retry" type="button" class="btn" hidden>继续未完成的配额查询</button>
                 </div>
                 <p id="codex-quota-progress" class="quota-scope" role="status" hidden></p>
                 <div class="codex-account-controls">
-                  <strong>发送消息</strong>
                   <button id="codex-batch-start" type="button" class="btn btn-primary" disabled>正在读取账号…</button>
                   <button id="codex-batch-next" type="button" class="btn btn-primary" hidden>开始新一轮发送</button>
                 </div>
@@ -104,7 +104,7 @@
               <p id="codex-account-draft-status" class="quota-scope" role="status" hidden></p>
               <div id="codex-account-list"></div>
               <details id="codex-quota-help" class="note-disclosure" hidden><summary>发送暂停如何解除</summary><p>额度暂停须由服务端明确允许使用后解除；0% 或重置时间经过不代表恢复。仅查询配额不会发送消息。</p></details>
-              <p id="codex-account-empty" class="quota-scope" hidden>没有匹配的账号，请调整搜索或状态筛选。</p>
+              <p id="codex-account-empty" class="quota-scope" hidden>没有匹配的账号。</p>
               <div class="account-support"><details id="codex-recovery-history" class="note-disclosure">
                   <summary>查看最近恢复记录</summary>
                   <div id="codex-recovery-body" class="quota-scope disclosure-body supplementary-body"></div>
@@ -114,14 +114,18 @@
                   <details id="codex-device-help" class="note-disclosure">
                     <summary>连接与登录帮助</summary>
                     <div class="disclosure-body">
-                    <p>操作时自动连接当前设备；发送前展示出口 IP 与地区，无需先单独连接。</p>
-                    <p>首次使用：在打开此页面的设备安装 agent-monitor，然后执行以下命令启用连接服务。服务会在登录后自动启动，无需保持终端打开。</p>
-                    <p><code id="codex-device-command"></code></p>
-                    <p>连接异常时运行 <code>agent-monitor connect status</code> 查看状态；修复后直接重试原操作。需要停用时运行 <code>agent-monitor connect stop</code>。</p>
+                    <p>操作时会自动连接当前设备。连接检查不会查询账号或出口。</p>
                     <button id="codex-device-connect" type="button" class="btn">检查本机连接</button>
-                    <p>此检查仅确认设备连接，不查询账号或出口。发送和刷新配额使用操作时确认的出站设备；官方授权网页使用浏览器自己的网络。</p>
                     <button id="codex-egress-preview" type="button" class="btn">查看发送出口 IP 与地区</button>
-                    <p>需要授权时，先在账号安全设置中启用设备码登录，再打开对应账号卡片中的 OpenAI 官方授权页并填写设备码。确认登录账号与卡片邮箱一致后完成授权。</p>
+                    <p>发送和刷新配额前会显示出站设备的 IP 与地区。官方授权页使用浏览器自己的网络。</p>
+                    <details class="note-disclosure"><summary>首次连接与故障排查</summary><div class="disclosure-body">
+                      <p>在打开此页的设备安装 agent-monitor，运行以下命令。连接服务会随登录启动。</p>
+                      <p><code id="codex-device-command"></code></p>
+                      <p>连接失败可用 <code>agent-monitor connect status</code> 查看原因，修复后重试原操作。停用服务用 <code>agent-monitor connect stop</code>。</p>
+                    </div></details>
+                    <details class="note-disclosure"><summary>使用设备码登录</summary><div class="disclosure-body">
+                      <p>在账号安全设置中启用设备码登录，从账号卡片打开 OpenAI 官方授权页。核对邮箱和工作区后填写设备码。</p>
+                    </div></details>
                     </div>
                   </details>
                 </div></div>

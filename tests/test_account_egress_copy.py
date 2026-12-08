@@ -60,6 +60,20 @@ assert.match(changed.text,/原预览：192.0.2.1.*本次预览：IP 未知/);
 assert.doesNotMatch(changed.text,/无法取得完整出口时不会继续/);
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+for (const [action,scope,wrong] of [
+  ["batch-start", "之前已发送的所选账号也会再次发送", "只继续本批未发送"],
+  ["batch-retry", "只继续本批未发送", "这是新一轮"],
+]) {
+  const control=new AbortController();
+  const pending=previewEgress(async()=>({confirmation:"test",targets:[]}),
+    [{email:"a@example.test",account_id:"work-a"}],control.signal,{approval_action:action});
+  await tick();
+  const dialog=body.children.at(-1);
+  assert(dialog.text.includes(scope) && !dialog.text.includes(wrong));
+  assert(dialog.text.includes("a@example.test（work-a）") && dialog.text.includes("发送会使用账号额度"));
+  control.abort();
+  assert.equal(await pending,null);
+}
 for (const action of ['confirm','cancel','escape','abort','late-preview','external-close','invalid-preview']) {
   const control=new AbortController(), replies=[];
   let preview;
