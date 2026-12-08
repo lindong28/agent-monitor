@@ -198,7 +198,18 @@
       }
       return display;
     }
-    if (!reading || (named && Number.isFinite(Date.parse(account.updated_at)) && Date.parse(reading.observed_at) <= Date.parse(account.updated_at))) return account;
+    if (!reading) return account;
+    const accountTime = Date.parse(account.updated_at);
+    const readingTime = Date.parse(reading.observed_at);
+    if (named && readingTime <= accountTime) {
+      // Keep the machine reading on a tie. Its local copy can confirm a historical machine association.
+      if (readingTime === accountTime && quotaPresence(account) === "remembered"
+          && QUOTA_COLUMNS.every(spec => (reading[spec.used] ?? null) === (account[spec.used] ?? null)
+            && (reading[spec.reset] ?? null) === (account[spec.reset] ?? null))) {
+        return {...account, quota_source: "account_action"};
+      }
+      return account;
+    }
     const display = { ...account, updated_at: reading.observed_at, quota_source: "account_action", unverified_session:false,
       reset_credits: reading.reset_credits ?? null,
       quota_observation: {source: "active_query", observed_at: reading.observed_at,

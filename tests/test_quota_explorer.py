@@ -249,7 +249,15 @@ ui.renderQuotaAccounts({codex:{accounts:[
 const weeklyRows=table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId);
 assert.deepEqual(weeklyRows.map(r=>r.dataset.accountId),['unused','expired','full','unknown']);
 assert.deepEqual(weeklyRows.map(r=>r.cells[2].textContent),['0%剩余 100%','60%上次剩余 40%','100%剩余 0%','未知']);
-const rememberedAction={...account('action','known','remembered'), quota_source:'account_action', seven_day_used_pct:3};
+const actionRow={...account('action','known','remembered'), seven_day_used_pct:3};
+const actionProfile={id:'my-action',account_id:'action',email:actionRow.account_label,last_quota:{
+  observed_at:actionRow.updated_at,five_hour_used_pct:actionRow.five_hour_used_pct,five_hour_resets_at:actionRow.five_hour_resets_at,
+  seven_day_used_pct:3,seven_day_resets_at:actionRow.seven_day_resets_at}};
+ui.updateCodexQuotaReadings([actionProfile]);
+const rememberedAction=ui.quotaDisplayReading({key:'codex'},actionRow,[actionRow]);
+assert.equal(rememberedAction.quota_source,'account_action');
+assert.equal(ui.accountCardQuota(actionProfile,[actionRow]).note,'');
+ui.updateCodexQuotaReadings([]);
 const codexProvider=ui.QUOTA_PROVIDERS.find(p=>p.key==='codex');
 assert.equal(ui.quotaWindowCell(codexProvider,codexProvider.windows[1],rememberedAction).textContent,'3%剩余 97%');
 nodes['#quota-clear'].click();
