@@ -106,6 +106,14 @@ for (const [profile, row] of [[a,first],[b,second],[member,third]]) {
   assert.equal(card.source, "主动查询");
 }
 assert.equal(quota.accountCardQuota({...a},rows).reading.seven_day_used_pct,60);
+const unbound = {...first, updated_at:null, unverified_session:true, five_hour_used_pct:null,
+  seven_day_used_pct:null, quota_observation:{source:"codex_session",observed_at:first.updated_at}};
+assert.equal(quota.accountCardQuota(a,[unbound]).reading,old);
+assert.match(quota.accountCardQuota(a,[unbound]).note,/归属未核实/);
+const legacy = {...first, quota_observation:null};
+assert.equal(quota.accountCardQuota(a,[legacy]).reading,old);
+assert.equal(quota.quotaDisplayReading({key:"codex"},legacy).seven_day_used_pct,0);
+assert.equal(quota.quotaDisplayReading({key:"codex"},unbound).seven_day_used_pct,0);
 const tie = {...first,updated_at:old.observed_at,seven_day_used_pct:42};
 assert.equal(quota.accountCardQuota(a,[tie]).reading.seven_day_used_pct,42);
 for (const mismatch of [null, [], [second,third], [{...first,account_id:null}], [first,first]]) {

@@ -30,7 +30,7 @@ def timestamp(value):
 
 
 def observation(value):
-    if not isinstance(value, dict) or value.get("source") not in SOURCES:
+    if not isinstance(value, dict) or not isinstance(value.get("source"), str) or value["source"] not in SOURCES:
         return None
     observed = value.get("observed_at")
     result = {"source": value["source"], "observed_at": observed if timestamp(observed) is not None else None}
@@ -46,7 +46,25 @@ def observation(value):
             result["authentication_recovery"] = recovery
     if value["source"] == "codex_session" and isinstance(value.get("session_id"), str) and value["session_id"]:
         result["session_id"] = value["session_id"]
+    if value["source"] == "codex_session":
+        binding = value.get("managed_account")
+        if isinstance(binding, dict) and all(isinstance(binding.get(key), str) and binding[key].strip()
+                                             for key in ("account_id", "email")):
+            result["managed_account"] = {key: binding[key] for key in ("account_id", "email")}
     return result
+
+
+def codex_observation_rank(block):
+    """Account-bound observations outrank legacy sources. Unbound rollouts rank last."""
+    evidence = observation(block.get("quota_observation")) if isinstance(block, dict) else None
+    if not evidence or evidence["source"] != "codex_session":
+        return 1 if evidence and evidence["source"] == "active_query" else 0
+    bound = evidence.get("managed_account")
+    label = block.get("account_label")
+    if (bound and bound["account_id"] == block.get("account_id")
+            and isinstance(label, str) and bound["email"].casefold() == label.casefold()):
+        return 1
+    return -1
 
 
 def confirmation(value):

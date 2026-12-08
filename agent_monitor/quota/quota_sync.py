@@ -341,10 +341,14 @@ class Manager:
                         for provider, incoming in payload["rate_limits"].items():
                             before = previous["rate_limits"][provider]
                             if provider == "codex":
-                                from agent_monitor.quota.quota_service import _merge_managed_accounts
+                                from agent_monitor.quota.quota_service import _merge_managed_accounts, quota_time
                                 incoming["managed_accounts"] = _merge_managed_accounts(before.get("managed_accounts"), incoming.get("managed_accounts", []))
                             identity = lambda b: quota_identity(provider, b.get("account_id"), b.get("account_label"))
-                            if identity(incoming) == identity(before) and _time(before.get("updated_at")) > _time(incoming.get("updated_at")):
+                            if provider == "codex":
+                                keep_before = quota_time(before, provider) > quota_time(incoming, provider)
+                            else:
+                                keep_before = _time(before.get("updated_at")) > _time(incoming.get("updated_at"))
+                            if identity(incoming) == identity(before) and keep_before:
                                 for field in ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at", "updated_at", "quota_observation", "reset_credits"):
                                     incoming[field] = before.get(field)
                                 if provider == "codex":
@@ -487,7 +491,11 @@ class Manager:
                 base["managed_accounts"] = _merge_managed_accounts(existing, admitted,
                     incoming_metadata=_time(record["attempted_at"]) >= _time(current.meta.get("generated_at")))
                 result[provider] = base
-            if _time(base.get("updated_at")) > _time(record["attempted_at"]):
+            stronger_source = (provider == "codex" and isinstance(incoming, dict)
+                               and quota_applicability.codex_observation_rank(incoming) > quota_applicability.codex_observation_rank(base)
+                               and quota_identity(provider, incoming.get("account_id"), incoming.get("account_label"))
+                               == quota_identity(provider, base.get("account_id"), base.get("account_label")))
+            if not stronger_source and _time(base.get("updated_at")) > _time(record["attempted_at"]):
                 continue
             # Publication is not a query timestamp: passive snapshots may carry
             # cached outcomes. Only an unattempted round can yield to this
@@ -505,9 +513,8 @@ class Manager:
                     published_state = None
                 else:
                     provider_error = incoming.get("refresh_error")
-                    incoming_evidence = quota_applicability.observation(incoming.get("quota_observation"))
-                    base_evidence = quota_applicability.observation(base.get("quota_observation"))
-                    if (bool(provider == "claude" and incoming_evidence and incoming_evidence["observed_at"]), _time(incoming_evidence["observed_at"] if incoming_evidence and incoming_evidence["observed_at"] else incoming.get("updated_at"))) >= (bool(provider == "claude" and base_evidence and base_evidence["observed_at"]), _time(base_evidence["observed_at"] if base_evidence and base_evidence["observed_at"] else base.get("updated_at"))):
+                    from agent_monitor.quota.quota_service import quota_time
+                    if quota_time(incoming, provider) >= quota_time(base, provider):
                         # Reading plan belongs to the selected observation; identity
                         # stays with the admitted snapshot.
                         for field in ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at", "updated_at", "quota_observation", "reset_credits"):

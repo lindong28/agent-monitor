@@ -1,6 +1,8 @@
 """Cross-account selections must not become per-account usage/quota claims."""
+import contextlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -97,6 +99,78 @@ class SessionLinkTests(unittest.TestCase):
         self.assertTrue(links.unavailable)
         self.assertTrue(links.errors)
         self.assertIsNone(codex.load_rate_limits(self.registry / "alpha/codex/sessions"))
+
+    def test_default_home_log_after_switch_cannot_replace_member_readings(self):
+        # Alpha wrote the native rollout. Beta is now signed in. Only the
+        # private managed home and the saved active query identify their reader.
+        self.session(self.default, SID, 10, 5)
+        self.session(self.profile("alpha"), OTHER, 20, 21)
+        beta = quota_service.accounts.Account("shared-workspace", "beta@example.test")
+        stamp = "2026-09-30T00:00:00Z"
+        confirmed = {"account_id": beta.account_id, "account_label": beta.label, "five_hour_pct": 98,
+                     "updated_at": stamp, "quota_observation": {"source": "active_query", "observed_at": stamp}}
+        def pages(blocks):
+            admission = SimpleNamespace(admitted=[SimpleNamespace(host=str(i), meta={"rate_limits": {"codex": block}})
+                                                  for i, block in enumerate(blocks)])
+            memory = server.QUOTA_VIEW.memory
+            with mock.patch.object(memory, "path", self.root / "memory.json"), \
+                 mock.patch.object(server.COLLECTION, "admission", return_value=contextlib.nullcontext(admission)):
+                overview = server.QUOTA_VIEW.from_admission(admission)["codex"]["accounts"]
+                cards = server.collection_endpoint({"scope": ["codex-accounts"]})["accounts"]
+            return [dict((row["account_label"], row["five_hour_used_pct"]) for row in rows) for rows in (overview, cards)]
+        with mock.patch.object(quota_service.accounts, "codex_account", return_value=beta), \
+             mock.patch.object(quota_service.accounts, "claude_account", return_value=None), \
+             mock.patch.object(quota_service.quota_refresh, "load_rate_limits", side_effect=AssertionError("provider")), \
+             mock.patch.object(server.hub, "enabled", return_value=False):
+            passive = quota_service.rate_limits(root=self.root)["codex"]
+            self.assertEqual(passive["five_hour_pct"], 5)  # Raw log remains inspectable.
+            self.assertEqual(passive["managed_accounts"][0]["quota_observation"]["managed_account"],
+                             {"account_id": "shared-workspace", "email": "alpha@example.test"})
+            only = {"alpha@example.test": 21, beta.label: None}
+            self.assertEqual(pages([passive]), [only, only])
+            both = {**only, beta.label: 98}
+            self.assertEqual(pages([confirmed, passive]), [both, both])
+            self.assertEqual(pages([passive]), [both, both])  # Saved, attributed 98% still wins.
+            with mock.patch.object(quota_service, "read_cache", return_value={"codex": confirmed}):
+                self.assertEqual(quota_service.rate_limits(root=self.root)["codex"]["five_hour_pct"], 98)
+
+    def test_prior_session_cache_with_no_binding_cannot_block_an_older_verified_observation(self):
+        from agent_monitor.quota import account_memory, quota_sync
+        memory = account_memory.AccountMemory(self.root / "account-memory.json")
+        latest, earlier = "2026-10-02T00:00:00Z", "2026-10-01T00:00:00Z"
+        who = {"account_id": "workspace", "account_label": "beta@example.test"}
+        unbound = dict(who, five_hour_pct=5, updated_at=latest, quota_observation={
+            "source": "codex_session", "observed_at": latest, "session_id": SID})
+        verified = dict(who, five_hour_pct=98, updated_at=earlier,
+                        quota_observation={"source": "active_query", "observed_at": earlier})
+        # A pre-fix remembered record retained only the session ID and source.
+        record = {**dict.fromkeys(account_memory.ENTRY_FIELDS), **who, "provider": "codex",
+                  "observed_at": latest, "five_hour_used_pct": 5, "quota_observation": unbound["quota_observation"]}
+        key = account_memory.account_key("codex", record)
+        memory.path.write_text(json.dumps({"version": 2, "accounts": {key: record}}))
+        view = type(server.QUOTA_VIEW)(memory, None)
+        empty = {"codex": {"accounts": []}}
+        view.merge_remembered(empty)
+        row = empty["codex"]["accounts"][0]
+        self.assertIsNone(row["five_hour_used_pct"])
+        self.assertTrue(row["unverified_session"])
+        self.assertEqual(row["recorded_at"], latest)
+        self.assertTrue(memory.upsert({"codex": {"accounts": [{**row, "unverified_session": False,
+            "five_hour_used_pct": 98, "updated_at": earlier, "quota_observation": verified["quota_observation"]}]}},
+            expected_delete_epoch=0))
+        self.assertEqual(memory.read()[1]["accounts"][key]["five_hour_used_pct"], 98)
+        # The Hub also combines the admitted export with a previous active query.
+        manager = quota_sync.Manager(self.root / "machine-quota.json")
+        machine = SimpleNamespace(is_self=False, ssh_host="fixture", name="fixture")
+        current = SimpleNamespace(host="fixture", meta={"rate_limits": {"codex": unbound}, "source_host_identity": "fixture"})
+        manager.records["fixture"] = {"ssh_host": "fixture", "attempted_at": earlier, "error": None,
+            "payload": {"source_host_identity": "fixture", "rate_limits": {"codex": verified}}}
+        self.assertEqual(manager.merge(current, machine)["codex"]["five_hour_pct"], 98)
+        # A copy into another member or workspace is no longer attributable.
+        bound = {**unbound["quota_observation"], "managed_account": {"account_id": "workspace", "email": "beta@example.test"}}
+        for account_id, label in (("other", who["account_label"]), ("workspace", "alpha@example.test")):
+            self.assertEqual(quota_applicability.codex_observation_rank({"account_id": account_id, "account_label": label,
+                                                                       "quota_observation": bound}), -1)
 
     def test_single_selection_allows_quota_and_registry_read_once_per_export(self):
         self.session(self.profile("alpha"), SID, 10, 21)

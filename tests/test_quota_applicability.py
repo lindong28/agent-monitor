@@ -266,6 +266,10 @@ class QuotaApplicabilityTests(unittest.TestCase):
         new = self.entry(updated_at=(self.now + timedelta(minutes=1)).isoformat(), quota_observation=None, seven_day_used_pct=80)
         server.ACCOUNT_MEMORY.upsert({"codex": {"accounts": [old]}}, expected_delete_epoch=0)
         server.ACCOUNT_MEMORY.upsert({"codex": {"accounts": [new]}}, expected_delete_epoch=0)
+        self.assertEqual(next(iter(server.ACCOUNT_MEMORY.read()[1]["accounts"].values()))["seven_day_used_pct"], 8)
+        new["quota_observation"] = {"source": "codex_session", "observed_at": new["updated_at"],
+                                    "managed_account": {"account_id": new["account_id"], "email": new["account_label"]}}
+        server.ACCOUNT_MEMORY.upsert({"codex": {"accounts": [new]}}, expected_delete_epoch=0)
         self.assertEqual(next(iter(server.ACCOUNT_MEMORY.read()[1]["accounts"].values()))["seven_day_used_pct"], 80)
         def raw(entry):
             return {**entry, "five_hour_pct": entry["five_hour_used_pct"], "seven_day_pct": entry["seven_day_used_pct"]}

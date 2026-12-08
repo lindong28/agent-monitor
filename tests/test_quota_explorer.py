@@ -110,7 +110,7 @@ for (const index of [7, 8]) {
 }
 assert(restoredCreditRow.cells[7].children[1].textContent.includes(ui.formatDate(4102444800000)));
 assert(restoredCreditRow.cells[6].children[0].title,'5-hour column keeps its existing native tooltip');
-const missingPlan={...account('plan'), account_plan:null, reading_plan:null, credential_plan:null, plan_verification:'unverified'};
+const missingPlan={...account('plan'), quota_observation:{source:'active_query'}, account_plan:null, reading_plan:null, credential_plan:null, plan_verification:'unverified'};
 ui.updateCodexQuotaReadings([{account_id:'plan',email:'plan@example.test',last_quota:{observed_at:'2026-02-01T00:00:00Z',plan:'promax',seven_day_used_pct:42}}]);
 const displayed=ui.quotaDisplayReading({key:'codex'},missingPlan);
 assert.equal(displayed.account_plan,'promax');
@@ -527,7 +527,7 @@ for (const [source, label] of [['codex_session','会话日志'], ['active_query'
 const past=account('shared','known','remembered');
 past.machines=[]; past.reading_from=null;
 past.account_label='one@example.test'; past.seven_day_used_pct=91; past.seven_day_resets_at=1;
-past.quota_observation={source:'codex_session'};
+past.quota_observation={source:'codex_session',managed_account:{account_id:past.account_id,email:past.account_label}};
 const other={...past,account_label:'two@example.test'};
 const otherWorkspace={...past,account_id:'other-workspace'};
 const projection={codex:{accounts:[past,other,otherWorkspace],refresh_errors:[{machine:'alpha',reason:'fixture collection failure'}]}};

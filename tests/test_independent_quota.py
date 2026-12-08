@@ -52,7 +52,13 @@ class IndependentQuotaTests(unittest.TestCase):
         manager = quota_sync.Manager(self.path)
         self.current.meta["rate_limits"]["codex"]["quota_observation"] = {
             "source": "active_query", "observed_at": self.block["updated_at"]}
-        self.run_query(manager, self.payload())
+        incoming = self.payload()
+        self.run_query(manager, incoming)
+        self.assertEqual(manager.merge(self.current, self.machine)["codex"]["seven_day_pct"], 20)
+        incoming["rate_limits"]["codex"]["quota_observation"] = {
+            "source": "codex_session", "observed_at": incoming["rate_limits"]["codex"]["updated_at"],
+            "managed_account": {"account_id": "workspace", "email": "one@example.test"}}
+        self.run_query(manager, incoming)
         self.assertEqual(manager.merge(self.current, self.machine)["codex"]["seven_day_pct"], 80)
 
     def test_signed_out_outcome_does_not_depend_on_fallback_reading_age(self):

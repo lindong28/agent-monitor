@@ -45,6 +45,8 @@ NUMERIC_FIELDS = (
 def account_memory_entry(provider, entry):
     if not isinstance(entry, dict) or entry.get("account_state") != "known":
         return None
+    if provider == "codex" and quota_applicability.codex_observation_rank(entry) < 0:
+        return None
     account_id = entry.get("account_id")
     evidence = quota_applicability.observation(entry.get("quota_observation"))
     observed_at = parse_observed_at(evidence["observed_at"] if evidence and evidence["observed_at"] else entry.get("updated_at"))
@@ -268,7 +270,9 @@ class AccountMemory:
                     old = quota_applicability.observation(existing.get("quota_observation"))
                     new = quota_applicability.observation(candidate.get("quota_observation"))
                     old_trusted, new_trusted = bool(candidate["provider"] == "claude" and old and old["observed_at"]), bool(candidate["provider"] == "claude" and new and new["observed_at"])
-                    if (new_trusted, candidate_time) <= (old_trusted, existing_time):
+                    old_binding = quota_applicability.codex_observation_rank(existing) if candidate["provider"] == "codex" else 0
+                    new_binding = quota_applicability.codex_observation_rank(candidate) if candidate["provider"] == "codex" else 0
+                    if (new_binding, new_trusted, candidate_time) <= (old_binding, old_trusted, existing_time):
                         continue
                     if new_trusted and not old_trusted:
                         candidate["legacy_observation"] = {field: existing[field] for field in ENTRY_FIELDS}

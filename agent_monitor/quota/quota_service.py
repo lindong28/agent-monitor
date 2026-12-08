@@ -437,6 +437,11 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                   if not codex_profiles.shared_source(profile.home / child)]
         value = max((v for v in values if v is not None), key=lambda v: v.updated_at, default=None)
         block = rate_limit_block(value or RateLimits(None, None, None, None), account)
+        # Only a read from a non-shared managed directory binds a rollout to a
+        # member. Attach this before merging caches or reusing a native read.
+        evidence = block.get("quota_observation")
+        if evidence and evidence.get("source") == "codex_session":
+            evidence["managed_account"] = {"account_id": account.account_id, "email": account.label}
         cached_block = cached.get(profile.account["name"])
         same_identity = cached_block and accounts.quota_identity(
             "codex", cached_block.get("account_id"), cached_block.get("account_label")
@@ -1037,10 +1042,10 @@ def read_cache(path):
 
 
 def quota_time(block, provider="claude"):
-    evidence = quota_applicability.observation(block.get("quota_observation")) if provider == "claude" else None
+    evidence = quota_applicability.observation(block.get("quota_observation")) if isinstance(block, dict) else None
     try:
-        return (1 if evidence and evidence["observed_at"] else 0,
-                datetime.fromisoformat((evidence["observed_at"] if evidence and evidence["observed_at"] else block["updated_at"]).replace("Z", "+00:00")).timestamp())
+        rank = quota_applicability.codex_observation_rank(block) if provider == "codex" else int(bool(evidence and evidence["observed_at"]))
+        return (rank, datetime.fromisoformat((evidence["observed_at"] if evidence and evidence["observed_at"] else block["updated_at"]).replace("Z", "+00:00")).timestamp())
     except (KeyError, TypeError, ValueError, AttributeError):
         return (0, 0)
 

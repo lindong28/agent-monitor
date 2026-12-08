@@ -172,13 +172,21 @@
     return profile.quota_query_allowed && !codexSharedPause && !profile.busy;
   }
 
+  function namedCodexObservation(row) {
+    const evidence = row.quota_observation;
+    if (evidence?.source === "active_query") return true;
+    const bound = evidence?.managed_account;
+    return evidence?.source === "codex_session" && bound?.account_id === row.account_id
+      && typeof bound?.email === "string" && bound.email.toLowerCase() === row.account_label?.toLowerCase();
+  }
+
   function quotaDisplayReading(provider, account, rows = renderedQuotaRateLimits?.codex?.accounts) {
     if (provider.key !== "codex" || account.account_state !== "known" || !account.account_label) return account;
     const profile = codexProfile(account);
     if (profile && rows?.filter(row => matchesCodexProfile(row, profile)).length > 1) return account;
     const reading = profile && latestCodexQuotaReading(profile);
-    if (!reading || (Number.isFinite(Date.parse(account.updated_at)) && Date.parse(reading.observed_at) <= Date.parse(account.updated_at))) return account;
-    const display = { ...account, updated_at: reading.observed_at, quota_source: "account_action",
+    if (!reading || (namedCodexObservation(account) && Number.isFinite(Date.parse(account.updated_at)) && Date.parse(reading.observed_at) <= Date.parse(account.updated_at))) return account;
+    const display = { ...account, updated_at: reading.observed_at, quota_source: "account_action", unverified_session:false,
       reset_credits: reading.reset_credits ?? null,
       quota_observation: {source: "active_query", observed_at: reading.observed_at,
         ...(reading.quota_retry ? {quota_retry: reading.quota_retry} : {})} };
@@ -206,6 +214,11 @@
       if (matches.length !== 1 || !profile.id || codexProfile(matches[0])?.id !== profile.id) {
         note = "无法唯一匹配总览账号与工作区";
       } else {
+        if (!namedCodexObservation(matches[0])) {
+          const note = matches[0].quota_observation?.source === "codex_session"
+            ? "总览会话日志的账号归属未核实" : "总览旧记录未注明可核实的账号来源";
+          return {reading:local, source:"账号操作记录", note};
+        }
         const row = quotaDisplayReading({key:"codex"}, matches[0], rows);
         if (Number.isFinite(Date.parse(row.updated_at))) {
           const reading = {observed_at: row.updated_at};
@@ -1956,7 +1969,7 @@
       row.dataset.provider = provider.key;
       row.dataset.accountId = account.account_id;
       row.dataset.accountLabel = JSON.stringify(account.account_label ?? null);
-      const recordTime = account.last_observation?.recorded_at || account.updated_at;
+      const recordTime = account.last_observation?.recorded_at || account.recorded_at || account.updated_at;
       if (typeof recordTime === "string" && recordTime) {
         row.dataset.observedAt = recordTime;
       }
@@ -2279,7 +2292,7 @@
           quotaPresence(account) === "remembered" &&
           account.account_id === accountId &&
           (providerKey !== "codex" || (account.account_label ?? null) === accountLabel) &&
-          (account.last_observation?.recorded_at || account.updated_at) === observedAt
+          (account.last_observation?.recorded_at || account.recorded_at || account.updated_at) === observedAt
         ),
       );
       if (remaining.length !== accounts.length) {
@@ -2322,7 +2335,7 @@
 
   async function removeRememberedAccount(button, provider, account) {
     const accountName = quotaAccountName(account);
-    const recordTime = account.last_observation?.recorded_at || account.updated_at;
+    const recordTime = account.last_observation?.recorded_at || account.recorded_at || account.updated_at;
     const observedAt = formatDate(recordTime);
     const confirmed = window.confirm(
       `移除 ${accountName} 的记录？\n` +
@@ -2584,7 +2597,12 @@
     const observationTime = account.updated_at || account.last_observation?.observed_at;
     const knownTime = typeof observationTime === "string" && observationTime && Number.isFinite(Date.parse(observationTime));
     exact.textContent = knownTime ? `${historicalOnly ? "历史观测" : "观测时间"}：${formatDate(observationTime)}` : "未取得观测时间";
-    exact.textContent += `；读数来源：${quotaReadingSource(account)}`;
+    if (account.unverified_session) {
+      const logged = account.quota_observation?.observed_at;
+      exact.textContent = "会话日志的账号归属未核实" + (logged ? "；日志时间：" + formatDate(logged) : "");
+    } else {
+      exact.textContent += `；读数来源：${quotaReadingSource(account)}`;
+    }
     if (account.reading_from && account.quota_source !== "account_action") exact.textContent += `；来源机器：${account.reading_from}`;
     details.appendChild(exact);
     const retry = account.quota_observation?.quota_retry;

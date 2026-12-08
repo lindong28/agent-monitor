@@ -14,8 +14,22 @@ from .account_memory import (NUMERIC_FIELDS, identity_id, account_key, parse_obs
 
 logger = logging.getLogger("agent-monitor")
 
+def account_quota_entry(provider, entry):
+    if provider == "codex" and entry["account_state"] == "known" and quota_applicability.codex_observation_rank(entry) < 0:
+        # Keep membership, query state, and the original log time for the reader.
+        # The log supplies no per-member values, plan, credits, or reset times.
+        if entry.get("presence") == "remembered":
+            entry["recorded_at"] = entry["updated_at"]  # Account-memory deletion compares this exact stored value.
+        if not entry.get("credential_plan"):
+            entry["plan_verification"] = "unverified"
+        entry.update(dict.fromkeys(NUMERIC_FIELDS))
+        entry.update(updated_at=None, reset_credits=None, reading_plan=None,
+                     account_plan=entry.get("credential_plan"), unverified_session=True)
+    return entry
+
+
 def remembered_rate_limit_entry(record):
-    return {
+    return account_quota_entry(record["provider"], {
         "account_id": record["account_id"],
         "account_label": record["account_label"],
         "account_plan": record["account_plan"],
@@ -42,7 +56,7 @@ def remembered_rate_limit_entry(record):
         "legacy_observation": record.get("legacy_observation"),
         "this_machine": None,
         "reset_credits": None,
-    }
+    })
 
 
 def plan_to_show(block):
@@ -386,10 +400,14 @@ class QuotaView:
                 else:
                     if current.host not in bucket["machines"]:
                         bucket["machines"].append(current.host)
-                    old_observation = quota_applicability.observation(bucket["latest"][1].get("quota_observation"))
-                    new_observation = quota_applicability.observation(block.get("quota_observation"))
-                    old_trusted = bool(provider == "claude" and old_observation and old_observation["observed_at"])
-                    new_trusted = bool(provider == "claude" and new_observation and new_observation["observed_at"])
+                    previous = bucket["latest"][1]
+                    if provider == "codex":
+                        old_trusted = quota_applicability.codex_observation_rank(previous)
+                        new_trusted = quota_applicability.codex_observation_rank(block)
+                    else:
+                        old_observation = quota_applicability.observation(previous.get("quota_observation"))
+                        old_trusted = bool(old_observation and old_observation["observed_at"])
+                        new_trusted = bool(evidence and evidence["observed_at"])
                     if (new_trusted, updated_at) > (old_trusted, bucket["latest"][0]):
                         bucket["latest"] = (updated_at, block)
                         bucket["latest_host"] = current.host
@@ -406,12 +424,12 @@ class QuotaView:
             # Freshest account first; it is the one the reader is most likely using.
             ordered = sorted(buckets.values(), key=lambda b: b["latest"][0], reverse=True)
             entries = [
-                account_entry(
+                account_quota_entry(provider, account_entry(
                     bucket["latest"][1],
                     bucket["machines"],
                     self_machine,
                     reading_from=bucket["latest_host"],
-                )
+                ))
                 for bucket in ordered
             ]
             for entry, bucket in zip(entries, ordered):
@@ -503,17 +521,22 @@ class QuotaView:
             } | set(provider_limits.get("signed_out_machines", ()))
             for entry in entries:
                 record = payload["accounts"].get(account_key(provider, entry))
-                if record is None or not failed_machines.intersection(entry.get("machines", ())):
+                if record is None or (provider == "codex" and quota_applicability.codex_observation_rank(record) < 0):
+                    continue
+                live_binding = quota_applicability.codex_observation_rank(entry) if provider == "codex" else 0
+                stored_binding = quota_applicability.codex_observation_rank(record) if provider == "codex" else 0
+                if stored_binding <= live_binding and not failed_machines.intersection(entry.get("machines", ())):
                     continue
                 live_time = parse_observed_at(entry.get("updated_at"))
                 live_evidence = quota_applicability.observation(entry.get("quota_observation"))
                 stored_evidence = quota_applicability.observation(record.get("quota_observation"))
                 live_rank = (bool(provider == "claude" and live_evidence and live_evidence["observed_at"]), live_time or datetime.min.replace(tzinfo=timezone.utc))
                 stored_rank = (bool(provider == "claude" and stored_evidence and stored_evidence["observed_at"]), parse_observed_at(record["observed_at"]))
-                if live_rank >= stored_rank:
+                if (live_binding, live_rank) >= (stored_binding, stored_rank):
                     continue
                 for field in NUMERIC_FIELDS:
                     entry[field] = quota_number(record[field])
+                entry.pop("unverified_session", None)
                 entry["updated_at"] = record["observed_at"]
                 # Memory v2 has no reset-credit observation. Never attach the
                 # replaced live reading's details to this older window snapshot.
