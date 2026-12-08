@@ -45,8 +45,14 @@ NUMERIC_FIELDS = (
 def account_memory_entry(provider, entry):
     if not isinstance(entry, dict) or entry.get("account_state") != "known":
         return None
-    if provider == "codex" and quota_applicability.codex_observation_rank(entry) < 0:
-        return None
+    if provider == "codex":
+        rank = quota_applicability.codex_observation_rank(entry)
+        if rank < 0:
+            return None
+        if rank == 0 and entry.get("last_observation"):
+            history = entry["last_observation"]
+            entry = {**entry, **{field: history.get(field) for field in NUMERIC_FIELDS},
+                     "account_plan": history.get("account_plan"), "updated_at": history["recorded_at"]}
     account_id = entry.get("account_id")
     evidence = quota_applicability.observation(entry.get("quota_observation"))
     observed_at = parse_observed_at(evidence["observed_at"] if evidence and evidence["observed_at"] else entry.get("updated_at"))

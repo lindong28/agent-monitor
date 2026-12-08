@@ -61,9 +61,23 @@ const headers=head.children.map(th=>th.children[0]);
 assert.equal(headers.length,5);
 function account(id,state='known',presence='in_use',machine='alpha') {
   return {account_id:id,account_label:id+'@example.test',account_state:state,account_plan:'pro',presence,
+    quota_observation:{source:'active_query',observed_at:'2026-01-01T00:00:00Z'},
     machines:[machine],reading_from:machine,five_hour_used_pct:91,seven_day_used_pct:37,
     five_hour_resets_at:4102444800,seven_day_resets_at:4102444800,updated_at:'2026-01-01T00:00:00Z'};
 }
+// Older Hubs can send a percentage and no source. The table must leave it
+// out of the current reading and of remaining-quota ranking.
+const uncertain={...account('unknown-source'),seven_day_used_pct:5};
+delete uncertain.quota_observation;
+const proven={...account('own-query'),seven_day_used_pct:69};
+const rawAccounts=[uncertain,proven];
+const displayUnknown=ui.quotaDisplayReading({key:'codex'},uncertain,rawAccounts);
+assert.equal(displayUnknown.seven_day_used_pct,null);
+assert.equal(displayUnknown.last_observation.seven_day_used_pct,5);
+const initialSort=ui.quotaFilter.sort;
+ui.quotaFilter.sort='remaining_desc';
+assert.deepEqual(ui.sortQuotaAccounts({key:'codex'},rawAccounts).map(row=>row.account_id),['own-query','unknown-source']);
+ui.quotaFilter.sort=initialSort;
 // The selected action reading carries its own plan to the final cell.
 for (const [value, label, detail] of [
   [null, '未知', '尚未取得 reset 额度记录'],
@@ -309,8 +323,10 @@ ui.resetQuotaReadings();
 ui.updateQuotaMachineState('alpha', {machine:'alpha',observed_at:new Date().toISOString(),pause:{id:'current'},active:null});
 
 // Fresh passive readings must not be called stale because active queries pause.
+const sessionEvidence=(id)=>({source:'codex_session',observed_at:new Date().toISOString(),
+  managed_account:{account_id:id,email:id+'@example.test',private_since:'2025-01-01T00:00:00Z'}});
 const passive={...account('passive'),updated_at:new Date().toISOString(),
-  quota_observation:{source:'codex_session',observed_at:new Date().toISOString()}};
+  quota_observation:sessionEvidence('passive')};
 ui.renderQuotaAccounts({codex:{accounts:[passive],refresh_errors:[{machine:'alpha',
   reason:'Codex 配额请求失败，请检查网络',query_state:'paused',account_id:'passive',account_label:'passive@example.test',pause:{id:'a'.repeat(32),at:1}}]}});
 assert(table.textContent.includes('读数来源：会话日志'));
@@ -328,14 +344,14 @@ assert(!descendants(table).some(n=>n.tagName==='BUTTON' && n.textContent==='查�
 
 // A machine pause for another account must not be projected onto this row.
 const unrelated={...account('other'),updated_at:new Date().toISOString(),
-  quota_observation:{source:'codex_session',observed_at:new Date().toISOString()}};
+  quota_observation:sessionEvidence('other')};
 ui.renderQuotaAccounts({codex:{accounts:[unrelated],refresh_errors:[{machine:'alpha',
   reason:'other account paused',query_state:'paused',account_id:'passive',account_label:'passive@example.test'}]}});
 assert(!table.textContent.includes('主动查询已暂停'));
 
 // A matching pause on another machine is harmless while the displayed source is healthy.
 const healthySource={...account('passive','known','in_use','alpha'),reading_from:'beta',
-  updated_at:new Date().toISOString(),quota_observation:{source:'codex_session',observed_at:new Date().toISOString()}};
+  updated_at:new Date().toISOString(),quota_observation:sessionEvidence('passive')};
 ui.renderQuotaAccounts({codex:{accounts:[healthySource],refresh_errors:[{machine:'alpha',
   reason:'same account paused elsewhere',query_state:'paused',account_id:'passive',account_label:'passive@example.test'}]}});
 assert(table.textContent.includes('alpha 自动查询已暂停'));
@@ -510,11 +526,11 @@ const count=()=>nodes['#quota-match-count'].textContent;
 const search=(s)=>{nodes['#quota-search'].value=s;nodes['#quota-search'].listeners.input();};
 // Identity stays concise while profile search and reading provenance remain available.
 for (const [source, label] of [['codex_session','会话日志'], ['active_query','主动查询'], [null,'旧记录未注明']]) {
-  const sample={...account('member'),account_profile:'work-profile',quota_observation:{source}};
+  const sample={...account('member'),account_profile:'work-profile',quota_observation:source==='codex_session' ? sessionEvidence('member') : {source}};
   const before=JSON.stringify(sample);
   ui.renderQuotaAccounts({codex:{accounts:[sample]}});
   assert.equal(rows()[0].cells[0].textContent,'member@example.test');
-  assert(rows()[0].cells[3].textContent.includes('读数来源：'+label));
+  assert(rows()[0].cells[3].textContent.includes(source ? '读数来源：'+label : '旧记录未注明可核实的账号来源'));
   assert(rows()[0].cells[3].textContent.includes('配置名：work-profile'));
   search('work-profile');
   assert.equal(rows().length,1,'profile remains searchable independently of account label');
@@ -527,9 +543,10 @@ for (const [source, label] of [['codex_session','会话日志'], ['active_query'
 const past=account('shared','known','remembered');
 past.machines=[]; past.reading_from=null;
 past.account_label='one@example.test'; past.seven_day_used_pct=91; past.seven_day_resets_at=1;
-past.quota_observation={source:'codex_session',managed_account:{account_id:past.account_id,email:past.account_label}};
-const other={...past,account_label:'two@example.test'};
-const otherWorkspace={...past,account_id:'other-workspace'};
+past.quota_observation={source:'codex_session',observed_at:past.updated_at,managed_account:{account_id:past.account_id,email:past.account_label,private_since:'2025-01-01T00:00:00Z'}};
+const ownQuery={source:'active_query',observed_at:past.updated_at};
+const other={...past,account_label:'two@example.test',quota_observation:ownQuery};
+const otherWorkspace={...past,account_id:'other-workspace',quota_observation:ownQuery};
 const projection={codex:{accounts:[past,other,otherWorkspace],refresh_errors:[{machine:'alpha',reason:'fixture collection failure'}]}};
 const frozen=JSON.stringify(projection);
 const observed=new Date().toISOString(), future=Math.floor(Date.now()/1000)+6*86400;

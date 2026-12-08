@@ -57,7 +57,7 @@ class IndependentQuotaTests(unittest.TestCase):
         self.assertEqual(manager.merge(self.current, self.machine)["codex"]["seven_day_pct"], 20)
         incoming["rate_limits"]["codex"]["quota_observation"] = {
             "source": "codex_session", "observed_at": incoming["rate_limits"]["codex"]["updated_at"],
-            "managed_account": {"account_id": "workspace", "email": "one@example.test"}}
+            "managed_account": {"account_id": "workspace", "email": "one@example.test", "private_since": "2025-01-01T00:00:00Z"}}
         self.run_query(manager, incoming)
         self.assertEqual(manager.merge(self.current, self.machine)["codex"]["seven_day_pct"], 80)
 

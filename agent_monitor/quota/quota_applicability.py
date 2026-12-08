@@ -51,6 +51,8 @@ def observation(value):
         if isinstance(binding, dict) and all(isinstance(binding.get(key), str) and binding[key].strip()
                                              for key in ("account_id", "email")):
             result["managed_account"] = {key: binding[key] for key in ("account_id", "email")}
+            if timestamp(binding.get("private_since")) is not None:
+                result["managed_account"]["private_since"] = binding["private_since"]
     return result
 
 
@@ -61,7 +63,9 @@ def codex_observation_rank(block):
         return 1 if evidence and evidence["source"] == "active_query" else 0
     bound = evidence.get("managed_account")
     label = block.get("account_label")
-    if (bound and bound["account_id"] == block.get("account_id")
+    since = timestamp(bound.get("private_since")) if bound else None
+    seen = timestamp(evidence["observed_at"])
+    if (since is not None and seen is not None and since <= seen and bound["account_id"] == block.get("account_id")
             and isinstance(label, str) and bound["email"].casefold() == label.casefold()):
         return 1
     return -1

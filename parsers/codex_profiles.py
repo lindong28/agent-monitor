@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import uuid
@@ -99,9 +100,10 @@ def session_links(root=None, source_errors=None):
 class Profile:
     home: Path
     account: dict | None = None
+    registered_at: float | None = None
 
 
-def discover(root=None, source_errors=None):
+def discover(root=None, source_errors=None, *, storage_homes=None):
     root = Path(root) if root is not None else Path.home() / ".local/share/codex-accounts"
     result = []
     try:
@@ -116,8 +118,13 @@ def discover(root=None, source_errors=None):
         path = folder / "profile.json"
         if not path.exists():
             continue
+        if storage_homes is not None:
+            # A rejected identity can still point another home at this storage.
+            storage_homes.append(folder / "codex")
         try:
-            value = json.loads(path.read_text())
+            with path.open() as record:
+                registered_at = os.fstat(record.fileno()).st_mtime
+                value = json.load(record)
             if (folder.is_symlink() or path.is_symlink() or (folder / "codex").is_symlink()
                     or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", folder.name)
                     or value.get("schema_version") != 1 or value.get("name") != folder.name):
@@ -129,11 +136,31 @@ def discover(root=None, source_errors=None):
                                                         for k in ("account_id", "email", "subject")):
                     raise ValueError("invalid managed account identity")
                 account = {"name": folder.name, "account_id": identity["account_id"], "email": identity["email"]}
-            result.append(Profile(folder / "codex", account))
+            result.append(Profile(folder / "codex", account, registered_at))
         except (OSError, ValueError, TypeError, AttributeError):
             if source_errors is not None:
                 source_errors.append({"path": str(path), "stage": "account_profile", "error": "Invalid or unreadable managed Codex profile"})
     return result
+
+
+def exclusive_quota_roots(storage_homes):
+    """Identify private rollout trees across both native and all registered roots."""
+    from . import codex
+    native = Path(codex.SESSIONS_DIR)
+    native_roots = {native, native.parent / "archived_sessions"}
+    paths = [home / child for home in storage_homes for child in ("sessions", "archived_sessions")]
+    physical = {}
+    for path in [*native_roots, *paths]:
+        try:
+            physical[path] = path.resolve(strict=True)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            return set()
+    return {path for path, real in physical.items()
+            if path not in native_roots and not path.is_symlink()
+            and not any(other_path != path and (real.is_relative_to(other) or other.is_relative_to(real))
+                        for other_path, other in physical.items())}
 
 
 def shared_source(path):

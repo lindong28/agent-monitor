@@ -89,29 +89,16 @@ class AccountMemoryTests(unittest.TestCase):
                 if entry["account_state"] != "known":
                     continue
                 key = account_memory.account_key(provider, entry)
+                self.assertIsNone(entry["updated_at"])
                 if provider == "claude":
-                    self.assertIsNone(entry["updated_at"])
                     self.assertEqual(entry["quota_status"], "unverified")
-                    for field in account_memory.NUMERIC_FIELDS:
-                        self.assertEqual(payload["accounts"][key][field], entry["last_observation"][field])
-                    self.assertEqual(payload["accounts"][key]["observed_at"], entry["last_observation"]["recorded_at"])
-                    continue
-                self.assertEqual(
-                    payload["accounts"][key],
-                    {
-                        "provider": provider,
-                        "account_id": entry["account_id"],
-                        "account_label": entry["account_label"],
-                        "account_plan": entry["account_plan"],
-                        "five_hour_used_pct": entry["five_hour_used_pct"],
-                        "five_hour_resets_at": entry["five_hour_resets_at"],
-                        "seven_day_used_pct": entry["seven_day_used_pct"],
-                        "seven_day_resets_at": entry["seven_day_resets_at"],
-                        "observed_at": account_memory.parse_observed_at(entry["updated_at"])
-                        .astimezone(server.timezone.utc)
-                        .isoformat(),
-                    },
-                )
+                else:
+                    self.assertTrue(entry["unverified_session"])
+                history = entry["last_observation"]
+                for field in (*account_memory.NUMERIC_FIELDS, "account_plan"):
+                    self.assertEqual(payload["accounts"][key][field], history[field])
+                stamp = account_memory.parse_observed_at(history["recorded_at"])
+                self.assertEqual(payload["accounts"][key]["observed_at"], stamp.astimezone(timezone.utc).isoformat())
         self.assertEqual(self.memory_path.read_bytes(), first_bytes)
         self.assertEqual(self.memory_path.stat().st_mtime_ns, first_mtime)
 
@@ -300,7 +287,8 @@ class AccountMemoryTests(unittest.TestCase):
                 ],
                 [None, None, None, None],
             )
-        self.assertEqual(entries["stored-good"]["five_hour_used_pct"], 50)
+        self.assertIsNone(entries["stored-good"]["five_hour_used_pct"])
+        self.assertEqual(entries["stored-good"]["last_observation"]["five_hour_used_pct"], 50)
         persisted = self.memory_path.read_text(encoding="utf-8")
         self.assertNotIn("NaN", persisted)
         self.assertNotIn("Infinity", persisted)

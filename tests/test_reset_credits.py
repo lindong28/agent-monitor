@@ -51,6 +51,7 @@ class ResetCreditsTests(unittest.TestCase):
         summary = {"available_count": 2, "credits": [{"expires_at": 1900000000}]}
         block = {"account_id": "workspace-a", "account_label": "fixture@example.test",
                  "updated_at": "2026-11-11T00:00:00+00:00", "five_hour_pct": 12,
+                 "quota_observation": {"source": "active_query", "observed_at": "2026-11-11T00:00:00+00:00"},
                  "reset_credits": summary}
         entry = quota_view.account_entry(block, ["fixture-node"])
         self.assertEqual(entry["reset_credits"], summary)
@@ -62,7 +63,9 @@ class ResetCreditsTests(unittest.TestCase):
             record = next(iter(payload["accounts"].values()))
             self.assertNotIn("reset_credits", record)
             self.assertIsNone(quota_view.remembered_rate_limit_entry(record)["reset_credits"])
-            old = quota_view.account_entry({**block, "updated_at": "2026-11-10T00:00:00Z"}, ["fixture-node"])
+            stamp = "2026-11-10T00:00:00Z"
+            old = quota_view.account_entry({**block, "updated_at": stamp,
+                "quota_observation": {"source": "active_query", "observed_at": stamp}}, ["fixture-node"])
             limits = {"codex": {"accounts": [old], "refresh_errors": [{"machine": "fixture-node"}]}}
             quota_view.QuotaView(memory, None).merge_remembered(limits)
             self.assertEqual(old["updated_at"], entry["updated_at"])

@@ -268,7 +268,7 @@ class QuotaApplicabilityTests(unittest.TestCase):
         server.ACCOUNT_MEMORY.upsert({"codex": {"accounts": [new]}}, expected_delete_epoch=0)
         self.assertEqual(next(iter(server.ACCOUNT_MEMORY.read()[1]["accounts"].values()))["seven_day_used_pct"], 8)
         new["quota_observation"] = {"source": "codex_session", "observed_at": new["updated_at"],
-                                    "managed_account": {"account_id": new["account_id"], "email": new["account_label"]}}
+                                    "managed_account": {"account_id": new["account_id"], "email": new["account_label"], "private_since": "2025-01-01T00:00:00Z"}}
         server.ACCOUNT_MEMORY.upsert({"codex": {"accounts": [new]}}, expected_delete_epoch=0)
         self.assertEqual(next(iter(server.ACCOUNT_MEMORY.read()[1]["accounts"].values()))["seven_day_used_pct"], 80)
         def raw(entry):

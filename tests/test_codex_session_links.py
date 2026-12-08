@@ -1,6 +1,7 @@
 """Cross-account selections must not become per-account usage/quota claims."""
 import contextlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -118,16 +119,20 @@ class SessionLinkTests(unittest.TestCase):
                 overview = server.QUOTA_VIEW.from_admission(admission)["codex"]["accounts"]
                 cards = server.collection_endpoint({"scope": ["codex-accounts"]})["accounts"]
             return [dict((row["account_label"], row["five_hour_used_pct"]) for row in rows) for rows in (overview, cards)]
-        with mock.patch.object(quota_service.accounts, "codex_account", return_value=beta), \
+        read_credential = quota_service.accounts.codex_account
+        with mock.patch.object(quota_service.accounts, "codex_account",
+                               side_effect=lambda path=None: read_credential(path) if path else beta), \
              mock.patch.object(quota_service.accounts, "claude_account", return_value=None), \
              mock.patch.object(quota_service.quota_refresh, "load_rate_limits", side_effect=AssertionError("provider")), \
              mock.patch.object(server.hub, "enabled", return_value=False):
             passive = quota_service.rate_limits(root=self.root)["codex"]
             self.assertEqual(passive["five_hour_pct"], 5)  # Raw log remains inspectable.
             self.assertEqual(passive["managed_accounts"][0]["quota_observation"]["managed_account"],
-                             {"account_id": "shared-workspace", "email": "alpha@example.test"})
+                             {"account_id": "shared-workspace", "email": "alpha@example.test", "private_since": "2025-06-15T15:06:40+00:00"})
             only = {"alpha@example.test": 21, beta.label: None}
             self.assertEqual(pages([passive]), [only, only])
+            no_source = {key: value for key, value in passive.items() if key != "quota_observation"}
+            self.assertEqual(pages([no_source]), [only, only])
             both = {**only, beta.label: 98}
             self.assertEqual(pages([confirmed, passive]), [both, both])
             self.assertEqual(pages([passive]), [both, both])  # Saved, attributed 98% still wins.
@@ -168,9 +173,44 @@ class SessionLinkTests(unittest.TestCase):
         self.assertEqual(manager.merge(current, machine)["codex"]["five_hour_pct"], 98)
         # A copy into another member or workspace is no longer attributable.
         bound = {**unbound["quota_observation"], "managed_account": {"account_id": "workspace", "email": "beta@example.test"}}
+        self.assertEqual(quota_applicability.codex_observation_rank({**who, "quota_observation": bound}), -1)
+        bound["managed_account"]["private_since"] = earlier
         for account_id, label in (("other", who["account_label"]), ("workspace", "alpha@example.test")):
             self.assertEqual(quota_applicability.codex_observation_rank({"account_id": account_id, "account_label": label,
                                                                        "quota_observation": bound}), -1)
+
+    def test_managed_quota_needs_exclusive_roots_and_an_identity_existing_at_observation(self):
+        alpha, beta, gamma = (self.profile(n) for n in ("alpha", "beta", "gamma"))
+        self.session(alpha, SID, 10, 5)
+        self.session(gamma, OTHER, 20, 69, archived=True)
+        def rows():
+            return {b["account_profile"]: b for b in quota_service.managed_codex_rate_limits(root=self.root)}
+        def bound(block):
+            return quota_applicability.codex_observation_rank(block) == 1
+        for child in ("sessions", "archived_sessions"):
+            with self.subTest(child=child):
+                link = beta / child
+                link.symlink_to(alpha / "sessions", target_is_directory=True)
+                result = rows()
+                self.assertFalse(bound(result["alpha"]))
+                self.assertFalse(bound(result["beta"]))
+                self.assertTrue(bound(result["gamma"]))
+                self.assertEqual(result["gamma"]["five_hour_pct"], 69)
+                link.unlink()
+        self.assertTrue(bound(rows()["alpha"]))
+        # An invalid linked home is excluded from account reads but can share Alpha's files.
+        alias = self.registry / "linked"
+        alias.symlink_to(alpha.parent, target_is_directory=True)
+        self.assertFalse(bound(rows()["alpha"]))
+        alias.unlink()
+        registry = alpha.parent / "profile.json"
+        value = json.loads(registry.read_text())
+        value["identity"]["email"] = "reassigned@example.test"
+        registry.write_text(json.dumps(value))
+        # Drop stale credentials to isolate the registration-time check.
+        (alpha / "auth.json").unlink()
+        os.utime(registry, (1790900000, 1790900000))
+        self.assertFalse(bound(rows()["alpha"]))
 
     def test_single_selection_allows_quota_and_registry_read_once_per_export(self):
         self.session(self.profile("alpha"), SID, 10, 21)

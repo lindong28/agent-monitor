@@ -176,20 +176,34 @@
     const evidence = row.quota_observation;
     if (evidence?.source === "active_query") return true;
     const bound = evidence?.managed_account;
-    return evidence?.source === "codex_session" && bound?.account_id === row.account_id
+    return evidence?.source === "codex_session" && Date.parse(bound?.private_since) <= Date.parse(evidence.observed_at)
+      && bound?.account_id === row.account_id
       && typeof bound?.email === "string" && bound.email.toLowerCase() === row.account_label?.toLowerCase();
   }
 
   function quotaDisplayReading(provider, account, rows = renderedQuotaRateLimits?.codex?.accounts) {
-    if (provider.key !== "codex" || account.account_state !== "known" || !account.account_label) return account;
+    if (provider.key !== "codex" || account.account_state !== "known") return account;
     const profile = codexProfile(account);
-    if (profile && rows?.filter(row => matchesCodexProfile(row, profile)).length > 1) return account;
-    const reading = profile && latestCodexQuotaReading(profile);
-    if (!reading || (namedCodexObservation(account) && Number.isFinite(Date.parse(account.updated_at)) && Date.parse(reading.observed_at) <= Date.parse(account.updated_at))) return account;
+    const unique = profile && !(rows?.filter(row => matchesCodexProfile(row, profile)).length > 1);
+    const reading = unique && latestCodexQuotaReading(profile);
+    const named = namedCodexObservation(account);
+    if (!reading && !named && !account.unverified_session) {
+      // Older Hub responses can still carry unverified numbers in the primary fields.
+      const display = {...account, updated_at:null, reset_credits:null, reading_plan:null,
+        account_plan:account.credential_plan ?? null, unverified_session:true};
+      if (account.updated_at) display.last_observation = {...account, recorded_at:account.updated_at, observed_at:account.updated_at};
+      for (const spec of QUOTA_COLUMNS) {
+        display[spec.used] = null;
+        display[spec.reset] = null;
+      }
+      return display;
+    }
+    if (!reading || (named && Number.isFinite(Date.parse(account.updated_at)) && Date.parse(reading.observed_at) <= Date.parse(account.updated_at))) return account;
     const display = { ...account, updated_at: reading.observed_at, quota_source: "account_action", unverified_session:false,
       reset_credits: reading.reset_credits ?? null,
       quota_observation: {source: "active_query", observed_at: reading.observed_at,
         ...(reading.quota_retry ? {quota_retry: reading.quota_retry} : {})} };
+    if (account.unverified_session) delete display.last_observation;
     for (const spec of QUOTA_COLUMNS) {
       for (const key of [spec.used, spec.reset]) {
         display[key] = typeof reading[key] === "number" && Number.isFinite(reading[key]) ? reading[key] : null;
@@ -2599,7 +2613,9 @@
     exact.textContent = knownTime ? `${historicalOnly ? "历史观测" : "观测时间"}：${formatDate(observationTime)}` : "未取得观测时间";
     if (account.unverified_session) {
       const logged = account.quota_observation?.observed_at;
-      exact.textContent = "会话日志的账号归属未核实" + (logged ? "；日志时间：" + formatDate(logged) : "");
+      exact.textContent = account.quota_observation?.source === "codex_session"
+        ? "会话日志的账号归属未核实" + (logged ? "；日志时间：" + formatDate(logged) : "")
+        : "旧记录未注明可核实的账号来源";
     } else {
       exact.textContent += `；读数来源：${quotaReadingSource(account)}`;
     }
@@ -2626,7 +2642,7 @@
       const retained = document.createElement("span");
       retained.className = "quota-history-note";
       const percent = (value) => quotaUsage(value).known ? `${value}%` : "未知";
-      retained.textContent = `历史配额：5 小时已用 ${percent(history.five_hour_used_pct)}；7 天已用 ${percent(history.seven_day_used_pct)}。`
+      retained.textContent = `${account.unverified_session ? "归属未核实的历史记录" : "历史配额"}：5 小时已用 ${percent(history.five_hour_used_pct)}；7 天已用 ${percent(history.seven_day_used_pct)}。`
         + (history.observed_at ? `原始观测：${formatDate(history.observed_at)}。` : "原始观测时间未核实。")
         + (history.reading_from ? `来源机器：${history.reading_from}。` : "来源机器未记录。")
         + (history.account_plan ? `保存的套餐信息：${quotaPlanLabel(history.account_plan, provider)}（不代表当前订阅）。` : "");

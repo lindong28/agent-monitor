@@ -116,8 +116,10 @@ class OverviewApiShapeTests(unittest.TestCase):
         self.assertIsNone(claude["seven_day_used_pct"])
         self.assertEqual(claude["last_observation"]["seven_day_used_pct"], 34)
         codex = payload["rate_limits"]["codex"]["accounts"][0]
-        self.assertEqual(codex["seven_day_used_pct"], 40)
-        self.assertEqual(codex["updated_at"], "2026-05-19T22:42:00+00:00")
+        self.assertIsNone(codex["seven_day_used_pct"])
+        self.assertIsNone(codex["updated_at"])
+        self.assertEqual(codex["last_observation"]["seven_day_used_pct"], 40)
+        self.assertEqual(codex["last_observation"]["recorded_at"], "2026-05-19T22:42:00+00:00")
 
     def test_a_reading_with_no_account_is_not_adopted_by_a_named_one(self):
         """Unknown is a state to show, not a group to join. Here the exporter
@@ -167,7 +169,8 @@ class OverviewApiShapeTests(unittest.TestCase):
         self.assertIn("credential_plan", entry)
         self.assertIsNone(entry["reading_plan"])
         self.assertIsNone(entry["credential_plan"])
-        self.assertEqual(entry["account_plan"], "prolite")
+        self.assertIsNone(entry["account_plan"])
+        self.assertEqual(entry["last_observation"]["account_plan"], "prolite")
 
     def test_a_block_claiming_a_plan_neither_source_reported_does_not_survive(self):
         """The wire's derived plan is one writer's word, and not this one's.
@@ -183,6 +186,7 @@ class OverviewApiShapeTests(unittest.TestCase):
         block = dataclasses.asdict(limits)
         block.pop("plan", None)
         block |= {
+            "quota_observation": {"source": "active_query", "observed_at": limits.updated_at},
             "account_id": "acct-1",
             "account_label": "a@b.c",
             "account_plan": "team",  # agrees with neither source below
@@ -264,7 +268,8 @@ class OverviewApiShapeTests(unittest.TestCase):
                     self.assert_missing_block(payload["rate_limits"]["codex"])
                 else:
                     accounts = payload["rate_limits"]["codex"]["accounts"]
-                    self.assertEqual(accounts[0]["five_hour_used_pct"], 1)
+                    self.assertIsNone(accounts[0]["five_hour_used_pct"])
+                    self.assertEqual(accounts[0]["last_observation"]["five_hour_used_pct"], 1)
 
     def test_pivot_endpoint_uses_rollup_not_live_entries(self):
         expected = {"columns": ["value"], "rows": [{"x": "2026-06", "values": {"value": 1.0}}]}

@@ -15,9 +15,15 @@ from .account_memory import (NUMERIC_FIELDS, identity_id, account_key, parse_obs
 logger = logging.getLogger("agent-monitor")
 
 def account_quota_entry(provider, entry):
-    if provider == "codex" and entry["account_state"] == "known" and quota_applicability.codex_observation_rank(entry) < 0:
+    if provider == "codex" and entry["account_state"] == "known" and quota_applicability.codex_observation_rank(entry) <= 0:
         # Keep membership, query state, and the original log time for the reader.
         # The log supplies no per-member values, plan, credits, or reset times.
+        if entry.get("updated_at"):
+            entry["last_observation"] = {field: entry[field] for field in NUMERIC_FIELDS}
+            entry["last_observation"].update(
+                observed_at=entry["updated_at"], recorded_at=entry["updated_at"],
+                reading_from=entry.get("reading_from"), account_plan=entry.get("account_plan"),
+            )
         if entry.get("presence") == "remembered":
             entry["recorded_at"] = entry["updated_at"]  # Account-memory deletion compares this exact stored value.
         if not entry.get("credential_plan"):
@@ -521,10 +527,12 @@ class QuotaView:
             } | set(provider_limits.get("signed_out_machines", ()))
             for entry in entries:
                 record = payload["accounts"].get(account_key(provider, entry))
-                if record is None or (provider == "codex" and quota_applicability.codex_observation_rank(record) < 0):
+                if record is None:
+                    continue
+                stored_binding = quota_applicability.codex_observation_rank(record) if provider == "codex" else 0
+                if provider == "codex" and stored_binding <= 0:
                     continue
                 live_binding = quota_applicability.codex_observation_rank(entry) if provider == "codex" else 0
-                stored_binding = quota_applicability.codex_observation_rank(record) if provider == "codex" else 0
                 if stored_binding <= live_binding and not failed_machines.intersection(entry.get("machines", ())):
                     continue
                 live_time = parse_observed_at(entry.get("updated_at"))
@@ -536,7 +544,8 @@ class QuotaView:
                     continue
                 for field in NUMERIC_FIELDS:
                     entry[field] = quota_number(record[field])
-                entry.pop("unverified_session", None)
+                if entry.pop("unverified_session", None):
+                    entry.pop("last_observation", None)
                 entry["updated_at"] = record["observed_at"]
                 # Memory v2 has no reset-credit observation. Never attach the
                 # replaced live reading's details to this older window snapshot.

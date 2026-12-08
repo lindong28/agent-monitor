@@ -69,6 +69,7 @@ class ManagedCodexTests(unittest.TestCase):
         home.mkdir(parents=True)
         (home / "profile.json").write_text(json.dumps({"schema_version": 1, "name": name,
             "identity": {"account_id": "shared-workspace", "email": name + "@example.test", "subject": name} if identity else None}))
+        os.utime(home / "profile.json", (1750000000, 1750000000))  # Fixture registration predates its rollouts.
         codex_home = home / "codex"
         codex_home.mkdir()
         if identity:
@@ -426,7 +427,8 @@ import runpy;""")
         cached = dict(account_profile="alpha", account_id="shared-workspace",
                       account_label="alpha@example.test", updated_at="2026-11-01T00:00:00Z",
                       reading_plan=None, credential_plan=None, account_plan=None,
-                      five_hour_pct=17, refresh_attempted_at="2026-11-01T00:00:00Z")
+                      five_hour_pct=17, refresh_attempted_at="2026-11-01T00:00:00Z",
+                      quota_observation={"source": "active_query", "observed_at": "2026-11-01T00:00:00Z"})
         path = self.root / "state/quota_snapshot.json"
         path.parent.mkdir()
         for plan in ("prolite", "self_serve_business_prolite", None):
@@ -1190,6 +1192,8 @@ import runpy;""")
                  "updated_at": "2026-10-01T00:00:00Z", "five_hour_pct": 21}
         newer = {**older, "account_profile": "work", "five_hour_pct": 35,
                  "updated_at": "2026-10-02T00:00:00Z"}
+        for block in (older, newer):
+            block["quota_observation"] = {"source": "active_query", "observed_at": block["updated_at"]}
         for hosts in (("first",), ("first", "second")):
             with self.subTest(hosts=hosts):
                 admission = SimpleNamespace(admitted=[SimpleNamespace(host=host, meta={"rate_limits": {

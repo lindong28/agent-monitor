@@ -423,25 +423,32 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
     settings = settings if settings is not None else quota_settings.read(root, activity_records=True)
     queried = {}
     native = read_cache(root / "state/quota_snapshot.json").get("codex") or {}
-    profiles = sorted(codex_profiles.discover(), key=lambda p: (
+    storage_homes = []
+    profiles = sorted(codex_profiles.discover(storage_homes=storage_homes), key=lambda p: (
         refresh_check_time(cached.get((p.account or {}).get("name")) or {}), str(p.home)))
+    private_roots = codex_profiles.exclusive_quota_roots(storage_homes)
     for profile in profiles:
         if profile.account is None:
             continue
         account = accounts.Account(profile.account["account_id"], profile.account["email"], None)
         credential = accounts.codex_account(profile.home / "auth.json")
-        if credential and accounts.quota_identity("codex", credential.account_id, credential.label) == accounts.quota_identity("codex", account.account_id, account.label):
+        same_credential = credential and accounts.quota_identity("codex", credential.account_id, credential.label) == accounts.quota_identity("codex", account.account_id, account.label)
+        if same_credential:
             account = dataclasses.replace(account, plan=credential.plan)
         values = [codex.load_rate_limits(profile.home / child, profile.home / "state_5.sqlite", session_links=links)
                   for child in ("sessions", "archived_sessions")
-                  if not codex_profiles.shared_source(profile.home / child)]
+                  if profile.home / child in private_roots]
         value = max((v for v in values if v is not None), key=lambda v: v.updated_at, default=None)
         block = rate_limit_block(value or RateLimits(None, None, None, None), account)
         # Only a read from a non-shared managed directory binds a rollout to a
         # member. Attach this before merging caches or reusing a native read.
         evidence = block.get("quota_observation")
-        if evidence and evidence.get("source") == "codex_session":
-            evidence["managed_account"] = {"account_id": account.account_id, "email": account.label}
+        if (evidence and evidence.get("source") == "codex_session" and profile.registered_at is not None
+                and (credential is None or same_credential)):
+            observed = quota_applicability.timestamp(evidence.get("observed_at"))
+            if observed is not None and observed >= profile.registered_at:
+                evidence["managed_account"] = {"account_id": account.account_id, "email": account.label,
+                    "private_since": datetime.fromtimestamp(profile.registered_at, timezone.utc).isoformat()}
         cached_block = cached.get(profile.account["name"])
         same_identity = cached_block and accounts.quota_identity(
             "codex", cached_block.get("account_id"), cached_block.get("account_label")
