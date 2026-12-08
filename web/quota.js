@@ -244,6 +244,8 @@
   }
 
   function syncQuotaSort() {
+    qs("#quota-most-weekly")?.setAttribute("aria-pressed",
+      String(quotaFilter.window === "seven_day" && quotaFilter.sort === "remaining_desc"));
     ["window", "sort"].forEach(key => {
       const select = qs("#quota-" + key);
       if (select) select.value = quotaFilter[key];
@@ -262,6 +264,11 @@
     const explorer = qs("#quota-explorer");
     if (!explorer || boundQuotaExplorer === explorer) return;
     boundQuotaExplorer = explorer;
+    qs("#quota-most-weekly")?.addEventListener("click", () => {
+      quotaFilter.window = "seven_day";
+      quotaFilter.sort = "remaining_desc";
+      renderQuotaAccounts(renderedQuotaRateLimits);
+    });
     quotaSortButtons().forEach(button => button.addEventListener("click", () => {
       const directions = QUOTA_SORT_DIRECTIONS[button.dataset.quotaSort];
       const sameWindow = !button.dataset.quotaWindow || button.dataset.quotaWindow === quotaFilter.window;
@@ -525,20 +532,7 @@
 
     const remembered = [];
     const currentEntries = [];
-    const allEntries = QUOTA_PROVIDERS.flatMap((provider) =>
-      (rateLimits?.[provider.key]?.accounts || []).filter((account) => account.account_state === "known")
-        .map((account) => ({ provider, account })));
-    const matches = allEntries.filter(({ provider, account }) => quotaMatches(provider, account));
     const count = qs("#quota-match-count");
-    if (count) {
-      const current = matches.filter(({ provider, account }) => quotaPresence(account) === "in_use" && !quotaAccountDisabled(provider, account));
-      const checking = new Set(current.filter(({ provider }) => provider.key === "codex")
-        .flatMap(({ account }) => account.machines || []).filter(machine => quotaMachinePending.has(machine)));
-      const filtered = quotaFilter.provider !== "all" || quotaFilter.search.trim();
-      let summary = filtered ? `匹配 ${matches.length} / ${allEntries.length} 个账号` : `${current.length} 个当前账号`;
-      if (checking.size) summary += ` · 正在核对 ${checking.size} 台机器的自动查询暂停状态，可继续筛选和排序。`;
-      if (count.textContent !== summary) count.textContent = summary;
-    }
     QUOTA_PROVIDERS.forEach((provider) => {
       const block = rateLimits?.[provider.key];
       const sourceAccounts = block?.accounts || [];
@@ -560,6 +554,15 @@
         });
     });
 
+    if (count) {
+      const historical = remembered.some(({ provider, account }) => quotaAccountDisabled(provider, account))
+        ? "已停用与历史" : "历史";
+      const checking = new Set(currentEntries.filter(({ provider }) => provider.key === "codex")
+        .flatMap(({ account }) => account.machines || []).filter(machine => quotaMachinePending.has(machine)));
+      let summary = `当前 ${currentEntries.length} 个 · ${historical} ${remembered.length} 个`;
+      if (checking.size) summary += ` · 正在核对 ${checking.size} 台机器的自动查询暂停状态，可继续筛选和排序。`;
+      if (count.textContent !== summary) count.textContent = summary;
+    }
     if (currentEntries.length) {
       const body = document.createElement("tbody");
       sortQuotaEntries(currentEntries).forEach(({provider, account}) => body.appendChild(quotaAccountRow(provider, account)));
@@ -568,7 +571,7 @@
     renderQuotaMachineRecords(rateLimits);
     appendRememberedAccounts(table, sortQuotaEntries(remembered), rememberedExpanded);
     if (remembered.length) initialQuotaHistoryExpanded = false;
-    if (!matches.length && (quotaFilter.provider !== "all" || quotaFilter.search.trim())) {
+    if (!currentEntries.length && !remembered.length && (quotaFilter.provider !== "all" || quotaFilter.search.trim())) {
       const body = document.createElement("tbody");
       body.className = "quota-filter-empty";
       const cell = document.createElement("td");
@@ -1936,17 +1939,15 @@
     }
 
     row.appendChild(quotaAccountCell(provider, account));
+    QUOTA_COLUMNS.forEach(spec => row.appendChild(quotaWindowCell(provider, spec, display)));
+    row.appendChild(quotaUpdatedCell(provider, display, stale, quotaRefreshNotice(provider, account)));
     row.appendChild(quotaProviderCell(provider));
     row.appendChild(quotaPlanCell(display, provider));
-    QUOTA_COLUMNS.forEach((spec) => {
-      row.appendChild(quotaWindowCell(provider, spec, display));
-      row.appendChild(quotaResetCell(provider, spec, display));
-    });
+    QUOTA_COLUMNS.forEach(spec => row.appendChild(quotaResetCell(provider, spec, display)));
     row.appendChild(quotaResetCreditsCell(provider, display));
     row.appendChild(quotaMachinesCell(account));
-    row.appendChild(quotaUpdatedCell(provider, display, stale, quotaRefreshNotice(provider, account)));
     Array.from(row.children).forEach((cell, index) => {
-      cell.dataset.label = ["账号", "服务商", "套餐记录", "5 小时已用", "5 小时重置时间", "7 天已用", "7 天重置时间", "reset 额度", "机器", "配额更新"][index];
+      cell.dataset.label = ["账号", "5 小时已用", "7 天已用", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间", "reset 额度", "机器"][index];
     });
     return row;
   }
@@ -2404,15 +2405,16 @@
 
     const amount = document.createElement("span");
     amount.className = "quota-window-value";
-    amount.textContent = known ? `${used}%` : "—";
-    if (known) {
-      amount.title = `本窗口已用 ${used}%`;
-    }
+    amount.textContent = `${used}%`;
+    amount.title = `本窗口已用 ${used}%`;
     usage.appendChild(amount);
+    usage.appendChild(quotaMeter(used));
 
-    if (known) {
-      usage.appendChild(quotaMeter(used));
-    }
+    const remaining = document.createElement("span");
+    remaining.className = "quota-window-remaining";
+    const priorWindow = quotaResetState(account[spec.reset], Date.now()) === "passed" || quotaPresence(account) === "remembered";
+    remaining.textContent = `${priorWindow ? "上次剩余" : "剩余"} ${100 - used}%`;
+    usage.appendChild(remaining);
     line.appendChild(usage);
     cell.appendChild(line);
 
@@ -2505,6 +2507,7 @@
 
   function quotaMachinesCell(account) {
     const cell = document.createElement("td");
+    cell.className = "quota-machines-cell";
     const names = [...new Set(account.machines || [])];
     const remembered = quotaPresence(account) === "remembered";
     if (!names.length) cell.textContent = "—";

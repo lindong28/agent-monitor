@@ -1390,7 +1390,7 @@ process.stdout.write(JSON.stringify({
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>\s*</thead>", prose).group(1)
         self.assertEqual(
             [re.sub(r"<[^>]+>", "", cell).replace("↕", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
-            ["账号", "服务商", "套餐记录", "5 小时已用", "5 小时重置时间", "7 天已用", "7 天重置时间 ↑", "reset 额度", "机器", "配额更新"],
+            ["账号", "5 小时已用", "7 天已用", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间 ↑", "reset 额度", "机器"],
         )
         # Two files decide one thing. The header row is static markup; the cells
         # under it are emitted in QUOTA_COLUMNS order. Reorder one and every
@@ -1681,15 +1681,15 @@ const base = {
 };
 
 function reading(row) {
-  const windows = [row.cells[3], row.cells[5]];
+  const windows = [row.cells[1], row.cells[2]];
   return {
     cellCount: row.cells.length,
     rowClass: row.className,
-    providerText: row.cells[1].textContent,
-    providerPillClass: byClass(row.cells[1], "pill")[0]?.className || "",
-    planText: row.cells[2].textContent,
+    providerText: row.cells[4].textContent,
+    providerPillClass: byClass(row.cells[4], "pill")[0]?.className || "",
+    planText: row.cells[5].textContent,
     accountText: row.cells[0].textContent,
-    updateText: row.cells[9].textContent,
+    updateText: row.cells[3].textContent,
     warningTexts: byClass(row, "status-pill")
       .map((node) => node.textContent)
       .filter((text) => text === "余量偏低" || text === "即将用尽"),
@@ -1700,8 +1700,9 @@ function reading(row) {
       .filter((node) => node.className === "quota-history-note" && node.textContent === "历史读数，不代表当前状态").length,
     observedTexts: byClass(row, "quota-window-observed").map((node) => node.textContent),
     amounts: windows.map((cell) => byClass(cell, "quota-window-value")[0]?.textContent || null),
+    remaining: windows.map((cell) => byClass(cell, "quota-window-remaining")[0]?.textContent || null),
     fills: windows.map((cell) => byClass(cell, "quota-meter-fill")[0]?.style.values["--quota-fill"] || null),
-    resets: [row.cells[4], row.cells[6]].map((cell) => {
+    resets: [row.cells[6], row.cells[7]].map((cell) => {
       const reset = byClass(cell, "quota-window-reset")[0];
       return reset ? { text: reset.textContent, title: reset.title || byClass(cell, "quota-tooltip-details")[0]?.textContent || "" } : null;
     }),
@@ -1833,6 +1834,7 @@ process.stdout.write(JSON.stringify({
             # values, so this pair fails if the columns are ever swapped without
             # the header being swapped with them.
             self.assertEqual(remembered["amounts"], ["96%", "91%"])
+            self.assertEqual(remembered["remaining"], ["上次剩余 4%", "上次剩余 9%"])
             self.assertEqual(remembered["fills"], ["0.96", "0.91"])
 
         self.assertEqual(future["warningTexts"], [])
