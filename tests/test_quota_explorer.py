@@ -236,10 +236,10 @@ const currentSnapshot = {codex:{accounts:[currentAccount],refresh_errors:['alpha
 ui.updateCodexQuotaReadings([{id:'profile-current',account_id:'current',email:'current@example.test',quota_query_allowed:true,restrictions:{quota:{}}}]);
 ui.renderQuotaAccounts(currentSnapshot);
 const waitingRow = table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='current');
-assert(waitingRow.textContent.includes('等待核对暂停状态'));
+assert(!waitingRow.textContent.includes('等待核对暂停状态'));
 assert(!waitingRow.textContent.includes('暂停状态未核实'));
 assert(!descendants(waitingRow).some(n=>n.tagName==='A' && n.textContent.includes('查看状态与诊断')));
-assert(descendants(waitingRow).some(n=>n.tagName==='SPAN' && n.getAttribute('role')==='status'));
+
 ui.updateQuotaMachineState('alpha', {machine:'alpha',observed_at:new Date().toISOString(),pause:{id:'still-held'},active:null});
 ui.updateQuotaMachineState('beta', {machine:'beta',observed_at:new Date().toISOString(),pause:null,active:null});
 let currentRow = () => table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='current');
@@ -670,6 +670,46 @@ for (const [sort,hidden] of [['default',true],['remaining',false],['reset',false
  ui.quotaFilter.sort=sort;ui.renderQuotaAccounts(ui.quotaSnapshot());
  assert.equal(nodes['#quota-window-control'].hidden,hidden,sort);
 }
+
+// Two accounts share alpha. Sorting the displayed readings remains available while both local reads settle.
+(async () => {
+  ui.resetQuotaReadings();
+  const first = {...account('first'), machines:['alpha','beta'], seven_day_used_pct:80};
+  const second = {...account('second'), machines:['alpha'], seven_day_used_pct:25};
+  const snapshot = {codex:{accounts:[first,second]}};
+  const replies = new Map();
+  global.fetch = (url, options) => {
+    assert.equal(options.method, undefined);
+    const target = new URL(url, 'http://fixture.test');
+    assert.equal(target.pathname, '/api/quota-recovery');
+    return new Promise(resolve => replies.set(target.searchParams.get('machine'), value =>
+      resolve({ok:true,json:async()=>value})));
+  };
+  ui.renderQuotaAccounts(snapshot);
+  const done = ui.refreshQuotaMachineStates(snapshot);
+  assert.match(count(), /正在核对 2 台机器/);
+  assert.doesNotMatch(table.textContent, /正在核对|等待核对/);
+  headers[2].click();
+  assert.deepEqual(rows().map(r => r.dataset.accountId), ['second','first']);
+  search('second');
+  assert.match(count(), /正在核对 1 台机器/);
+  assert(rows()[0].textContent.includes('25%'));
+  replies.get('alpha')({machine:'alpha',observed_at:first.updated_at,active:null,
+    pause:{id:'still-held',failure:{account_fingerprint:'original'}},
+    account:{account_id:'second',account_label:second.account_label}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert(!count().includes('正在核对'));
+  const recovery = r => descendants(r).some(n => n.tagName==='A' && n.href?.endsWith('machine-pause=still-held'));
+  assert(recovery(rows()[0]));
+  search('');
+  assert.match(count(), /正在核对 1 台机器/);
+  replies.get('beta')(null);
+  await done;
+  assert(!count().includes('正在核对'));
+  assert.deepEqual(rows().map(r => r.dataset.accountId), ['second','first']);
+  assert(recovery(rows()[0]) && !recovery(rows()[1]));
+  assert(rows()[1].textContent.includes('beta 暂停状态未核实'));
+})().catch(e => {console.error(e);process.exitCode=1;});
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

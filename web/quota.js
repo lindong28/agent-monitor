@@ -531,10 +531,13 @@
     const matches = allEntries.filter(({ provider, account }) => quotaMatches(provider, account));
     const count = qs("#quota-match-count");
     if (count) {
-      const known = matches.filter(({ account }) => account.account_state === "known");
-      const current = known.filter(({ provider, account }) => quotaPresence(account) === "in_use" && !quotaAccountDisabled(provider, account)).length;
+      const current = matches.filter(({ provider, account }) => quotaPresence(account) === "in_use" && !quotaAccountDisabled(provider, account));
+      const checking = new Set(current.filter(({ provider }) => provider.key === "codex")
+        .flatMap(({ account }) => account.machines || []).filter(machine => quotaMachinePending.has(machine)));
       const filtered = quotaFilter.provider !== "all" || quotaFilter.search.trim();
-      count.textContent = filtered ? `匹配 ${matches.length} / ${allEntries.length} 个账号` : `${current} 个当前账号`;
+      let summary = filtered ? `匹配 ${matches.length} / ${allEntries.length} 个账号` : `${current.length} 个当前账号`;
+      if (checking.size) summary += ` · 正在核对 ${checking.size} 台机器的自动查询暂停状态，可继续筛选和排序。`;
+      if (count.textContent !== summary) count.textContent = summary;
     }
     QUOTA_PROVIDERS.forEach((provider) => {
       const block = rateLimits?.[provider.key];
@@ -1745,12 +1748,10 @@
     return body;
   }
 
-  function codexMachineNotes(provider, account, failures, concise) {
+  function codexMachineNotes(provider, account, concise) {
     const notes = [];
     for (const machine of account.machines || []) {
       const state = quotaMachineStates.get(machine);
-      const loading = quotaMachinePending.has(machine);
-      if (loading) notes.push({machine, loading:true, text: `${machine} 正在核对暂停状态…`});
       if (state?.pause) {
         const settled = settledAccountQuota(state);
         // Without event identity the recovery GET can return today's native login.
@@ -1763,9 +1764,8 @@
         } else if (!concise) {
           notes.push({text: `${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`});
         }
-      } else if (!state && !loading) {
-        if (quotaMachineStates.has(machine)) notes.push({machine, text: `${machine} 暂停状态未核实`});
-        else if (failures.some(f => f.machine === machine)) notes.push({machine, loading:true, text: `${machine} 等待核对暂停状态…`});
+      } else if (!state && !quotaMachinePending.has(machine) && quotaMachineStates.has(machine)) {
+        notes.push({machine, text: `${machine} 暂停状态未核实`});
       }
     }
     return notes;
@@ -1782,7 +1782,7 @@
     const failures = quotaAccountFailures(provider, account);
     if (quotaPresence(account) !== "in_use") return null;
     if (provider.key === "codex") {
-      const notes = codexMachineNotes(provider, account, failures, concise).map(item => item.text);
+      const notes = codexMachineNotes(provider, account, concise).map(item => item.text);
       if (concise) return notes.join("；") || null;
       const times = (account.machines || []).flatMap(machine => {
         const state = quotaMachineStates.get(machine);
@@ -2651,14 +2651,8 @@
       }
       if (refreshNotice) {
         if (provider.key === "codex" && !account.quota_status_reason) {
-          for (const item of codexMachineNotes(provider, account, quotaAccountFailures(provider, account), true)) {
-            if (item.loading) {
-              const progress = document.createElement("span");
-              progress.className = "quota-history-note";
-              progress.setAttribute("role", "status");
-              progress.textContent = item.text;
-              cell.appendChild(progress);
-            } else if (item.machine) {
+          for (const item of codexMachineNotes(provider, account, true)) {
+            if (item.machine) {
               const link = document.createElement("a");
               link.className = "quota-history-note";
               link.textContent = item.text + (item.pauseId ? " · 查看恢复" : " · 查看状态与诊断");
