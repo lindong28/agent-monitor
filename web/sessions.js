@@ -63,6 +63,22 @@
       });
     }
     sessionsView.page = Math.max(0, parseInt(params().get("page"), 10) || 0);
+    const clearFilters = qs("#clear-session-filters");
+    clearFilters?.addEventListener("click", () => {
+      const hadServerFilters = Object.values(sessionsView.filters).some(Boolean);
+      for (const filter of SESSION_FILTERS) {
+        sessionsView.filters[filter.key] = "";
+        qs(filter.select).value = "";
+      }
+      search.value = "";
+      sessionsView.search = "";
+      sessionsView.page = 0;
+      sessionsView.dayLimits.clear();
+      sessionsView.expandedDays.clear();
+      search.focus();
+      if (hadServerFilters) load(false);
+      else renderSessions();
+    });
     const initialSort = qs("#sort");
     if (initialSort && params().has("sort")) initialSort.value = params().get("sort");
     const pageCurrent = pageScope();
@@ -223,6 +239,8 @@
   function setSessionFiltersDisabled(disabled) {
     const search = qs("#session-search");
     if (search) search.disabled = disabled;
+    const clearFilters = qs("#clear-session-filters");
+    if (clearFilters) clearFilters.disabled = disabled;
     SESSION_FILTERS.forEach((filter) => {
       const select = qs(filter.select);
       if (select) {
@@ -324,6 +342,10 @@
     replaceCurrentUrl("/sessions?" + listParams);
     const start = sessionsView.page * SESSIONS_PAGE_SIZE;
     const filtering = Boolean(sessionsView.search.trim()) || Object.values(sessionsView.filters).some(Boolean);
+    const reset = qs("#clear-session-filters");
+    if (reset) reset.hidden = !filtering;
+    const panel = qs("#session-list-panel");
+    if (panel) panel.dataset.grouped = String(grouped);
     if (!matched.length) {
       renderSessionState("empty", filtering ? "没有符合筛选条件的会话。" : "此范围内没有会话。");
       qs("#session-count").textContent = filtering ? "找到 0 个匹配会话" : "0 个会话";
@@ -341,11 +363,11 @@
       detailParams.set("session_machine", row.machine || "");
       detailParams.set("session_agent", row.agent_id);
       tr.innerHTML = `
-        <td><span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(row.agent_id)}</span><br><small>${escapeHtml(row.machine || "本机")}</small></td>
+        <td data-label="Agent · 机器"><span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(row.agent_id)}</span><br><small>${escapeHtml(row.machine || "本机")}</small></td>
         <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(row.title || projectLabel(row.project))}</a>${row.title ? `<small>${escapeHtml(projectLabel(row.project))}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${row.agent_id === "codex" ? `<small>${escapeHtml(codexSessionAccountLabel(row.account))}</small>` : ""}</td>
-        <td class="nowrap">${grouped ? escapeHtml(timeOfDay(row.ended_at)) : formatDate(row.ended_at)}</td>
-        <td class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
-        <td class="numeric">${integer(row.tokens)}</td>
+        <td data-label="最近用量" class="nowrap">${grouped ? escapeHtml(timeOfDay(row.ended_at)) : formatDate(row.ended_at)}</td>
+        <td data-label="成本" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
+        <td data-label="token" class="numeric">${integer(row.tokens)}</td>
       `;
       tr.addEventListener("click", (event) => {
         if (!event.target.closest("a, button") && !window.getSelection()?.toString()) tr.querySelector("a").click();

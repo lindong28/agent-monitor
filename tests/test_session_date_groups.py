@@ -12,7 +12,7 @@ function node() {return {children:[],dataset:{},attrs:{},listeners:{},_html:'',
 set innerHTML(v){this._html=v;this.children=[];},get innerHTML(){return this._html;},
 appendChild(v){this.children.push(v);return v;},setAttribute(k,v){this.attrs[k]=v;},
 addEventListener(k,v){this.listeners[k]=v;},focus(){},querySelector(){return this.children[0]?.children[0];},querySelectorAll(){return this.children.filter(c=>c.className==='date-group');}};}
-const ids=['#sessions-body','#sort','#session-count','#page-status','#page-status-top','#page-prev','#page-next','#page-prev-top','#page-next-top'];
+const ids=['#sessions-body','#session-list-panel','#clear-session-filters','#sort','#session-count','#page-status','#page-status-top','#page-prev','#page-next','#page-prev-top','#page-next-top'];
 const nodes=Object.fromEntries(ids.map(id=>[id,node()]));nodes['#sort'].value='time';
 global.document={readyState:'loading',addEventListener(){},querySelector(s){return nodes[s]||null;},createElement(){return node();}};
 global.window={location:{origin:'http://fixture.test',pathname:'/sessions',search:'?range=30d&page=9'},history:{replaceState(a,b,next){window.location.search=new URL(next,window.location.origin).search;}}};
@@ -29,15 +29,17 @@ state.rows=rows;state.page=9;ui.renderSessions();
 assert.equal(state.page,0);assert.equal(new URLSearchParams(window.location.search).get('page'),'0');
 const heads=()=>nodes['#sessions-body'].children.filter(c=>c.className==='date-group'),visible=()=>nodes['#sessions-body'].children.filter(c=>c.className==='session-row');
 assert.equal(heads().length,3);assert.equal(visible().length,100);
+assert.equal(nodes['#session-list-panel'].dataset.grouped,'true');assert.equal(nodes['#clear-session-filters'].hidden,true);
 const more=nodes['#sessions-body'].children.find(c=>c.className==='session-day-more');more.children[0].children[0].listeners.click();assert.equal(visible().length,107);
 assert(heads()[0].children[0].children[0].innerHTML.includes('部分未计价'));assert(heads()[2].children[0].children[0].innerHTML.includes('未知'));
 heads()[0].children[0].children[0].listeners.click();assert.equal(visible().length,0);
 ui.renderSessions();assert.equal(visible().length,0);
-for(const sort of ['cost','tokens']) {nodes['#sort'].value=sort;state.rows=[...rows].reverse();ui.renderSessions();assert.equal(heads().length,0);assert.equal(visible().length,100);assert.equal(visible()[0].dataset.sessionId,'all-unknown');}
+for(const sort of ['cost','tokens']) {nodes['#sort'].value=sort;state.rows=[...rows].reverse();ui.renderSessions();assert.equal(heads().length,0);assert.equal(nodes['#session-list-panel'].dataset.grouped,'false');assert.equal(visible().length,100);assert.equal(visible()[0].dataset.sessionId,'all-unknown');}
 nodes['#sort'].value='time';state.rows=rows;ui.renderSessions();assert.equal(visible().length,0);
 heads()[1].children[0].children[0].listeners.click();assert.equal(visible().length,1);assert(visible()[0].innerHTML.includes('sort=time'));assert(visible()[0].innerHTML.includes('session=zero'));
 nodes['#sessions-body']=node();ui.renderSessions();assert.equal(visible().length,1);
 state.filters.agent='codex';state.rows=rows.slice(0,2);ui.renderSessions();assert(heads()[0].children[0].children[0].innerHTML.includes('2 个会话'));assert.equal(nodes['#session-count'].textContent,'找到 2 个匹配会话');
+assert.equal(nodes['#clear-session-filters'].hidden,false);
 '''
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
