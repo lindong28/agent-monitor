@@ -583,9 +583,15 @@ assert.match(classified,/3 条<\/strong> · Codex 子会话的起始用量/);
 assert.match(classified,/1 条<\/strong> · Codex 会话引用的历史记录/);
 assert.match(classified,/2 条<\/strong> · 旧 Codex 会话/);
 assert.match(classified,/1 条<\/strong> · 同一请求/);
-assert.match(classified,/另有 2 个来源的项目归属/);
+assert.match(classified,/2 个来源的项目归属/);
 assert.match(classified,/agent-monitor rollup blockers/);
 assert.doesNotMatch(classified,/rollup --check|尚未提供原因分类/);
+const blockedOnly=render({...base,statistics:{...base.statistics,scan_complete:true,
+  source_error_count:0,source_error_counts:{},blocked_source_count:2}});
+assert.match(blockedOnly,/项目归属待确认/);
+assert.match(blockedOnly,/agent-monitor rollup blockers/);
+assert.doesNotMatch(blockedOnly,/源扫描不完整|条源错误/);
+assert.match(nodes['#sync-summary'].textContent,/需要关注/);
 const unclassified=render({...base,statistics:{...base.statistics,source_error_count:1,
   source_error_counts:{other:1}}});
 assert.match(unclassified,/其他用量来源异常/);

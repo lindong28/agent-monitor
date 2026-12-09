@@ -19,6 +19,7 @@
         machine.availability === "unreachable" ||
         machine.availability === "unknown" ||
         sourceScanIncomplete(machine) ||
+        machine.statistics?.blocked_source_count > 0 ||
         ["failure", "cleanup_failed", "malformed_result"].includes(machine.last_attempt_outcome)
     );
     const refreshStatus = qs("#refresh-status");
@@ -124,14 +125,10 @@
     const inspect = unknown || counts?.other > 0
       ? "<p>如需逐条核对，可由该机维护者运行 <code>agent-monitor rollup --check</code>，这会重新扫描本机源文件。</p>"
       : "";
-    const blocked = statistics.blocked_source_count;
-    const blockedDetail = Number.isSafeInteger(blocked) && blocked > 0
-      ? `<p>另有 ${integer(blocked)} 个来源的项目归属有待确认，这些用量已计入模型和 Agent 合计，按项目查看时可能缺少相应记录。该机维护者可用 <code>agent-monitor rollup blockers</code> 查看待确认的项目映射。</p>`
-      : "";
     return `<p>${summary}。这是源诊断条数，不是失败调用次数或缺失用量条数。</p>`
       + (lines.length ? `<ul>${lines.join("")}</ul><p>原始记录、父记录或采集器发生变化后，原机会在正常采集时自动复查，结果随新快照更新。</p>` : "")
       + (unknown ? "<p>本次快照尚未提供原因分类。下一份带分类的原机快照到达后会显示明细。</p>" : "")
-      + blockedDetail + inspect;
+      + inspect;
   }
 
   function renderMachineStatus(machine, expanded = false) {
@@ -161,6 +158,9 @@
     }
     const incompleteScan = sourceScanIncomplete(machine);
     if (incompleteScan) chips.push(statusChip("warn", "源扫描不完整"));
+    const blocked = machine.statistics?.blocked_source_count;
+    const projectBlocked = Number.isSafeInteger(blocked) && blocked > 0;
+    if (projectBlocked) chips.push(statusChip("warn", "项目归属待确认"));
     const facts = [];
     const observedAt = machine.statistics?.observed_at || machine.generated_at;
     facts.push(observedAt ? updatedText(observedAt) : "尚无数据");
@@ -198,6 +198,10 @@
     }
     if (incompleteScan) consequence += `${consequence ? " " : ""}已采集数据保留；该快照的源扫描不完整，统计可能不完整。`;
     const scanDetail = incompleteScan ? renderSourceDiagnostics(machine.statistics) : "";
+    const blockedDetail = projectBlocked
+      ? `<p>${integer(blocked)} 个来源的项目归属有待确认，这些用量已计入模型和 Agent 合计，按项目查看时可能缺少相应记录。该机维护者可用 <code>agent-monitor rollup blockers</code> 查看待确认的项目映射。</p>`
+      : "";
+
     const consequenceElement = consequence
       ? `<div class="sync-machine-reason">${escapeHtml(consequence)}</div>`
       : "";
@@ -205,7 +209,7 @@
       <div class="sync-machine-title"><strong>${escapeHtml(machine.name)}</strong><span class="sync-chips">${chips.join("")}</span></div>
       <div class="sync-machine-time">${facts.join(" · ")}</div>
       ${consequenceElement}
-      <details class="note-disclosure" data-machine="${escapeHtml(machine.name)}" ${expanded ? "open" : ""}><summary>采集详情</summary>${observedAt ? `<p>数据更新于 ${formatDate(observedAt)}</p>` : ""}${scanDetail}<p>${qualityDetail}。结束标记不保证最终用量完整。</p>${machine.reason ? `<p>${escapeHtml(machine.reason)}</p>` : ""}</details>
+      <details class="note-disclosure" data-machine="${escapeHtml(machine.name)}" ${expanded ? "open" : ""}><summary>采集详情</summary>${observedAt ? `<p>数据更新于 ${formatDate(observedAt)}</p>` : ""}${scanDetail}${blockedDetail}<p>${qualityDetail}。结束标记不保证最终用量完整。</p>${machine.reason ? `<p>${escapeHtml(machine.reason)}</p>` : ""}</details>
     </article>`;
   }
 
