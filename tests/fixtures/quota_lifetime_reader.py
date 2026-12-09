@@ -1,18 +1,28 @@
 """Real isolated child/helper; synthetic reading, no provider or credential IO."""
 import json
 import os
+import select
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from agent_monitor.quota import quota_refresh as qr
 
 root = Path(os.environ["LIFETIME_TEST_ROOT"])
+deadline = float(sys.argv[3])
 if os.environ["LIFETIME_TEST_MODE"] == "delayed_start":
-    time.sleep(1.0)
-with qr._reader_lifetime(int(sys.argv[2]), float(sys.argv[3])):
+    def record_wait(readers, writers, errors, timeout):
+        remaining_at_select = deadline - time.monotonic()
+        (root / "reader-wait.json").write_text(json.dumps([remaining_at_select, timeout, remaining_at_entry]))
+        return select.select(readers, writers, errors, timeout)
+
+    qr.select = SimpleNamespace(select=record_wait)
+    time.sleep(.25)
+    remaining_at_entry = deadline - time.monotonic()
+with qr._reader_lifetime(int(sys.argv[2]), deadline):
     json.load(sys.stdin)  # Normal EOF must not end the lifetime.
     helper_code = "import time; print('ready', flush=True); time.sleep(20)"
     if os.environ["LIFETIME_TEST_MODE"] == "stuck_cleanup":

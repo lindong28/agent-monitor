@@ -37,9 +37,8 @@ class QuotaLifetimeTests(unittest.TestCase):
         for mode in ('normal', 'parent_dead', 'deadline', 'delayed_start', 'stuck_cleanup'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                env = dict(os.environ, HOME=directory, LIFETIME_TEST_ROOT=directory, LIFETIME_TEST_MODE=mode,
-                           PYTHONDONTWRITEBYTECODE='1')
-                started = time.monotonic()
+                env = dict(os.environ, HOME=directory, CODEX_HOME=str(root / '.codex'),
+                           LIFETIME_TEST_ROOT=directory, LIFETIME_TEST_MODE=mode, PYTHONDONTWRITEBYTECODE='1')
                 parent = subprocess.Popen([sys.executable, '-c', PARENT, str(ROOT)], env=env,
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
@@ -52,8 +51,10 @@ class QuotaLifetimeTests(unittest.TestCase):
                         parent.kill()
                     output, _ = parent.communicate(timeout=6)
                     if mode == "delayed_start":
-                        # Restarting the 1.5s budget after the 1s delay takes >2.5s.
-                        self.assertLess(time.monotonic() - started, 2.2)
+                        # The wait is computed between guard entry and select, from the parent's deadline.
+                        at_select, timeout, at_entry = json.loads((root / 'reader-wait.json').read_text())
+                        self.assertGreaterEqual(timeout, at_select)
+                        self.assertLessEqual(timeout, at_entry)
                     end = time.monotonic() + 4
                     while not (root / 'helper-reaped').exists() and time.monotonic() < end:
                         time.sleep(.01)
