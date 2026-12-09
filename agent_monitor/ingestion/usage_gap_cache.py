@@ -9,7 +9,7 @@ _CACHE_ONLY_FINGERPRINT = "3a0c3bda847a17000c5b588a7f87512323cbabe1476c388a6d5d0
 # This exact reader additionally repairs only previously tagged counter gaps.
 # usage_archive rejects both older counter-gap proofs once. Other parser
 # changes (including combined releases) need their own compatibility review.
-_RESPONSE_COUNTER_FINGERPRINT = "62a8acebc1dc6c3d658754a059bda4c3fcad4011992c17253c661abb1f863ef9"
+_RESPONSE_COUNTER_FINGERPRINT = "4b98f5ae7c0a695c2172f81cde2d6c31e794cb887932a92e9bc95a90475d097a"
 
 
 def compatible_fingerprint(fingerprint):

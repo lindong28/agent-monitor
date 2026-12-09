@@ -86,3 +86,19 @@ class CodexResponseUsageTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual([(e.input_tokens, e.cache_read_tokens, e.output_tokens) for e in entries],
                          [(0, 0, 0), (0, 10, 1), (20, 30, 5)])
+
+    def test_every_evidence_vector_rejects_float_and_boolean_tokens(self):
+        for invalid in (10.0, True):
+            for selected in range(4):
+                with self.subTest(invalid=repr(invalid), vector=selected):
+                    rows = response_rows()
+                    valid = usage(100, 80, 1 if invalid is True else 10)
+                    vectors = [dict(valid) for _ in range(4)]
+                    vectors[selected]["output_tokens"] = invalid
+                    rows[2]["payload"]["usage"] = vectors[0]
+                    rows[2]["payload"]["thread_token_usage"] = vectors[1]
+                    rows[3]["payload"]["info"]["total_token_usage"] = vectors[2]
+                    rows[3]["payload"]["info"]["last_token_usage"] = vectors[3]
+                    entries, errors = self.parse(rows)
+                    self.assertNotIn("token-count:4", [entry.request_id for entry in entries])
+                    self.assertTrue(any("no measurable counter" in e["error"] for e in errors))

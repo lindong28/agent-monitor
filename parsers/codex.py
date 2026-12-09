@@ -481,18 +481,22 @@ def parse_file(path, models=None, source_errors=None, history=None):
 
 def _first_response_usage(record, total, last):
     """Require agreement of response, thread cumulative and legacy counters."""
-    usage = record.get("usage")
-    if not isinstance(usage, dict) or not (usage == record.get("thread_token_usage") == total == last):
-        return False
-    if not _valid_fork_usage(usage, usage):
-        return False
     # Do not coerce malformed fields or assume new usage categories are free.
+    # Validate each witness before equality: Python equates 10.0 with 10 and
+    # True with 1, so agreement alone cannot establish integer evidence.
+    vectors = (record.get("usage"), record.get("thread_token_usage"), total, last)
     fields = {"input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
               "reasoning_output_tokens", "total_tokens"}
-    if any(key not in fields or type(value) is not int or value < 0 for key, value in usage.items()):
-        return False
-    return (usage.get("total_tokens", _usage_total(usage)) == _usage_total(usage)
-            and usage.get("reasoning_output_tokens", 0) <= usage["output_tokens"])
+    for usage in vectors:
+        if not isinstance(usage, dict) or any(
+                key not in fields or type(value) is not int or value < 0 for key, value in usage.items()):
+            return False
+        if not _valid_fork_usage(usage, usage):
+            return False
+        if (usage.get("total_tokens", _usage_total(usage)) != _usage_total(usage)
+                or usage.get("reasoning_output_tokens", 0) > usage["output_tokens"]):
+            return False
+    return all(usage == vectors[0] for usage in vectors[1:])
 
 
 def _valid_fork_usage(last, total):
