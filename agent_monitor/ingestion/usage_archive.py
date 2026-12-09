@@ -253,7 +253,7 @@ class UsageArchive:
 
     def collect(self, paths, parser, signature_for, source_errors, bucket_timezone,
                 force_reload=False, now=None, session_metadata=(), session_metadata_transform=None,
-                *, prepare=None, deferred_paths=()):
+                *, prepare=None, deferred_paths=(), copy_context=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=30)) as conn:
             with conn:
@@ -342,5 +342,10 @@ class UsageArchive:
                                  [(row["agent_id"], row["session_id"], json.dumps(row, sort_keys=True)) for row in self.session_metadata])
                 result = (prepare(conn), authority) if prepare is not None else self._read(conn)
                 if prepare is not None and hasattr(result[0], "scan_complete"):
+                    if copy_context is not None:
+                        from . import fork_usage
+                        fork_usage.prepare(conn, result[0], self.session_metadata, copy_context)
                     _bind_collected_projection(conn, result[0], current)
+                    if copy_context is not None:
+                        fork_usage.bind(conn, result[0])
             return result

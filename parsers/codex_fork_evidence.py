@@ -3,13 +3,15 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 
 _VERSIONS = {"0.144.3", "0.144.4", "0.144.6", "0.147.0"}
-_READER = "legacy-fork-usage/1"
+_READER = "legacy-fork-usage/2"
 # The native recorder serializes the envelope before the payload. Skip
 # unrelated bodies (including message text) without decoding them.
 _ROW = re.compile(rb'^\s*\{\s*(?:"timestamp"\s*:\s*"[^"]+"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"([^"]+)"\s*,\s*"payload"\s*:\s*\{')
@@ -79,18 +81,30 @@ def _read(path, *, child):
     last_total = None
     if not stat.S_ISREG(path.stat().st_mode):
         return None
-    with path.open("rb") as handle:
+    # Validate opaque JSON as a boolean without decoding message content into
+    # the proof reader. The collector already requires SQLite JSON support.
+    with path.open("rb") as handle, closing(sqlite3.connect(":memory:")) as validator:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             return None
         for number, line in enumerate(handle, 1):
             match = _ROW.match(line)
             if not match:
-                return None
+                raise OSError(f"unreadable rollout envelope at line {number}")
             kind = match[1]
+            event = _EVENT.match(line, match.end()) if kind == b"event_msg" else None
+            if kind in (b"session_meta", b"turn_context") or event:
+                try:
+                    payload = json.loads(line)["payload"]
+                except (KeyError, ValueError, TypeError, RecursionError) as exc:
+                    raise OSError(f"unreadable rollout record at line {number}") from exc
+                if not isinstance(payload, dict):
+                    raise OSError(f"unreadable rollout payload at line {number}")
+            elif not validator.execute("SELECT json_valid(CAST(? AS TEXT))", (line,)).fetchone()[0]:
+                raise OSError(f"unreadable rollout record at line {number}")
             if number == 1:
                 if kind != b"session_meta":
                     return None
-                header = json.loads(line)["payload"]
+                header = payload
                 owner = _identity(header.get("id"))
                 if not owner or not path.stem.endswith(owner):
                     return None
@@ -104,12 +118,12 @@ def _read(path, *, child):
             if kind == b"session_meta":
                 # Some full-history forks retain their parent's session_meta
                 # immediately after their own header.
-                inherited = json.loads(line)["payload"]
+                inherited = payload
                 if (not child or number != 2 or inherited.get("id") != legacy_parent(header)
                         or not _is_root(inherited)):
                     return None
             elif kind == b"turn_context":
-                turn = _identity(json.loads(line)["payload"].get("turn_id"))
+                turn = _identity(payload.get("turn_id"))
                 if turn:
                     turns.add(turn)
                 context = (number, turn)
@@ -128,10 +142,8 @@ def _read(path, *, child):
                     return header, tokens, turns, turn
                 return None
             elif kind == b"event_msg":
-                event = _EVENT.match(line, match.end())
                 if not event:
                     continue
-                payload = json.loads(line)["payload"]
                 if event[1] == b"task_started":
                     turn = _identity(payload.get("turn_id"))
                     if turn:
@@ -153,7 +165,9 @@ def _read(path, *, child):
                 eligible = current > 0 and current != last_total
                 tokens.append((digest, turn, number, eligible))
                 last_total = current
-    if child or owner is None:
+    if owner is None:
+        raise OSError("rollout has no readable header")
+    if child:
         return None
     return header, tokens, turns, None
 
@@ -171,7 +185,9 @@ class CopiedUsageResolver:
         parent = candidates[0]
         stamp = _stamp(parent)
         child_stamp = _stamp(child)
-        if not stamp or not child_stamp or stamp[:2] == child_stamp[:2]:
+        if not stamp or not child_stamp:
+            raise OSError("enumerated rollout is unavailable")
+        if stamp[:2] == child_stamp[:2]:
             return {}
         current = _read(child, child=True)
         if _stamp(child) != child_stamp:

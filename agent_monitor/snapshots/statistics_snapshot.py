@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import fields
 from datetime import date, datetime, timedelta, timezone
 import json
+from itertools import tee
 import math
 from pathlib import Path
 import sqlite3
@@ -36,10 +37,10 @@ class StatisticsSnapshotError(ValueError):
 
 def ensure_retained(previous_path, candidate_path):
     """A source reset or exporter downgrade must not erase centrally saved events."""
-    previous = read_snapshot(previous_path)
+    previous = read_snapshot(previous_path, retained=True)
     if previous["state"] != "available":
         return
-    candidate = read_snapshot(candidate_path)
+    candidate = read_snapshot(candidate_path, retained=True)
     if candidate["state"] != "available":
         raise StatisticsSnapshotError("exporter omitted previously collected statistics; last successful data retained")
     if _parse_timestamp(candidate["observed_at"]) < _parse_timestamp(previous["observed_at"]):
@@ -132,10 +133,21 @@ def _write_snapshot_content(snapshot_path, loaded_entries, *, observed_at=None):
         usage.append(json.dumps(row, allow_nan=False, sort_keys=True))
     _validate_meta(meta)
     _write_encoded_content(snapshot_path, meta, usage, sessions,
+                           copy_positions=_copy_positions(getattr(loaded_entries, "session_usage_copies", {}),
+                                                          (e.dedup_key for e in entries)),
                            source_counts=source_error_counts(getattr(loaded_entries, "source_errors", ())))
 
 
-def _write_encoded_content(snapshot_path, meta, usage, sessions, *, source_counts=None):
+def _copy_positions(pairs, keys):
+    if not pairs:
+        return ()
+    wanted = pairs.keys() | set(pairs.values())
+    positions = {key: i for i, key in enumerate(keys) if key in wanted}
+    return [(positions[key], positions[original]) for key, original in pairs.items()
+            if key in positions and original in positions]
+
+
+def _write_encoded_content(snapshot_path, meta, usage, sessions, *, source_counts=None, copy_positions=()):
     with closing(sqlite3.connect(str(snapshot_path))) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS rollup_meta (key TEXT PRIMARY KEY, value TEXT)")
         counts = validated_counts(source_counts, meta["source_error_count"])
@@ -154,6 +166,10 @@ def _write_encoded_content(snapshot_path, meta, usage, sessions, *, source_count
                              ((index, row if name == "statistics_usage" else
                                json.dumps(row, allow_nan=False, sort_keys=True))
                               for index, row in enumerate(rows)))
+        conn.execute("DROP TABLE IF EXISTS session_usage_copies")
+        if copy_positions:
+            conn.execute("CREATE TABLE session_usage_copies (position INTEGER PRIMARY KEY, original INTEGER NOT NULL)")
+            conn.executemany("INSERT INTO session_usage_copies VALUES(?,?)", copy_positions)
         _create_usage_indexes(conn)
 
 
@@ -220,7 +236,7 @@ def _parse_timestamp(value):
     return result
 
 
-def read_snapshot(snapshot_path, *, validate_only=False):
+def read_snapshot(snapshot_path, *, validate_only=False, retained=False):
     """Validate and return statistics; legacy snapshots explicitly lack coverage."""
     try:
         with closing(sqlite3.connect(Path(snapshot_path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
@@ -249,13 +265,25 @@ def read_snapshot(snapshot_path, *, validate_only=False):
             if {name for name, _ in objects} != expected_tables:
                 raise ValueError("statistics version/table mismatch")
             meta.pop("gateway", None)  # v1 raw Gateway rows are retired; outer digest still binds them.
-            payloads = (row[0] for row in conn.execute("SELECT payload FROM statistics_usage ORDER BY position"))
+            copies = {}
+            if table_exists(conn, "session_usage_copies"):
+                for pos, original in conn.execute("SELECT position,original FROM session_usage_copies"):
+                    if type(pos) is not int or type(original) is not int or pos in copies:
+                        raise ValueError("invalid or repeated session copy position")
+                    copies[pos] = original
+            endpoints = copies.keys() | set(copies.values())
+            proof_rows = {}
+            usage_rows = conn.execute("SELECT position,payload FROM statistics_usage ORDER BY position")
             counts = dict.fromkeys(USAGE_QUALITIES, 0)
             entries = []
-            for entry in _iter_usage_payloads(payloads, meta["version"]):
+            positions, payloads = tee(usage_rows)
+            decoded = _iter_usage_payloads((payload for _, payload in payloads), meta["version"])
+            for (position, _), entry in zip(positions, decoded):
+                if position in endpoints:
+                    proof_rows[position] = vars(entry)
                 if entry.agent_id == "claude-code":
                     counts[entry.usage_quality] += 1
-                if not validate_only:
+                if not validate_only and (retained or position not in copies):
                     entries.append(entry)
             if meta["version"] >= 3 and meta["usage_quality_counts"] != counts:
                 raise ValueError("usage quality counts disagree with retained observations")
@@ -263,6 +291,22 @@ def read_snapshot(snapshot_path, *, validate_only=False):
             sessions = [validate_session(row) for row in rows.get("statistics_sessions", [])]
             if len({(r["agent_id"], r["session_id"]) for r in sessions}) != len(sessions):
                 raise ValueError("duplicate session metadata")
+            if copies:
+                from agent_monitor.ingestion.fork_usage import same_usage
+                index = SessionIndex(sessions)
+                owners = index.metadata
+                if endpoints != proof_rows.keys():
+                    raise ValueError("missing copy endpoint")
+                for pos, source in copies.items():
+                    row, orig = proof_rows[pos], proof_rows[source]
+                    child = owners.get(("codex", row["session_id"]), {})
+                    parent = owners.get(("codex", orig["session_id"]), {})
+                    if (pos == source or row["agent_id"] != "codex" or orig["agent_id"] != "codex"
+                            or not child or child["relation"] != "child" or not parent
+                            or index.status(("codex", row["session_id"])) in ("cycle", "conflict")
+                            or child.get("parent_session_id") != orig["session_id"]
+                            or child.get("account") != parent.get("account") or not same_usage(row, orig)):
+                        raise ValueError("invalid session copy endpoints")
             if validate_only:
                 return
             meta["source_error_counts"] = _read_source_error_counts(conn, meta)
@@ -344,6 +388,8 @@ def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None
         # payloads spills large JSON records into SQLite's temporary B-tree.
         # The outer primary-key lookup retains the original position order.
         selection = (" WHERE position IN (SELECT position FROM statistics_usage" + where + ")") if clauses else ""
+        if table_exists(conn, "session_usage_copies"):
+            selection += (" AND " if selection else " WHERE ") + "position NOT IN (SELECT position FROM session_usage_copies)"
         columns = ("position, payload, json_extract(payload, '$.agent_id', '$.session_id')"
                    if identities else "payload")
         yield meta, sessions, conn.execute(

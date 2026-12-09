@@ -276,7 +276,8 @@ def _run_locked(window_days, db_path, entries_loader, now):
                 """,
                 (current.isoformat(),),
             )
-            frozen_usage.record(conn, getattr(loaded_entries, "copied_usage_buckets", None), history_authoritative_from)
+            frozen_usage.record(conn, getattr(loaded_entries, "copied_usage_buckets", None),
+                                history_authoritative_from)
             projection = getattr(loaded_entries, "collected_projection_id", None)
             if projection is None:
                 conn.execute("DELETE FROM rollup_meta WHERE key='collected_statistics_v1'")

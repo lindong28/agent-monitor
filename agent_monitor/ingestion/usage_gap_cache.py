@@ -10,15 +10,15 @@ _CACHE_ONLY_FINGERPRINT = "3a0c3bda847a17000c5b588a7f87512323cbabe1476c388a6d5d0
 # usage_archive rejects both older counter-gap proofs once. Other parser
 # changes (including combined releases) need their own compatibility review.
 _RESPONSE_COUNTER_FINGERPRINT = "4b98f5ae7c0a695c2172f81cde2d6c31e794cb887932a92e9bc95a90475d097a"
-# Identity policy and post-commit blocker recovery change only the project
-# projection. Raw parsing stays identical to the reviewed response reader.
-_PROJECT_IDENTITY_FINGERPRINT = "c2d1a1b162194a1c0f37e4535baf210d8f29d63850a4af87f0aba272ce85a60e"
+# This release changes project attribution and the session projection after
+# raw parsing. Known counter gaps retain their targeted reparse path.
+_PROJECTION_FINGERPRINT = "c12dfdc5927ea686fb85dbb4b7d9b1f047d1bf1a78c74f7ff627cfd1815235b0"
 
 
 def compatible_fingerprint(fingerprint):
-    return (_PREVIOUS_FINGERPRINT
-            if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT,
-                               _PROJECT_IDENTITY_FINGERPRINT) else fingerprint)
+    if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT):
+        return _PREVIOUS_FINGERPRINT
+    return fingerprint
 
 
 def _readable_stamp(path):

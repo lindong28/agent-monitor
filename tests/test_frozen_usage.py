@@ -1,11 +1,13 @@
 """A frozen cost cannot be repaired by subtracting individual session estimates."""
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
 import sqlite3
 
 from agent_monitor.accounting import rollup
+from agent_monitor.accounting.usage_projection import PreparedRollup
 from agent_monitor.contracts.usage import LoadedEntries, UsageEntry
 from agent_monitor.snapshots import exporter, generation
 from agent_monitor.views.overview import OverviewView
@@ -125,12 +127,73 @@ class FrozenUsageTests(ArtifactTestCase):
         self.assertEqual(project["excluded_rollup_dates"], ["2026-07-01"])
         self.assertEqual(rollup.filter_options(db_path=self.db)["project"], ["clean", "one", "two"])
 
-    def test_old_loader_preserves_labels_and_new_evidence_can_release_them(self):
+    def test_withdrawn_evidence_cannot_restore_the_frozen_values(self):
         original = LoadedEntries(self.entries, history_authoritative_from="2026-07-03")
         self.collect(original)
-        self.assertEqual(rollup.query_grouped([], "messages", db_path=self.db)["rows"][0]["value"], 4)
         self.entries.copied_usage_buckets.clear()
         self.collect(self.entries)
-        restored = rollup.query_grouped([], "cost", db_path=self.db)
-        self.assertNotIn("excluded_rollup_dates", restored)
-        self.assertEqual(restored["rows"][0]["value"], 339)
+        snapshot = self.export()
+        for path in (self.db, snapshot):
+            trusted = rollup.query_grouped(["project"], "cost", db_path=path)
+            self.assertEqual(trusted["excluded_rollup_dates"], ["2026-07-01"])
+            self.assertEqual(sum(row["value"] for row in trusted["rows"]), 36)
+        # A changed total alone cannot prove which physical child rows survived.
+        self.entries.history_authoritative_from = "2026-07-01"
+        self.entries[:3] = [entry("2026-07-01", "alpha", "one", 2)]
+        self.collect(self.entries)
+        rebuilt = rollup.query_grouped([], "cost", db_path=self.db)
+        self.assertEqual(rebuilt["excluded_rollup_dates"], ["2026-07-01"])
+        self.assertEqual(rebuilt["rows"][0]["value"], 36)
+
+    def test_partial_and_full_project_rebuilds_preserve_the_marked_buckets(self):
+        self.entries.copied_usage_buckets.clear()
+        self.entries.history_authoritative_from = "2026-07-01"
+        self.entries.blocked_sources = ["holding-source"]
+        self.entries.history_authoritative_projects = {"one", "clean"}
+        self.entries[:3] = [entry("2026-07-01", "alpha", "one", 2),
+                            entry("2026-07-01", "beta", "one", 4)]
+        self.collect(self.entries)
+        partial = rollup.query_grouped([], "cost", db_path=self.db)
+        self.assertEqual(partial["excluded_rollup_dates"], ["2026-07-01"])
+        self.assertEqual(partial["rows"][0]["value"], 36)
+        kept = rollup.query_grouped([], "cost", db_path=self.db, models=["gamma"])
+        self.assertEqual(kept["rows"][0]["value"], 5)
+        self.assertNotIn("excluded_rollup_dates", kept)
+        self.entries.blocked_sources.clear()
+        self.collect(self.entries)
+        rebuilt = rollup.query_grouped([], "cost", db_path=self.db)
+        self.assertEqual(rebuilt["excluded_rollup_dates"], ["2026-07-01"])
+        self.assertEqual(rebuilt["rows"][0]["value"], 36)
+
+    def test_archived_parent_and_copy_stay_out_through_authority_and_later_replay(self):
+        day = "2026-07-20"
+        key = (day, "codex", "alpha")
+        parent = replace(entry(day, "alpha", "p", 1), session_id="parent", message_id="parent-line")
+        child = replace(parent, session_id="child", message_id="child-line")
+        clean = entry(day, "beta", "p", 3)
+        source = self.root / "copied.db"
+
+        def check(entries, floor, pairs, expected_raw, *, prepared=False):
+            batch = LoadedEntries(entries, history_authoritative_from=floor)
+            batch.session_usage_copies = pairs
+            batch.copied_usage_buckets = {key} if pairs else set()
+            if prepared:
+                batch = PreparedRollup(rollup._bucket_entries(batch), rollup._bucket_usage_entries(batch),
+                                       {"history_authoritative_from": floor,
+                                        "copied_usage_buckets": batch.copied_usage_buckets})
+            rollup.run(db_path=source, entries_loader=lambda: batch,
+                       now=lambda: datetime(2026, 7, 20, tzinfo=timezone.utc))
+            with closing(sqlite3.connect(source)) as conn:
+                value = conn.execute("SELECT SUM(cost_usd) FROM daily_usage_rollup").fetchone()[0]
+                self.assertEqual(value, expected_raw)
+            result = rollup.query_grouped(["model"], "cost", db_path=source)
+            self.assertEqual([(r["key"], r["value"]) for r in result["rows"]], [(["beta"], 3)])
+            self.assertEqual(result["excluded_rollup_dates"], [day])
+
+        pairs = {child.dedup_key: parent.dedup_key}
+        check([parent, child, clean], "2026-09-10", pairs, 5)
+        check([parent, child, clean], day, pairs, 5, prepared=True)
+        check([parent, child, clean], day, {}, 5)
+        check([parent, clean], day, {}, 4)
+        check([clean], day, {}, 3, prepared=True)
+        check([parent, child, clean], day, {}, 5, prepared=True)

@@ -86,6 +86,8 @@ def write_snapshot(db_path, snapshot_path, max_age):
             "SELECT dedup_key, attributed, json_extract(entry, '$.o') FROM prepared_usage")}
         raw = detail.execute("SELECT dedup_key, entry FROM usage_events").fetchall()
         sessions = [row[0] for row in detail.execute("SELECT metadata FROM usage_sessions")]
+        from agent_monitor.ingestion.fork_usage import saved_pairs
+        copies = saved_pairs(detail)
 
     counts = {"observed": 0, "incomplete": 0, "unknown": 0}
     ordered = []
@@ -110,4 +112,5 @@ def write_snapshot(db_path, snapshot_path, max_age):
                 usage_quality_counts=counts)
     statistics._write_encoded_content(snapshot_path, meta, (item[3] for item in ordered),
                                       (json.loads(item) for item in sessions),
-                                      source_counts=receipt.get("source_error_counts"))
+                                      source_counts=receipt.get("source_error_counts"),
+                                      copy_positions=statistics._copy_positions(copies, (item[2] for item in ordered)))

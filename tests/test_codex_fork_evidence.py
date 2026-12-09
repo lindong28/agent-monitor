@@ -65,9 +65,11 @@ class LegacyForkEvidenceTests(unittest.TestCase):
 
     def test_missing_multiple_or_different_lineage_sources(self):
         p, c = self.files([context(TURN), count(9)], [context(TURN), count(9)])
-        for parents in ([], [p, p], [self.root / "missing"], [c]):
+        for parents in ([], [p, p], [c]):
             with self.subTest(parents=parents):
                 self.assertEqual(self.resolver.pairs(c, parents), {})
+        with self.assertRaises(OSError):
+            self.resolver.pairs(c, [self.root / "missing"])
         wrong = self.write(OTHER, [("session_meta", {"id": OTHER}), context(TURN), count(9)])
         self.assertEqual(self.resolver.pairs(c, [wrong]), {})
 
@@ -154,3 +156,24 @@ class LegacyForkEvidenceTests(unittest.TestCase):
         with patch.object(evidence, "_read", side_effect=changing):
             with self.assertRaisesRegex(OSError, "changed"):
                 self.resolver.pairs(c, [p])
+
+    def test_partial_parent_is_unknown_then_recovers_or_refutes(self):
+        original = [context(TURN), count(9)]
+        p, c = self.files(original, original)
+        expected = self.resolver.pairs(c, [p])
+        self.assertEqual(len(expected), 1)
+        good = p.read_bytes()
+        for damaged in (b'{"timestamp":', b'{"type":"event_msg","payload":{"type":"token_count",',
+                        b'{"type":"turn_context","payload":{},"payload":null}\n',
+                        b'{"type":"response_item","payload":{"type":"message","content":[x]}}\n'):
+            with self.subTest(damaged=damaged):
+                p.write_bytes(good + damaged)
+                with self.assertRaises(OSError):
+                    self.resolver.pairs(c, [p])
+                p.write_bytes(good)
+                self.assertEqual(self.resolver.pairs(c, [p]), expected)
+        p.write_bytes(b"")
+        with self.assertRaises(OSError):
+            self.resolver.pairs(c, [p])
+        self.write(PARENT, [context(OTHER), count(9)])
+        self.assertEqual(self.resolver.pairs(c, [p]), {})

@@ -9,23 +9,31 @@ TABLE = "excluded_usage_buckets"
 
 
 def record(conn, observed, authoritative_from):
-    if observed is None or authoritative_from is None:
-        return
-    frozen = sorted(key for key in observed if key[0] < authoritative_from)
+    frozen = {key for key in (observed or ()) if authoritative_from and key[0] < authoritative_from}
     exists = table_exists(conn, TABLE)
     if not frozen and not exists:
         return
+    previous = set()
+    if exists:
+        previous = {tuple(row) for row in conn.execute(
+            "SELECT date,agent_id,model,project FROM excluded_usage_buckets")}
+    prior_projects = {}
+    for day, agent, model, project in previous:
+        prior_projects.setdefault((day, agent, model), set()).add(project)
+
     markers = set()
-    for key in frozen:
-        projects = conn.execute(
-            "SELECT project FROM daily_rollup WHERE date=? AND agent_id=? AND model=?", key
-        ).fetchall()
-        if projects:
-            markers.update((*key, project) for (project,) in projects)
-        elif conn.execute(
-            "SELECT 1 FROM daily_usage_rollup WHERE date=? AND agent_id=? AND model=?", key
-        ).fetchone():
-            markers.add((*key, ""))
+    # Replaying the archive can reintroduce the same physical child after a
+    # date becomes authoritative, even if an intervening import emptied it.
+    for key in frozen | prior_projects.keys():
+        projects = {row[0] for row in conn.execute(
+            "SELECT project FROM daily_rollup WHERE date=? AND agent_id=? AND model=?", key)}
+        if not projects:
+            projects = prior_projects.get(key, set())
+            if not projects and conn.execute(
+                "SELECT 1 FROM daily_usage_rollup WHERE date=? AND agent_id=? AND model=?", key
+            ).fetchone():
+                projects = {""}
+        markers.update((*key, project) for project in projects)
     if not exists:
         if not markers:
             return
@@ -33,7 +41,6 @@ def record(conn, observed, authoritative_from):
             "CREATE TABLE excluded_usage_buckets (date TEXT NOT NULL, agent_id TEXT NOT NULL, "
             "model TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(date,agent_id,model,project))"
         )
-    previous = {tuple(row) for row in conn.execute("SELECT date,agent_id,model,project FROM excluded_usage_buckets")}
     if previous != markers:
         conn.execute("DELETE FROM excluded_usage_buckets")
         conn.executemany("INSERT INTO excluded_usage_buckets VALUES (?,?,?,?)", sorted(markers))

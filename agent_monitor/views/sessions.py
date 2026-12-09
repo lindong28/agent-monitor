@@ -8,6 +8,7 @@ from agent_monitor import hub_config as hub
 from agent_monitor.snapshots import statistics_snapshot
 from agent_monitor.snapshots import sync
 from agent_monitor.views.session_cache import SessionCache
+from agent_monitor.ingestion.fork_usage import session_entries
 from agent_monitor.views.conversation_cache import ConversationCache
 from agent_monitor.contracts.session import SessionIndex
 from agent_monitor.contracts.project import canonical_project
@@ -139,7 +140,7 @@ class SessionsView:
                                 self.session_cache.put(current, query, time_range, (), result)
                     merge(result)
         else:
-            merge(collect(self.usage_source.load_all_entries(), self.machines.load_machine_config().self_machine.name))
+            merge(collect(session_entries(self.usage_source.load_all_entries()), self.machines.load_machine_config().self_machine.name))
         sort = first(query, "sort", "time")
         sessions.sort(key=lambda row: session_sort_key(row, sort),
                       reverse=first(query, "order", "desc") != "asc")
@@ -172,7 +173,7 @@ class SessionsView:
                     {key: value for key, value in query.items() if key != "project"})
                 aliases = (getattr(current, "meta", None) or {}).get("aliases")
         else:
-            entries = self.usage_source.load_all_entries()
+            entries = session_entries(self.usage_source.load_all_entries())
         index = SessionIndex(getattr(entries, "session_metadata", ()))
         keys = {(entry.agent_id, entry.session_id) for entry in entries if entry.session_id == session_id and (not agent or entry.agent_id == agent)}
         keys.update(key for key in index.metadata if key[1] == session_id and (not agent or key[0] == agent))

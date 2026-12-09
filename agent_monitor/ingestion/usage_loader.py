@@ -123,6 +123,7 @@ class UsageLoader:
             home_paths, _, home_roots = homes.setdefault(state_db, ([], account, set()))
             home_roots.add(root)
             home_paths.extend(path for path in paths if path.is_relative_to(root))
+        copy_homes = []
         for state_db, (source_paths, account, home_roots) in homes.items():
             error_count = len(source_errors)
             accepted, models, history = self.codex_source_context(source_paths, state_db, source_errors)
@@ -134,6 +135,7 @@ class UsageLoader:
             for path in accepted:
                 contexts[path] = (models, history, complete)
             metadata = codex.session_metadata(history, models)
+            copy_homes.append((history, complete))
             for row in metadata:
                 row["account"] = None if links.excludes(row["session_id"]) else account
             sessions.extend(metadata)
@@ -167,7 +169,9 @@ class UsageLoader:
             archive.session_metadata = links.apply(merge_metadata(archive.session_metadata, sessions))
             entries = MtimeCache(lambda: paths, parse).load(source_errors=source_errors)
             return self.deduped(list(entries) + retained, source_errors), authority
+        from .fork_usage import source_context
         return archive.collect(paths, parse, signature_for, source_errors, USAGE_TIMEZONE,
+                               copy_context=source_context(copy_homes, links),
                                force_reload=force_reload, session_metadata=sessions,
                                session_metadata_transform=links.apply, prepare=prepare, deferred_paths=deferred_paths)
 
