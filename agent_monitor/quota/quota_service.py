@@ -292,6 +292,19 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     # There are two independent provider endpoints, each with one bounded child.
     with ThreadPoolExecutor(max_workers=2) as pool:
         result = dict(pool.map(read, ("claude", "codex")))
+    from agent_monitor import hub_config
+    native_codex = result.get('codex')
+    if native_codex and native_codex.get('account_id'):
+        from agent_monitor.quota import quota_settings
+        disabled_accounts, eligibility_error = quota_settings.disabled_status(root)
+        disabled = None if eligibility_error else (native_codex['account_id'], str(native_codex.get('account_label', '')).casefold()) in disabled_accounts
+        native_codex['quota_update'] = {
+            'profile': None, 'native': True, 'last_used_at': None, 'usage_pending': None,
+            'usage_error': None, 'fixed': False, 'follow_used': False, 'follow_running': False,
+            'disabled': disabled, 'eligible': disabled is False and not native_codex.get('signed_out'),
+            'eligibility_error': eligibility_error, 'update_reason': 'native_schedule',
+            'running_tasks': None, 'coding_tasks': None, 'interval_seconds': hub_config.quota_interval(),
+        }
     claude = result.get("claude")
     if claude and claude.get("account_id"):
         note = quota_applicability.Store(root / "state").get("claude", claude["account_id"])
@@ -513,6 +526,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
             if (refresh and scheduled and enrollment and automatic_batch and enrolled
                     and not projection.get("scope") and identity_key not in queried
+                    and quota_settings.dispatch_selected(profile, selection.get('_records', []), root, allow_used=False)
                     and time.monotonic() + quota_refresh.TIMEOUT + 2 <= deadline):
                 from agent_monitor.quota import quota_unavailable
                 try:
@@ -582,6 +596,23 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                        session_links=links)
         if links.errors and (block.get("quota_observation") or {}).get("source") != "active_query":
             block.update(refresh_error=links.errors[0]["error"], query_state="unknown")
+        used_at = selection.get('last_used_at')
+        pending = bool(selection.get('usage_pending'))
+        reason = quota_settings.pending_reason([*same_account, block], quota_applicability.timestamp(used_at)) if pending else None
+        pending = reason is not None
+        block['quota_update'] = {
+            'profile': profile.account['name'], 'last_used_at': used_at,
+            'usage_pending': pending, 'usage_error': selection.get('usage_error'),
+            'follow_used': settings.get('follow_used', False), 'follow_running': settings.get('follow_running', False),
+            'fixed': fixed, 'disabled': selection.get('disabled', False),
+            'eligibility_error': selection.get('eligibility_error'),
+            'update_reason': ('fixed' if fixed else 'running' if (settings.get('follow_running') and selection.get('running_tasks', 0) > 0) or (settings.get('follow_used') and used_at is not None and selection.get('coding_tasks', 0) > 0)
+                              else reason if settings.get('follow_used') and pending else None),
+            'eligible': bool(selection.get('disabled', False) is False and (fixed
+                or (settings.get('follow_running') and selection.get('running_tasks', 0) > 0)
+                or (settings.get('follow_used') and used_at is not None and (pending or selection.get('coding_tasks', 0) > 0)))),
+            'running_tasks': selection.get('running_tasks', 0), 'coding_tasks': selection.get('coding_tasks', 0), 'interval_seconds': hub_config.quota_interval(),
+        }
         result.append(block)
     return result
 
@@ -721,6 +752,8 @@ def _merge_managed_accounts(old_rows, new_rows, *, incoming_metadata=True):
         for field in ("refresh_attempted_at", "refresh_skip", "refresh_error", "refresh_failure", "refresh_pause", "query_state", "pre_pause_query"):
             if field in attempt:
                 newest[field] = attempt[field]
+        if incoming_metadata and 'quota_update' in row:
+            newest['quota_update'] = row['quota_update']
         merged[profile] = newest
     return list(merged.values())
 

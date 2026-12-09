@@ -6,9 +6,11 @@ import os
 from agent_monitor.runtime.process_identity import IdentityUnknown, identity
 
 
-def live(records):
+def live(records, *, coding_only=False):
     """Recheck captured task identities immediately before a follow-only dispatch."""
     for record in records:
+        if coding_only and record.get('coding_use') is not True:
+            continue
         try:
             if identity(record['pid']) == record['process_identity']:
                 return True
@@ -18,7 +20,7 @@ def live(records):
 
 
 def observe(profile):
-    result = {'running_tasks': 0, 'activity_checked_at': datetime.now(timezone.utc).isoformat(),
+    result = {'running_tasks': 0, 'coding_tasks': 0, 'activity_checked_at': datetime.now(timezone.utc).isoformat(),
               'activity_error': None, '_records': []}
     root = profile.home.parent
     directory = root / 'running-tasks'
@@ -53,4 +55,31 @@ def observe(profile):
     except (OSError, ValueError, KeyError, TypeError):
         result['activity_error'] = '运行状态无法读取；未据此自动选择账号。'
     result['running_tasks'] = len({(r['pid'], json.dumps(r['process_identity'], sort_keys=True)) for r in result['_records']})
+    result['coding_tasks'] = len({(r['pid'], json.dumps(r['process_identity'], sort_keys=True)) for r in result['_records'] if r.get('coding_use') is True})
+    return result
+
+
+def usage(profile):
+    """Read the launcher's durable use fact; neither credentials nor shared history."""
+    from agent_monitor.quota.quota_applicability import timestamp
+    result = {'last_used_at': None, 'usage_error': None}
+    root = profile.home.parent
+    path = root / 'usage-activity.json'
+    try:
+        if path.is_symlink():
+            raise ValueError('symlink usage record')
+        record = json.loads(path.read_text())
+        bound = json.loads((root / 'profile.json').read_text())['identity']
+        at = timestamp(record.get('last_used_at'))
+        if (record.get('version') != 1 or record.get('profile') != profile.account['name']
+                or not isinstance(bound, dict) or record.get('account') != bound
+                or any(not isinstance(bound.get(k), str) or not bound[k] for k in ('account_id', 'email', 'subject'))
+                or bound['account_id'] != profile.account['account_id'] or bound['email'] != profile.account['email']
+                or at is None or at > datetime.now(timezone.utc).timestamp()):
+            raise ValueError('invalid usage identity or time')
+        result['last_used_at'] = record['last_used_at']
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        result['usage_error'] = '使用记录无法核实；未据此自动选择账号。'
     return result

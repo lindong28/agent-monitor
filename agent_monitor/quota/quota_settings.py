@@ -30,8 +30,81 @@ def _renewal_key(key, auth_path):
         return None
 
 
-def catalog(*, activity_records=False, include_activity=True):
+def reading_covers_use(block, last_use):
+    """A known elapsed window needs a new reading even if another window remains valid."""
+    import math
+    from datetime import datetime, timezone
+    from agent_monitor.quota import quota_applicability
+    observed = quota_applicability.timestamp((block.get('quota_observation') or {}).get('observed_at'))
+    now = datetime.now(timezone.utc).timestamp()
+    if (last_use is None or observed is None or observed > now or quota_applicability.codex_observation_rank(block) != 1
+            or not quota_applicability.current_window(block)
+            or observed < last_use):
+        return False
+    now = datetime.now(timezone.utc).timestamp()
+    for prefix in ('five_hour', 'seven_day'):
+        used = block.get(prefix + '_pct', block.get(prefix + '_used_pct'))
+        reset = block.get(prefix + '_resets_at')
+        if (type(used) in (int, float) and math.isfinite(used) and 0 <= used <= 100
+                and type(reset) in (int, float) and math.isfinite(reset) and reset <= now):
+            return False
+    return True
+
+
+def pending_reason(observations, last_use):
+    from agent_monitor.quota import quota_applicability
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).timestamp()
+    if last_use is None:
+        return None
+    verified = [block for block in observations if quota_applicability.codex_observation_rank(block) == 1
+                and quota_applicability.timestamp((block.get('quota_observation') or {}).get('observed_at')) is not None
+                and quota_applicability.timestamp(block['quota_observation']['observed_at']) <= now]
+    if not verified:
+        return 'missing_reading'
+    latest_time = max(quota_applicability.timestamp(block['quota_observation']['observed_at']) for block in verified)
+    latest = [block for block in verified if quota_applicability.timestamp(block['quota_observation']['observed_at']) == latest_time]
+    # A stale copy cannot override a newer observation's reset schedule. Equal
+    # timestamps must all cover the use and known windows.
+    if all(reading_covers_use(block, last_use) for block in latest):
+        return None
+    if latest_time < last_use:
+        return 'after_use'
+    import math
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).timestamp()
+    for block in latest:
+        for prefix in ('five_hour', 'seven_day'):
+            used = block.get(prefix + '_pct', block.get(prefix + '_used_pct'))
+            reset = block.get(prefix + '_resets_at')
+            if (type(used) in (int, float) and math.isfinite(used) and 0 <= used <= 100
+                    and type(reset) in (int, float) and math.isfinite(reset) and reset <= now):
+                return 'window_reset'
+    return 'missing_reading'
+
+
+def disabled_status(root=None):
+    try:
+        return disabled_accounts(root), None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return set(), '账号停用状态无法核实；未据此允许自动查询。'
+
+
+def disabled_accounts(root=None):
+    disabled = set()
+    for path in (Path(root or PROJECT_ROOT) / 'state/codex-accounts').glob('*/profile.json'):
+        record = json.loads(path.read_text())
+        if record.get('disabled'):
+            disabled.add((record.get('account_id'), str(record.get('email', '')).casefold()))
+    return disabled
+
+
+def catalog(*, activity_records=False, include_activity=True, root=None):
     from parsers import codex_profiles, codex_activity
+    from agent_monitor.quota import quota_service, quota_applicability
+    cached = quota_service.read_cache(Path(root or PROJECT_ROOT) / 'state/quota_snapshot.json').get('codex') or {}
+    observations = [cached, *cached.get('managed_accounts', [])]
+    disabled, eligibility_error = disabled_status(root)
     result = []
     for profile in codex_profiles.discover():
         if not profile.account:
@@ -40,6 +113,15 @@ def catalog(*, activity_records=False, include_activity=True):
         identity = [account['name'], account['account_id'], account['email']]
         key = _digest(identity)
         activity = codex_activity.observe(profile) if include_activity else {}
+        activity.update(codex_activity.usage(profile))
+        matching = [block for block in observations if
+                    (block.get('account_id'), str(block.get('account_label', '')).casefold()) ==
+                    (account['account_id'], account['email'].casefold())]
+        last_use = quota_applicability.timestamp(activity.get('last_used_at'))
+        activity['usage_pending_reason'] = pending_reason(matching, last_use)
+        activity['usage_pending'] = activity['usage_pending_reason'] is not None
+        activity['disabled'] = None if eligibility_error else (account['account_id'], account['email'].casefold()) in disabled
+        activity['eligibility_error'] = eligibility_error
         if not activity_records:
             activity.pop('_records', None)
         result.append({'key': key, 'profile': identity[0], 'account_id': identity[1], 'account_label': identity[2],
@@ -59,7 +141,8 @@ def _load(root):
             or any(not isinstance(key, str) for key in state.get('renewals', []))
             or not isinstance(state.get('replacements', []), list)
             or any(not isinstance(key, str) for key in state.get('replacements', []))
-            or type(state.get('follow_running', False)) is not bool):
+            or type(state.get('follow_running', False)) is not bool
+            or type(state.get('follow_used', False)) is not bool):
         raise ValueError('自动查询设置文件无效。')
     return state
 
@@ -67,24 +150,25 @@ def _load(root):
 def read(root=None, *, activity_records=False, include_activity=True):
     from agent_monitor import hub_config
     state = _load(PROJECT_ROOT if root is None else root)
-    rows = catalog(activity_records=activity_records, include_activity=include_activity)
+    rows = catalog(activity_records=activity_records, include_activity=include_activity, root=root)
     # An explicit empty selection overrides legacy operator configuration.
     selected = state['selected']
     if selected is None:
         selected = [row['key'] for row in rows] if hub_config.managed_quota_auto_refresh() else []
     follow = state.get('follow_running', False)
+    follow_used = state.get('follow_used', False)
     for row in rows:
         row['enabled'] = row['key'] in selected
         row['renewal_enabled'] = bool(row.get('renewal_key') and row['renewal_key'] in state.get('renewals', []))
         row['replacement_enabled'] = bool(row.get('renewal_key') and row['renewal_key'] in state.get('replacements', []))
-        row['effective_enabled'] = row['enabled'] or (follow and row.get('running_tasks', 0) > 0)
+        row['effective_enabled'] = row['disabled'] is False and (row['enabled'] or (follow and row.get('running_tasks', 0) > 0) or (follow_used and row['last_used_at'] is not None and (row.get('coding_tasks', 0) > 0 or row['usage_pending'])))
     # Live activity changes must not invalidate a user's pending settings edit.
     grants = set(state.get('renewals', []))
     unavailable_renewals = len(grants - {row.get('renewal_key') for row in rows})
     unavailable_replacements = len(set(state.get('replacements', [])) - {row.get('renewal_key') for row in rows})
     configuration = [(row['key'], row.get('renewal_key'), row['enabled'], row['renewal_enabled'], row['replacement_enabled']) for row in rows]
-    fingerprint = hashlib.sha256(json.dumps([state['revision'], configuration, unavailable_renewals, follow, hub_config.quota_interval()], sort_keys=True).encode()).hexdigest()
-    return {'revision': fingerprint, 'accounts': rows, 'follow_running': follow,
+    fingerprint = hashlib.sha256(json.dumps([state['revision'], configuration, unavailable_renewals, follow, follow_used, hub_config.quota_interval()], sort_keys=True).encode()).hexdigest()
+    return {'revision': fingerprint, 'accounts': rows, 'follow_running': follow, 'follow_used': follow_used,
             'unavailable_renewals': unavailable_renewals, 'unavailable_replacements': unavailable_replacements, 'interval_seconds': hub_config.quota_interval()}
 
 
@@ -96,14 +180,15 @@ def selected(profile, root=None):
                for row in read(root)['accounts'])
 
 
-def dispatch_selected(profile, records, root=None):
+def dispatch_selected(profile, records, root=None, *, allow_used=True):
     """Settings can change while a prior account query is still running."""
     from parsers import codex_activity
     current = read(root, include_activity=False)
     row = next((row for row in current['accounts'] if
                 (row['profile'], row['account_id'], row['account_label']) ==
                 (profile.account['name'], profile.account['account_id'], profile.account['email'])), None)
-    return bool(row and (row['enabled'] or (current['follow_running'] and codex_activity.live(records))))
+    return bool(row and row['disabled'] is False and (row['enabled'] or (current['follow_running'] and codex_activity.live(records))
+                         or (allow_used and current['follow_used'] and row['last_used_at'] is not None and (row['usage_pending'] or codex_activity.live(records, coding_only=True)))))
 
 
 def renewal_authorized(root, profile, account, auth_path, *, activity_records=(), replacement=False):
@@ -142,6 +227,9 @@ def settings_selection(request, current):
     follow = request.get('follow_running', current.get('follow_running', False))
     if type(follow) is not bool:
         raise ValueError('运行账号跟随设置必须为布尔值。')
+    follow_used = request.get('follow_used', current.get('follow_used', False))
+    if type(follow_used) is not bool:
+        raise ValueError('使用账号跟随设置必须为布尔值。')
     eligible = {row['renewal_key'] for row in rows if row.get('renewal_key') and (row['key'] in keys or follow)}
     previous = {row['renewal_key'] for row in rows if row.get('renewal_enabled')}
     renewals = request.get('renewals', sorted(previous & eligible))
@@ -186,7 +274,7 @@ def change(request, root=None):
             if added:
                 raise ValueError('凭据来源已变化，请更新设置后重新选择。')
         write_message(path, {'version': 1, 'revision': uuid.uuid4().hex, 'selected': keys,
-                             'follow_running': follow, 'renewals': renewals, 'replacements': replacements})
+                             'follow_running': follow, 'follow_used': request.get('follow_used', current.get('follow_used', False)), 'renewals': renewals, 'replacements': replacements})
         return read(root)
 
 

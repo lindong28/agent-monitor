@@ -196,7 +196,7 @@ def transport_status(root, pause, account, profile, auth):
                 if row is None:
                     state = "conditions_changed"
                 elif not row["enabled"]:
-                    state = "follow_running" if selection["follow_running"] else "not_selected"
+                    state = "follow_running" if selection["follow_running"] else ("used_recovery_not_authorized" if selection.get("follow_used") else "not_selected")
             result["state"] = state
             if state in {"awaiting_cycle", "follow_running"}:
                 result["due_at"] = pause["at"] + hub_config.quota_interval()
@@ -223,7 +223,7 @@ def dispatch(root, account, auth, context):
                             and p.account["name"] == context["profile"]
                             and (p.home / "auth.json").resolve() == auth.resolve()
                             and (p.account["account_id"], p.account["email"]) == (account.account_id, account.label)), None)
-            if not profile or not quota_settings.dispatch_selected(profile, context["records"], root):
+            if not profile or not quota_settings.dispatch_selected(profile, context["records"], root, allow_used=False):
                 raise quota_refresh.LocalUnavailable("此账号的自动查询已关闭。")
         if context["source_digest"] != codex_quota.recovery_source_digest(auth):
             raise quota_refresh.LocalUnavailable("配额原事件的账号来源已变化。")
@@ -263,6 +263,14 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False):
         return saved_block() if recent_success(state, account) else None
     try:
         allowed = not state.get("active") and eligible(pause, account, profile, auth, root)
+        if allowed and profile:
+            from parsers import codex_activity
+            selection = quota_settings.read(root, include_activity=False)
+            row = next((item for item in selection['accounts'] if
+                        (item['profile'], item['account_id'], item['account_label']) ==
+                        (profile, account.account_id, account.label)), None)
+            allowed = bool(row and row.get('disabled', False) is False and (row['enabled']
+                           or (selection['follow_running'] and codex_activity.live(records))))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         allowed = False
     if not allowed:
