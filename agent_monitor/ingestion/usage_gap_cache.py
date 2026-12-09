@@ -6,10 +6,15 @@ import os
 # Every source byte in the original composite reader fingerprint remains covered.
 _PREVIOUS_FINGERPRINT = "b48e02001822f2d7a0657dfbbca0596130a821f256d0986c1ad9eaea966491d0"
 _CACHE_ONLY_FINGERPRINT = "3a0c3bda847a17000c5b588a7f87512323cbabe1476c388a6d5d00b98087dca8"
+# This exact reader additionally repairs only previously tagged counter gaps.
+# usage_archive rejects both older counter-gap proofs once. Other parser
+# changes (including combined releases) need their own compatibility review.
+_RESPONSE_COUNTER_FINGERPRINT = "62a8acebc1dc6c3d658754a059bda4c3fcad4011992c17253c661abb1f863ef9"
 
 
 def compatible_fingerprint(fingerprint):
-    return _PREVIOUS_FINGERPRINT if fingerprint == _CACHE_ONLY_FINGERPRINT else fingerprint
+    return (_PREVIOUS_FINGERPRINT
+            if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT) else fingerprint)
 
 
 def _readable_stamp(path):

@@ -1,6 +1,8 @@
 """Conditional rechecks through the file discovery and archive used by scheduled rollups."""
 import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -10,6 +12,7 @@ from agent_monitor.ingestion import usage_gap_cache
 from parsers import codex
 from tests import test_managed_codex_profiles as fixtures
 from tests.test_metric_accounting import meta, count
+from tests.test_codex_response_usage import response_rows
 
 
 class UsageGapRecheckTests(unittest.TestCase):
@@ -28,6 +31,64 @@ class UsageGapRecheckTests(unittest.TestCase):
         with patch.object(self.loader, "parse_usage_file", wraps=self.loader.parse_usage_file) as parse:
             entries, _ = self.loader.load_archived_entries(UsageArchive(self.archive), errors, False, False)
         return sorted(call.args[0].name for call in parse.call_args_list), errors, entries
+
+    def test_old_counter_gap_encodings_recheck_once_without_rescanning_other_sources(self):
+        from agent_monitor.ingestion.usage_archive import _file_identity
+        good = self.sessions / "good.jsonl"
+        good.write_text(self.data([meta("good"), count(20)]))
+        pending = self.sessions / "pending.jsonl"
+        pending.write_text(self.data([meta("pending", {"thread_id": "missing", "end_byte_offset": 1}), count(20)]))
+        paths = []
+        for name, recoverable in (("partial", True), ("input", True), ("mixed", False)):
+            path = self.sessions / (name + ".jsonl")
+            rows = response_rows()
+            if not recoverable:
+                rows[2]["type"] = "ignored"
+            path.write_text(self.data(rows))
+            paths.append(path)
+        old_parse = codex.parse_file
+        def old_reader(path, *args, **kwargs):
+            entries = old_parse(path, *args, **kwargs)
+            if path in paths and path.stem != "mixed":
+                kwargs["source_errors"].append({"path": str(path), "stage": "parse", "error":
+                    "line 4: ValueError: inherited subagent history has no measurable counter"})
+                entries = [entry for entry in entries if entry.request_id != "token-count:4"]
+            return entries
+        with patch.object(codex, "parse_file", side_effect=old_reader):
+            _, _, before_entries = self.collect()
+        before = {entry.dedup_key: entry for entry in before_entries}
+        # Simulate the two persisted release formats, with the literal old
+        # namespace. No fixture-derived new fingerprint can hide a bad mapping.
+        with closing(sqlite3.connect(self.archive)) as conn, conn:
+            for path in paths:
+                cached, = conn.execute("SELECT signature FROM parsed_files WHERE path=?", (str(path),)).fetchone()
+                signature = (json.loads(cached.split(":", 1)[1])[0] if "gaps" in cached
+                             else cached.removeprefix("observations-v2:"))
+                self.assertEqual(json.loads(signature)[2],
+                                 "b48e02001822f2d7a0657dfbbca0596130a821f256d0986c1ad9eaea966491d0")
+                errors = [{"path": str(path), "stage": "parse", "error":
+                           "line 4: ValueError: inherited subagent history has no measurable counter"}]
+                if path.stem == "partial":
+                    old = "observations-counter-gap-v1:4:" + json.dumps([signature, _file_identity(path)])
+                else:
+                    if path.stem == "mixed":
+                        errors.append({"path": str(path), "stage": "parse", "error":
+                                       "line 1: ValueError: copied fork prefix has no explicit inherited boundary"})
+                    old = "observations-input-gaps-v1:" + json.dumps([signature, _file_identity(path), errors])
+                conn.execute("UPDATE parsed_files SET signature=? WHERE path=?", (old, str(path)))
+        parsed, errors, entries = self.collect()
+        self.assertEqual(parsed, ["input.jsonl", "mixed.jsonl", "partial.jsonl"])
+        after = {entry.dedup_key: entry for entry in entries}
+        self.assertEqual({key: after[key] for key in before}, before)
+        added = [entry for key, entry in after.items() if key not in before]
+        self.assertEqual(len(added), 2)
+        self.assertEqual(sum(e.input_tokens + e.cache_read_tokens + e.output_tokens for e in added), 220)
+        self.assertEqual(sum("no measurable counter" in e["error"] for e in errors), 1)
+        self.assertEqual(self.collect(), ([], errors, entries))
+        paths[2].write_text(self.data(response_rows()))
+        parsed, errors, _ = self.collect()
+        self.assertEqual(parsed, ["mixed.jsonl"])
+        self.assertFalse(any("no measurable counter" in e["error"] for e in errors))
 
     def test_missing_ambiguous_replaced_and_unique_parent_then_warm(self):
         archive_dir = self.default / "archived_sessions"

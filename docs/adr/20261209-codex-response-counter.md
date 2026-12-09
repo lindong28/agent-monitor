@@ -1,0 +1,9 @@
+# Restore child counters from independent response evidence
+
+The retained reader skips the first child counter when it cannot establish the inherited baseline. Newer Codex rollouts may also retain a thread-owned response usage record that independently agrees with that first counter. Repeatedly adding producer versions would leave the same gap after routine upgrades.
+
+Use that independent record only at an explicit paginated child boundary with no history base and no observed previous counter. Require exact usage agreement and validated token categories; otherwise retain the existing diagnostic and subsequent measurable deltas. Keep legacy counter identities and apply a record model only to the restored entry. The source pin and acceptance conditions live in [metrics](../references/metrics.md#codex-paginated-child-baseline).
+
+Preserve unchanged successful parse caches through an exact, reviewed fingerprint mapping. Recheck both older counter-gap proof formats once, then cache either restored observations or a response-aware unresolved proof. This avoids a full source rescan solely for these known gaps, while unknown future reader changes still invalidate. The compatibility claim must be reevaluated for a combined release whose other parser changes affect additional cache classes.
+
+Independent semantic and cache decision review accepted this bounded recovery over broad zero-baseline inference, a version interval or repeated full rescans. Data sources and rollup authority remain unchanged: response observations are not invoices or complete attempt-level spend, and archive recovery does not authorize rewriting frozen totals. Implementation tests cover positive independent evidence, unsupported/malformed evidence, later-counter preservation and archive migration from genuinely missing first entries.

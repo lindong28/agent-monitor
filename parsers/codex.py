@@ -268,6 +268,8 @@ def parse_file(path, models=None, source_errors=None, history=None):
     inherited_pending = False
     inherited_unknown = False
     fresh_paginated_subagent = False
+    paginated_subagent = False
+    response_usage = None
     producer_version = None
     prefix_decoded = True
     entries = []
@@ -295,6 +297,9 @@ def parse_file(path, models=None, source_errors=None, history=None):
                     # Copied parent metadata can follow the real file owner.
                     session_id = payload.get("id", "") or ""
                     producer_version = payload.get("cli_version")
+                    paginated_subagent = (payload.get("history_mode") == "paginated"
+                                          and payload.get("thread_source") == "subagent"
+                                          and payload.get("history_base") is None)
                     fresh_paginated_subagent = (
                         isinstance(producer_version, str)
                         and producer_version in _PAGINATED_ZERO_BASELINE_VERSIONS
@@ -341,6 +346,22 @@ def parse_file(path, models=None, source_errors=None, history=None):
                     inherited_pending = True
                     inherited_unknown = False
                 was_inherited = inherited
+                if row_type == "token_usage_record":
+                    record = data.get("payload")
+                    # This independent response observation can prove the first
+                    # counter without inferring a producer version's fork rules.
+                    if not inherited and previous_usage is None:
+                        response_usage = record if (
+                            paginated_subagent and prefix_decoded
+                            and type(inherited_ordinal) is int
+                            and type(data.get("ordinal")) is int
+                            and data["ordinal"] >= inherited_ordinal
+                            and isinstance(record, dict)
+                            and record.get("thread_id") == session_id
+                            and isinstance(record.get("response_id"), str)
+                            and record["response_id"].strip()
+                        ) else None
+                    continue
                 if row_type == "turn_context":
                     context = data.get("payload")
                     if not inherited:
@@ -392,6 +413,7 @@ def parse_file(path, models=None, source_errors=None, history=None):
                 )
                 if timestamp is None:
                     continue
+                entry_model = model
                 if inherited:
                     # Keep the old event identity so archive upsert repairs it.
                     delta = {"input_tokens": 0, "output_tokens": 0,
@@ -404,11 +426,21 @@ def parse_file(path, models=None, source_errors=None, history=None):
                     previous_usage = total_usage
                     continue
                 elif inherited_ordinal is not None and inherited_ordinal > 1 and previous_usage is None:
-                    _record_source_error(source_errors, path, line_number,
-                                         ValueError("inherited subagent history has no measurable counter"))
-                    previous_usage = total_usage
-                    inherited_pending = False
-                    continue
+                    if (prefix_decoded and response_usage is not None
+                            and type(data.get("ordinal")) is int
+                            and data["ordinal"] >= inherited_ordinal
+                            and _first_response_usage(response_usage, total_usage, info.get("last_token_usage"))):
+                        delta = _usage_delta({}, total_usage, total_usage)
+                        if "model" in response_usage:
+                            value = response_usage["model"]
+                            entry_model = value if isinstance(value, str) and value.strip() else "unknown"
+                        inherited_pending = False
+                    else:
+                        _record_source_error(source_errors, path, line_number,
+                                             ValueError("inherited subagent history has no measurable counter"))
+                        previous_usage = total_usage
+                        inherited_pending = False
+                        continue
                 elif inherited_pending:
                     inherited_pending = False
                     if inherited_unknown:
@@ -429,7 +461,7 @@ def parse_file(path, models=None, source_errors=None, history=None):
                         session_id=session_id,
                         message_id=Path(path).stem,
                         request_id="token-count:%d" % line_number,
-                        model=model,
+                        model=entry_model,
                         input_tokens=delta["input_tokens"],
                         output_tokens=delta["output_tokens"],
                         cache_creation_tokens=delta["cache_creation_tokens"],
@@ -445,6 +477,22 @@ def parse_file(path, models=None, source_errors=None, history=None):
         return []
 
     return entries
+
+
+def _first_response_usage(record, total, last):
+    """Require agreement of response, thread cumulative and legacy counters."""
+    usage = record.get("usage")
+    if not isinstance(usage, dict) or not (usage == record.get("thread_token_usage") == total == last):
+        return False
+    if not _valid_fork_usage(usage, usage):
+        return False
+    # Do not coerce malformed fields or assume new usage categories are free.
+    fields = {"input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
+              "reasoning_output_tokens", "total_tokens"}
+    if any(key not in fields or type(value) is not int or value < 0 for key, value in usage.items()):
+        return False
+    return (usage.get("total_tokens", _usage_total(usage)) == _usage_total(usage)
+            and usage.get("reasoning_output_tokens", 0) <= usage["output_tokens"])
 
 
 def _valid_fork_usage(last, total):

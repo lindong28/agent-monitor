@@ -17,6 +17,7 @@ from .usage_gap_cache import has_pending_parent
 _COUNTER_GAP = "inherited subagent history has no measurable counter"
 _PARTIAL_PREFIX = "observations-counter-gap-v1:"
 _INPUT_GAPS = "observations-input-gaps-v1:"
+_RESPONSE_GAPS = "observations-response-gaps-v1:"
 
 
 def _file_identity(path, *, verify_access=False):
@@ -34,19 +35,23 @@ def _file_identity(path, *, verify_access=False):
 def _cached_source_gaps(cached, signature, path):
     if not cached:
         return None
-    if cached.startswith(_PARTIAL_PREFIX):
-        line, _, identity = cached[len(_PARTIAL_PREFIX):].partition(":")
-        stamp = _file_identity(path, verify_access=True)
-        if stamp is not None and line.isdecimal() and identity == json.dumps([signature, stamp]):
-            return [{"path": str(path), "stage": "parse", "error": f"line {line}: ValueError: {_COUNTER_GAP}"}]
-    if cached.startswith(_INPUT_GAPS):
+    # Both older gap encodings predate independent response evidence. Recheck
+    # those counter gaps once; unaffected successes keep their reader identity.
+    prefix = next((tag for tag in (_INPUT_GAPS, _RESPONSE_GAPS) if cached.startswith(tag)), None)
+    if prefix:
         try:
-            sig, identity, errors = json.loads(cached[len(_INPUT_GAPS):])
+            sig, identity, errors = json.loads(cached[len(prefix):])
+            if prefix == _INPUT_GAPS and _has_counter_gap(errors):
+                return None
             if sig == signature and identity and identity == _file_identity(path, verify_access=True):
                 return errors
         except (ValueError, TypeError):
             pass
     return None
+
+
+def _has_counter_gap(errors):
+    return any(error.get("error", "").endswith("ValueError: " + _COUNTER_GAP) for error in errors)
 
 
 def _source_gap_signature(errors, signature, path, before):
@@ -66,7 +71,8 @@ def _source_gap_signature(errors, signature, path, before):
             continue
         # I/O and unknown diagnostics have no proven stable dependency identity.
         return None
-    return _INPUT_GAPS + json.dumps([signature, before, errors])
+    prefix = _RESPONSE_GAPS if _has_counter_gap(errors) else _INPUT_GAPS
+    return prefix + json.dumps([signature, before, errors])
 
 
 def _encode(entry):
