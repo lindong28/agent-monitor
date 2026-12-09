@@ -48,6 +48,17 @@ def codex_account(auth_path=None):
     return codex_account_from_payload(_read_json(auth_path or CODEX_AUTH))
 
 
+def codex_thread_member(account, auth_path=None):
+    """Bind native thread metadata to the same local login without exporting its member ID."""
+    payload = _read_json(auth_path or CODEX_AUTH)
+    current = codex_account_from_payload(payload)
+    if not current or (current.account_id, current.label) != (account.account_id, account.label):
+        return None
+    claims = _id_token_claims(payload["tokens"].get("id_token"))
+    auth = claims.get("https://api.openai.com/auth")
+    return _text(auth.get("chatgpt_user_id")) if isinstance(auth, dict) else None
+
+
 def codex_account_from_payload(payload):
     """Resolve the account from a single already-read auth.json snapshot."""
     if not isinstance(payload, dict):

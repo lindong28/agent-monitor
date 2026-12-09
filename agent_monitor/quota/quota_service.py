@@ -85,7 +85,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     cached = read_cache(cache_path)
     deadline = time.monotonic() + 100
     automatic_batch = automatic_egress.Batch() if automatic else None
-    rejected_codex_cache = not links.accepts_cached_quota(cached.get("codex"))
+    local_codex_history = cached.get("codex") or {}
+    rejected_codex_cache = not links.accepts_cached_quota(local_codex_history)
     if rejected_codex_cache:
         cached["codex"] = {"managed_accounts": (cached.get("codex") or {}).get("managed_accounts", [])}
 
@@ -132,6 +133,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             clear_pause_projection(block)
         return block
 
+    native_policy = {}
+
     def read(provider):
         source = claude_status if provider == "claude" else codex
         def passive():
@@ -149,7 +152,31 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 block = _with_credential_plan(block, {"credential_plan": account.plan})
             return provider, query_state(provider, account, block)
         from agent_monitor.runtime import hub as runtime_hub
-        if not refresh or (scheduled and not runtime_hub.native_quota_due(root=root)):
+        due = refresh and (not scheduled or runtime_hub.native_quota_due(root=root))
+        if provider == "codex" and account:
+            from agent_monitor import hub_config
+            from parsers import native_codex_usage
+            since = hub_config.configuration().get("native_codex_quota_after_use_since")
+            previous = cached.get("codex") or {}
+            if since:
+                native_policy.update(native_codex_usage.usage(account, since, local_codex_history, links))
+                if scheduled and not native_policy["eligible"]:
+                    due = False
+            if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
+                from agent_monitor.quota import quota_coordination
+                peer = quota_coordination.coverage(root, account.account_id, account.label,
+                    last_used_at=native_policy.get("last_used_at"), interval_seconds=hub_config.quota_interval(),
+                    local_readings=(previous,))
+                if peer and not since:
+                    # Fixed sources recheck their local evidence on every proposed suppression.
+                    boundary = datetime.fromtimestamp(peer["observed_at"], timezone.utc).isoformat()
+                    use = native_codex_usage.usage(account, boundary, {}, links)
+                    if use["usage_pending"] or use["usage_error"]:
+                        peer = None
+                if peer:
+                    native_policy.update(eligible=False, usage_pending=False, update_reason="peer_covered", peer_coverage=peer)
+                    due = False
+        if not due:
             block = rate_limit_block(passive(), account)
             if block is None and account is None:
                 # The one case that has to stop returning None. A machine with no
@@ -191,6 +218,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 block.setdefault("signed_out", account is None)
             if provider == "codex" and account and block is not None:
                 block = _with_credential_plan(block, {"credential_plan": account.plan})
+            if block is None and native_policy and provider == "codex":
+                block = rate_limit_block(RateLimits(None, None, None, None), account)
             block = query_state(provider, account, block)
             return provider, block
         error = None
@@ -304,7 +333,18 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             'disabled': disabled, 'eligible': disabled is False and not native_codex.get('signed_out'),
             'eligibility_error': eligibility_error, 'update_reason': 'native_schedule',
             'running_tasks': None, 'coding_tasks': None, 'interval_seconds': hub_config.quota_interval(),
+            **native_policy,
         }
+        policy = native_codex['quota_update']
+        if (policy['follow_used'] and policy['usage_pending'] and native_codex.get('query_state') == 'succeeded'
+                and quota_applicability.codex_observation_rank(native_codex) == 1):
+            observation = native_codex.get('quota_observation') or {}
+            observed = quota_applicability.timestamp(observation.get('observed_at'))
+            last_use = quota_applicability.timestamp(policy['last_used_at'])
+            if (observed is not None and last_use <= observed <= time.time()
+                    and quota_applicability.current_window(native_codex, now=observed)):
+                policy.update(eligible=False, usage_pending=False, update_reason='native_idle')
+        policy['eligible'] = policy['eligible'] and disabled is False and not native_codex.get('signed_out')
     claude = result.get("claude")
     if claude and claude.get("account_id"):
         note = quota_applicability.Store(root / "state").get("claude", claude["account_id"])

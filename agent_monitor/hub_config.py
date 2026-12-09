@@ -14,12 +14,17 @@ def configuration(path=None):
     data = json.loads(Path(path or CONFIG_PATH).read_text())
     fields = {"schema_version", "hub", "url", "port", "sync_interval_seconds",
               "quota_interval_seconds", "machines"}
-    optional = {"managed_quota_auto_refresh", "account_quota_coordination"}
+    flags = {"managed_quota_auto_refresh", "account_quota_coordination"}
+    optional = flags | {"native_codex_quota_after_use_since"}
     if not isinstance(data, dict) or not set(data) <= fields | optional or not fields <= set(data) or data["schema_version"] != 1:
         raise ValueError("unsupported hub configuration")
-    for key in optional:
+    for key in flags:
         if key in data and type(data[key]) is not bool:
             raise ValueError("%s must be a boolean" % key)
+    if "native_codex_quota_after_use_since" in data:
+        from agent_monitor.quota.quota_applicability import timestamp
+        if timestamp(data["native_codex_quota_after_use_since"]) is None:
+            raise ValueError("native_codex_quota_after_use_since must be an ISO timestamp with time zone")
     names = data["machines"]
     if not isinstance(names, list) or not names or any(
         not isinstance(n, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", n) for n in names

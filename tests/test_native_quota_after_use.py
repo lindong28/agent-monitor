@@ -1,0 +1,164 @@
+import base64
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
+import unittest
+from unittest import mock
+
+from agent_monitor import hub_config
+from agent_monitor.contracts.usage import RateLimits
+from agent_monitor.network import automatic_egress
+from agent_monitor.quota import quota_service
+from parsers import accounts, codex_profiles, native_codex_usage
+
+
+class NativeQuotaAfterUseTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_quota_refresh import ProviderTests
+        ProviderTests.setUp(self)
+        self.now = datetime.now(timezone.utc)
+        self.start = self.now - timedelta(hours=1)
+        self.home = accounts.CODEX_AUTH.parent
+        (self.home / 'sessions').mkdir(parents=True)
+        claim = {'email': 'user@example.test', 'https://api.openai.com/auth': {'chatgpt_user_id': 'member'}}
+        token = base64.urlsafe_b64encode(json.dumps(claim).encode()).decode().rstrip('=')
+        accounts.CODEX_AUTH.write_text(json.dumps({'tokens': {'account_id': 'workspace', 'id_token': f'x.{token}.x'}}))
+        self.account = accounts.codex_account()
+        self.db = self.home / 'state_5.sqlite'
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.execute('CREATE TABLE threads(id, rollout_path, creator_account_id, creator_user_id, updated_at INTEGER, model_provider TEXT)')
+            conn.execute('CREATE INDEX by_update ON threads(updated_at)')
+        self.config = {'native_codex_quota_after_use_since': self.start.isoformat(), 'quota_interval_seconds': 3600}
+        for p in [mock.patch.object(hub_config, 'configuration', return_value=self.config),
+                  mock.patch.object(accounts, 'claude_account', return_value=None),
+                  mock.patch.object(quota_service.claude_status, 'load_rate_limits', return_value=None),
+                  mock.patch.object(quota_service.codex, 'load_rate_limits', return_value=None)]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = []
+        self.failure = False
+        self.query = mock.patch.object(quota_service.quota_refresh, 'load_rate_limits', side_effect=self.read)
+        self.query.start()
+        self.addCleanup(self.query.stop)
+
+    def read(self, provider, account, **options):
+        if provider == 'claude':
+            raise quota_service.quota_refresh.NotSignedIn('fixture')
+        self.calls.append((account, options))
+        if self.failure:
+            raise automatic_egress.Skipped('unknown')
+        at = self.now.isoformat()
+        return RateLimits(None, None, 23, self.now.timestamp() + 3600, updated_at=at,
+                          quota_observation={'source': 'active_query', 'observed_at': at})
+
+    def log(self, sid, at, creator='member', workspace='workspace', directory=None, updated=None, header_id=None):
+        path = (directory or (self.home / 'sessions')) / (sid + '.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries = [{'type': 'session_meta', 'payload': {'id': header_id or sid}},
+                   {'type': 'event_msg', 'timestamp': at.isoformat(), 'payload': {'type': 'token_count', 'info': {
+                       'total_token_usage': {'input_tokens': 3, 'output_tokens': 2}}}}]
+        path.write_text('\n'.join(map(json.dumps, entries)) + '\n')
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                         (sid, str(path), workspace, creator, int((updated or at).timestamp()), 'openai'))
+
+    def tick(self, *, scheduled=True):
+        return quota_service.rate_limits(refresh=True, scheduled=scheduled, automatic=scheduled, root=self.root)['codex']
+
+    def test_idle_fixed_manual_and_old_skip_are_distinct(self):
+        del self.config['native_codex_quota_after_use_since']
+        self.failure = True
+        first = self.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(first['query_state'], 'skipped')
+        self.config['native_codex_quota_after_use_since'] = self.start.isoformat()
+        self.log('old', self.start - timedelta(days=3))
+        with mock.patch.object(native_codex_usage.codex, 'parse_file', side_effect=AssertionError('scanned old history')):
+            idle = self.tick()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(idle['refresh_skip'], first['refresh_skip'])
+        self.assertFalse(idle['quota_update']['eligible'])
+        self.assertEqual(idle['quota_update']['update_reason'], 'native_idle')
+        self.failure = False
+        self.tick(scheduled=False)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_local_positive_use_survives_skip_and_finishes_once(self):
+        self.log('finished', self.now - timedelta(minutes=2))
+        self.failure = True
+        first = self.tick()
+        self.assertEqual(first['quota_update']['update_reason'], 'after_use')
+        self.assertTrue(first['quota_update']['usage_pending'])
+        self.failure = False
+        second = self.tick()
+        self.assertEqual(second['query_state'], 'succeeded')
+        self.assertFalse(second['quota_update']['usage_pending'])
+        self.tick()
+        self.assertEqual(len(self.calls), 2)
+
+    def test_foreign_shared_unattributed_and_metadata_edits(self):
+        at = self.now - timedelta(minutes=2)
+        self.log('same-workspace-other-member', at, creator='other')
+        self.log('other-home', at, directory=self.root / 'another/sessions')
+        self.log('title-edit', self.start - timedelta(days=3), updated=at)
+        self.assertEqual(self.tick()['quota_update']['update_reason'], 'native_idle')
+        self.log('older-cli', at, creator=None)
+        self.assertEqual(self.tick()['quota_update']['update_reason'], 'native_unverified')
+        self.log('shared', at)
+        with mock.patch.object(codex_profiles, 'session_links', return_value=codex_profiles.SessionLinks(shared_store=True)):
+            self.assertFalse(self.tick()['quota_update']['eligible'])
+        self.assertEqual(self.calls, [])
+
+    def test_fixed_native_suppresses_only_covered_identifiable_use(self):
+        from agent_monitor.quota import quota_coordination
+        del self.config['native_codex_quota_after_use_since']
+        at = (self.now - timedelta(minutes=30)).timestamp()
+        with mock.patch.object(quota_coordination, 'coverage', return_value={'observed_at': at, 'valid_until': at + 3600}):
+            self.log('already-covered', self.now - timedelta(minutes=45))
+            self.assertEqual(self.tick()['quota_update']['update_reason'], 'peer_covered')
+            self.assertEqual(self.calls, [])
+            self.log('unknown-member', self.now - timedelta(minutes=2), creator=None)
+            self.tick()
+            self.log('late-local-use', self.now - timedelta(minutes=1))
+            self.tick()
+            self.tick(scheduled=False)
+        self.tick()
+        self.assertEqual(len(self.calls), 4)
+
+    def test_fixed_native_keeps_query_for_unverified_session_or_time(self):
+        from agent_monitor.quota import quota_coordination
+        del self.config['native_codex_quota_after_use_since']
+        at = (self.now - timedelta(minutes=30)).timestamp()
+        with mock.patch.object(quota_coordination, 'coverage', return_value={'observed_at': at, 'valid_until': at + 3600}):
+            for sid, when, header in [('thread', self.now - timedelta(minutes=1), 'different'),
+                                      ('future', self.now + timedelta(hours=1), 'future')]:
+                with self.subTest(sid=sid):
+                    self.log(sid, when, header_id=header)
+                    before = len(self.calls)
+                    self.tick()
+                    self.assertEqual(len(self.calls), before + 1)
+                    with closing(sqlite3.connect(self.db)) as conn, conn:
+                        conn.execute('DELETE FROM threads WHERE id=?', (sid,))
+
+    def test_peer_settles_short_use_then_hub_disconnection_does_not_wake_idle_source(self):
+        from agent_monitor.quota import quota_coordination
+        self.log('finished', self.now - timedelta(minutes=40))
+        mixed_history = mock.patch.object(codex_profiles, 'session_links',
+                                          return_value=codex_profiles.SessionLinks(excluded=frozenset({'unrelated'})))
+        mixed_history.start()
+        self.addCleanup(mixed_history.stop)
+        observation = (self.now - timedelta(minutes=30)).timestamp()
+        with mock.patch.object(quota_coordination, 'coverage',
+                               return_value={'observed_at': observation, 'valid_until': observation + 3600}) as peer:
+            first = self.tick()
+        self.assertEqual(first['quota_update']['update_reason'], 'peer_covered')
+        self.assertIsNone(first.get('quota_observation'))
+        peer.assert_called_once()
+        with mock.patch.object(quota_coordination, 'coverage', return_value=None) as disconnected:
+            self.tick()
+            disconnected.assert_not_called()
+            self.log('new-use', self.now - timedelta(minutes=2))
+            self.tick()
+            disconnected.assert_called_once()
+        self.assertEqual(len(self.calls), 1)

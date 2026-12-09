@@ -189,7 +189,9 @@ def read(root=None, *, activity_records=False, include_activity=True):
     unavailable_replacements = len(set(state.get('replacements', [])) - {row.get('renewal_key') for row in rows})
     configuration = [(row['key'], row.get('renewal_key'), row['enabled'], row['renewal_enabled'], row['replacement_enabled']) for row in rows]
     fingerprint = hashlib.sha256(json.dumps([state['revision'], configuration, unavailable_renewals, follow, follow_used, hub_config.quota_interval()], sort_keys=True).encode()).hexdigest()
+    native_since = hub_config.configuration().get('native_codex_quota_after_use_since')
     return {'revision': fingerprint, 'accounts': rows, 'follow_running': follow, 'follow_used': follow_used,
+            **({'native_codex_quota_after_use_since': native_since} if native_since else {}),
             'unavailable_renewals': unavailable_renewals, 'unavailable_replacements': unavailable_replacements, 'interval_seconds': hub_config.quota_interval()}
 
 
