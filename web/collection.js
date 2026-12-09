@@ -129,7 +129,7 @@
       ? `<p>另有 ${integer(blocked)} 个来源的项目归属有待确认，这些用量已计入模型和 Agent 合计，按项目查看时可能缺少相应记录。该机维护者可用 <code>agent-monitor rollup blockers</code> 查看待确认的项目映射。</p>`
       : "";
     return `<p>${summary}。这是源诊断条数，不是失败调用次数或缺失用量条数。</p>`
-      + (lines.length ? `<ul>${lines.join("")}</ul>` : "")
+      + (lines.length ? `<ul>${lines.join("")}</ul><p>原始记录、父记录或采集器发生变化后，原机会在正常采集时自动复查，结果随新快照更新。</p>` : "")
       + (unknown ? "<p>本次快照尚未提供原因分类。下一份带分类的原机快照到达后会显示明细。</p>" : "")
       + blockedDetail + inspect;
   }
