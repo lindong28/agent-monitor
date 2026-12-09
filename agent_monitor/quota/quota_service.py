@@ -162,19 +162,22 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 native_policy.update(native_codex_usage.usage(account, since, local_codex_history, links))
                 if scheduled and not native_policy["eligible"]:
                     due = False
+            managed = previous.get("managed_accounts")
+            local_readings = [previous, *(managed if isinstance(managed, list) else [])]
+            if not due and not since:
+                native_policy.update(_passive_native_policy(account, local_codex_history, local_readings, links))
             if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
                 from agent_monitor.quota import quota_coordination
-                managed = previous.get("managed_accounts")
-                local_readings = [previous, *(managed if isinstance(managed, list) else [])]
                 peer = quota_coordination.coverage(root, account.account_id, account.label,
                     last_used_at=native_policy.get("last_used_at"), interval_seconds=hub_config.quota_interval(),
                     local_readings=local_readings)
                 if peer and not since:
-                    # Fixed sources recheck their local evidence on every proposed suppression.
                     boundary = datetime.fromtimestamp(peer["observed_at"], timezone.utc).isoformat()
-                    use = native_codex_usage.usage(account, boundary, {}, links)
+                    use = native_codex_usage.usage(account, boundary, {}, links, retain_basis=True)
                     if use["usage_pending"] or use["usage_error"]:
                         peer = None
+                    else:
+                        native_policy["usage_basis"] = use["usage_basis"]
                 if peer:
                     native_policy.update(eligible=False, usage_pending=False, update_reason="peer_covered", peer_coverage=peer)
                     due = False
@@ -387,9 +390,50 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                             row.update(refresh_pause=projection, query_state="paused", refresh_failure=hold.get("failure"),
                                        refresh_error="此账号的自动查询已暂停，请查看状态与恢复。")
         result["codex"] = dict(native, managed_accounts=managed)
+    native = result.get("codex") or {}
+    policy = native.get("quota_update") or {}
+    if policy.get("update_reason") == "peer_covered" and policy.get("follow_used") is False:
+        # This same export may have discovered a newer, account-bound private rollout.
+        from agent_monitor.quota import quota_coordination
+        peer = quota_coordination.local_coverage(policy["peer_coverage"], native.get("account_id"),
+            native.get("account_label"), interval_seconds=policy["interval_seconds"], local_readings=[native, *managed])
+        if peer:
+            policy["peer_coverage"] = peer
+        else:
+            policy.pop("peer_coverage")
+            policy.pop("usage_basis", None)
+            policy.update(update_reason="native_schedule", eligible=policy["disabled"] is False and not native.get("signed_out"))
     if refresh:
         save_cache(cache_path, result, session_links=links)
     return result
+
+
+def _passive_native_policy(account, history, local_readings, links):
+    """Project the fixed source's last decision without making a scheduling decision."""
+    from agent_monitor import hub_config
+    from agent_monitor.quota import quota_coordination
+    from parsers import native_codex_usage
+
+    saved = history.get("quota_update") or {}
+    if (not isinstance(saved, dict) or saved.get("native") is not True or saved.get("follow_used") is not False
+            or saved.get("update_reason") != "peer_covered" or saved.get("eligible") is not False
+            or not hub_config.account_quota_coordination()):
+        return {}
+    identity = quota_coordination.identity(account.account_id, account.label)
+    if not identity or identity != quota_coordination.identity(history.get("account_id"), history.get("account_label")):
+        return {}
+    peer = quota_coordination.local_coverage(saved.get("peer_coverage"), account.account_id, account.label,
+        interval_seconds=hub_config.quota_interval(), local_readings=local_readings)
+    if not peer:
+        return {}
+    boundary = datetime.fromtimestamp(peer["observed_at"], timezone.utc).isoformat()
+    use = native_codex_usage.usage(account, boundary, {}, links, inspect_rollouts=False, retain_basis=True)
+    if use["usage_basis"] and use["usage_basis"] != saved.get("usage_basis"):
+        use["usage_error"] = "本机有新的会话变动，等待下一轮采集核实使用情况。"
+    if use["usage_pending"] or use["usage_error"]:
+        return {key: use[key] for key in ("last_used_at", "usage_pending", "usage_error")}
+    return {"eligible": False, "usage_pending": False, "update_reason": "peer_covered", "peer_coverage": peer,
+            "usage_basis": saved.get("usage_basis")}
 
 
 def _discovered_pause(root, account):

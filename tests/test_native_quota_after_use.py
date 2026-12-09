@@ -158,6 +158,104 @@ class NativeQuotaAfterUseTests(unittest.TestCase):
                     self.tick()
                     self.assertEqual(len(self.calls) - before, expected)
 
+    def test_fixed_native_scheduled_receipt_survives_passive_snapshot_and_account_view(self):
+        from types import SimpleNamespace
+        from agent_monitor.quota import quota_coordination as coordination, quota_view
+        del self.config['native_codex_quota_after_use_since']
+        self.failure = True
+        old = self.tick()
+        pin = 'host-v1:' + 'a' * 64
+        now = self.now.timestamp()
+        pair = [now - 300, now + 300]
+        key = coordination.identity(self.account.account_id, self.account.label)
+        def project():
+            result = quota_service.rate_limits(root=self.root)
+            node = SimpleNamespace(host='studio', meta={'rate_limits': result})
+            view = quota_view.QuotaView(None, None).live_from_admission(SimpleNamespace(admitted=[node]))['codex']
+            update, = (update for row in view['accounts'] for update in row.get('quota_updates', [])
+                       if update['native'] and row.get('account_label') == self.account.label)
+            return update, view['refresh_errors']
+        with (mock.patch.object(hub_config, 'account_quota_coordination', return_value=True),
+              mock.patch.object(coordination, '_host_identity', return_value=pin)):
+            coordination.receive(json.dumps({'target': pin, 'readings': {key: pair}}), pin, self.root)
+            self.assertEqual(self.tick()['quota_update']['update_reason'], 'peer_covered')
+            with mock.patch.object(native_codex_usage.codex, 'parse_file', side_effect=AssertionError('passive transcript scan')):
+                for _ in range(2):
+                    update, failures = project()
+                    self.assertEqual(update['update_reason'], 'peer_covered')
+                    self.assertFalse(update['eligible'])
+                    self.assertEqual(update['peer_coverage']['valid_until'], pair[1])
+                    self.assertEqual(update['skip_checked_at'], old['refresh_skip']['checked_at'])
+                    self.assertEqual(failures, [])
+                from agent_monitor.quota import quota_settings
+                self.assertNotIn('native_codex_quota_after_use_since', quota_settings.read(self.root))
+                stored_path = self.root / 'state/quota_snapshot.json'
+                stored = json.loads(stored_path.read_text())
+                legacy = json.loads(stored_path.read_text())
+                legacy['codex']['quota_update'].pop('usage_basis', None)
+                stored_path.write_text(json.dumps(legacy))
+                self.assertEqual(project()[0]['update_reason'], 'peer_covered')
+                newer = dict(account_id=self.account.account_id, account_label=self.account.label.upper(),
+                             account_profile='alias', quota_observation={'source': 'active_query',
+                                 'observed_at': datetime.fromtimestamp(now - 100, timezone.utc).isoformat()})
+                legacy['codex']['managed_accounts'] = [newer]
+                stored_path.write_text(json.dumps(legacy))
+                self.assertTrue(project()[0]['eligible'])
+                stored_path.write_text(json.dumps(stored))
+                with mock.patch.object(quota_service, '_discovered_pause',
+                        return_value=({'failure': {}}, {'id': 'fixture', 'scope': 'account'})):
+                    paused, problems = project()
+                    self.assertEqual(paused['query_state'], 'paused')
+                    self.assertTrue(problems)
+                with mock.patch.object(coordination.time, 'time', return_value=pair[1] + 1):
+                    expired, problems = project()
+                    self.assertNotEqual((expired['update_reason'], expired['eligible']), ('peer_covered', False))
+                    self.assertTrue(problems)
+                self.log('later', datetime.now(timezone.utc))
+                pending, problems = project()
+                self.assertTrue(pending['eligible'])
+                self.assertNotIn('peer_coverage', pending)
+            self.assertEqual(len(self.calls), 1)
+            self.tick()
+            self.assertEqual(len(self.calls), 2)
+
+    def test_fixed_peer_checks_current_rows_and_same_second_rollout_changes(self):
+        from agent_monitor.quota import quota_coordination as coordination
+        del self.config['native_codex_quota_after_use_since']
+        now = self.now.timestamp()
+        pin = 'host-v1:' + 'a' * 64
+        key = coordination.identity(self.account.account_id, self.account.label)
+        self.failure = True
+        self.tick()
+        self.log('title-edit', self.start - timedelta(days=2), updated=self.now)
+        with (mock.patch.object(hub_config, 'account_quota_coordination', return_value=True),
+              mock.patch.object(coordination, '_host_identity', return_value=pin)):
+            coordination.receive(json.dumps({'target': pin, 'readings': {key: [now - 300, now + 300]}}), pin, self.root)
+            self.assertEqual(self.tick()['quota_update']['update_reason'], 'peer_covered')
+            def project():
+                return quota_service.rate_limits(root=self.root)['codex']['quota_update']
+            changed = {'account_profile': 'alias', 'account_id': self.account.account_id,
+                       'account_label': self.account.label.upper(), 'seven_day_pct': 10,
+                       'seven_day_resets_at': now + 500, 'quota_observation': {'source': 'codex_session',
+                           'managed_account': {'account_id': self.account.account_id, 'email': self.account.label.upper(),
+                                               'private_since': self.start.isoformat()},
+                           'observed_at': self.now.isoformat()}}
+            with mock.patch.object(native_codex_usage.codex, 'parse_file', side_effect=AssertionError('passive transcript scan')):
+                self.assertEqual(project()['update_reason'], 'peer_covered')
+                self.assertEqual(project()['update_reason'], 'peer_covered')
+                with mock.patch.object(quota_service, 'managed_codex_rate_limits', return_value=[changed]):
+                    self.assertTrue(project()['eligible'])
+                # Modify the file without advancing the whole-second thread index.
+                path = self.home / 'sessions/title-edit.jsonl'
+                with path.open('a') as handle:
+                    event = {'type': 'event_msg', 'timestamp': self.now.isoformat(), 'payload': {'type': 'token_count',
+                             'info': {'total_token_usage': {'input_tokens': 7, 'output_tokens': 9}}}}
+                    handle.write(json.dumps(event) + '\n')
+                self.assertTrue(project()['eligible'])
+            before = len(self.calls)
+            self.tick()
+            self.assertEqual(len(self.calls), before + 1)
+
     def test_fixed_native_keeps_query_for_unverified_session_or_time(self):
         from agent_monitor.quota import quota_coordination
         del self.config['native_codex_quota_after_use_since']

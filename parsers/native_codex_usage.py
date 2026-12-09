@@ -1,4 +1,6 @@
 """Local use of the native Codex login, without making a provider request."""
+import hashlib
+import json
 import math
 import sqlite3
 from contextlib import closing
@@ -12,7 +14,7 @@ from parsers import accounts, codex, codex_activity, codex_profiles
 UNKNOWN_USE = '本机 Codex 使用记录的账号或时间无法核实。'
 
 
-def usage(account, since, previous, links):
+def usage(account, since, previous, links, *, inspect_rollouts=True, retain_basis=False):
     """Only usage after adoption and the last valid local reading can wake this source."""
     now = datetime.now(timezone.utc).timestamp()
     start = quota_applicability.timestamp(since)
@@ -39,6 +41,7 @@ def usage(account, since, previous, links):
         last = None
     home = accounts.CODEX_AUTH.parent
     error = None
+    inputs = [] if retain_basis else None
     try:
         for profile in codex_profiles.discover():
             record = profile.account or {}
@@ -50,21 +53,22 @@ def usage(account, since, previous, links):
                     last = None
                 error = durable['usage_error']
                 break
-        last, uncertain = _thread_usage(home, account, max(floor, last or 0), now, last, links)
+        last, uncertain = _thread_usage(home, account, max(floor, last or 0), now, last, links, inspect_rollouts, inputs)
         if uncertain:
             error = UNKNOWN_USE
     except (sqlite3.Error, OSError, ValueError, RuntimeError):
         error = UNKNOWN_USE
     pending = last is not None and last > floor
     peer_covered = peer and last and last <= peer_at and (observed is None or observed < peer_at)
-    return {**({'peer_coverage': peer} if peer else {}),
+    basis = hashlib.sha256(json.dumps(sorted(inputs)).encode()).hexdigest() if inputs else None
+    return {**({'usage_basis': basis} if retain_basis else {}), **({'peer_coverage': peer} if peer else {}),
             'last_used_at': datetime.fromtimestamp(last, timezone.utc).isoformat() if last else None,
             'usage_pending': pending, 'usage_error': error, 'follow_used': True, 'eligible': pending,
             'update_reason': ('after_use' if pending else 'native_unverified' if error
                               else 'peer_covered' if peer_covered else 'native_idle')}
 
 
-def _thread_usage(home, account, floor, now, last, links):
+def _thread_usage(home, account, floor, now, last, links, inspect_rollouts=True, inputs=None):
     # The indexed clock selects files only. Renaming or archiving a thread is not usage.
     state = home / 'state_5.sqlite'
     if not state.is_file():
@@ -86,6 +90,13 @@ def _thread_usage(home, account, floor, now, last, links):
             continue
         path = Path(raw_path).resolve()
         if not any(path.is_relative_to(root) for root in roots):
+            continue
+        if inputs is not None:
+            stat = path.stat()
+            inputs.append((str(session), str(path), str(workspace), str(creator), str(member),
+                           links.shared_store, links.excludes(session), stat.st_dev, stat.st_ino,
+                           stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+        if not inspect_rollouts:
             continue
         errors = []
         entries = codex.parse_file(path, source_errors=errors)

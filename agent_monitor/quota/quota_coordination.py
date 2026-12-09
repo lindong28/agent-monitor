@@ -151,23 +151,33 @@ def coverage(root, account_id, label, *, last_used_at, interval_seconds, now=Non
         observed, until = payload["readings"][key]
         if payload.get("target") != _host_identity():
             return None
-        if not _number(observed) or not _number(until):
-            return None
-        until = min(until, observed + interval_seconds)
-        now = time.time() if now is None else now
-        for block in local_readings:
-            if not isinstance(block, dict) or identity(block.get("account_id"), block.get("account_label")) != key:
-                continue
-            local = _entry(block, now, interval_seconds)
-            if local and local[0] > observed:
-                return None
-            if local and local[0] == observed:
-                # The Hub also takes the earliest bound among equal observations.
-                until = min(until, local[1])
-            if local and any(_number(reset) and observed < reset <= now
-                             for reset in (block.get("five_hour_resets_at"), block.get("seven_day_resets_at"))):
-                return None
-        return current_coverage({"observed_at": observed, "valid_until": until}, now=now,
-                                last_used_at=last_used_at, coverage_required_after=coverage_required_after)
+        return local_coverage({"observed_at": observed, "valid_until": until}, account_id, label,
+                              interval_seconds=interval_seconds, last_used_at=last_used_at,
+                              coverage_required_after=coverage_required_after, local_readings=local_readings, now=now)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
         return None
+
+
+def local_coverage(pair, account_id, label, *, interval_seconds, last_used_at=None,
+                   coverage_required_after=None, local_readings=(), now=None):
+    """Apply current local evidence to an offered or previously adopted peer reading."""
+    now = time.time() if now is None else now
+    if not current_coverage(pair, now=now):
+        return None
+    key = identity(account_id, label)
+    observed, until = pair["observed_at"], pair["valid_until"]
+    until = min(until, observed + interval_seconds)
+    for block in local_readings:
+        if not isinstance(block, dict) or identity(block.get("account_id"), block.get("account_label")) != key:
+            continue
+        local = _entry(block, now, interval_seconds)
+        if local and local[0] > observed:
+            return None
+        if local and local[0] == observed:
+            # The Hub also takes the earliest bound among equal observations.
+            until = min(until, local[1])
+        if local and any(_number(reset) and observed < reset <= now
+                         for reset in (block.get("five_hour_resets_at"), block.get("seven_day_resets_at"))):
+            return None
+    return current_coverage({"observed_at": observed, "valid_until": until}, now=now,
+                            last_used_at=last_used_at, coverage_required_after=coverage_required_after)
