@@ -67,10 +67,30 @@
   }
   let boundQuotaExplorer = null;
 
+  function compareQuotaTimes(left, right) {
+    const millis = Date.parse(left) - Date.parse(right);
+    if (millis !== 0 || left === right) return millis;
+    // Date.parse truncates the collector's ISO timestamps to milliseconds.
+    const fraction = stamp => typeof stamp === "string" && stamp.match(/T\d{2}:\d{2}:\d{2}\.\d{3}(\d+)/)?.[1]?.replace(/0+$/, "") || "";
+    const a = fraction(left), b = fraction(right);
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+
+  function sameQuotaWindows(left, right) {
+    return QUOTA_COLUMNS.every(spec => (left[spec.used] ?? null) === (right[spec.used] ?? null)
+      && (left[spec.reset] ?? null) === (right[spec.reset] ?? null));
+  }
+
   function latestCodexQuotaReading(account) {
-    return [account.operation?.after, account.operation?.before, account.batch_result?.after, account.batch_result?.before, account.last_quota]
-      .filter((reading) => Number.isFinite(Date.parse(reading?.observed_at)))
-      .sort((a, b) => Date.parse(b.observed_at) - Date.parse(a.observed_at))[0];
+    const readings = [account.operation?.after, account.operation?.before, account.batch_result?.after, account.batch_result?.before, account.last_quota]
+      .filter(reading => Number.isFinite(Date.parse(reading?.observed_at)))
+      .sort((a, b) => compareQuotaTimes(b.observed_at, a.observed_at));
+    const latest = readings[0];
+    if (latest && !usageDenied(latest) && readings.some(reading => usageDenied(reading)
+        && compareQuotaTimes(reading.observed_at, latest.observed_at) === 0 && sameQuotaWindows(reading, latest))) {
+      return {...latest, quota_usage_denied: true};
+    }
+    return latest;
   }
 
   function updateCodexQuotaReadings(accounts, sharedPause = null) {
@@ -199,14 +219,14 @@
       return display;
     }
     if (!reading) return account;
-    const accountTime = Date.parse(account.updated_at);
-    const readingTime = Date.parse(reading.observed_at);
-    if (named && readingTime <= accountTime) {
-      // Keep the machine reading on a tie. Its local copy can confirm a historical machine association.
-      if (readingTime === accountTime && quotaPresence(account) === "remembered"
-          && QUOTA_COLUMNS.every(spec => (reading[spec.used] ?? null) === (account[spec.used] ?? null)
-            && (reading[spec.reset] ?? null) === (account[spec.reset] ?? null))) {
-        return {...account, quota_source: "account_action"};
+    const order = compareQuotaTimes(reading.observed_at, account.updated_at);
+    if (named && order <= 0) {
+      if (order === 0 && sameQuotaWindows(reading, account)) {
+        // Keep the selected machine reading. Older snapshots can omit an explicit denial on its local copy.
+        const remembered = quotaPresence(account) === "remembered";
+        const denied = usageDenied(reading) && compareQuotaTimes(reading.observed_at, account.quota_observation?.observed_at) === 0;
+        if (remembered || denied) return {...account, ...(remembered && {quota_source: "account_action"}),
+          ...(denied && {quota_usage_denied: true})};
       }
       return account;
     }
@@ -270,12 +290,12 @@
   }
 
   function accountQuotaAssessment(provider, row) {
-    if (row.account_state !== "known" || quotaPresence(row) !== "in_use"
+    if (row.account_state !== "known" || (quotaPresence(row) !== "in_use" && row.quota_source !== "account_action")
         || (row.quota_status && row.quota_status !== "current")) return "";
     const identified = provider.key === "codex" ? typeof row.account_label === "string" && row.account_label.trim() && namedCodexObservation(row)
       : row.quota_observation?.source === "active_query" || row.quota_observation?.source === "claude_statusline";
     const observedAt = row.quota_observation?.observed_at;
-    const dated = Date.parse(observedAt) === Date.parse(row.updated_at);
+    const dated = compareQuotaTimes(observedAt, row.updated_at) === 0;
     return quotaAssessment(row, identified && dated ? observedAt : null, row.quota_updates || []);
   }
 

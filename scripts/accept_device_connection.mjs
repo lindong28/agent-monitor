@@ -265,6 +265,7 @@ try {
   } else if (args['quota-actions-only']) {
     const row='tr[data-account-id="workspace-0"]', refresh=row+' .quota-account-links button';
     await until('overview quota actions',()=>read(`!!document.querySelector('${refresh}') && !document.querySelector('${refresh}').disabled`));
+    await until('overview retains tied account denial',()=>read(`document.querySelector('tr[data-account-id="workspace-2"] .quota-assessment')?.innerText.includes('报告使用受限')`));
     assert(!await read("document.querySelector('#quota-accounts').innerText.includes('管理账号')"));
     assert(!await read("document.querySelector('#quota-accounts').innerText.includes('查询受限，请查看账号')"));
     assert(await read("document.querySelector('tr[data-account-id=\"workspace-5\"] .quota-account-links button').disabled"));
@@ -296,6 +297,7 @@ try {
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
+    await until('account card retains tied account denial',()=>read(`document.querySelector('[data-id="2"] .quota-assessment')?.innerText.includes('报告使用受限')`));
     assert.equal(await read("document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]').textContent"),'刷新配额');
     await click('[data-reader-state="codex-account:1:refresh"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");

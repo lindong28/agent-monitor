@@ -46,6 +46,9 @@ def main():
     accounts = [dict(id=str(i), email=f'fixture{i}@example.test', account_id=f'workspace-{i}',
                      eligible=True, busy=False, has_credentials=True) for i in range(6)]
     if args.overview:
+        tied_quota = dict(observed_at='2026-11-01T00:00:00.000001Z', five_hour_used_pct=12, seven_day_used_pct=23,
+                         five_hour_resets_at=1893456000, seven_day_resets_at=1893456000)
+        accounts[2]['last_quota'] = dict(tied_quota, ordinary_usage_allowed=False)
         for account in accounts:
             account['quota_query_allowed'] = account['id'] != '5'
     state = dict(disclosure=False, quota_failure=False, mode='mixed', delay=0, starts=[], previews=0, paused=False,
@@ -176,6 +179,9 @@ def main():
                     rows = [dict(account_state='known', account_id=a['account_id'], account_label=a['email'],
                         updated_at='2026-11-01T00:00:00Z', five_hour_used_pct=12, seven_day_used_pct=23,
                         machines=['fixture-hub'] if args.profile_recovery else [], presence='in_use') for a in accounts]
+                    rows[2].update({key: value for key, value in tied_quota.items() if key != 'observed_at'},
+                        updated_at=tied_quota['observed_at'], reading_from='fixture-hub',
+                        quota_observation={'source': 'active_query', 'observed_at': tied_quota['observed_at']})
                     if path == '/api/collection' and parse_qs(urlsplit(self.path).query).get('scope') == ['codex-accounts']:
                         return self.send({'accounts': rows})
                     return self.send(dict(today={'cost_usd': 12}, week={'cost_usd': 34}, range={'cost_usd': 56, 'total_tokens': 100},

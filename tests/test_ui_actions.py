@@ -140,6 +140,41 @@ assert.doesNotMatch(quota.accountCardQuota(allowed,[{...prior,quota_usage_denied
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tied_readings_retain_only_matching_explicit_quota_denials(self):
+        script = r"""
+const assert=require("node:assert/strict"), quota=require("./web/quota.js")({platform:{}});
+const at="2026-12-03T12:00:00.000001Z", future=4102444800;
+const windows={five_hour_used_pct:10,seven_day_used_pct:20,five_hour_resets_at:future,seven_day_resets_at:future};
+const action={...windows,observed_at:at,ordinary_usage_allowed:false};
+const profile={id:"user",account_id:"workspace",email:"user@example.test",last_quota:action};
+const row={...windows,account_id:"workspace",account_label:"User@example.test",account_state:"known",updated_at:at,
+  quota_observation:{source:"active_query",observed_at:at},reading_from:"machine"};
+const view=(account=profile, snapshot=row)=>{
+  quota.updateCodexQuotaReadings([account]);
+  return [quota.quotaDisplayReading({key:"codex"},snapshot,[snapshot]),quota.accountCardQuota(account,[snapshot])];
+};
+for (const presence of ["in_use","remembered"]) {
+  const [display,card]=view(profile,{...row,presence});
+  assert.equal(display.quota_usage_denied,true);
+  assert.match(card.assessment,/报告使用受限/);
+  if (presence==="in_use") assert.equal(card.machine,"machine");
+}
+const plain={...windows,observed_at:at};
+assert.match(view({...profile,operation:{after:plain}})[1].assessment,/报告使用受限/);
+assert.match(view({...profile,last_quota:plain})[1].assessment,/两个配额窗口均有余量/);
+const allowed={...profile,last_quota:{...action,ordinary_usage_allowed:true}};
+assert.doesNotMatch(view(allowed)[1].assessment,/报告使用受限/);
+assert.match(view(allowed,{...row,quota_usage_denied:true})[1].assessment,/报告使用受限/);
+for(const change of [{seven_day_used_pct:19},{five_hour_resets_at:future-1},
+                     {updated_at:"2026-12-03T12:00:00.000002Z"}, {account_id:"other"}, {account_label:"other@example.test"}]){
+  const [display]=view(profile,{...row,...change,quota_observation:{source:"active_query",observed_at:change.updated_at||at}});
+  assert(!display.quota_usage_denied,JSON.stringify(change));
+}
+assert.match(view(profile,{...row,updated_at:"2026-12-03T12:00:00.0000010+00:00"})[1].assessment,/报告使用受限/);
+"""
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_invalid_dates_invalidate_loaded_status_and_summary(self):
         script = r'''
 const fs=require('fs'), assert=require('assert');
