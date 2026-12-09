@@ -548,6 +548,7 @@ for (const [changed,expected] of [
   [{disabled:null,eligible:false,eligibility_error:'设置暂不可读'},'采集资格未核实，跳过'],
   [{update_reason:'window_reset'},'已到配额窗口重置时间，待正常周期更新'],
   [{update_reason:'after_use'},'最近使用尚未被读数覆盖，待正常周期更新'],
+  [{update_reason:'legacy_task_exit'},'旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新'],
   [{update_reason:'missing_reading'},'使用后尚无有效读数，待正常周期更新'],
   [{update_reason:'running'},'任务运行中，按周期更新'],
   [{fixed:true,update_reason:'fixed'},'按固定设置周期更新'],

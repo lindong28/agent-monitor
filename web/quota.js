@@ -2699,7 +2699,12 @@
   }
 
   function pendingReason(reason) {
-    return {after_use: "最近使用尚未被读数覆盖", window_reset: "已到配额窗口重置时间", missing_reading: "使用后尚无有效读数"}[reason];
+    return {
+      after_use: "最近使用尚未被读数覆盖",
+      legacy_task_exit: "旧版启动器登记的任务已退出，尚缺退出后的配额读数",
+      window_reset: "已到配额窗口重置时间",
+      missing_reading: "使用后尚无有效读数",
+    }[reason];
   }
 
   function quotaCycleStatus(update) {

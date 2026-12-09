@@ -78,9 +78,10 @@ def main():
         used = {'machine': machine.name, 'profile': 'alpha', 'follow_used': True, 'usage_pending': True,
                 'eligible': True, 'disabled': False, 'last_used_at': recent, 'observed_at': observed,
                 'running_tasks': 0, 'interval_seconds': 3600, 'update_reason': 'after_use'}
-        rows[0].update(machines=[machine.name, 'other-machine'], reading_from='other-machine', updated_at=recent,
+        rows[0].update(machines=[machine.name, 'other-machine', 'legacy-machine'], reading_from='other-machine', updated_at=recent,
                        quota_observation={'source': 'active_query', 'observed_at': recent},
-                       quota_updates=[used, dict(used, machine='other-machine', usage_pending=False,
+                       quota_updates=[used, dict(used, machine='legacy-machine', update_reason='legacy_task_exit'),
+                                      dict(used, machine='other-machine', usage_pending=False,
                                                 eligible=False, observed_at=recent, update_reason=None)])
         rows[1].update(reading_from=machine.name, quota_observation={'source': 'active_query', 'observed_at': observed},
                        quota_updates=[dict(used, profile='beta', update_reason='window_reset', query_state='paused',

@@ -434,6 +434,7 @@ try {
   } else if (args['quota-settings-only']) {
     await until('source-specific updates',()=>read("document.querySelector('#quota-accounts')?.innerText.includes('fixture-machine / alpha · 最近使用尚未被读数覆盖')"));
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/other-machine \/ alpha · 读数已覆盖最近使用/);
+    assert.match(await read("document.querySelector('#quota-accounts').innerText"),/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);
     const pausedRow = '#quota-accounts tr[data-account-label*="beta@example.test"]';
     await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow}').innerText.includes('已到配额窗口重置时间')`);
     assert.match(await read(`document.querySelector('${pausedRow}').innerText`),/fixture 暂停/);
