@@ -32,6 +32,7 @@ def census_sources(root, *, connections=False):
 class StorageSourceBoundaryTests(unittest.TestCase):
     def test_production_sqlite_connect_sites_match_explicit_census(self):
         expected = [
+            ("agent_monitor/accounting/frozen_usage.py", "omit_from_snapshot", "unpublished_snapshot_write"),
             ("agent_monitor/ingestion/project_identity.py", "stored_identity", "project_identity_read"),
             ("agent_monitor/ingestion/project_identity.py", "stored_projects", "project_identity_read"),
             ("agent_monitor/ingestion/project_identity.py", "_list_project_identity_blockers", "project_identity_read"),
@@ -99,6 +100,8 @@ class StorageSourceBoundaryTests(unittest.TestCase):
 
     def test_production_daily_rollup_and_attach_sites_match_explicit_census(self):
         expected_daily_rollup = [
+            ("agent_monitor/accounting/frozen_usage.py", "record", "locked_rollup_transaction"),
+            ("agent_monitor/accounting/frozen_usage.py", "omit_from_snapshot", "unpublished_snapshot_write"),
             # Saved-content view labels its admitted project table; the native
             # accounting reader opens only the bounded private immutable copy.
             ("agent_monitor/cli/bundle_read.py", "read_bundle", "validated_project_rollup_label"),

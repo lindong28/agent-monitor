@@ -41,6 +41,12 @@
     return "$" + amount.toLocaleString("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
   }
 
+  function excludedRollupText(dates, noKnownAmount = false) {
+    if (!dates?.length) return "";
+    const reading = noKnownAmount ? "所选范围无可计入的已知金额。" : "";
+    return `${reading}可信小计已排除 ${dates.length} 个日期内有重复用量迹象的历史汇总（${dates.join("、")}）。按机器、日期、Agent 和模型整桶排除，同日其他桶仍计入。`;
+  }
+
   function costCoverageText(coverage) {
     if (!coverage || !Number.isInteger(coverage.known) || !Number.isInteger(coverage.unknown)) return "金额已知与未知的记录数未提供";
     return `金额记录：已知 ${integer(coverage.known)} · 未知 ${integer(coverage.unknown)}`;
@@ -315,5 +321,5 @@
     Object.values(charts).forEach(chart => chart.destroy());
     Object.keys(charts).forEach(key => delete charts[key]);
   }
-  return { agentLabel, money, moneyPrecise, costCoverageText, costReading, integer, pct, compactNumber, barValueLabels, shortText, chart, seriesColor, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts };
+  return { excludedRollupText, agentLabel, money, moneyPrecise, costCoverageText, costReading, integer, pct, compactNumber, barValueLabels, shortText, chart, seriesColor, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts };
 });

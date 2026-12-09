@@ -236,6 +236,13 @@ async function checkPivotBehavior(env, ui, enter) {
   assert.equal(ui.qs('#pivot-status').textContent, '当前日期与筛选范围内无记录');
   assert.equal(ui.qs('#group-ranking').innerHTML, '<li class="empty-state">当前范围内无记录，请检查日期与筛选条件。</li>');
   assert.equal(ui.qs('#ranking-count').textContent, '0 个组合');
+  env.payloads['/api/pivot'] = {dimensions: ['day', 'project'], rows: [],
+    cost_coverage: {known: 0, unknown: 0}, excluded_rollup_dates: ['2026-07-17']};
+  ui.qs('#metric').value = 'cost';
+  await ui.qs('#metric').listeners.change();
+  assert.match(ui.qs('#pivot-status').textContent, /无可计入的已知金额.*2026-07-17/);
+  assert.match(empty.textContent, /排除受影响的历史汇总后/);
+  assert.match(ui.qs('#group-ranking').innerHTML, /排除受影响的历史汇总后/);
   env.payloads['/api/pivot'] = {dimensions: ['day', 'project'], rows};
   await ui.qs('#metric').listeners.change();
   assert.equal(canvas.hidden, false);

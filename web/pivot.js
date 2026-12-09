@@ -335,7 +335,8 @@
       const dates = dateParams();
       summary.textContent = `${metricName} · ${dates.start ? dates.start + " 至 " + dates.end : rangeName} · ${dimensions.length ? "按 " + dimensions.map(dim => dimLabels[dim]).join(" × ") : "不分组"}${filters.length ? " · 筛选：" + filters.join("、") : " · 全部来源"}`;
     }
-    AgentMonitor.qs("#pivot-status").textContent = data.rows.length ? "" : "当前日期与筛选范围内无记录";
+    AgentMonitor.qs("#pivot-status").textContent = (data.excluded_rollup_dates?.length && AgentMonitor.excludedRollupText(data.excluded_rollup_dates, metric === "cost" && !data.cost_coverage?.known)) ||
+      (data.rows.length ? "" : "当前日期与筛选范围内无记录");
   }
 
   function chartData(data, metric) {
@@ -365,7 +366,8 @@
     if (!timeDims.has(dims[0])) resultRows.sort((a, b) =>
       Object.values(b.values).reduce((sum, v) => sum + (v || 0), 0)
       - Object.values(a.values).reduce((sum, v) => sum + (v || 0), 0));
-    return { columns: [...columns.keys()], rows: resultRows, labels: Object.fromEntries(columns) };
+    return { columns: [...columns.keys()], rows: resultRows, labels: Object.fromEntries(columns),
+      excluded: Boolean(data.excluded_rollup_dates?.length) };
   }
 
   function chartType(x) {
@@ -444,7 +446,7 @@
       // Clear the note here too, or an empty chart keeps claiming it is
       // plotting a subset of series that are no longer on screen.
       renderSeriesLimitNote({ dropped: 0 }, 0);
-      renderEmptyChart();
+      renderEmptyChart(data.excluded);
       return;
     }
     setChartEmptyState(false);
@@ -500,7 +502,7 @@
     });
   }
 
-  function renderEmptyChart() {
+  function renderEmptyChart(excluded) {
     if (window.ttWebCharts && window.ttWebCharts.pivot) {
       window.ttWebCharts.pivot.destroy();
       delete window.ttWebCharts.pivot;
@@ -512,10 +514,10 @@
         context.clearRect(0, 0, canvas.width, canvas.height);
       }
     }
-    setChartEmptyState(true);
+    setChartEmptyState(true, excluded);
   }
 
-  function setChartEmptyState(show) {
+  function setChartEmptyState(show, excluded) {
     const canvas = AgentMonitor.qs("#pivot-chart");
     if (!canvas) {
       return;
@@ -529,11 +531,15 @@
       empty = document.createElement("div");
       empty.id = "pivot-chart-empty";
       empty.className = "empty-state chart-empty-state";
-      empty.textContent = "当前范围内无记录，请检查日期与筛选条件。";
       box.appendChild(empty);
     }
+    if (show) empty.textContent = emptyReading(excluded);
     empty.hidden = !show;
     canvas.hidden = show;
+  }
+
+  function emptyReading(excluded) {
+    return excluded ? "排除受影响的历史汇总后，所选范围无可用记录。" : "当前范围内无记录，请检查日期与筛选条件。";
   }
 
   function rankingData(data) {
@@ -619,7 +625,7 @@
       if (metric === "unknown_cost") query.set("cost_status", "unknown");
       const follow = metric === "unknown_cost" && row.value === 0 ? '<span class="scope-note">没有未知成本记录</span>' : `<a class="panel-link" href="/sessions?${escapeHtml(query.toString())}">${metric === "unknown_cost" ? "查看含未知成本的会话" : "查看会话"}</a>`;
       return `<li class="ranking-item"><div class="ranking-heading"><div class="ranking-dimensions">${label}</div><strong>${metric === "cost" ? AgentMonitor.costReading(row.value, row.cost_coverage) : formatValue(row.value, metric)}</strong></div>${metric === "cost" && row.value == null ? '<p class="scope-note">无已知金额</p>' : ""}${metric === "cost" && row.cost_coverage?.unknown > 0 ? `<p class="scope-note">${AgentMonitor.costCoverageText(row.cost_coverage)}</p>` : ""}${follow}${periods ? `<details class="ranking-periods" data-key="${escapeHtml(key)}" ${expanded.has(key) ? "open" : ""}><summary>${periodLabel} · ${row.periods.length} 期</summary>${periods}</details>` : ""}</li>`;
-    }).join("") : '<li class="empty-state">当前范围内无记录，请检查日期与筛选条件。</li>';
+    }).join("") : `<li class="empty-state">${emptyReading(data.excluded_rollup_dates?.length)}</li>`;
     AgentMonitor.qsa("#group-ranking .ranking-periods[open]").forEach(element => {
       element.scrollTop = expanded.get(element.dataset.key) || 0;
     });

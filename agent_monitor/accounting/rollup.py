@@ -10,6 +10,7 @@ from pathlib import Path
 
 from agent_monitor.ingestion import load_all_entries, USAGE_LOADER
 from agent_monitor.contracts.source_errors import source_error_counts
+from . import frozen_usage
 from .usage_buckets import (_bucket_date, _bucket_entries, _bucket_usage_entries,
                             _add_entry_to_bucket, _empty_bucket)
 from agent_monitor.contracts.rollup import (
@@ -275,6 +276,7 @@ def _run_locked(window_days, db_path, entries_loader, now):
                 """,
                 (current.isoformat(),),
             )
+            frozen_usage.record(conn, getattr(loaded_entries, "copied_usage_buckets", None), history_authoritative_from)
             projection = getattr(loaded_entries, "collected_projection_id", None)
             if projection is None:
                 conn.execute("DELETE FROM rollup_meta WHERE key='collected_statistics_v1'")
@@ -754,7 +756,7 @@ def query_pivot(
         source_machine=source_machine,
         usage=use_usage_rollup,
     )
-    filtered = [row for row in rows if _row_included(row, filters)]
+    filtered, exclusion = _selected_rows(rows, filters)
     x_values, x_map = _dimension_reduction(filtered, x_dim, metric)
     column_values, group_map = _dimension_reduction(filtered, group_dim, metric)
 
@@ -800,6 +802,7 @@ def query_pivot(
     else:
         result_rows.sort(key=_row_total, reverse=True)
     result = {
+        **exclusion,
         "columns": columns,
         "rows": result_rows,
         "totals_provenance": _totals_provenance(
@@ -813,6 +816,20 @@ def query_pivot(
     return result
 
 
+def _selected_rows(rows, filters=None):
+    trusted = []
+    excluded_dates = set()
+    for row in rows:
+        if filters and not _row_included(row, filters):
+            continue
+        if row.get("_excluded"):
+            excluded_dates.add(row["date"])
+        else:
+            trusted.append(row)
+    coverage = {"excluded_rollup_dates": sorted(excluded_dates)} if excluded_dates else {}
+    return trusted, coverage
+
+
 def _cost_coverage(rows):
     """Pricing counts for recorded observations, not collection completeness."""
     known = sum(row["cost_known_count"] for row in rows)
@@ -821,10 +838,11 @@ def _cost_coverage(rows):
 
 def period_summary(time_range):
     """Known subtotal and missing pricing remain separate, including known zero."""
-    rows = _daily_rows(time_range=time_range, usage=True)
+    rows, exclusion = _selected_rows(_daily_rows(time_range=time_range, usage=True))
     count = sum(row["entry_count"] for row in rows)
     known = sum(row["cost_known_count"] for row in rows)
     return {
+        **exclusion,
         "entries": count,
         "known_cost_entries": known,
         "unknown_cost_entries": max(0, count - known),
@@ -851,9 +869,9 @@ def query_grouped(dimensions, metric, agents=None, projects=None, models=None,
     filters = {"agent": set(agents or []), "project": set(projects or []),
                "model": set(models or []), "machine": set(machines or [])}
     usage = "project" not in dimensions and not filters["project"]
-    filtered = [row for row in _daily_rows(
+    filtered, exclusion = _selected_rows(_daily_rows(
         db_path, time_range, source_machine=source_machine, usage=usage,
-    ) if _row_included(row, filters)]
+    ), filters)
     buckets = {}
     for row in filtered:
         key = tuple(_row_dim(row, dim) for dim in dimensions)
@@ -872,7 +890,7 @@ def query_grouped(dimensions, metric, agents=None, projects=None, models=None,
         result.sort(key=lambda row: (row["key"][time_index], row["key"]))
     else:
         result.sort(key=lambda row: (-(row["value"] or 0), row["key"]))
-    return {"dimensions": dimensions, "rows": result, "totals_provenance":
+    return {**exclusion, "dimensions": dimensions, "rows": result, "totals_provenance":
             _totals_provenance(filtered, usage, db_path is None or source_machine is not None),
             **({"cost_coverage": _cost_coverage(filtered)} if metric == "cost" else {})}
 
@@ -1631,6 +1649,7 @@ def _daily_rows_from_db(
     with _read_connection(db_path, immutable=immutable) as conn:
         if conn is None or not _table_exists(conn, "daily_rollup"):
             return []
+        conn.execute("BEGIN")
         return _daily_rows_from_connection(conn, where, params, usage=usage)
 
 
@@ -1700,7 +1719,8 @@ def _daily_rows_from_connection(conn, where, params, usage=False):
             + " ORDER BY date, agent_id, project, model"
         )
     conn.row_factory = sqlite3.Row
-    return [dict(row) for row in conn.execute(sql, params)]
+    rows = [dict(row) for row in conn.execute(sql, params)]
+    return frozen_usage.apply(conn, rows, where, params, usage)
 
 
 def _usage_rollup_version(conn):

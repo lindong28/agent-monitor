@@ -3,7 +3,7 @@
   if (typeof module === "object" && module.exports) module.exports = factory;
   else (root.AgentMonitorModules ||= {}).overview = factory;
 })(typeof window === "undefined" ? globalThis : window, function createOverview(dependencies) {
-  const { platform, assetVersion, qs, qsa, params, getRange, api, bindShell, pageScope, onPageCleanup, watchPageData, money, integer, compactNumber, barValueLabels, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costReading, costTableReading, renderChartTable, agentLabel, escapeHtml, restoreQuotaFilter, resetQuotaReadings, renderQuotaAccounts, renderSyncStatus, waitForSyncTerminal } = dependencies;
+  const { excludedRollupText, platform, assetVersion, qs, qsa, params, getRange, api, bindShell, pageScope, onPageCleanup, watchPageData, money, integer, compactNumber, barValueLabels, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costReading, costTableReading, renderChartTable, agentLabel, escapeHtml, restoreQuotaFilter, resetQuotaReadings, renderQuotaAccounts, renderSyncStatus, waitForSyncTerminal } = dependencies;
   const { window, document } = platform;
   let preferredTrendMetric = null;
   let latestTrend = null;
@@ -28,7 +28,8 @@
     for (const period of ["today", "week", "range"]) {
       const note = qs(`#${period}-pricing`);
       if (note) {
-        note.textContent = missingPrices(data[period]?.cost_coverage);
+        note.textContent = [missingPrices(data[period]?.cost_coverage),
+          data[period]?.excluded_rollup_dates?.length && excludedRollupText(data[period].excluded_rollup_dates, data[period].cost_usd == null)].filter(Boolean).join("。");
         note.hidden = !note.textContent;
       }
     }
@@ -125,7 +126,8 @@
     if (!data.available) { target.textContent = data.reason; return; }
     const period = (label, p) => {
       const query = new URLSearchParams({range: "custom", start: p.start, end: p.end, group_by: "model", metric: "cost"});
-      return `<tr><th>${label}<br>${p.start} — ${p.end}<br><a class="panel-link" href="/explore?${escapeHtml(query.toString())}">透视此周期</a></th><td>${p.entries ? money(p.known_cost_usd) : "无记录"}</td><td>${p.entries ? integer(p.tokens) : "无记录"}</td></tr>`;
+      const note = p.excluded_rollup_dates?.length && excludedRollupText(p.excluded_rollup_dates, p.known_cost_usd == null);
+      return `<tr><th>${label}${note ? "<br>" + escapeHtml(note) : ""}<br>${p.start} — ${p.end}<br><a class="panel-link" href="/explore?${escapeHtml(query.toString())}">透视此周期</a></th><td>${p.entries ? money(p.known_cost_usd) : "无记录"}</td><td>${p.entries ? integer(p.tokens) : "无记录"}</td></tr>`;
     };
     const delta = data.known_cost_delta_usd;
     const change = delta === null ? "无法比较（一期无已知金额）" : delta === 0 ? "相同" : `${delta > 0 ? "增加" : "减少"} ${money(Math.abs(delta))}`;

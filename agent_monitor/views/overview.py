@@ -135,12 +135,12 @@ class OverviewView:
         return {
             "cost_usd": (sum(value for value in by_agent.values() if value is not None)
                          if any(value is not None for value in by_agent.values()) else None),
-            "tokens": sum(
-                row["values"].get("value") or 0
-                for row in token_rows
-            ),
+            "tokens": (sum(row["values"].get("value") or 0 for row in token_rows)
+                       if token_rows or not cost_pivot.get("excluded_rollup_dates") else None),
             "by_agent": by_agent,
             "cost_coverage": cost_pivot.get("cost_coverage"),
+            **({"excluded_rollup_dates": cost_pivot["excluded_rollup_dates"]}
+               if cost_pivot.get("excluded_rollup_dates") else {}),
         }
 
 

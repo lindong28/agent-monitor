@@ -13,7 +13,7 @@ from pathlib import Path
 
 from agent_monitor import file_io
 from agent_monitor.snapshots import generation
-from agent_monitor.accounting import rollup
+from agent_monitor.accounting import frozen_usage, rollup
 from agent_monitor.snapshots import statistics_snapshot
 from agent_monitor.quota import quota_service; from agent_monitor import storage
 from agent_monitor.source_inventory import authority_pathspecs
@@ -174,6 +174,7 @@ def export_bundle(
                 observed_at=generated_at or getattr(loaded_entries, "collected_observed_at", None),
             )
 
+        frozen_usage.omit_from_snapshot(snapshot_path)
         signature = _snapshot_signature(snapshot_path)
         transfer_digest = _file_digest(snapshot_path)
         stats = _validated_snapshot_stats(snapshot_path)

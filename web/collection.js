@@ -3,7 +3,7 @@
   if (typeof module === "object" && module.exports) module.exports = factory;
   else (root.AgentMonitorModules ||= {}).collection = factory;
 })(typeof window === "undefined" ? globalThis : window, function createCollection(dependencies) {
-  const { platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, moneyPrecise, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance } = dependencies;
+  const { excludedRollupText, platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, moneyPrecise, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance } = dependencies;
   const { window, document } = platform;
   function sourceScanIncomplete(machine) {
     return machine.statistics?.scan_complete === false;
@@ -358,6 +358,7 @@
       const machine = machines?.find(item => item.admitted && item.name === row.machine);
       if (!machines || machine?.generation_id === row.generation_id) {
         messages.push(`${row.machine} 在所选范围的用量总计为 ${subtotal(row.usage)}。按项目汇总为 ${subtotal(row.projects)}。`);
+        if (row.excluded_rollup_dates?.length) messages.push(excludedRollupText(row.excluded_rollup_dates, row.usage.known_cost_usd == null));
       } else if (machine?.statistics?.blocked_source_count > 0) {
         messages.push(`${row.machine} 的快照已更新，可重新读取费用诊断核对项目汇总。`);
       }

@@ -32,10 +32,12 @@ def _project_comparison(current, time_range, query):
         entries = coverage["known"] + coverage["unknown"]
         known_cost = sum(row["value"] for row in grouping["rows"] if row["value"] is not None)
         return {"entries": entries, "unpriced_entries": coverage["unknown"],
-                "known_cost_usd": known_cost if coverage["known"] or entries == 0 else None}
+                "known_cost_usd": known_cost if coverage["known"] or (entries == 0 and not grouping.get("excluded_rollup_dates")) else None}
 
     return {"machine": current.host, "generation_id": current.meta["generation_id"],
-            "usage": subtotal(usage), "projects": subtotal(projects)}
+            "usage": subtotal(usage), "projects": subtotal(projects),
+            **({"excluded_rollup_dates": usage["excluded_rollup_dates"]}
+               if usage.get("excluded_rollup_dates") else {})}
 
 
 class SessionsView:
