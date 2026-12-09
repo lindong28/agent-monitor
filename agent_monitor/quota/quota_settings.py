@@ -117,8 +117,21 @@ def catalog(*, activity_records=False, include_activity=True, root=None):
         matching = [block for block in observations if
                     (block.get('account_id'), str(block.get('account_label', '')).casefold()) ==
                     (account['account_id'], account['email'].casefold())]
+        previous = next((block.get('quota_update', {}).get('legacy_coverage', {}) for block in matching
+                         if block.get('account_profile') == account['name']), {})
+        legacy = codex_activity.legacy_coverage(profile, previous)
+        activity.update(legacy)
+        activity['coding_tasks'] = activity.get('coding_tasks', 0) + legacy['legacy_running_tasks']
+        activity.pop('_legacy_records')  # Legacy proofs never enter the old running/recovery grant.
+        if (quota_applicability.timestamp(legacy['legacy_last_used_at']) or 0) > (quota_applicability.timestamp(activity.get('last_used_at')) or 0):
+            activity['last_used_at'] = legacy['legacy_last_used_at']
+        if legacy['legacy_usage_error']:
+            activity['usage_error'] = legacy['legacy_usage_error']
         last_use = quota_applicability.timestamp(activity.get('last_used_at'))
-        activity['usage_pending_reason'] = pending_reason(matching, last_use)
+        coverage = quota_applicability.timestamp(activity.get('coverage_required_after'))
+        activity['usage_pending_reason'] = pending_reason(matching, max(last_use or 0, coverage or 0) or None)
+        if coverage and coverage >= (last_use or 0) and activity['usage_pending_reason'] == 'after_use':
+            activity['usage_pending_reason'] = 'legacy_task_exit'
         activity['usage_pending'] = activity['usage_pending_reason'] is not None
         activity['disabled'] = None if eligibility_error else (account['account_id'], account['email'].casefold()) in disabled
         activity['eligibility_error'] = eligibility_error
@@ -188,7 +201,7 @@ def dispatch_selected(profile, records, root=None, *, allow_used=True):
                 (row['profile'], row['account_id'], row['account_label']) ==
                 (profile.account['name'], profile.account['account_id'], profile.account['email'])), None)
     return bool(row and row['disabled'] is False and (row['enabled'] or (current['follow_running'] and codex_activity.live(records))
-                         or (allow_used and current['follow_used'] and row['last_used_at'] is not None and (row['usage_pending'] or codex_activity.live(records, coding_only=True)))))
+                         or (allow_used and current['follow_used'] and row['last_used_at'] is not None and (row['usage_pending'] or row.get('legacy_running_tasks', 0) > 0 or codex_activity.live(records, coding_only=True)))))
 
 
 def renewal_authorized(root, profile, account, auth_path, *, activity_records=(), replacement=False):

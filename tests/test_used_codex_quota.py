@@ -217,6 +217,153 @@ class UsedQuotaTests(unittest.TestCase):
         self.assertEqual(before['revision'], after['revision'])
         self.assertNotEqual(before['accounts'][0]['effective_enabled'], after['accounts'][0]['effective_enabled'])
 
+    def legacy(self):
+        from agent_monitor.runtime.process_identity import identity
+        folder = self.registry / 'alpha'
+        task = dict(receipt_id='a'*32, pid=os.getpid(), process_identity=identity(os.getpid()),
+                    started_at=(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat(),
+                    migration_checked_at=(datetime.now(timezone.utc)-timedelta(minutes=30)).isoformat())
+        record = dict(version=1, profile='alpha', account=json.loads((folder/'profile.json').read_text())['identity'], tasks=[task])
+        (folder/'legacy-usage-activity.json').write_text(json.dumps(record))
+        (folder/'legacy-usage-activity.json').chmod(0o600)
+        return task
+
+    def test_legacy_exit_before_first_scan_is_covered_once(self):
+        self.profile('alpha'); task=self.legacy(); self.enable()
+        block=quota_service.rate_limit_block(self.reading(age=10), SimpleNamespace(account_id='shared-workspace',label='alpha@example.test',plan=None))
+        block['account_profile']='alpha'
+        quota_service.save_cache(self.root/'state/quota_snapshot.json', {'codex':{'managed_accounts':[block]}})
+        with mock.patch.object(codex_activity,'identity',return_value=None):
+            row=quota_settings.read(self.root)['accounts'][0]
+            self.assertEqual(row['last_used_at'], task['started_at'])
+            self.assertEqual(row['usage_pending_reason'],'legacy_task_exit')
+            with mock.patch('agent_monitor.quota.quota_refresh.load_rate_limits',side_effect=lambda *a,**k:self.reading()) as query:
+                first=self.collect()[0]['quota_update']
+                self.assertEqual(query.call_count,1)
+                self.assertFalse(first['usage_pending'])
+                second=self.collect()[0]['quota_update']
+                self.assertEqual(query.call_count,1)
+                self.assertEqual(first['coverage_required_after'],second['coverage_required_after'])
+                self.assertFalse(quota_settings.read(self.root)['accounts'][0]['effective_enabled'])
+
+    def test_legacy_live_then_exit_waits_for_original_interval(self):
+        self.profile('alpha'); self.legacy(); self.enable()
+        with mock.patch('agent_monitor.quota.quota_refresh.load_rate_limits',side_effect=lambda *a,**k:self.reading()) as query:
+            active=self.collect()[0]['quota_update']
+            self.assertIsNone(active['coverage_required_after'])
+            self.assertGreater(active['coding_tasks'],0)
+            with mock.patch.object(codex_activity,'identity',return_value=None):
+                exited=self.collect()[0]['quota_update']
+                self.assertTrue(exited['usage_pending'])
+                self.assertEqual(query.call_count,1)  # No extra request inside one hour.
+                again=self.collect()[0]['quota_update']
+                self.assertEqual(exited['coverage_required_after'],again['coverage_required_after'])
+                self.assertEqual(query.call_count,1)
+
+    def test_legacy_unknown_and_rebinding_do_not_invent_exit(self):
+        self.profile('alpha'); self.legacy(); self.enable()
+        with mock.patch.object(codex_activity,'identity',side_effect=codex_activity.IdentityUnknown('unknown')):
+            row=quota_settings.read(self.root)['accounts'][0]
+            self.assertIsNone(row['coverage_required_after'])
+            self.assertIsNotNone(row['usage_error'])
+            self.assertFalse(row['effective_enabled'])
+        path=self.registry/'alpha/profile.json'
+        record=json.loads(path.read_text()); record['identity']['subject']='rebound'; path.write_text(json.dumps(record))
+        with mock.patch.object(codex_activity,'identity',return_value=None):
+            row=quota_settings.read(self.root)['accounts'][0]
+            self.assertIsNone(row['coverage_required_after'])
+            self.assertFalse(quota_settings.dispatch_selected(codex_profiles.discover()[0],[],self.root))
+
+    def test_legacy_kernel_identity_shapes(self):
+        with mock.patch.object(codex_activity.sys,'platform','darwin'):
+            self.assertTrue(codex_activity._legacy_identity_valid(dict(uid=os.getuid(),start=[100,123])))
+            for start in (None, [100,-1], [100,1000000], [True,0], '100'):
+                self.assertFalse(codex_activity._legacy_identity_valid(dict(uid=os.getuid(),start=start)))
+        with mock.patch.object(codex_activity.sys,'platform','linux'):
+            valid=dict(uid=os.getuid(),start='100',boot='5b5cd31a-5ca4-41a3-9b7d-5ed6d469d2cc')
+            self.assertTrue(codex_activity._legacy_identity_valid(valid))
+            for changes in (dict(start=None),dict(start=''),dict(start='-1'),dict(boot='bad'),dict(boot=None)):
+                self.assertFalse(codex_activity._legacy_identity_valid(dict(valid,**changes)))
+
+    def test_malformed_legacy_identity_and_file_do_not_authorize(self):
+        self.profile('alpha'); self.profile('beta'); self.use('beta'); self.legacy(); self.enable()
+        path=self.registry/'alpha/legacy-usage-activity.json'
+        original=path.read_text()
+        bad=json.loads(original); bad['tasks'][0]['process_identity']={'uid':os.getuid(),'start':None}
+        with mock.patch.object(codex_activity,'identity',return_value=None):
+            for body,mode in [(json.dumps(bad),0o600),(original,0o644),(' '* (256*1024+1),0o600)]:
+                with self.subTest(mode=mode,size=len(body)):
+                    path.write_text(body); path.chmod(mode)
+                    rows={row['profile']:row for row in quota_settings.read(self.root)['accounts']}
+                    self.assertFalse(rows['alpha']['effective_enabled'])
+                    self.assertIsNone(rows['alpha']['coverage_required_after'])
+                    self.assertIsNotNone(rows['alpha']['usage_error'])
+                    self.assertTrue(rows['beta']['effective_enabled'])
+            path.write_text(original); path.chmod(0o600)
+            alias=path.with_name('hardlink.json'); os.link(path,alias)
+            self.assertFalse(next(row for row in quota_settings.read(self.root)['accounts'] if row['profile']=='alpha')['effective_enabled'])
+            alias.unlink()
+            self.assertTrue(next(row for row in quota_settings.read(self.root)['accounts'] if row['profile']=='alpha')['effective_enabled'])
+
+    def test_new_reading_and_stale_projection_preserve_legacy_boundary(self):
+        self.profile('alpha'); self.legacy(); self.enable()
+        with mock.patch.object(codex_activity,'identity',return_value=None):
+            with mock.patch('agent_monitor.quota.quota_refresh.load_rate_limits',side_effect=lambda *a,**k:self.reading()):
+                first=self.collect()[0]
+            boundary=first['quota_update']['coverage_required_after']
+            newer=quota_service.rate_limit_block(self.reading(),SimpleNamespace(account_id='shared-workspace',label='alpha@example.test',plan=None))
+            newer['account_profile']='alpha'
+            quota_service.save_cache(self.root/'state/quota_snapshot.json',{'codex':{'managed_accounts':[newer]}})
+            row=quota_settings.read(self.root)['accounts'][0]
+            self.assertEqual(row['coverage_required_after'],boundary)
+            self.assertFalse(row['usage_pending'])
+            stale=dict(first,quota_update=dict(first['quota_update'],legacy_coverage={},coverage_required_after=None))
+            quota_service.save_cache(self.root/'state/quota_snapshot.json',{'codex':{'managed_accounts':[stale]}})
+            row=quota_settings.read(self.root)['accounts'][0]
+            self.assertEqual(row['coverage_required_after'],boundary)
+            self.assertFalse(row['usage_pending'])
+            later=dict(first,quota_update=dict(first['quota_update'],legacy_coverage={key:datetime.now(timezone.utc).isoformat() for key in first['quota_update']['legacy_coverage']}))
+            quota_service.save_cache(self.root/'state/quota_snapshot.json',{'codex':{'managed_accounts':[later]}})
+            self.assertEqual(quota_settings.read(self.root)['accounts'][0]['coverage_required_after'],boundary)
+
+    def test_live_legacy_never_enters_old_running_or_renewal_grant(self):
+        from parsers.accounts import Account
+        home=self.profile('alpha'); self.legacy(); self.enable(follow_running=True)
+        row=quota_settings.read(self.root,activity_records=True)['accounts'][0]
+        profile=codex_profiles.discover()[0]
+        self.assertEqual(row['running_tasks'],0)
+        self.assertEqual(row['legacy_running_tasks'],1)
+        self.assertEqual(row['_records'],[])
+        self.assertTrue(quota_settings.dispatch_selected(profile,row['_records'],self.root))
+        self.assertFalse(quota_settings.dispatch_selected(profile,row['_records'],self.root,allow_used=False))
+        # Even an existing explicit recovery credential grant cannot borrow a
+        # legacy sidecar as the old follow-running live-task permission.
+        state=quota_settings._load(self.root)
+        state['renewals']=[row['renewal_key']]; state['replacements']=[row['renewal_key']]
+        (self.root/'state/quota-settings.json').write_text(json.dumps(state))
+        for replacement in (False,True):
+            self.assertFalse(quota_settings.renewal_authorized(self.root,'alpha',Account('shared-workspace','alpha@example.test'),home/'auth.json',activity_records=row['_records'],replacement=replacement))
+        path=self.activity('alpha',coding_use=False)
+        records=codex_activity.observe(profile)['_records']
+        self.assertTrue(quota_settings.dispatch_selected(profile,records,self.root,allow_used=False))
+        for replacement in (False,True):
+            self.assertTrue(quota_settings.renewal_authorized(self.root,'alpha',Account('shared-workspace','alpha@example.test'),home/'auth.json',activity_records=records,replacement=replacement))
+
+    def test_legacy_exit_never_expands_recovery_or_disabled_grants(self):
+        self.profile('alpha'); self.legacy(); self.enable()
+        with mock.patch.object(codex_activity,'identity',return_value=None):
+            profile=codex_profiles.discover()[0]
+            self.assertTrue(quota_settings.dispatch_selected(profile,[],self.root))
+            self.assertFalse(quota_settings.dispatch_selected(profile,[],self.root,allow_used=False))
+            target=self.root/'state/codex-accounts/disabled/profile.json'
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps(dict(account_id='shared-workspace',email='alpha@example.test',disabled=True)))
+            self.assertFalse(quota_settings.dispatch_selected(profile,[],self.root))
+            with mock.patch('agent_monitor.quota.quota_refresh.load_rate_limits') as query:
+                rows=self.collect()
+            query.assert_not_called()
+            self.assertIsNotNone(rows[0]['quota_update']['coverage_required_after'])
+
     def test_new_follow_requires_its_own_http_confirmation(self):
         from email.message import Message
         from urllib.parse import urlsplit

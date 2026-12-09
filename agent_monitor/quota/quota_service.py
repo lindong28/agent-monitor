@@ -598,10 +598,16 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             block.update(refresh_error=links.errors[0]["error"], query_state="unknown")
         used_at = selection.get('last_used_at')
         pending = bool(selection.get('usage_pending'))
-        reason = quota_settings.pending_reason([*same_account, block], quota_applicability.timestamp(used_at)) if pending else None
+        coverage = quota_applicability.timestamp(selection.get('coverage_required_after'))
+        reason = quota_settings.pending_reason([*same_account, block], max(quota_applicability.timestamp(used_at) or 0, coverage or 0) or None) if pending else None
+        if coverage and coverage >= (quota_applicability.timestamp(used_at) or 0) and reason == 'after_use':
+            reason = 'legacy_task_exit'
         pending = reason is not None
         block['quota_update'] = {
             'profile': profile.account['name'], 'last_used_at': used_at,
+            'legacy_coverage': selection.get('legacy_coverage', {}),
+            'legacy_identity': selection.get('legacy_identity'),
+            'coverage_required_after': selection.get('coverage_required_after'),
             'usage_pending': pending, 'usage_error': selection.get('usage_error'),
             'follow_used': settings.get('follow_used', False), 'follow_running': settings.get('follow_running', False),
             'fixed': fixed, 'disabled': selection.get('disabled', False),
@@ -613,6 +619,10 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 or (settings.get('follow_used') and used_at is not None and (pending or selection.get('coding_tasks', 0) > 0)))),
             'running_tasks': selection.get('running_tasks', 0), 'coding_tasks': selection.get('coding_tasks', 0), 'interval_seconds': hub_config.quota_interval(),
         }
+        # Pin each legacy receipt's first observed exit even when paused or when
+        # the outer collection stops early. This metadata never grants recovery.
+        if selection.get('legacy_coverage') and (identity_key in queried or selection['legacy_coverage'] != ((cached_block or {}).get('quota_update') or {}).get('legacy_coverage')):
+            save_cache(root / 'state/quota_snapshot.json', {'codex': {'managed_accounts': [block]}}, session_links=links)
         result.append(block)
     return result
 
@@ -752,8 +762,22 @@ def _merge_managed_accounts(old_rows, new_rows, *, incoming_metadata=True):
         for field in ("refresh_attempted_at", "refresh_skip", "refresh_error", "refresh_failure", "refresh_pause", "query_state", "pre_pause_query"):
             if field in attempt:
                 newest[field] = attempt[field]
-        if incoming_metadata and 'quota_update' in row:
-            newest['quota_update'] = row['quota_update']
+        old_update = previous.get('quota_update') or {}
+        update = dict(row['quota_update'] if incoming_metadata and 'quota_update' in row else old_update)
+        # Runs inside save_cache's lock too: a newer observation or a stale
+        # concurrent projection must not erase an already observed legacy exit.
+        if update.get('legacy_identity') and update.get('legacy_identity') == old_update.get('legacy_identity'):
+            boundaries = dict(old_update.get('legacy_coverage') or {})
+            for receipt, boundary in (update.get('legacy_coverage') or {}).items():
+                old_time = quota_applicability.timestamp(boundaries.get(receipt))
+                at = quota_applicability.timestamp(boundary)
+                if at is not None and (old_time is None or at < old_time):
+                    boundaries[receipt] = boundary
+            update['legacy_coverage'] = boundaries
+            if boundaries:
+                update['coverage_required_after'] = max(boundaries.values(), key=quota_applicability.timestamp)
+        if update:
+            newest['quota_update'] = update
         merged[profile] = newest
     return list(merged.values())
 
