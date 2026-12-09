@@ -204,6 +204,7 @@ class Router {
     this.monotonic = monotonic;
     this.generationStarted = this.monotonic();
     this.automatic = new Map();
+    this.transportReaders = new Map();
     this.confirmedSockets = new Map();
     this.recoveryGeneration = recoveryDebug === true ? 0 : null;
     this.recoveryRoutes = null;
@@ -261,16 +262,23 @@ class Router {
     }).finally(() => { if (this.recoveryCheck === checking) this.recoveryCheck = null; });
     this.recoveryCheck = checking;
   }
-  admit(scope, generation, routes, seconds, origins = null) {
+  checkNewScope(scope, entries) {
     // Automatic scope names remain fail-closed even after their record expires.
-    for (const [key, value] of this.automatic) {
-      if (value.until + 60000 < this.now()) { clearTimeout(value.timer); this.automatic.delete(key); }
+    for (const collection of [this.automatic, this.transportReaders]) {
+      for (const [key, value] of collection) {
+        if (value.until + 60000 < this.now()) { clearTimeout(value.timer); collection.delete(key); }
+      }
     }
-    if (!/^auto-[a-f0-9]{32}$/.test(scope) || this.automatic.has(scope)
-        || generation !== this.generation || !Array.isArray(routes) || !routes.length || routes.length > 2
+    if (!/^auto-[a-f0-9]{32}$/.test(scope) || this.scopeRecord(scope) || entries.size >= 256) {
+      throw new RouteError('automatic_admission_invalid');
+    }
+  }
+  admit(scope, generation, routes, seconds, origins = null) {
+    this.checkNewScope(scope, this.automatic);
+    if (generation !== this.generation || !Array.isArray(routes) || !routes.length || routes.length > 2
         || routes.some(key => typeof key !== 'string' || key.length > 512)
         || (origins && (!validOrigins(origins) || !Object.values(origins).every(key => routes.includes(key))))
-        || !Number.isFinite(seconds) || seconds <= 0 || seconds > 120 || this.automatic.size >= 256) {
+        || !Number.isFinite(seconds) || seconds <= 0 || seconds > 120) {
       throw new RouteError('automatic_admission_invalid');
     }
     const value = {generation, origins, routes: new Set(routes), until: this.now() + seconds * 1000,
@@ -290,6 +298,7 @@ class Router {
       if (quotaOnly) {
         value.origins = {'https://chatgpt.com': parent.origins['https://chatgpt.com']};
         value.quotaConnected = false;
+        value.transport = {pending: 0, connected: false, disqualified: false};
         (parent.quotaChildren ||= new Set()).add(child);
         return child;
       }
@@ -298,7 +307,24 @@ class Router {
     if (this.rejection(parent.child)) throw new RouteError('automatic_admission_invalid');
     return parent.child;
   }
+  transportReader(scope) {
+    const parent = this.automatic.get(scope);
+    if (!parent || !validOrigins(parent.origins) || this.rejection(scope)) {
+      throw new RouteError('automatic_admission_invalid');
+    }
+    const child = 'auto-' + crypto.randomBytes(16).toString('hex');
+    this.checkNewScope(child, this.transportReaders);
+    // This names one reader's observations. Its original batch or renewal
+    // capability continues to own the routes, deadline, denial and sockets.
+    this.transportReaders.set(child, {readerOf: scope, until: parent.until, origins: parent.origins,
+      transport: {pending: 0, connected: false, disqualified: false}});
+    return child;
+  }
+  scopeRecord(scope) {
+    return this.transportReaders.get(scope) || this.automatic.get(scope);
+  }
   async renewalReady(scope) {
+    scope = this.transportReaders.get(scope)?.readerOf || scope;
     const admission = this.automatic.get(scope);
     if (!admission?.parent || this.rejection(scope)) return false;
     try {
@@ -344,6 +370,7 @@ class Router {
   }
   rejection(scope) {
     if (!scope.startsWith('auto-')) return null;
+    scope = this.transportReaders.get(scope)?.readerOf || scope;
     const value = this.automatic.get(scope);
     if (!value) return 'automatic_admission_missing';
     if (value.generation !== this.generation) this.deny(scope, 'automatic_route_changed');
@@ -384,7 +411,23 @@ class Router {
     }
   }
   async connect(target, tunnel, signal, scope = 'shared', confirmation = null, client = null) {
-    const admission = this.automatic.get(scope);
+    const value = this.scopeRecord(scope);
+    const evidence = value?.transport;
+    if (evidence) {
+      evidence.pending++;
+      if (target.url.origin !== 'https://chatgpt.com') evidence.disqualified = true;
+    }
+    try {
+      return await this.connectUsing(target, tunnel, signal, scope, value?.readerOf || scope, confirmation, client);
+    } catch (error) {
+      if (evidence) evidence.disqualified = true;
+      throw error;
+    } finally {
+      if (evidence) evidence.pending--;
+    }
+  }
+  async connectUsing(target, tunnel, signal, scope, policyScope, confirmation, client) {
+    const admission = this.automatic.get(policyScope);
     if (admission?.parent && !Object.hasOwn(admission.origins, target.url.origin)) {
       // An auxiliary client request is outside this capability. Refuse it
       // before resolution without revoking the two independently pinned origins.
@@ -410,7 +453,7 @@ class Router {
           && error.kind !== 'confirmed_generation_changed') {
         this.revokeRecovery('confirmed_generation_changed');
       }
-      this.deny(scope, 'automatic_route_unobserved');
+      this.deny(policyScope, 'automatic_route_unobserved');
       this.record(target, {key:null}, error instanceof RouteError ? error.kind : 'proxy_resolution_failed', scope); throw error;
     }
     let last = new RouteError('proxy_connect_failed');
@@ -418,21 +461,21 @@ class Router {
       if (signal.aborted) throw new RouteError('client_cancelled');
       let socket;
       try {
-        this.require(scope, target, route);
+        this.require(policyScope, target, route);
         check(route);
         socket = await connected(route, target, signal, this.timeout);
-        this.require(scope, target, route);
+        this.require(policyScope, target, route);
         check(route);
         this.sockets.add(socket); socket.once('close', () => this.sockets.delete(socket));
         await handshake(socket, route, target, tunnel, signal, this.timeout);
-        this.require(scope, target, route);
+        this.require(policyScope, target, route);
         check(route);
         if (confirmation) {
           this.confirmedSockets.set(socket, {target, route, scope, confirmation, client}); socket.once('close', () => this.confirmedSockets.delete(socket));
         }
-        const admission = this.automatic.get(scope);
-        if (admission) {
-          admission.sockets.add(socket); socket.once('close', () => admission.sockets.delete(socket));
+        const active = this.automatic.get(policyScope);
+        if (active) {
+          active.sockets.add(socket); socket.once('close', () => active.sockets.delete(socket));
         }
         this.record(target, route, 'connected', scope);
         return {socket, route};
@@ -447,14 +490,27 @@ class Router {
     throw last;
   }
   record(target, route, result, scope) {
-    const admission = this.automatic.get(scope);
+    const admission = this.scopeRecord(scope);
     if (admission?.quotaConnected === false && result === 'connected') admission.quotaConnected = true;
-    this.events.push({scope, target: target.url.origin, route: route.key, result, at: new Date().toISOString(), generation: this.generation});
+    if (admission?.transport) {
+      if (target.url.origin === 'https://chatgpt.com' && route.key === admission.origins[target.url.origin] && result === 'connected') {
+        admission.transport.connected = true;
+      } else {
+        admission.transport.disqualified = true;
+      }
+    }
+    this.events.push({scope, readerOf: admission?.readerOf, target: target.url.origin, route: route.key, result,
+      at: new Date().toISOString(), generation: this.generation});
     if (this.events.length > 64) this.events.shift();
+  }
+  transportError(scope) {
+    const evidence = this.scopeRecord(scope)?.transport;
+    if (evidence) evidence.disqualified = true;
   }
   close() {
     for (const value of this.automatic.values()) clearTimeout(value.timer);
     this.automatic.clear();
+    this.transportReaders.clear();
     for (const socket of this.sockets) socket.destroy(); this.sockets.clear();
   }
 }
@@ -505,11 +561,15 @@ function createBridge(resolve, token, options) {
     if (scope === null) { res.writeHead(407, {'Proxy-Authenticate': 'Basic realm="agent-monitor"'}); res.end(); req.resume(); return; }
     if (req.url === '/status' && req.method === 'GET') {
       res.setHeader('content-type', 'application/json');
-      const events = router.events.filter(row => scope === 'shared' || row.scope === scope).map(({scope, ...row}) => row);
+      const events = router.events.filter(row => scope === 'shared' || row.scope === scope || row.readerOf === scope)
+        .map(({scope, readerOf, ...row}) => row);
+      const rejection = router.rejection(scope);
+      const evidence = router.scopeRecord(scope)?.transport;
       res.end(JSON.stringify({policy: 'chromium-system', generation: router.generation,
         ...(router.recoveryGeneration === null ? {} : {recovery_generation: router.recoveryGeneration}),
         generation_age_seconds: Math.floor((router.monotonic() - router.generationStarted) / 1000),
-        coverage: 'recent_connections_only', automatic_rejection: router.rejection(scope),
+        coverage: 'recent_connections_only', automatic_rejection: rejection,
+        transport_quota_only_observed: evidence && !rejection && !evidence.pending && evidence.connected && !evidence.disqualified,
         quota_connected: router.automatic.get(scope)?.quotaConnected, events})); return;
     }
     if (req.url === '/automatic-egress' && req.method === 'POST' && scope === 'shared') {
@@ -527,10 +587,10 @@ function createBridge(resolve, token, options) {
       }
       return;
     }
-    if (['/automatic-renewal', '/automatic-quota-only'].includes(req.url) && req.method === 'POST') {
+    if (['/automatic-renewal', '/automatic-quota-only', '/automatic-transport-reader'].includes(req.url) && req.method === 'POST') {
       req.resume();
       try {
-        const child = router.narrow(scope, req.url === '/automatic-quota-only');
+        const child = req.url === '/automatic-transport-reader' ? router.transportReader(scope) : router.narrow(scope, req.url === '/automatic-quota-only');
         res.writeHead(201, {'content-type': 'application/json'}); res.end(JSON.stringify({scope: child}));
       } catch { res.writeHead(409); res.end(); }
       return;
@@ -577,6 +637,7 @@ function createBridge(resolve, token, options) {
       upstream.on('error', () => { if (!res.headersSent) res.writeHead(502, {'x-agent-monitor-error': 'upstream_transport_failed'}); res.end(); });
       req.on('aborted', () => upstream.destroy()); req.pipe(upstream);
     } catch (error) {
+      router.transportError(scope);
       if (!res.headersSent) res.writeHead(502, {'x-agent-monitor-error': error instanceof RouteError ? error.kind : 'proxy_internal_error'});
       res.end(); req.resume();
     }
@@ -601,6 +662,7 @@ function createBridge(resolve, token, options) {
       if (head.length) socket.write(head);
       client.pipe(socket); socket.pipe(client);
     } catch (error) {
+      router.transportError(scope);
       const kind = error instanceof RouteError ? error.kind : 'proxy_internal_error';
       client.end(`HTTP/1.1 502 Bad Gateway\r\nX-Agent-Monitor-Error: ${kind}\r\nContent-Length: 0\r\n\r\n`);
     }

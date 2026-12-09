@@ -254,8 +254,13 @@ def admit_automatic(route, scope, generation, routes, seconds, *, origins=None):
         raise NetworkPolicyError("automatic_admission_unavailable")
 
 
-def narrow_automatic(route, *, quota_only=False):
-    path = "automatic-quota-only" if quota_only else "automatic-renewal"
+def narrow_automatic(route, *, quota_only=False, transport_reader=False):
+    if transport_reader and quota_only:
+        raise NetworkPolicyError("automatic_admission_invalid")
+    if transport_reader:
+        path = "automatic-transport-reader"
+    else:
+        path = "automatic-quota-only" if quota_only else "automatic-renewal"
     scope = _automatic_request(route, path, {}).get("scope")
     if not isinstance(scope, str) or not re.fullmatch(r"auto-[a-f0-9]{32}", scope):
         raise NetworkPolicyError("automatic_admission_unavailable")

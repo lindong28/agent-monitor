@@ -626,6 +626,140 @@ test('renewal scopes pin each origin, reject fallback and expire with the origin
   assert.equal(await proxy.router.renewalReady(partial), false);
 });
 
+test('each transport reader retains its own evidence and the original admission', async t => {
+  const routes = [];
+  let refuse = false;
+  for (let i = 0; i < 2; i++) {
+    const upstream = net.createServer(socket => socket.once('data', () =>
+      socket.write(refuse ? 'HTTP/1.1 407 Refused\r\n\r\n' : 'HTTP/1.1 200 OK\r\n\r\n')));
+    routes.push('PROXY 127.0.0.1:' + await listen(upstream));
+    dispose(t, upstream);
+  }
+  let now = 1000;
+  let quotaRoute = routes[0];
+  let pauseResolution;
+  const proxy = await bridge(t, async url => {
+    if (pauseResolution) await pauseResolution();
+    return new URL(url).host === 'auth.openai.com' ? routes[1] : quotaRoute;
+  }, {now: () => now});
+  const origins = {'https://chatgpt.com': routes[0], 'https://auth.openai.com': routes[1]};
+  const parent = 'auto-' + '5'.repeat(32);
+  proxy.router.admit(parent, 0, routes, 60, origins);
+  const openReader = async (source, expected = 201) => {
+    const response = await new Promise((resolve, reject) => {
+      const req = http.request({host: '127.0.0.1', port: proxy.port, method: 'POST',
+        path: '/automatic-transport-reader', headers: {'proxy-authorization': automaticAuth(source)}}, res => {
+        let body = '';
+        res.on('data', chunk => body += chunk);
+        res.on('end', () => resolve({status: res.statusCode, body}));
+      });
+      req.on('error', reject); req.end();
+    });
+    assert.equal(response.status, expected);
+    if (expected === 201) return JSON.parse(response.body).scope;
+  };
+  const status = async scope => JSON.parse((await get(proxy.port, '/status', automaticAuth(scope))).body);
+  const connect = async (scope, host, expected = 200) => {
+    const result = await tunnel(proxy.port, host + ':443', undefined, undefined, automaticAuth(scope));
+    result.socket.destroy();
+    assert.match(result.response, new RegExp('^HTTP/1.1 ' + expected));
+  };
+  const first = await openReader(parent), sibling = await openReader(parent);
+  assert.notEqual(first, sibling);
+  await openReader(first, 409);
+  assert.equal((await status(first)).transport_quota_only_observed, false);
+  await connect(first, 'chatgpt.com');
+  assert.equal((await status(first)).transport_quota_only_observed, true);
+  assert.equal((await status(sibling)).transport_quota_only_observed, false);
+  assert.equal((await status(sibling)).events.length, 0);
+  const parentEvents = (await status(parent)).events;
+  assert.equal(parentEvents.at(-1).target, 'https://chatgpt.com');
+  assert.ok(!JSON.stringify(parentEvents).includes(first));
+  let release, started;
+  const pending = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  pauseResolution = () => { started(); return pending; };
+  const busy = connect(first, 'chatgpt.com');
+  await entered;
+  assert.equal((await status(first)).transport_quota_only_observed, false);
+  pauseResolution = null;
+  release(); await busy;
+  assert.equal((await status(first)).transport_quota_only_observed, true);
+  await connect(first, 'auth.openai.com');
+  for (let i = 0; i < 65; i++) await connect(first, 'chatgpt.com');
+  const afterEviction = await status(first);
+  assert.equal(afterEviction.events.length, 64);
+  assert.ok(afterEviction.events.every(event => event.target === 'https://chatgpt.com' && event.result === 'connected'));
+  assert.equal(afterEviction.transport_quota_only_observed, false);
+  await connect(sibling, 'chatgpt.com');
+  assert.equal((await status(sibling)).transport_quota_only_observed, true);
+  // Plain automatic collection can use other origins on an admitted route.
+  await connect(sibling, 'aux.example.test');
+  assert.equal((await status(sibling)).transport_quota_only_observed, false);
+  const renewal = proxy.router.narrow(parent);
+  const strict = await openReader(renewal);
+  await connect(strict, 'chatgpt.com');
+  await connect(strict, 'aux.example.test', 502);
+  await connect(strict, 'chatgpt.com');
+  assert.equal((await status(strict)).transport_quota_only_observed, false);
+  const delayed = proxy.router.narrow(parent, true);
+  await openReader(delayed, 409);
+  await connect(delayed, 'chatgpt.com');
+  assert.equal((await status(delayed)).transport_quota_only_observed, true);
+  await connect(delayed, 'auth.openai.com', 502);
+  assert.equal((await status(delayed)).transport_quota_only_observed, false);
+  const mismatch = await openReader(parent);
+  quotaRoute = routes[1]; // Allowed by the batch, different from the quota-origin observation.
+  await connect(mismatch, 'chatgpt.com');
+  assert.equal((await status(mismatch)).transport_quota_only_observed, false);
+  quotaRoute = routes[0];
+  const failed = await openReader(parent);
+  refuse = true;
+  await connect(failed, 'chatgpt.com', 502);
+  refuse = false;
+  await connect(failed, 'chatgpt.com');
+  assert.equal((await status(failed)).transport_quota_only_observed, false);
+  const partial = 'auto-' + '7'.repeat(32);
+  proxy.router.admit(partial, 0, routes, 60);
+  await openReader(partial, 409);
+  now += 59000;
+  const expiring = await openReader(renewal);
+  await connect(expiring, 'chatgpt.com');
+  now += 1001;
+  const expired = await status(expiring);
+  assert.equal(expired.automatic_rejection, 'automatic_admission_expired');
+  assert.equal(expired.transport_quota_only_observed, false);
+  await openReader(renewal, 409);
+  const next = 'auto-' + '9'.repeat(32);
+  proxy.router.admit(next, 0, routes, 60, origins);
+  const pinned = proxy.router.narrow(next), pinnedReader = await openReader(pinned);
+  quotaRoute = routes[1];
+  await connect(pinnedReader, 'chatgpt.com', 502);
+  assert.equal((await status(pinned)).automatic_rejection, 'automatic_route_unobserved');
+  assert.equal((await status(next)).automatic_rejection, null);
+  quotaRoute = routes[0];
+  const live = await openReader(next);
+  await connect(live, 'chatgpt.com');
+  proxy.router.invalidate();
+  assert.equal((await status(live)).automatic_rejection, 'automatic_route_changed');
+  assert.equal((await status(live)).transport_quota_only_observed, false);
+});
+
+test('transport observations cannot fill ordinary batch admission slots', async t => {
+  let now = 1000;
+  const proxy = await bridge(t, async () => 'DIRECT', {now: () => now});
+  const origins = {'https://chatgpt.com': 'DIRECT', 'https://auth.openai.com': 'DIRECT'};
+  const parent = 'auto-' + '3'.repeat(32), next = 'auto-' + '4'.repeat(32);
+  proxy.router.admit(parent, 0, ['DIRECT'], 60, origins);
+  for (let i = 0; i < 256; i++) proxy.router.transportReader(parent);
+  assert.throws(() => proxy.router.transportReader(parent));
+  proxy.router.admit(next, 0, ['DIRECT'], 60, origins);
+  assert.equal(proxy.router.rejection(next), null);
+  now += 121000;
+  proxy.router.admit(next, 0, ['DIRECT'], 60, origins);
+  assert.ok(proxy.router.transportReader(next));
+});
+
 test('automatic fallback cannot reach an unobserved proxy; ordinary scope retains fallback', async t => {
   const unused = net.createServer(); const dead = await listen(unused); await new Promise(resolve => unused.close(resolve));
   let received = 0;
