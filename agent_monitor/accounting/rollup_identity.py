@@ -129,7 +129,10 @@ def _print_blockers(source_path=None):
         print("last_seen: %s" % blocker["last_seen"])
         print("status: %s" % blocker["status"])
         print("Recovery never rewrites historical rollup rows.")
-        _print_evidence(blocker['source_path'])
+        if source_path:
+            _print_evidence(blocker['source_path'])
+        else:
+            print('Inspect retained source evidence: agent-monitor rollup blockers --path %s' % path_arg)
         if blocker["pin_candidate"]:
             print("Available recovery command:")
             pin_target = shlex.quote(blocker["pin_candidate"])

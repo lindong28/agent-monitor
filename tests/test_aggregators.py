@@ -187,7 +187,7 @@ class AggregatorTests(unittest.TestCase):
             with mock.patch.object(IDENTITY_STORE, "path", identity_db):
                 self.assertEqual(identify_project(str(source), {}), str(source))
 
-    def test_identify_project_blocks_unreconciled_remote_change(self):
+    def test_identify_project_ignores_unrelated_legacy_names_for_valid_origin(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "repo"
@@ -202,8 +202,7 @@ class AggregatorTests(unittest.TestCase):
             with mock.patch.object(IDENTITY_STORE, "path", identity_db), mock.patch(
                 "agent_monitor.ingestion.project_identity.subprocess.run", return_value=changed
             ):
-                with self.assertRaises(project_identity.ProjectIdentityUnavailable):
-                    identify_project(str(source), {})
+                self.assertEqual(identify_project(str(source), {}), 'github.com/owner/new-name')
 
     def test_identify_project_bootstraps_existing_raw_path_before_remote(self):
         with tempfile.TemporaryDirectory() as tmp:

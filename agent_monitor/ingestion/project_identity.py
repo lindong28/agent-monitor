@@ -154,15 +154,6 @@ class ProjectIdentityStore:
                 reason="source_unavailable",
                 pin_candidate=_sole_project(unclaimed_projects),
             )
-        elif resolution == "remote" and unclaimed_projects:
-            raise ProjectIdentityUnavailable(
-                "Resolved project %s for %s cannot be reconciled with existing rollup history"
-                % (project, path),
-                source_path=path,
-                reason="unreconciled_remote",
-                resolved_project=project,
-                pin_candidate=_sole_project(unclaimed_projects),
-            )
         if resolution in {"no_remote", "unavailable"}:
             resolution = "fallback"
         if not persist:
@@ -175,6 +166,57 @@ class ProjectIdentityStore:
             )
         cache[path] = project
         return project
+
+    def reconsider_legacy_blocker(self, path):
+        """Recheck an old global-history veto after the source archive commits."""
+        with self.rollup_lock(), self._lock:
+            return self._reconsider_legacy_blocker_locked(path)
+
+    def _reconsider_legacy_blocker_locked(self, path):
+        from .project_recovery import blocker_evidence
+
+        blocker = self._project_identity_blocker(path)
+        if blocker is None or blocker['reason'] != 'unreconciled_remote':
+            return
+        project, resolution = self.resolve_project(path)
+        eligible = (resolution == 'remote' and project == blocker['resolved_candidate']
+                    and self.stored_identity(path) is None)
+        if eligible:
+            try:
+                legacy, _ = self._legacy_project_identity(path, project)
+                eligible = legacy in (None, project)
+            except ProjectIdentityConflict:
+                eligible = False
+        if eligible:
+            evidence = blocker_evidence(self, path)
+            eligible = (evidence['current_remote'] == project
+                        and evidence['source_evidence_available']
+                        and not evidence['source_unavailable'] and not evidence['source_omitted']
+                        and set(evidence['origins']) == {project})
+        if not eligible:
+            # An explicit-review state prevents repeated header reads on later
+            # collector cycles. Existing recover-reviewed still handles it.
+            self._record_project_identity_blocker_locked(ProjectIdentityBlocked(
+                'Historical project identity needs explicit recovery', source_path=path,
+                reason='historical_identity_review_required',
+                resolved_project=blocker['resolved_candidate'], pin_candidate=blocker['pin_candidate']))
+            return
+
+        expected = {key: blocker[key] for key in
+                    ('reason', 'resolved_candidate', 'pin_candidate', 'first_seen')}
+        item = {'source_path': path, 'project': project, 'expected_blocker': expected}
+        conn, token = self._begin_identity_recovery()
+        try:
+            self._check_reviewed_assignments(conn, [item])
+            self._upsert_project_identity(conn, path, project, 'remote', token)
+            self._resolve_blocker(conn, path, 'resolved_pinned', token)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        self.project_cache[path] = project
 
     def resolve_project(self, path):
         try:

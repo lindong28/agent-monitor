@@ -69,7 +69,8 @@ class ProjectRecoveryTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_blockers_explains_both_sources_and_unknown_price_without_transcript(self):
-        code, out, err = self.cli(['blockers'])
+        code, out, err = self.cli(['blockers', '--path', self.paths[0]])
+        out += self.cli(['blockers', '--path', self.paths[1]])[1]
         self.assertEqual(code, 1)
         self.assertIn('2 entries', out)
         self.assertIn('30 tokens', out)
@@ -106,10 +107,10 @@ class ProjectRecoveryTests(unittest.TestCase):
 
     def test_missing_archive_and_source_are_unknown_not_zero(self):
         (self.root / 'source-0.jsonl').unlink()
-        code, out, _ = self.cli(['blockers'])
+        code, out, _ = self.cli(['blockers', '--path', self.paths[0]])
         self.assertIn('1 source header(s) unavailable', out)
         self.archive.unlink()
-        code, out, _ = self.cli(['blockers'])
+        code, out, _ = self.cli(['blockers', '--path', self.paths[0]])
         self.assertEqual(code, 1)
         self.assertIn('Retained usage: unavailable', out)
         self.assertNotIn('0 entries', out)
@@ -119,6 +120,66 @@ class ProjectRecoveryTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(self.paths[1], out)
         self.assertNotIn(self.paths[0], out)
+
+    def test_default_listing_does_not_read_source_evidence(self):
+        with mock.patch.object(rollup_identity, 'blocker_evidence', side_effect=AssertionError('source read')):
+            self.assertEqual(self.cli(['blockers'])[0], 1)
+
+    def test_matching_old_false_blocker_recovers_once_without_rewriting_history(self):
+        path, project = self.paths[1], 'github.com/personal/unique'
+        with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute('UPDATE project_identity_blocker SET resolved_candidate=? WHERE source_path=?', (project, path))
+        before = {p: p.read_bytes() for p in (self.archive, self.root / 'rollup.db')}
+        with mock.patch.object(self.store, 'resolve_project', return_value=(project, 'remote')):
+            self.store.reconsider_legacy_blocker(path)
+            self.assertEqual(self.store.identify_project(path, {}), project)
+            with mock.patch('agent_monitor.ingestion.project_recovery.blocker_evidence', side_effect=AssertionError('repeat read')):
+                self.assertEqual(self.store.identify_project(path, {}), project)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertEqual([b['source_path'] for b in self.store.list_blockers()], [self.paths[0]])
+
+    def test_mixed_or_missing_old_evidence_requires_review_without_repeat_reads(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
+                    conn.execute("UPDATE project_identity_blocker SET reason='unreconciled_remote', resolved_candidate='github.com/personal/repo'")
+                if missing:
+                    (self.root / 'source-0.jsonl').unlink()
+                self.store.reconsider_legacy_blocker(self.paths[0])
+                self.assertEqual(self.store.list_blockers()[0]['reason'], 'historical_identity_review_required')
+                with mock.patch('agent_monitor.ingestion.project_recovery.blocker_evidence', side_effect=AssertionError('repeat read')):
+                    self.store.reconsider_legacy_blocker(self.paths[0])
+                    with self.assertRaisesRegex(Exception, 'explicit recovery'):
+                        self.store.identify_project(self.paths[0], {})
+
+    def test_read_only_resolution_never_reconsiders_or_writes_old_blocker(self):
+        before = self.store.path.read_bytes()
+        with mock.patch('agent_monitor.ingestion.project_recovery.blocker_evidence', side_effect=AssertionError('source read')):
+            with self.assertRaisesRegex(Exception, 'explicit recovery'):
+                self.store.resolve(self.paths[0], {}, persist=False)
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_changed_candidate_and_direct_history_conflict_require_explicit_review(self):
+        path, project = self.paths[1], 'github.com/personal/unique'
+        with mock.patch.object(self.store, 'resolve_project', return_value=(project, 'remote')):
+            with mock.patch('agent_monitor.ingestion.project_recovery.blocker_evidence', side_effect=AssertionError('changed candidate')):
+                self.store.reconsider_legacy_blocker(path)
+            self.assertIsNone(self.store.stored_identity(path))
+            with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
+                conn.execute("UPDATE project_identity_blocker SET reason='unreconciled_remote',resolved_candidate=? WHERE source_path=?", (project, path))
+            with contextlib.closing(sqlite3.connect(self.root / 'rollup.db')) as conn, conn:
+                for key in (path, project):
+                    conn.execute("INSERT INTO daily_rollup(date,agent_id,project,model) VALUES ('2026-06-13','codex',?,'unknown')", (key,))
+            with mock.patch('agent_monitor.ingestion.project_recovery.blocker_evidence', side_effect=AssertionError('direct conflict')):
+                self.store.reconsider_legacy_blocker(path)
+            self.assertIsNone(self.store.stored_identity(path))
+            self.assertEqual(next(b for b in self.store.list_blockers() if b['source_path'] == path)['reason'], 'historical_identity_review_required')
+
+    def test_existing_choice_is_never_replaced_by_legacy_recheck(self):
+        with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute('INSERT INTO project_identity VALUES (?,?,?)', (self.paths[0], 'chosen-work-project', 'legacy'))
+        self.store.reconsider_legacy_blocker(self.paths[0])
+        self.assertEqual(self.store.stored_identity(self.paths[0]), 'chosen-work-project')
 
     def test_limit_and_invalid_headers_stay_incomplete(self):
         evidence = blocker_evidence(self.store, self.paths[0], source_limit=1)

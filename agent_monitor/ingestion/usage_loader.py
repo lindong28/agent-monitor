@@ -70,6 +70,13 @@ class UsageLoader:
                         archive, source_errors, force_reload, read_only or diagnostic, prepare=prepare,
                     )
                     session_metadata = archive.session_metadata
+                    if prepared:
+                        # Archive.collect has committed all current observations.
+                        # A recovered identity is consumed by the next normal
+                        # projection; this round's immutable result stays intact.
+                        for blocker in entries.blocked_sources:
+                            if blocker['reason'] == 'unreconciled_remote':
+                                self.identity_store.reconsider_legacy_blocker(blocker['source_path'])
                 loaded = entries if prepared else self.enrich_entries(
                     self.deduped(entries, source_errors),
                     read_only=read_only or diagnostic,
