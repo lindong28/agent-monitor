@@ -892,11 +892,11 @@
     if (policy.grant === "unknown") return ["定时复查授权状态未核实", "请在原机器查看授权记录，再更新状态。"];
     if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
     if (policy.state === "not_selected") return ["此账号未参加自动查询", "当前设置会保留暂停。要启用，请在“采集与诊断 → 自动刷新”展开原机器，选择此账号并保存。"];
-    if (policy.state === "follow_running") return ["复查随账号的运行状态安排", "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
+    const due = Number.isFinite(policy.due_at) ? `最早复查时间为 ${when(policy.due_at * 1000)}。` : "";
+    if (policy.state === "follow_running") return ["复查随账号的运行状态安排", due + "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
     if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
     if (policy.grant === "disabled") return ["本机未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
     if (policy.grant === "enabled" && policy.state === "awaiting_cycle") {
-      const due = Number.isFinite(policy.due_at) ? `最早复查时间为 ${when(policy.due_at * 1000)}。` : "";
       return ["定时复查已授权，等待下一次正常采集周期", due + "轮到原账号时，系统会核对原凭据和出口，符合条件才查一次。配额保存后恢复，复查失败则继续暂停。"];
     }
     return ["定时复查条件未核实", "请在原机器查看授权并更新状态，保留本次暂停。"];
