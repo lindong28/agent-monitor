@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from agent_monitor.ingestion import load_all_entries, USAGE_LOADER
+from agent_monitor.contracts.source_errors import source_error_counts
 from .usage_buckets import (_bucket_date, _bucket_entries, _bucket_usage_entries,
                             _add_entry_to_bucket, _empty_bucket)
 from agent_monitor.contracts.rollup import (
@@ -283,6 +284,7 @@ def _run_locked(window_days, db_path, entries_loader, now):
                            "completed_at": datetime.now(timezone.utc).isoformat(),
                            "scan_complete": loaded_entries.scan_complete,
                            "source_error_count": len(loaded_entries.source_errors),
+                           "source_error_counts": source_error_counts(loaded_entries.source_errors),
                            "blocked_source_count": len(blocked_sources),
                            "history_authoritative_from": history_authoritative_from}
                 conn.execute("INSERT OR REPLACE INTO rollup_meta VALUES ('collected_statistics_v1', ?)",

@@ -4,13 +4,18 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from agent_monitor.accounting import rollup, usage_projection
-from agent_monitor.contracts.usage import UsageEntry
+from agent_monitor import collection
+from agent_monitor.contracts.usage import UsageEntry, complete_usage_observation
 from agent_monitor.ingestion.usage_archive import UsageArchive
 from agent_monitor.snapshots import exporter, statistics_snapshot
+from agent_monitor.snapshots.generation import AdmissionRecord
+from agent_monitor.snapshots.machine_config import Machine
+from parsers import codex
 from tests.artifacts import ArtifactTestCase
 
 
@@ -26,6 +31,7 @@ class CollectedExportTests(ArtifactTestCase):
         self.session = {"agent_id": "codex", "session_id": "session", "relation": "root",
                         "parent_session_id": None, "title": "Test", "created_at": None, "project": "source"}
         self.version = 1
+        self.errors = [{"stage": "parse", "error": "fixture incomplete"}]
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(exporter, "exporter_version", return_value="a" * 40).start()
         self.scheduled_scan = mock.patch.object(rollup.USAGE_LOADER, "load_rollup_entries",
@@ -34,7 +40,7 @@ class CollectedExportTests(ArtifactTestCase):
                                            side_effect=lambda: self.collect(True)).start()
 
     def collect(self, materialize=False):
-        errors = [{"stage": "parse", "error": "fixture incomplete"}]
+        errors = list(self.errors)
         context = {"projects": {"source": "renamed"}, "blocked_paths": {"blocked"},
                    "metadata": {"blocked_sources": ["blocked"], "history_authoritative_projects": None}}
         prices = {"model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}}
@@ -72,6 +78,69 @@ class CollectedExportTests(ArtifactTestCase):
         result = self.export("empty-db", collection_max_age=120)
         self.assertEqual(len(result["usage_entries"]), 2)
         self.assertEqual(self.scheduled_scan.call_count, 1)
+
+    def test_fresh_and_scheduled_exports_only_report_counts_from_original_diagnostics(self):
+        self.errors = []
+        token = {"type": "event_msg", "ordinal": 2, "timestamp": self.at.isoformat(),
+                 "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 40}}}}
+        for i, header in enumerate((
+            {"subagent_history_start_ordinal": 2},
+            {"history_base": {"thread_id": "absent", "end_byte_offset": 10}},
+            {"forked_from_id": "absent", "forked_from_ordinal_exclusive": 1},
+            {"forked_from_id": "absent"},
+        )):
+            path = self.root / f"private-diagnostic-marker-{i}.jsonl"
+            meta = {"type": "session_meta", "payload": {"id": f"child-{i}", **header}}
+            path.write_text(json.dumps(meta) + "\n" + json.dumps(token) + "\n")
+            codex.parse_file(path, source_errors=self.errors, history=codex.HistoryResolver([path]))
+        earlier = replace(self.entry, agent_id="claude-code", input_tokens=2, output_tokens=9)
+        later = replace(earlier, input_tokens=6, output_tokens=3)
+        self.assertEqual(complete_usage_observation(earlier, later, self.errors), earlier)
+        self.errors.extend([dict(self.errors[0], stage="private-diagnostic-marker"),
+                            dict(self.errors[-1], error=self.errors[-1]["error"] + " private-diagnostic-marker")])
+        expected = {"child_counter_baseline": 1, "unresolved_ancestor": 2, "missing_fork_cutoff": 1,
+                    "conflicting_usage": 1, "other": 2}
+        rollup.run(db_path=self.db)
+        for name, kwargs in (("scheduled", {"collection_max_age": 120}), ("manual", {})):
+            with self.subTest(name=name):
+                detail = self.export(name, **kwargs)
+                self.assertEqual(detail["source_error_count"], 7)
+                self.assertEqual(detail["source_error_counts"], expected)
+                self.assertEqual(detail["blocked_source_count"], 1)
+                self.assertEqual([row.input_tokens for row in detail["usage_entries"]], [100, 100])
+                path = self.root / name / "snapshot.db"
+                self.assertEqual(statistics_snapshot.read_metadata(path)["source_error_counts"], expected)
+                self.assertNotIn(b"private-diagnostic-marker", path.read_bytes())
+        machine = Machine("fixture", "fixture", True)
+        current = SimpleNamespace(host=machine.name, db_path=path, meta={"published_at": self.at.isoformat()})
+        admission = SimpleNamespace(admitted=[current], records=[AdmissionRecord(machine, True, False, current=current)],
+                                    config=SimpleNamespace(machines=[machine]))
+        coordinator = collection.CollectionCoordinator(mock.Mock(), mock.Mock(), "fixture")
+        with mock.patch.object(collection.hub, "enabled", return_value=True):
+            row = coordinator.status(admission=admission)["machines"][0]
+        self.assertEqual(row["statistics"]["source_error_counts"], expected)
+        self.assertEqual(self.scheduled_scan.call_count, 1)
+        self.assertEqual(self.fresh_scan.call_count, 1)
+
+    def test_recent_old_collection_without_classification_waits_for_the_next_observation(self):
+        rollup.run(db_path=self.db)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            row = conn.execute("SELECT value FROM rollup_meta WHERE key='collected_statistics_v1'").fetchone()
+            receipt = json.loads(row[0])
+            del receipt["source_error_counts"]
+            conn.execute("UPDATE rollup_meta SET value=? WHERE key='collected_statistics_v1'", (json.dumps(receipt),))
+        result = self.export("legacy-receipt", collection_max_age=120)
+        self.assertEqual(result["source_error_count"], 1)
+        self.assertIsNone(result["source_error_counts"])
+        self.assertEqual(self.scheduled_scan.call_count, 1)
+        self.errors = []
+        self.at += timedelta(seconds=1)
+        rollup.run(db_path=self.db)
+        current = self.export("new-receipt", collection_max_age=120)
+        self.assertEqual(current["source_error_counts"], {})
+        self.assertEqual(current["source_error_count"], 0)
+        self.assertEqual(current["usage_entries"], result["usage_entries"])
+        self.fresh_scan.assert_not_called()
 
     def test_busy_archive_retries_after_the_collector_releases_its_lock(self):
         rollup.run(db_path=self.db)

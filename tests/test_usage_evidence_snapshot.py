@@ -49,6 +49,7 @@ class UsageEvidenceSnapshotTests(unittest.TestCase):
                 before = path.read_bytes()
                 result = snapshots.read_snapshot(path)
                 self.assertIsNone(result["usage_quality_counts"])
+                self.assertIsNone(result["source_error_counts"])
                 self.assertEqual(result["usage_entries"][0].usage_quality, "unknown")
                 self.assertIsNone(result["usage_entries"][0].cost_provenance)
                 self.assertEqual(path.read_bytes(), before)
@@ -74,6 +75,23 @@ class UsageEvidenceSnapshotTests(unittest.TestCase):
             conn.execute("UPDATE statistics_meta SET payload=?", (json.dumps(row),))
         with self.assertRaises(snapshots.StatisticsSnapshotError):
             snapshots.read_snapshot(path)
+
+    def test_untrusted_or_stale_optional_diagnostics_preserve_admitted_statistics(self):
+        path = self.root / "coverage.db"
+        result = snapshots.write_snapshot(path, [self.entry])
+        at = result["observed_at"]
+        for payload in ("{", json.dumps({"observed_at": "old", "counts": {}}),
+                        json.dumps({"observed_at": at, "counts": {"path-or-text": 1}}),
+                        json.dumps({"observed_at": at, "counts": {"other": False}}),
+                        json.dumps({"observed_at": at, "counts": {"other": 1}})):
+            with self.subTest(payload=payload):
+                with closing(sqlite3.connect(path)) as conn, conn:
+                    conn.execute("UPDATE rollup_meta SET value=? WHERE key='source_error_counts_v1'", (payload,))
+                self.assertIsNone(snapshots.read_metadata(path)["source_error_counts"])
+                full = snapshots.read_snapshot(path)
+                self.assertIsNone(full["source_error_counts"])
+                self.assertEqual(full["source_error_count"], 0)
+                self.assertEqual(full["usage_entries"], [self.entry])
 
     def test_legacy_version_cannot_smuggle_new_fields(self):
         for version in (1, 2):

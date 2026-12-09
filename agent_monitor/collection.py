@@ -614,7 +614,7 @@ class CollectionCoordinator:
                     row["stale"] = (current_time - observed).total_seconds() >= STALE_AFTER_SECONDS
                 row["statistics"] = {key: detail.get(key) for key in (
                     "state", "observed_at", "history_authoritative_from", "scan_complete",
-                    "source_error_count", "blocked_source_count", "usage_quality_counts",
+                    "source_error_count", "source_error_counts", "blocked_source_count", "usage_quality_counts",
                 )}
         return {
             "instance_id": self.instance_id,

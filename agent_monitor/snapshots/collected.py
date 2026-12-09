@@ -109,4 +109,5 @@ def write_snapshot(db_path, snapshot_path, max_age):
     meta.update(version=statistics.VERSION, observed_at=statistics._timestamp(receipt["observed_at"]),
                 usage_quality_counts=counts)
     statistics._write_encoded_content(snapshot_path, meta, (item[3] for item in ordered),
-                                      (json.loads(item) for item in sessions))
+                                      (json.loads(item) for item in sessions),
+                                      source_counts=receipt.get("source_error_counts"))
