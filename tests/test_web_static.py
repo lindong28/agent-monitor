@@ -538,7 +538,7 @@ for (const route of ["/", "/explore", "/sessions"]) {
   window.location.search = "?machine=source";
   window.AgentMonitor.renderSyncStatus({machines: [scan, machine]});
   assert.match(nodes["#spend-coverage"].textContent, /source.*无法核实.*所选日期是否少计/);
-  assert.match(nodes["#spend-coverage"].textContent, /项目归属待确认.*计入总量/);
+  assert.match(nodes["#spend-coverage"].textContent, /项目归属待确认.*无法核实待归属用量是否已计入总量/);
   window.AgentMonitor.renderSyncStatus({machines: [{...scan, statistics:{scan_complete:true, blocked_source_count:0}}]});
   assert(nodes["#spend-coverage"].hidden);
   window.location.search = "";
@@ -558,6 +558,41 @@ for (const route of ["/", "/explore", "/sessions"]) {
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_spend_and_machine_details_follow_each_snapshots_total_basis(self):
+        script = r'''
+const assert = require("node:assert/strict");
+const nodes = Object.fromEntries(["#spend-coverage", "#sync-summary", "#sync-machines"].map(id => [id, {}]));
+const location = {pathname:"/collection", search:""};
+const ui = require("./web/collection.js")({platform:{window:{location}, document:{}},
+  params:() => new URLSearchParams(location.search), qs:key => nodes[key], qsa:() => [],
+  integer:String, escapeHtml:String, formatDate:String});
+const cases = [
+  ["independent", "project_independent_usage", /待归属用量计入独立计算的总量/],
+  ["mixed", "usage_with_legacy_project_fallback", /部分总量来自历史项目汇总/],
+  ["legacy", "legacy_project_derived", /总量来自历史项目汇总，待归属用量可能同时影响总量和项目小计/],
+  ["unspecified", undefined, /无法核实待归属用量是否已计入总量/],
+];
+const machines = cases.map(([name, basis]) => ({name, admitted:true, availability:"reachable",
+  ...(basis ? {generation_totals_basis:basis} : {}), statistics:{scan_complete:true, blocked_source_count:1}}));
+for (const [name, basis, expected] of cases) {
+  location.search = "?machine="+name;
+  ui.renderSyncStatus({machines:[...machines]});
+  const note = nodes["#spend-coverage"].textContent;
+  assert.match(note, expected);
+  assert(cases.every(([other]) => other === name || !note.includes(other)));
+  ui.renderSyncStatus({machines:[machines.find(m => m.name === name)]});
+  assert.match(nodes["#sync-machines"].innerHTML, expected);
+  if (basis !== "project_independent_usage") {
+    for (const text of [note, nodes["#sync-machines"].innerHTML])
+      assert.doesNotMatch(text, /待归属用量计入独立计算的总量|这些用量已计入模型和 Agent 合计/);
+  }
+}
+location.search = "";
+ui.renderSyncStatus({machines:machines.map(m => ({...m,statistics:{blocked_source_count:0}}))});
+assert(nodes["#spend-coverage"].hidden);
+'''
+        subprocess.run(["node", "-e", script], cwd=ROOT, check=True, capture_output=True, text=True)
 
     def test_collection_keeps_source_scan_completeness_separate_from_sync_success(self):
         script = r'''

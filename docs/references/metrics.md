@@ -44,6 +44,8 @@ The implementation records Codex 0.162.1 commit `092d3acd6bec3e3a14bdc7e7a2810ab
 
 For an admitted machine with unresolved project attribution, Collection's cost diagnostics compare the usage and project rollups for the same dates, agent and model. Each shows its record count, known cost subtotal and unpriced record count. The comparison requires independent usage totals and covers all projects on that machine. A difference alone cannot identify which project owns a record. The separate source-scan warning describes the machine's observation and supplies no dates or amounts for missing usage.
 
+The project attribution notice uses each machine snapshot's totals basis. Independent usage totals include measured usage with unresolved project attribution. A snapshot with fallback can include historical totals derived from project rows, and a legacy snapshot derives all totals from project rows. Those rows can omit usage with unresolved attribution. If the machine reports no totals basis, inclusion is unknown. The selected date range can use independent totals even when another period in the same snapshot uses fallback.
+
 Project aliases canonicalize stored paths consistently for pivot axes, filter values and filter matching. Equivalent-looking home-relative paths from different machines may share a row; this does not prove the directories contain the same work. Preserve the machine dimension so readers can separate them. Do not change canonicalization in one consumer without checking the others, or silently rewrite retained source identities. `tests/test_project_alias.py` covers the shared mapping.
 
 ## Codex paginated child baseline

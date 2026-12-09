@@ -74,6 +74,19 @@
     note.hidden = !note.textContent;
   }
 
+  function projectAttributionEffect(basis) {
+    switch (basis) {
+      case "project_independent_usage":
+        return "已采集的待归属用量计入独立计算的总量，按项目汇总时可能缺少对应记录。";
+      case "usage_with_legacy_project_fallback":
+        return "快照中部分总量来自历史项目汇总，使用这部分汇总的日期和模型可能漏计待归属用量。";
+      case "legacy_project_derived":
+        return "总量来自历史项目汇总，待归属用量可能同时影响总量和项目小计。";
+      default:
+        return "快照未说明总量的计算方式，无法核实待归属用量是否已计入总量。";
+    }
+  }
+
   function renderSpendCoverage(machines) {
     const note = qs("#spend-coverage");
     if (!note) return;
@@ -85,11 +98,16 @@
       return observedAt ? `${machine.name}（数据截至 ${formatDate(observedAt)}）` : machine.name;
     });
     const incomplete = admitted.filter(sourceScanIncomplete).map(machine => machine.name);
-    const blocked = admitted.filter(machine => machine.statistics?.blocked_source_count > 0).map(machine => machine.name);
     const messages = [];
     if (outdated.length) messages.push(`${outdated.join("、")}的较新记录可能尚未计入，当前金额小计可能不完整。`);
     if (incomplete.length) messages.push(`${incomplete.join("、")} 有用量记录无法核实。金额只含已采集且能计价的用量。现有诊断无法判断所选日期是否少计。`);
-    if (blocked.length) messages.push(`${blocked.join("、")} 有项目归属待确认。归属待定的用量计入总量，按项目汇总的金额可能不全。`);
+    const blocked = new Map();
+    for (const machine of admitted.filter(item => item.statistics?.blocked_source_count > 0)) {
+      const effect = projectAttributionEffect(machine.generation_totals_basis);
+      if (!blocked.has(effect)) blocked.set(effect, []);
+      blocked.get(effect).push(machine.name);
+    }
+    for (const [effect, names] of blocked) messages.push(`${names.join("、")} 有项目归属待确认。${effect}`);
     note.textContent = messages.join(" ");
     note.hidden = !messages.length;
   }
@@ -188,7 +206,7 @@
     if (incompleteScan) consequence += `${consequence ? " " : ""}已采集数据保留；该快照的源扫描不完整，统计可能不完整。`;
     const scanDetail = incompleteScan ? renderSourceDiagnostics(machine.statistics) : "";
     const blockedDetail = projectBlocked
-      ? `<p>${integer(blocked)} 个来源的项目归属有待确认，这些用量已计入模型和 Agent 合计，按项目查看时可能缺少相应记录。该机维护者可用 <code>agent-monitor rollup blockers</code> 查看待确认的项目映射。</p>`
+      ? `<p>${integer(blocked)} 个来源的项目归属有待确认。${projectAttributionEffect(machine.generation_totals_basis)}该机维护者可用 <code>agent-monitor rollup blockers</code> 查看待确认的项目映射。</p>`
       : "";
 
     const consequenceElement = consequence
