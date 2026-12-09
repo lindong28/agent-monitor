@@ -526,7 +526,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         fixed = selection.get('enabled', False)
         enrolled = not enrollment or selection.get('effective_enabled', fixed)
         identity_key = accounts.quota_identity('codex', account.account_id, account.label)
-        same_account = [row for row in [native, *cached.values(), *queried.values()]
+        local_readings = [native, *cached.values(), *queried.values()]
+        same_account = [row for row in local_readings
                         if accounts.quota_identity('codex', row.get('account_id'), row.get('account_label')) == identity_key]
         latest = max(same_account, key=lambda row: refresh_check_time(row) or '', default={})
         last_attempt = refresh_check_time(latest)
@@ -541,7 +542,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             peer_coverage = quota_coordination.coverage(
                 root, account.account_id, account.label, last_used_at=selection.get('last_used_at'),
                 coverage_required_after=selection.get('coverage_required_after'), interval_seconds=hub_config.quota_interval(),
-                local_readings=[*same_account, block])
+                local_readings=[*local_readings, block])
             if peer_coverage:
                 do_refresh = False
         # A configured native home may itself be one of the discovered profiles.

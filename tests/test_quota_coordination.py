@@ -15,6 +15,7 @@ from unittest import mock
 from agent_monitor import hub_config
 from agent_monitor.collection import CollectionCoordinator
 from agent_monitor.accounts import account_holds
+from agent_monitor.runtime import hub
 from agent_monitor.views.query_view import ViewUnavailable
 from agent_monitor.cli import export
 from agent_monitor.quota import codex_quota, quota_coordination as coordination, quota_refresh, quota_service
@@ -75,6 +76,55 @@ class CoordinationTests(unittest.TestCase):
             self.assertFalse(via(now, now-500, coverage_required_after=self.iso(now-499)))
             newer = self.node("alpha", now-400, now+70).meta["rate_limits"]["codex"]
             self.assertFalse(via(now, now-500, local_readings=[newer]))
+
+    def test_equal_time_local_evidence_can_shorten_or_invalidate_peer_coverage(self):
+        now = 1700000000
+        observed = now - 500
+        remote = self.node("beta", observed, now + 70)
+        original = self.node("alpha", now - 4000, now + 100)
+        packet = self.offer(original, remote, now)
+        pin = original.meta["source_host_identity"]
+        with mock.patch.object(hub_config, "account_quota_coordination", return_value=True), mock.patch.object(coordination, "_host_identity", return_value=pin):
+            coordination.receive(packet, pin, self.root)
+            for fields, expected_until in [({"seven_day_pct": None}, None),
+                                          ({"seven_day_resets_at": now}, None),
+                                          ({"seven_day_resets_at": now + 10}, now + 10),
+                                          ({"seven_day_resets_at": now + 100}, now + 70)]:
+                with self.subTest(fields=fields):
+                    local = self.node("alpha", observed, now + 100, **fields)
+                    block = local.meta["rate_limits"]["codex"]
+                    actual = coordination.coverage(self.root, "shared-workspace", "alpha@example.test",
+                        now=now, last_used_at=self.iso(observed), interval_seconds=3600, local_readings=[block])
+                    self.assertEqual(actual and actual["valid_until"], expected_until)
+                    key = coordination.identity("shared-workspace", "alpha@example.test")
+                    shared = json.loads(self.offer(local, remote, now))["readings"].get(key)
+                    self.assertEqual(shared and shared[1], expected_until)
+
+    def test_scheduler_and_dispatch_use_the_same_workspace_member_evidence(self):
+        self.profile("alpha")
+        now = time.time()
+        self.use(last_used_at=self.iso(now - 500))
+        self.enable()
+        local = self.node("alpha", now - 4000, now + 100)
+        remote = self.node("beta", now - 300, now + 3000)
+        pin = local.meta["source_host_identity"]
+        state = self.root / "state"
+        incomplete = self.node("alpha", now - 250, now + 100, seven_day_pct=None).meta["rate_limits"]["codex"]
+        incomplete["account_profile"] = "alpha"
+        with (mock.patch.object(hub_config, "account_quota_coordination", return_value=True),
+              mock.patch.object(coordination, "_host_identity", return_value=pin),
+              mock.patch.object(quota_refresh, "load_rate_limits", return_value=self.reading()) as query):
+            coordination.receive(self.offer(local, remote, now), pin, self.root)
+            hub.mark_quota_collected(root=self.root, now=now)
+            for label in ("ALPHA@example.test", "alpha@example.test"):
+                with self.subTest(label=label):
+                    incomplete["account_label"] = label
+                    (state / "quota_snapshot.json").write_text(json.dumps({"codex": {"managed_accounts": [incomplete]}}))
+                    self.assertTrue(hub.quota_due(root=self.root, now=now))
+                    query.reset_mock()
+                    quota_service.managed_codex_rate_limits(refresh=True, scheduled=True, enrollment=True,
+                        root=self.root, automatic_batch=mock.Mock())
+                    self.assertEqual(query.call_count, 1)
 
     def test_hub_round_uses_prepared_view_and_only_matching_live_pins(self):
         now = time.time()

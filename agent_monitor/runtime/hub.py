@@ -92,7 +92,7 @@ def quota_due(*, root=None, now=None):
             from agent_monitor.quota import quota_coordination
             if quota_coordination.coverage(root, item["account_id"], item["account_label"],
                     last_used_at=item.get("last_used_at"), coverage_required_after=item.get("coverage_required_after"),
-                    interval_seconds=hub_config.quota_interval(), now=now, local_readings=matching):
+                    interval_seconds=hub_config.quota_interval(), now=now, local_readings=rows):
                 continue
         return True
     return False
