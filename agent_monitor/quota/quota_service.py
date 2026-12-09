@@ -164,9 +164,11 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     due = False
             if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
                 from agent_monitor.quota import quota_coordination
+                managed = previous.get("managed_accounts")
+                local_readings = [previous, *(managed if isinstance(managed, list) else [])]
                 peer = quota_coordination.coverage(root, account.account_id, account.label,
                     last_used_at=native_policy.get("last_used_at"), interval_seconds=hub_config.quota_interval(),
-                    local_readings=(previous,))
+                    local_readings=local_readings)
                 if peer and not since:
                     # Fixed sources recheck their local evidence on every proposed suppression.
                     boundary = datetime.fromtimestamp(peer["observed_at"], timezone.utc).isoformat()

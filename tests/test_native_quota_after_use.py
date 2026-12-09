@@ -126,6 +126,38 @@ class NativeQuotaAfterUseTests(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.calls), 4)
 
+    def test_native_compares_peer_with_all_cached_account_readings(self):
+        from agent_monitor.quota import quota_coordination as coordination
+        del self.config['native_codex_quota_after_use_since']
+        now = self.now.timestamp()
+        identity = coordination.identity(self.account.account_id, self.account.label)
+        pin = 'host-v1:' + 'a' * 64
+        peer = now - 300
+        cases = [
+            # The same member can have a separate native and managed reading.
+            ('native', self.account.label, peer + 1, 20, now + 600, peer, 1),
+            ('managed', self.account.label.upper(), peer + 1, 20, now + 600, peer, 1),
+            ('managed', self.account.label, peer, None, None, peer, 1),
+            ('managed', self.account.label, peer - 40, 20, peer + 40, peer, 1),
+            ('managed', 'other@example.test', peer + 1, 20, now + 600, peer, 0),
+            ('managed', self.account.label, peer - 40, 20, peer + 40, peer + 60, 0),
+        ]
+        with (mock.patch.object(hub_config, 'account_quota_coordination', return_value=True),
+              mock.patch.object(coordination, '_host_identity', return_value=pin)):
+            for slot, label, at, pct, reset, shared, expected in cases:
+                with self.subTest(slot=slot, label=label, local_at=at, peer_at=shared):
+                    coordination.receive(json.dumps({'target': pin, 'readings': {identity: [shared, now + 300]}}),
+                                         pin, self.root)
+                    entry = {'account_id': self.account.account_id, 'account_label': label,
+                             'seven_day_pct': pct, 'seven_day_resets_at': reset,
+                             'quota_observation': {'source': 'active_query',
+                                                   'observed_at': datetime.fromtimestamp(at, timezone.utc).isoformat()}}
+                    block = entry if slot == 'native' else {'managed_accounts': [dict(entry, account_profile='profile')]}
+                    (self.root / 'state/quota_snapshot.json').write_text(json.dumps({'codex': block}))
+                    before = len(self.calls)
+                    self.tick()
+                    self.assertEqual(len(self.calls) - before, expected)
+
     def test_fixed_native_keeps_query_for_unverified_session_or_time(self):
         from agent_monitor.quota import quota_coordination
         del self.config['native_codex_quota_after_use_since']
