@@ -75,7 +75,7 @@ class CollectionPageTests(unittest.TestCase):
     def test_cost_diagnostic_links_preserve_filters_and_escape_source_values(self):
         script = r'''
 const fs=require('fs'),assert=require('assert');
-const nodes=Object.fromEntries(['#cost-diagnostics-status','#cost-diagnostics-body','#cost-diagnostics-table',
+const nodes=Object.fromEntries(['#cost-diagnostics-status','#cost-diagnostics-body','#cost-diagnostics-table','#cost-project-comparison',
  '#incomplete-cost-records','#incomplete-cost-summary','#incomplete-cost-body'].map(id=>[id,{}]));
 global.document={readyState:'loading',addEventListener(){},querySelector:s=>nodes[s]||null,querySelectorAll:()=>[]};
 global.window={location:{origin:'http://example.test',pathname:'/collection',search:'?range=custom&start=2026-10-01&end=2026-10-02&project=a%26b&project=c',hash:''}};
@@ -113,7 +113,17 @@ am.renderCostDiagnostics({groups:[price]});
 assert.equal(nodes['#incomplete-cost-records'].hidden,true);
 assert.equal(nodes['#cost-diagnostics-table'].hidden,false);
 am.renderCostDiagnostics({groups:[]});
-assert.equal(nodes['#cost-diagnostics-status'].textContent,'当前范围无金额未知记录。');
+assert.equal(nodes['#cost-diagnostics-status'].textContent,'所选范围内，已留存明细中有 0 条金额未知记录。');
+const comparison = {machine:'m1',generation_id:'A',usage:{entries:2,known_cost_usd:8,unpriced_entries:0},
+                    projects:{entries:1,known_cost_usd:5,unpriced_entries:0}};
+const card = nodes['#cost-project-comparison'];
+const scope = {name:'m1',admitted:true,generation_id:'A',statistics:{blocked_source_count:1}};
+am.renderCostDiagnostics({groups:[],project_comparisons:[comparison]},[scope]);
+assert.match(card.textContent,/用量总计为 2 条，已知金额 \$8\.0000。按项目汇总为 1 条，已知金额 \$5\.0000/);
+am.renderCostDiagnostics({groups:[],project_comparisons:[comparison]},[{...scope,generation_id:'B'}]);
+assert.match(card.textContent,/快照已更新/);
+am.renderCostDiagnostics({groups:[],project_comparisons:[comparison]},[{...scope,generation_id:'B',statistics:{blocked_source_count:0}}]);
+assert(card.hidden);
 assert.equal(nodes['#cost-diagnostics-table'].hidden,true);
 assert.equal(nodes['#incomplete-cost-records'].hidden,true);
 '''

@@ -3,7 +3,7 @@
   if (typeof module === "object" && module.exports) module.exports = factory;
   else (root.AgentMonitorModules ||= {}).collection = factory;
 })(typeof window === "undefined" ? globalThis : window, function createCollection(dependencies) {
-  const { platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance } = dependencies;
+  const { platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, moneyPrecise, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance } = dependencies;
   const { window, document } = platform;
   function sourceScanIncomplete(machine) {
     return machine.statistics?.scan_complete === false;
@@ -74,35 +74,24 @@
     note.hidden = !note.textContent;
   }
 
-  // Fleet totals can omit newer records from machines whose refresh failed.
-  // Keep that qualifier beside the figures; machine details live in Collection.
   function renderSpendCoverage(machines) {
     const note = qs("#spend-coverage");
-    if (!note) {
-      return;
-    }
-    const behind = machines.filter(
-      (machine) => machine.admitted && (machine.stale || machine.availability === "unreachable")
-    );
-    if (!behind.length) {
-      note.hidden = true;
-      note.textContent = "";
-      return;
-    }
-    const clauses = behind.map((machine) => {
+    if (!note) return;
+    const selected = ["/explore", "/collection"].includes(window.location.pathname) ? params().getAll("machine") : [];
+    const admitted = machines.filter(machine => machine.admitted && (!selected.length || selected.includes(machine.name)));
+    const behind = admitted.filter(machine => machine.stale || machine.availability === "unreachable");
+    const outdated = behind.map((machine) => {
       const observedAt = machine.statistics?.observed_at || machine.generated_at;
-      return observedAt ? `${machine.name}（数据截至 ${formatDate(observedAt)}）` : `${machine.name}（尚无数据）`;
+      return observedAt ? `${machine.name}（数据截至 ${formatDate(observedAt)}）` : machine.name;
     });
-    const listed =
-      clauses.length > 1
-        ? `${clauses.slice(0, -1).join("、")}和${clauses[clauses.length - 1]}`
-        : clauses[0];
-    // Why the machine is behind (refresh failed, server just restarted, data
-    // simply older than 6h) is on its card; the figures only need the fact
-    // that newer records are absent, without comparing estimates with bills.
-    note.hidden = false;
-    note.textContent =
-      `${listed}的较新记录尚未计入，当前金额小计可能不完整。`;
+    const incomplete = admitted.filter(sourceScanIncomplete).map(machine => machine.name);
+    const blocked = admitted.filter(machine => machine.statistics?.blocked_source_count > 0).map(machine => machine.name);
+    const messages = [];
+    if (outdated.length) messages.push(`${outdated.join("、")}的较新记录可能尚未计入，当前金额小计可能不完整。`);
+    if (incomplete.length) messages.push(`${incomplete.join("、")} 有用量记录无法核实。金额只含已采集且能计价的用量。现有诊断无法判断所选日期是否少计。`);
+    if (blocked.length) messages.push(`${blocked.join("、")} 有项目归属待确认。归属待定的用量计入总量，按项目汇总的金额可能不全。`);
+    note.textContent = messages.join(" ");
+    note.hidden = !messages.length;
   }
 
   function renderSourceDiagnostics(statistics) {
@@ -341,11 +330,30 @@
     return query;
   }
 
-  function renderCostDiagnostics(data) {
+  function renderProjectComparisons(readings, machines) {
+    const comparison = qs("#cost-project-comparison");
+    if (!comparison) return;
+    const subtotal = group => `${integer(group.entries)} 条，已知金额 ${moneyPrecise(group.known_cost_usd)}` +
+      (group.unpriced_entries ? `（${integer(group.unpriced_entries)} 条金额未知）` : "");
+    const messages = [];
+    for (const row of readings) {
+      const machine = machines?.find(item => item.admitted && item.name === row.machine);
+      if (!machines || machine?.generation_id === row.generation_id) {
+        messages.push(`${row.machine} 在所选范围的用量总计为 ${subtotal(row.usage)}。按项目汇总为 ${subtotal(row.projects)}。`);
+      } else if (machine?.statistics?.blocked_source_count > 0) {
+        messages.push(`${row.machine} 的快照已更新，可重新读取费用诊断核对项目汇总。`);
+      }
+    }
+    comparison.textContent = messages.join(" ");
+    comparison.hidden = !messages.length;
+  }
+
+  function renderCostDiagnostics(data, machines) {
     const groups = data.groups;
+    renderProjectComparisons(data.project_comparisons || [], machines);
     qs("#cost-diagnostics-status").textContent = groups.length
       ? `已留存明细中 ${integer(groups.reduce((total, row) => total + row.entries, 0))} 条金额未知记录`
-      : "当前范围无金额未知记录。";
+      : "所选范围内，已留存明细中有 0 条金额未知记录。";
     const incomplete = groups.filter(row => row.reason === "usage_incomplete");
     const other = groups.filter(row => row.reason !== "usage_incomplete");
     const rows = items => items.map(row => {
@@ -383,6 +391,8 @@
     const filters = ["machine", "agent", "model", "project"].flatMap(key => query.getAll(key));
     qs("#cost-diagnostics-scope").textContent = dates + (filters.length ? " · " + filters.join("、") : " · 全部来源");
     let restoreIncomplete = window.location.hash === "#incomplete-cost-records";
+    let costComparisons = [];
+    let lastMachines;
     async function loadCosts() {
       const button = qs("#reload-cost-diagnostics");
       button.disabled = true;
@@ -390,7 +400,8 @@
       try {
         const data = await api("/api/cost-diagnostics", Object.fromEntries([...new Set(query.keys())].map(key => [key, query.getAll(key)])));
         if (current()) {
-          renderCostDiagnostics(data);
+          renderCostDiagnostics(data, lastMachines);
+          costComparisons = data.project_comparisons || [];
           const incomplete = qs("#incomplete-cost-records");
           if (restoreIncomplete && !incomplete.hidden) {
             incomplete.open = true;
@@ -409,6 +420,8 @@
         const data = await api("/api/collection");
         if (!current()) return;
         renderSyncStatus(data.sync);
+        lastMachines = data.sync.machines;
+        renderProjectComparisons(costComparisons, lastMachines);
         renderQuotaMachineRecords(data.rate_limits);
         window.AgentMonitor.renderQuotaDiagnostics?.(data.rate_limits);
         renderQuotaSignedOut(data.rate_limits, true);

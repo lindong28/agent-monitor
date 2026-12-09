@@ -11,9 +11,31 @@ from agent_monitor.views.session_cache import SessionCache
 from agent_monitor.views.conversation_cache import ConversationCache
 from agent_monitor.contracts.session import SessionIndex
 from agent_monitor.contracts.project import canonical_project
+from agent_monitor.accounting import rollup
 from .time_ranges import first, session_window
 from .projections import (filter_time, filter_values, conversation_stats,
                           group_execution_sessions, session_stats, entry_json, session_sort_key)
+
+
+def _project_comparison(current, time_range, query):
+    """Compare the same admitted day buckets shown by the two Explore groupings."""
+    dates = tuple(value.astimezone(rollup.BUCKET_TIMEZONE).date() for value in time_range) if time_range else None
+    filters = {"agents": query.get("agent"), "models": query.get("model"), "time_range": dates}
+    with rollup.use_admitted_generations([current]):
+        usage = rollup.query_grouped([], "cost", **filters)
+        if usage["totals_provenance"]["basis"] not in ("project_independent_usage", "no_data"):
+            return None
+        projects = rollup.query_grouped(["project"], "cost", **filters)
+
+    def subtotal(grouping):
+        coverage = grouping["cost_coverage"]
+        entries = coverage["known"] + coverage["unknown"]
+        known_cost = sum(row["value"] for row in grouping["rows"] if row["value"] is not None)
+        return {"entries": entries, "unpriced_entries": coverage["unknown"],
+                "known_cost_usd": known_cost if coverage["known"] or entries == 0 else None}
+
+    return {"machine": current.host, "generation_id": current.meta["generation_id"],
+            "usage": subtotal(usage), "projects": subtotal(projects)}
 
 
 class SessionsView:
@@ -184,6 +206,7 @@ class SessionsView:
         """Group unpriced observations without starting remote collection."""
         time_range = session_window(query, self.clock())
         counts = defaultdict(int)
+        comparisons = []
 
         def collect(entries, machine, aliases=None):
             projects = [canonical_project(value, aliases) for value in query.get("project", [])]
@@ -208,9 +231,18 @@ class SessionsView:
                     selection["cost_status"] = ["unknown"]
                     entries = self.snapshots.read_admitted_usage(current, time_range=time_range, query=selection)
                     collect(entries, current.host, (current.meta or {}).get("aliases"))
+                    if not query.get("project") and (self.snapshots.read_metadata(current.db_path).get("blocked_source_count") or 0) > 0:
+                        comparison = _project_comparison(current, time_range, query)
+                        if comparison is not None:
+                            comparisons.append(comparison)
         else:
             machine = self.machines.load_machine_config().self_machine.name
             if not query.get("machine") or machine in query["machine"]:
-                collect(self.usage_source.load_all_entries(read_only=True, diagnostic=True), machine)
-        return {"groups": [dict(zip(("machine", "agent", "model", "reason"), key), entries=count)
-                           for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]}
+                loaded = self.usage_source.load_all_entries(read_only=True, diagnostic=True)
+                collect(loaded, machine)
+                collect(getattr(loaded, "unattributed_entries", ()), machine)
+        result = {"groups": [dict(zip(("machine", "agent", "model", "reason"), key), entries=count)
+                             for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]}
+        if comparisons:
+            result["project_comparisons"] = comparisons
+        return result

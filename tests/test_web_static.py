@@ -531,6 +531,17 @@ for (const route of ["/", "/explore", "/sessions"]) {
   assert.equal(nodes["#refresh-status"].textContent, "更新已结束");
   assert.equal(nodes["#refresh-status"].dataset.pending, undefined);
   assert(nodes["#spend-coverage"].hidden, "recovery removes obsolete cost qualification");
+  const scan = {...machine, name:"source", statistics:{scan_complete:false, blocked_source_count:2}};
+  window.location.search = route === "/explore" ? "?machine=fixture" : "";
+  window.AgentMonitor.renderSyncStatus({machines: [scan, machine]});
+  if (route === "/explore") assert(nodes["#spend-coverage"].hidden, "filtered-out origin");
+  window.location.search = "?machine=source";
+  window.AgentMonitor.renderSyncStatus({machines: [scan, machine]});
+  assert.match(nodes["#spend-coverage"].textContent, /source.*无法核实.*所选日期是否少计/);
+  assert.match(nodes["#spend-coverage"].textContent, /项目归属待确认.*计入总量/);
+  window.AgentMonitor.renderSyncStatus({machines: [{...scan, statistics:{scan_complete:true, blocked_source_count:0}}]});
+  assert(nodes["#spend-coverage"].hidden);
+  window.location.search = "";
   window.AgentMonitor.renderSyncStatus({syncing: true, machines: [machine]});
   assert.equal(nodes["#refresh-status"].textContent, "更新已结束", "automatic updates preserve the action receipt");
   nodes["#refresh-status"].dataset.pending = "true";

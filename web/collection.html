@@ -64,8 +64,10 @@
         <section class="panel" id="cost-diagnostics" aria-labelledby="cost-diagnostics-title">
           <div class="panel-head"><h2 id="cost-diagnostics-title">费用记录诊断</h2><button id="reload-cost-diagnostics" type="button">重新读取费用诊断</button></div>
           <p id="cost-diagnostics-scope" class="scope-note"></p>
+          <p id="spend-coverage" class="scope-note" hidden></p>
           <p class="scope-note">按当前日期与筛选检查留存明细，可能与历史汇总不同；缺失金额不按零计。</p>
           <p id="cost-diagnostics-status" role="status">读取中…</p>
+          <p id="cost-project-comparison" class="scope-note" hidden></p>
           <div id="cost-diagnostics-table" class="table-wrap"><table class="cost-diagnostic-table"><thead><tr><th>原因</th><th>机器</th><th>Agent / 模型</th><th class="numeric">记录数</th><th>明细</th></tr></thead><tbody id="cost-diagnostics-body"></tbody></table></div>
           <details id="incomplete-cost-records" class="note-disclosure" hidden>
             <summary id="incomplete-cost-summary">缺少完整用量的记录</summary>

@@ -79,6 +79,44 @@ class CollectedExportTests(ArtifactTestCase):
         self.assertEqual(len(result["usage_entries"]), 2)
         self.assertEqual(self.scheduled_scan.call_count, 1)
 
+    def test_cost_diagnostics_compare_only_matching_days_models_and_attribution(self):
+        from contextlib import nullcontext
+        from agent_monitor.http_server import create_views
+        from agent_monitor.snapshots import generation
+        # In Shanghai these events fall on two different dates.
+        stamp = datetime(2026, 10, 2, 15, 59, tzinfo=timezone.utc)
+        self.events = [
+            replace(self.entry, timestamp=stamp, message_id="one", cost_usd=5),
+            replace(self.entry, timestamp=stamp, message_id="two", project="blocked", cost_usd=3),
+            replace(self.entry, timestamp=stamp, message_id="three", project="blocked", model="other", cost_usd=None),
+            replace(self.entry, timestamp=stamp + timedelta(minutes=1), message_id="four", cost_usd=7),
+        ]
+        self.at = stamp
+        self.export("comparisons", rollup_now=lambda: self.at)
+        path = self.root / "comparisons" / "snapshot.db"
+        current = generation.CurrentGeneration("fixture", path, path.parent, {"generation_id": "one"},
+                                               _lease=mock.Mock(closed=False))
+        view = create_views().sessions
+        with mock.patch.object(view.mode, "enabled", return_value=True), \
+             mock.patch.object(view.generations, "generation_admission_snapshot",
+                               side_effect=lambda: nullcontext(SimpleNamespace(admitted=[current]))):
+            def result(day, **filters):
+                query = {"range": ["custom"], "start": [day], "end": [day],
+                         **{key: [value] for key, value in filters.items()}}
+                return view.cost_diagnostics(query)
+
+            blocked = result("2026-10-02", model="model", machine="fixture")["project_comparisons"][0]
+            self.assertEqual((blocked["usage"]["entries"], blocked["projects"]["entries"]), (2, 1))
+            self.assertEqual((blocked["usage"]["known_cost_usd"], blocked["projects"]["known_cost_usd"]), (8, 5))
+            later = result("2026-10-03")["project_comparisons"][0]
+            self.assertEqual(later["usage"], {"entries": 1, "unpriced_entries": 0, "known_cost_usd": 7})
+            self.assertEqual(later["usage"], later["projects"])
+            unknown = result("2026-10-02", model="other")["project_comparisons"][0]
+            self.assertEqual(unknown["usage"], {"entries": 1, "unpriced_entries": 1, "known_cost_usd": None})
+            self.assertEqual(unknown["projects"]["entries"], 0)
+            self.assertNotIn("project_comparisons", result("2026-10-02", project="renamed"))
+            self.assertNotIn("project_comparisons", result("2026-10-02", machine="other"))
+
     def test_fresh_and_scheduled_exports_only_report_counts_from_original_diagnostics(self):
         self.errors = []
         token = {"type": "event_msg", "ordinal": 2, "timestamp": self.at.isoformat(),
