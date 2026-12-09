@@ -9,13 +9,13 @@ import time
 from pathlib import Path
 
 from agent_monitor import hub_config
+from agent_monitor.cli.export import QUOTA_COVERAGE_ENV as OFFER_ENV
 from agent_monitor.paths import PROJECT_ROOT
 from agent_monitor.quota import quota_applicability
 from agent_monitor.quota.quota_messages import write_message
 from parsers.accounts import quota_identity
 
 
-OFFER_ENV = "AGENT_MONITOR_ACCOUNT_QUOTA_COVERAGE"
 FILE = "quota-peer-coverage.json"
 MAX_BYTES = 32768
 
