@@ -84,9 +84,7 @@ function quotaHoldMessage(account, pause) {
   const reading = account.last_quota;
   const since = account.restrictions?.quota?.created_at;
   const reason = reading?.rate_limit_reached_type;
-  const explanation = reason === "workspace_member_credits_depleted" ? "工作区成员额度已耗尽"
-    : reading?.spend_control_reached === true ? "已达到支出限制"
-    : reason ? `额度限制（${reason}）` : "服务端限制了额度使用";
+  const explanation = window.AgentMonitor.quotaLimitReason(reading) || "服务端限制了额度使用";
   const evidence = reading && (reading.ordinary_usage_allowed === false || reading.spend_control_reached === true || reason)
     ? `最近成功观测（${timestamp(reading.observed_at)}）：${explanation}。` : "";
   const sameDisplayedTime = evidence && Number.isFinite(new Date(since).getTime())

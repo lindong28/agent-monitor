@@ -356,6 +356,24 @@ class QuotaApplicabilityTests(unittest.TestCase):
             result = server.QUOTA_VIEW.live_from_admission(admission)
         self.assertEqual(result["codex"]["accounts"][0]["seven_day_used_pct"], 80)
 
+    def test_active_reading_carries_only_the_reported_usage_decision(self):
+        from agent_monitor.runtime import hub
+        from types import SimpleNamespace
+
+        for allowed, bucket, reason, denied in (
+                (True, True, None, False), (True, True, "workspace_member_credits_depleted", True),
+                (True, False, None, None), (None, True, None, None), (False, True, "rate_limit_reached", True)):
+            with self.subTest(allowed=allowed, bucket=bucket, reason=reason):
+                block = self.entry(five_hour_pct=None, five_hour_resets_at=None, seven_day_pct=23,
+                                   codex_quota_available=bucket, ordinary_usage_allowed=allowed,
+                                   rate_limit_reached_type=reason)
+                source = SimpleNamespace(host="fixture", meta={"rate_limits": {"codex": block}})
+                with mock.patch.object(hub.hub_config, "enabled", return_value=False):
+                    row, = server.QUOTA_VIEW.live_from_admission(SimpleNamespace(admitted=[source]))["codex"]["accounts"]
+                self.assertIs(row.get("quota_usage_denied"), denied)
+                self.assertEqual(row.get("rate_limit_reached_type"), reason)
+                self.assertIsNone(row["five_hour_used_pct"])
+
     def test_snapshot_updates_stay_on_their_account_machine_and_profile(self):
         from agent_monitor.runtime import hub
         from types import SimpleNamespace

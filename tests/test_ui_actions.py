@@ -165,6 +165,22 @@ assert.match(view({...profile,last_quota:plain})[1].assessment,/两个配额窗�
 const allowed={...profile,last_quota:{...action,ordinary_usage_allowed:true}};
 assert.doesNotMatch(view(allowed)[1].assessment,/报告使用受限/);
 assert.match(view(allowed,{...row,quota_usage_denied:true})[1].assessment,/报告使用受限/);
+const weekly={...windows,five_hour_used_pct:null,five_hour_resets_at:null};
+const permitted={...profile,last_quota:{...weekly,observed_at:at,codex_quota_available:true,ordinary_usage_allowed:true}};
+const weeklyRow={...row,...weekly};
+assert.match(view(permitted,weeklyRow)[1].assessment,/允许普通使用.*7 天剩余 80%.*5 小时余量未知/);
+assert.doesNotMatch(view(permitted,weeklyRow)[1].assessment,/整体待核/);
+const unconfirmed={...profile,last_quota:{...weekly,observed_at:at}};
+assert.match(view(unconfirmed,weeklyRow)[1].assessment,/整体待核/);
+assert.match(view(unconfirmed,{...weeklyRow,quota_usage_denied:false})[1].assessment,/允许普通使用/);
+for(const [reason,label] of [["workspace_member_credits_depleted","工作区成员额度已耗尽"],["rate_limit_reached","已达用量上限"]]){
+  assert.match(view(permitted,{...weeklyRow,quota_usage_denied:true,rate_limit_reached_type:reason})[1].assessment,new RegExp(label));
+}
+const dualLimits={...weeklyRow,quota_usage_denied:true,rate_limit_reached_type:"rate_limit_reached"};
+assert.match(view(permitted,{...dualLimits,spend_control_reached:true})[1].assessment,/已达用量上限.*已达到支出限制/);
+assert.doesNotMatch(view(permitted,{...dualLimits,spend_control_reached:false})[1].assessment,/支出限制/);
+const newer={...permitted,last_quota:{...permitted.last_quota,observed_at:"2026-12-03T12:05:00Z"}};
+assert.doesNotMatch(view(newer,{...weeklyRow,quota_usage_denied:true,rate_limit_reached_type:"workspace_member_credits_depleted"})[1].assessment,/耗尽|受限/);
 for(const change of [{seven_day_used_pct:19},{five_hour_resets_at:future-1},
                      {updated_at:"2026-12-03T12:00:00.000002Z"}, {account_id:"other"}, {account_label:"other@example.test"}]){
   const [display]=view(profile,{...row,...change,quota_observation:{source:"active_query",observed_at:change.updated_at||at}});

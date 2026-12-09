@@ -485,9 +485,16 @@ class QuotaView:
             for entry, bucket in zip(entries, ordered):
                 selected = bucket["latest"][1]
                 if (provider == "codex" and (entry.get("quota_observation") or {}).get("source") == "active_query"
-                        and entry.get("account_label") and codex_accounts.quota_denied(
-                            {**selected, "rate_limit_reached_type": text(selected.get("rate_limit_reached_type"))})):
-                    entry["quota_usage_denied"] = True
+                        and entry.get("account_label")):
+                    reason = text(selected.get("rate_limit_reached_type"))
+                    if codex_accounts.quota_denied({**selected, "rate_limit_reached_type": reason}):
+                        entry["quota_usage_denied"] = True
+                        if reason:
+                            entry["rate_limit_reached_type"] = reason
+                        if selected.get("spend_control_reached") is True:
+                            entry["spend_control_reached"] = True
+                    elif selected.get("codex_quota_available") is True and selected.get("ordinary_usage_allowed") is True:
+                        entry["quota_usage_denied"] = False
                 if bucket["quota_updates"]:
                     entry["quota_updates"] = sorted(bucket["quota_updates"], key=lambda row: (row["machine"], row["profile"] or ""))
                 if bucket["confirmations"]:
@@ -608,6 +615,8 @@ class QuotaView:
                 # live reading's host cannot vouch for these remembered numbers.
                 entry["reading_from"] = record.get("reading_from")
                 entry.pop("quota_usage_denied", None)  # Memory did not store the decision on this reading.
+                entry.pop("rate_limit_reached_type", None)
+                entry.pop("spend_control_reached", None)
                 # Memory has no reading-plan provenance. Keep today's credential
                 # plan separate rather than attach a stale cache's plan to its quota.
                 entry["reading_plan"] = None

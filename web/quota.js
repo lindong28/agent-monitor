@@ -86,11 +86,14 @@
       .filter(reading => Number.isFinite(Date.parse(reading?.observed_at)))
       .sort((a, b) => compareQuotaTimes(b.observed_at, a.observed_at));
     const latest = readings[0];
-    if (latest && !usageDenied(latest) && readings.some(reading => usageDenied(reading)
-        && compareQuotaTimes(reading.observed_at, latest.observed_at) === 0 && sameQuotaWindows(reading, latest))) {
-      return {...latest, quota_usage_denied: true};
-    }
-    return latest;
+    if (!latest) return latest;
+    const copies = readings.filter(reading => compareQuotaTimes(reading.observed_at, latest.observed_at) === 0
+      && sameQuotaWindows(reading, latest));
+    const fields = quotaDecisionFields(copies);
+    if (fields.quota_usage_denied === quotaDenial(latest)
+        && fields.spend_control_reached === (latest.spend_control_reached === true)
+        && fields.rate_limit_reached_type === (latest.rate_limit_reached_type ?? null)) return latest;
+    return {...latest, ...fields};
   }
 
   function updateCodexQuotaReadings(accounts, sharedPause = null) {
@@ -222,11 +225,11 @@
     const order = compareQuotaTimes(reading.observed_at, account.updated_at);
     if (named && order <= 0) {
       if (order === 0 && sameQuotaWindows(reading, account)) {
-        // Keep the selected machine reading. Older snapshots can omit an explicit denial on its local copy.
+        // Keep the selected machine reading. Older snapshots can omit its usage decision.
         const remembered = quotaPresence(account) === "remembered";
-        const denied = usageDenied(reading) && compareQuotaTimes(reading.observed_at, account.quota_observation?.observed_at) === 0;
-        if (remembered || denied) return {...account, ...(remembered && {quota_source: "account_action"}),
-          ...(denied && {quota_usage_denied: true})};
+        const sameObservation = compareQuotaTimes(reading.observed_at, account.quota_observation?.observed_at) === 0;
+        if (remembered || sameObservation) return {...account, ...(remembered && {quota_source: "account_action"}),
+          ...(sameObservation && quotaDecisionFields([account, reading]))};
       }
       return account;
     }
@@ -240,7 +243,7 @@
         display[key] = typeof reading[key] === "number" && Number.isFinite(reading[key]) ? reading[key] : null;
       }
     }
-    display.quota_usage_denied = usageDenied(reading);
+    Object.assign(display, quotaDecisionFields([reading]));
     display.reading_plan = typeof reading.plan === "string" && reading.plan ? reading.plan : null;
     display.account_plan = display.reading_plan || display.credential_plan || null;
     display.plan_verification = display.account_plan ? null : "unverified";
@@ -252,15 +255,45 @@
       : {codex_session: "会话日志", active_query: "主动查询", claude_statusline: "状态栏"}[row.quota_observation?.source] || "旧记录未注明";
   }
 
-  function usageDenied(reading) {
-    return reading?.quota_usage_denied === true || reading?.ordinary_usage_allowed === false
-      || reading?.spend_control_reached === true || Boolean(reading?.rate_limit_reached_type);
+  function quotaDenial(reading) {
+    if (reading?.quota_usage_denied === true || reading?.ordinary_usage_allowed === false
+        || reading?.spend_control_reached === true || reading?.rate_limit_reached_type) return true;
+    if (reading?.quota_usage_denied === false || (reading?.codex_quota_available === true
+        && reading?.ordinary_usage_allowed === true)) return false;
+    return null;
+  }
+
+  function quotaDecisionFields(copies) {
+    const decisions = copies.map(quotaDenial);
+    return {
+      quota_usage_denied: decisions.includes(true) ? true : decisions.includes(false) ? false : null,
+      spend_control_reached: copies.some(reading => reading.spend_control_reached === true),
+      rate_limit_reached_type: copies.find(reading => reading.rate_limit_reached_type)?.rate_limit_reached_type ?? null,
+    };
+  }
+
+  function quotaLimitReason(reading) {
+    const reasons = {
+      workspace_member_credits_depleted: "工作区成员额度已耗尽",
+      workspace_owner_credits_depleted: "工作区所有者额度已耗尽",
+      workspace_member_usage_limit_reached: "已达工作区成员用量上限",
+      workspace_owner_usage_limit_reached: "已达工作区所有者用量上限",
+      rate_limit_reached: "已达用量上限",
+    };
+    const type = reading?.rate_limit_reached_type;
+    const limit = Object.hasOwn(reasons, type) ? reasons[type] : "";
+    return [limit, reading?.spend_control_reached === true && "已达到支出限制"].filter(Boolean).join("，");
   }
 
   function quotaAssessment(reading, observedAt, updates = [], now = Date.now()) {
     const observed = Date.parse(observedAt);
     if (!Number.isFinite(observed) || observed > now) return "当前配额待核实";
-    if (usageDenied(reading)) return "上次配额查询报告使用受限，当前状态待复查";
+    const denied = quotaDenial(reading);
+    if (denied === true) {
+      const reason = quotaLimitReason(reading);
+      return reason ? "上次配额查询报告使用受限：" + reason : "上次配额查询报告使用受限，当前状态待复查";
+    }
+    const permission = denied === false ? "上次配额查询允许普通使用。" : "";
     const windows = QUOTA_COLUMNS.map(spec => {
       const used = reading?.[spec.used];
       const reset = quotaResetState(reading?.[spec.reset], now);
@@ -268,8 +301,8 @@
         current: quotaUsage(used).known && reset === "future"};
     });
     const current = windows.filter(item => item.current);
-    if (!current.length) return windows.some(item => item.reset === "passed")
-      ? "已到窗口重置时间，当前配额待更新" : "当前配额待核实";
+    if (!current.length) return permission + (windows.some(item => item.reset === "passed")
+      ? "已到窗口重置时间，当前配额待更新" : "当前配额待核实");
     const exhausted = current.filter(item => item.used === 100);
     let result;
     if (exhausted.length) result = exhausted.map(item => item.label).join("、") + "配额已用尽";
@@ -280,13 +313,16 @@
       const remaining = left < 1 ? "剩余不足 1%" : "剩余 " + Math.round(left) + "%";
       const missingReason = missing.reset === "passed" ? "已到重置时间"
         : quotaUsage(missing.used).known ? "重置时间未知" : "余量未知";
-      result = known.label + remaining + "，" + missing.label + missingReason + "，整体待核";
+      result = known.label + remaining + "，" + missing.label + missingReason + (permission ? "" : "，整体待核");
     }
     const sinceReading = updates.some(update => Date.parse(update.last_used_at) > observed
       || Date.parse(update.coverage_required_after) > observed);
-    if (sinceReading) return "上次读数：" + result + "。后续任务尚待新读数覆盖";
-    if (updates.some(update => update.coding_tasks > 0)) return "上次读数：" + result + "。任务仍在运行，余量可能变化";
-    return now - observed > QUOTA_STALE_MS ? "上次读数：" + result : result;
+    const running = updates.some(update => update.coding_tasks > 0);
+    const historical = !permission && (sinceReading || running || now - observed > QUOTA_STALE_MS);
+    const summary = permission + (historical ? "上次读数：" : "") + result;
+    if (sinceReading) return summary + "。后续任务尚待新读数覆盖";
+    if (running) return summary + "。任务仍在运行，余量可能变化";
+    return summary;
   }
 
   function accountQuotaObservedAt(provider, row) {
@@ -3220,5 +3256,5 @@
     initialQuotaHistoryExpanded = Boolean(options.rememberedExpanded);
   }
   function quotaSnapshot() { return renderedQuotaRateLimits; }
-  return { updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaMeter, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
+  return { updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, quotaLimitReason, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaMeter, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
 });
