@@ -5,7 +5,7 @@ import os
 # The two release readers differ only in the cache wiring in usage_loader.py.
 # Every source byte in the original composite reader fingerprint remains covered.
 _PREVIOUS_FINGERPRINT = "b48e02001822f2d7a0657dfbbca0596130a821f256d0986c1ad9eaea966491d0"
-_CACHE_ONLY_FINGERPRINT = "bdf70b32a865fde1a3e6a2d63a6c9c391deaade48a507be15e86cd6b8cc767a0"
+_CACHE_ONLY_FINGERPRINT = "3a0c3bda847a17000c5b588a7f87512323cbabe1476c388a6d5d00b98087dca8"
 
 
 def compatible_fingerprint(fingerprint):

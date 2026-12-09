@@ -58,6 +58,68 @@ class UsageGapRecheckTests(unittest.TestCase):
         self.assertEqual(sorted(e.input_tokens for e in snapshots if e.session_id == "child"), [100, 150])
         self.assertEqual(self.collect()[:2], ([], []))
 
+    def test_parent_cache_uses_completeness_of_its_own_home(self):
+        other = self.root / "other"
+        other_sessions = other / "sessions"
+        other_archive = other / "archived_sessions"
+        other_db = other / "state_5.sqlite"
+        own_archive = self.default / "archived_sessions"
+        claude_root = self.root / "claude-source"
+        other_sessions.mkdir(parents=True)
+        other_archive.mkdir()
+        own_archive.mkdir()
+        claude_root.mkdir()
+        (other_sessions / "other.jsonl").write_text(self.data([meta("other"), count(30)]))
+        (self.sessions / "child.jsonl").write_text(self.data([
+            meta("child", {"thread_id": "missing", "end_byte_offset": 1}), count(1200)]))
+        roots = [(self.sessions, self.default / "state_5.sqlite", None),
+                 (own_archive, self.default / "state_5.sqlite", None),
+                 (other_sessions, other_db, None), (other_archive, other_db, None)]
+        with patch("parsers.codex_profiles.sources", return_value=roots), patch(
+                "parsers.claude._get_claude_dirs", return_value=[claude_root]):
+            self.collect()
+            self.assertEqual(self.collect()[0], [])
+            walk = os.walk
+            for damaged, should_reparse in ((claude_root, False), (other_archive, False), (own_archive, True)):
+                def deny_root(path, *, onerror, followlinks):
+                    if path == damaged:
+                        onerror(PermissionError(13, "fixture root denied", str(path)))
+                        return iter(())
+                    return walk(path, onerror=onerror, followlinks=followlinks)
+                with self.subTest(damaged=damaged), patch("os.walk", side_effect=deny_root):
+                    for _ in range(2):
+                        parsed, errors, _ = self.collect()
+                        self.assertEqual("child.jsonl" in parsed, should_reparse)
+                        self.assertTrue(any(e["stage"] == "scan" and e["path"] == str(damaged) for e in errors))
+                self.collect()
+                self.assertEqual(self.collect()[0], [])
+            other_db.write_text("invalid SQLite fixture")
+            parsed, errors, _ = self.collect()
+            self.assertNotIn("child.jsonl", parsed)
+            self.assertTrue(any(e["stage"] == "metadata" and e["path"] == str(other_db) for e in errors))
+            other_db.unlink()
+            # The other direction also matters: a child in archived_sessions
+            # cannot exclude a parent from its own unreadable sessions root.
+            (self.sessions / "child.jsonl").rename(own_archive / "child.jsonl")
+            self.collect()
+            self.sessions.rmdir()
+            self.sessions.write_text("invalid root")
+            for _ in range(2):
+                self.assertIn("child.jsonl", self.collect()[0])
+            self.sessions.unlink()
+            self.sessions.mkdir()
+            (own_archive / "child.jsonl").rename(self.sessions / "child.jsonl")
+            self.collect()
+            self.assertEqual(self.collect()[0], [])
+            def unreliable_registry(errors):
+                errors.append({"stage": "account_profile", "path": "unknown", "error": "registry unavailable"})
+                return roots
+            with patch("parsers.codex_profiles.sources", side_effect=unreliable_registry):
+                self.assertIn("child.jsonl", self.collect()[0])
+            # An injected scan with no completeness receipt cannot prove the parent absent.
+            with patch.object(self.loader, "usage_paths", return_value=[self.sessions / "child.jsonl"]):
+                self.assertIn("child.jsonl", self.collect()[0])
+
     def test_transient_unreadable_candidate_does_not_silence_child(self):
         parent = self.sessions / "parent.jsonl"
         child = self.sessions / "child.jsonl"

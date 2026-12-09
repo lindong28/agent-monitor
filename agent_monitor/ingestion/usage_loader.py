@@ -93,39 +93,49 @@ class UsageLoader:
         return digest.hexdigest()
 
     def load_archived_entries(self, archive, source_errors, force_reload, read_only, prepare=None):
-        links = codex_profiles.session_links(source_errors=source_errors)
-        paths = self.usage_paths(source_errors=source_errors)
         from .usage_gap_cache import compatible_fingerprint, pending_parent_signature
+
+        # Session links govern attribution, while root discovery determines which
+        # files can supply a parent. Unknown discovery failures remain conservative.
+        roots_known = not source_errors
+        links = codex_profiles.session_links(source_errors=source_errors)
+        before_roots = len(source_errors)
+        roots = codex_profiles.sources(source_errors)
+        roots_known = roots_known and len(source_errors) == before_roots
+        scanned_roots = set()
+        paths = self.usage_paths(source_errors=source_errors, codex_roots=roots, scanned_roots=scanned_roots)
 
         fingerprint = compatible_fingerprint(self.parser_fingerprint())
         checked_indexes = {}
         contexts = {}
         sessions = []
         deferred_paths = set()
-        roots = codex_profiles.sources(source_errors)
         # Sessions and archived_sessions in one home share their ancestry/model DB.
         homes = {}
         for root, state_db, account in roots:
-            homes.setdefault(state_db, ([], account))[0].extend(path for path in paths if path.is_relative_to(root))
-        for state_db, (source_paths, account) in homes.items():
+            home_paths, _, home_roots = homes.setdefault(state_db, ([], account, set()))
+            home_roots.add(root)
+            home_paths.extend(path for path in paths if path.is_relative_to(root))
+        for state_db, (source_paths, account, home_roots) in homes.items():
+            error_count = len(source_errors)
             accepted, models, history = self.codex_source_context(source_paths, state_db, source_errors)
             rejected = set(source_paths) - set(accepted)
             deferred_paths.update(rejected)
             paths = [path for path in paths if path not in rejected]
+            complete = (roots_known and not rejected and len(source_errors) == error_count
+                        and home_roots.issubset(scanned_roots))
             for path in accepted:
-                contexts[path] = (models, history)
+                contexts[path] = (models, history, complete)
             metadata = codex.session_metadata(history, models)
             for row in metadata:
                 row["account"] = None if links.excludes(row["session_id"]) else account
             sessions.extend(metadata)
 
-        discovery_complete = not source_errors and not deferred_paths
-
         def signature_for(path):
             file_stat = path.stat()
             metadata = None
             if path in contexts:
-                _, history = contexts[path]
+                _, history, discovery_complete = contexts[path]
                 # Historical usage models come from source records, not the
                 # mutable threads.model mapping. Metadata is refreshed above.
                 dependencies = history.signature(path)
@@ -293,7 +303,7 @@ class UsageLoader:
             "status": "active",
         }
 
-    def usage_paths(self, source_errors=None):
+    def usage_paths(self, source_errors=None, *, codex_roots=None, scanned_roots=None):
         paths = []
         for base_dir in claude._get_claude_dirs():
             base = Path(base_dir)
@@ -301,9 +311,14 @@ class UsageLoader:
                 paths.extend(self.walk_jsonl_paths(base, source_errors))
             elif base.is_dir():
                 paths.extend(base.rglob("*.jsonl"))
-        for codex_sessions, _state_db, _account in codex_profiles.sources(source_errors):
+        if codex_roots is None:
+            codex_roots = codex_profiles.sources(source_errors)
+        for codex_sessions, _state_db, _account in codex_roots:
             if source_errors is not None:
+                before = len(source_errors)
                 paths.extend(self.walk_jsonl_paths(codex_sessions, source_errors))
+                if scanned_roots is not None and len(source_errors) == before:
+                    scanned_roots.add(codex_sessions)
             elif codex_sessions.is_dir():
                 paths.extend(codex_sessions.rglob("*.jsonl"))
         extra = os.environ.get("AGENT_MONITOR_EXTRA_JSONL", "")
