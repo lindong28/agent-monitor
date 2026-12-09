@@ -95,7 +95,10 @@ class UsageLoader:
     def load_archived_entries(self, archive, source_errors, force_reload, read_only, prepare=None):
         links = codex_profiles.session_links(source_errors=source_errors)
         paths = self.usage_paths(source_errors=source_errors)
-        fingerprint = self.parser_fingerprint()
+        from .usage_gap_cache import compatible_fingerprint, pending_parent_signature
+
+        fingerprint = compatible_fingerprint(self.parser_fingerprint())
+        checked_indexes = {}
         contexts = {}
         sessions = []
         deferred_paths = set()
@@ -116,6 +119,8 @@ class UsageLoader:
                 row["account"] = None if links.excludes(row["session_id"]) else account
             sessions.extend(metadata)
 
+        discovery_complete = not source_errors and not deferred_paths
+
         def signature_for(path):
             file_stat = path.stat()
             metadata = None
@@ -124,6 +129,8 @@ class UsageLoader:
                 # Historical usage models come from source records, not the
                 # mutable threads.model mapping. Metadata is refreshed above.
                 dependencies = history.signature(path)
+                if dependencies is None and discovery_complete:
+                    dependencies = pending_parent_signature(history, path, checked_indexes)
                 if dependencies is None:
                     return None
                 metadata = dependencies

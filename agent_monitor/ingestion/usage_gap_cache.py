@@ -1,0 +1,63 @@
+"""Cache identity for unresolved local history dependencies, without reading transcripts."""
+import json
+import os
+
+# The two release readers differ only in the cache wiring in usage_loader.py.
+# Every source byte in the original composite reader fingerprint remains covered.
+_PREVIOUS_FINGERPRINT = "b48e02001822f2d7a0657dfbbca0596130a821f256d0986c1ad9eaea966491d0"
+_CACHE_ONLY_FINGERPRINT = "bdf70b32a865fde1a3e6a2d63a6c9c391deaade48a507be15e86cd6b8cc767a0"
+
+
+def compatible_fingerprint(fingerprint):
+    return _PREVIOUS_FINGERPRINT if fingerprint == _CACHE_ONLY_FINGERPRINT else fingerprint
+
+
+def _readable_stamp(path):
+    with path.open("rb") as handle:
+        st = os.fstat(handle.fileno())
+    return [str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def pending_parent_signature(history, path, checked_indexes):
+    """Only a complete existing owner index can vouch for missing/ambiguous parents."""
+    try:
+        header = history.header(path)
+        base = header.get("history_base")
+        ancestry = []
+        if base is not None:
+            try:
+                for parent, _, limit in history._parents(path, base):
+                    ancestry.append([_readable_stamp(parent), limit])
+                    base = history.header(parent).get("history_base")
+            except ValueError as exc:
+                if str(exc) != "history_base parent missing or ambiguous":
+                    return None
+            else:
+                return None
+            identity = base["thread_id"]
+            index = history.index
+        elif (header.get("forked_from_id") and header.get("forked_from_ordinal_exclusive") is not None
+                and header.get("subagent_history_start_ordinal") is None):
+            identity = header["forked_from_id"]
+            index = history.fork_index
+        else:
+            return None
+        if index is None:
+            return None
+        key = (history, id(index))
+        if key not in checked_indexes:
+            checked_indexes[key] = sum(map(len, index.values())) == len(history.paths)
+        candidates = index.get(identity, ())
+        if not checked_indexes[key] or len(candidates) == 1:
+            return None
+        return {"pending_parent": [identity, ancestry, sorted(_readable_stamp(p) for p in candidates)]}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def has_pending_parent(signature):
+    try:
+        metadata = json.loads(signature)[3]
+        return isinstance(metadata, dict) and "pending_parent" in metadata
+    except (TypeError, ValueError, KeyError, IndexError):
+        return False

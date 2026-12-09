@@ -11,10 +11,12 @@ from pathlib import Path
 
 from agent_monitor.contracts.usage import UsageEntry, complete_usage_observation
 from agent_monitor.contracts.session import merge_metadata
+from .usage_gap_cache import has_pending_parent
 
 
 _COUNTER_GAP = "inherited subagent history has no measurable counter"
 _PARTIAL_PREFIX = "observations-counter-gap-v1:"
+_INPUT_GAPS = "observations-input-gaps-v1:"
 
 
 def _file_identity(path, *, verify_access=False):
@@ -29,28 +31,42 @@ def _file_identity(path, *, verify_access=False):
         return None
 
 
-def _cached_counter_gap(cached, signature, path):
-    if not cached or not cached.startswith(_PARTIAL_PREFIX):
+def _cached_source_gaps(cached, signature, path):
+    if not cached:
         return None
-    line, _, identity = cached[len(_PARTIAL_PREFIX):].partition(":")
-    stamp = _file_identity(path, verify_access=True)
-    if stamp is not None and line.isdecimal() and identity == json.dumps([signature, stamp]):
-        return {"path": str(path), "stage": "parse", "error": f"line {line}: ValueError: {_COUNTER_GAP}"}
+    if cached.startswith(_PARTIAL_PREFIX):
+        line, _, identity = cached[len(_PARTIAL_PREFIX):].partition(":")
+        stamp = _file_identity(path, verify_access=True)
+        if stamp is not None and line.isdecimal() and identity == json.dumps([signature, stamp]):
+            return [{"path": str(path), "stage": "parse", "error": f"line {line}: ValueError: {_COUNTER_GAP}"}]
+    if cached.startswith(_INPUT_GAPS):
+        try:
+            sig, identity, errors = json.loads(cached[len(_INPUT_GAPS):])
+            if sig == signature and identity and identity == _file_identity(path, verify_access=True):
+                return errors
+        except (ValueError, TypeError):
+            pass
     return None
 
 
-def _counter_gap_signature(errors, signature, path, before):
-    # Only Codex's missing first inherited counter is determined by unchanged
-    # input. Unavailable dependencies, I/O and mixed failures must be retried.
-    if signature is None or before is None or len(errors) != 1:
+def _source_gap_signature(errors, signature, path, before):
+    if signature is None or before is None or _file_identity(path) != before:
         return None
-    error = errors[0]
-    if error.get("path") != str(path) or error.get("stage") != "parse":
+    for error in errors:
+        if (error.get("stage") == "usage_observation" and error.get("error") ==
+                "incomparable usage observations; retained earlier observed snapshot"):
+            continue  # This parse's own conflict; cross-file merges use archive_observation_errors.
+        if error.get("path") != str(path) or error.get("stage") != "parse":
+            return None
+        match = re.fullmatch(r"line [1-9][0-9]*: ValueError: (.+)", error.get("error", ""))
+        reason = match[1] if match else None
+        if reason in (_COUNTER_GAP, "copied fork prefix has no explicit inherited boundary"):
+            continue
+        if reason in ("history_base parent missing or ambiguous", "copied fork parent missing or ambiguous") and has_pending_parent(signature):
+            continue
+        # I/O and unknown diagnostics have no proven stable dependency identity.
         return None
-    match = re.fullmatch(r"line ([1-9][0-9]*): ValueError: " + _COUNTER_GAP, error.get("error", ""))
-    if match and _file_identity(path) == before:
-        return _PARTIAL_PREFIX + match[1] + ":" + json.dumps([signature, before])
-    return None
+    return _INPUT_GAPS + json.dumps([signature, before, errors])
 
 
 def _encode(entry):
@@ -268,9 +284,9 @@ class UsageArchive:
                             cached = cached_files.get(key)
                             if cached == tagged:
                                 continue
-                            error = _cached_counter_gap(cached, signature, path)
-                            if error is not None:
-                                parse_errors.append((key, -1, error))
+                            errors = _cached_source_gaps(cached, signature, path)
+                            if errors is not None:
+                                parse_errors.extend((key, -1, error) for error in errors)
                                 continue
                         before = _file_identity(path)
                         entries = list(parser(path))
@@ -278,7 +294,7 @@ class UsageArchive:
                         if after != signature:
                             tagged = None
                         elif len(source_errors) != error_count:
-                            tagged = _counter_gap_signature(source_errors[error_count:], signature, path, before)
+                            tagged = _source_gap_signature(source_errors[error_count:], signature, path, before)
                     except Exception as exc:
                         source_errors.append({"path": key, "stage": "archive_parse", "error": "%s: %s" % (type(exc).__name__, exc)})
                         self._forget_observations(conn, key, affected)
