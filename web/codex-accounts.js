@@ -56,16 +56,17 @@ export function accountSendBlocked(account) {
 
 function usage(value) {
   const result = window.AgentMonitor.quotaUsage(value);
-  return result.known ? `${result.used}%` : "未知";
+  return result.known ? (result.used === 100 && value < 100 ? ">99%" : `${result.used}%`) : "未知";
 }
 
 function usageSummary(reading) {
   return `5 小时 ${usage(reading.five_hour_used_pct)} · 7 天 ${usage(reading.seven_day_used_pct)}`;
 }
 
-function quotaWindowExpired(reading) {
-  return ["five_hour_resets_at", "seven_day_resets_at"].some(key =>
-    reading?.[key] != null && reading[key] * 1000 <= Date.now());
+function expiredQuotaWindows(reading) {
+  return [["5 小时", "five_hour"], ["7 天", "seven_day"]]
+    .filter(([, prefix]) => window.AgentMonitor.quotaResetState(reading?.[prefix + "_resets_at"], Date.now()) === "passed")
+    .map(([label]) => label);
 }
 
 function sendResultLabel(op) {
@@ -788,9 +789,11 @@ export function init({ autoLoad = true } = {}) {
       const latestReading = display.reading;
       const resetLabel = window.AgentMonitor.formatQuotaReset?.(latestReading?.seven_day_resets_at);
       const fiveHourReset = window.AgentMonitor.formatQuotaReset?.(latestReading?.five_hour_resets_at);
-      const windowExpired = quotaWindowExpired(latestReading);
+      const expired = expiredQuotaWindows(latestReading);
+      const currentWindow = [latestReading?.five_hour_resets_at, latestReading?.seven_day_resets_at]
+        .some(reset => window.AgentMonitor.quotaResetState(reset, Date.now()) === "future");
       const duplicateEmail = accounts.some((other) => other.id !== account.id && other.email.toLowerCase() === account.email.toLowerCase());
-      const signature = JSON.stringify([account, batchItem, display, resetLabel, fiveHourReset, windowExpired, duplicateEmail,
+      const signature = JSON.stringify([account, batchItem, display, resetLabel, fiveHourReset, expired, duplicateEmail,
         actions.busy, upstreamPause, accounts.some(a => a.busy)]);
       const old = existing.get(account.id);
       existing.delete(account.id);
@@ -852,7 +855,7 @@ export function init({ autoLoad = true } = {}) {
           : "请点击「刷新配额」检查是否恢复；确认可用后再发送。";
         card.append(element("p", expiredQuotaHold(account) && !upstreamPause && !accountRefreshBlocked(account)
           ? "上次配额窗口已过，可发起发送；发送前将查询当前配额，确认可用后发送。"
-          : `${windowExpired ? "上次配额窗口已过，当前额度待复查。" : "此前额度受限，发送已暂停。"}${next}`, "quota-scope account-send-guidance"));
+          : `${expired.length && !currentWindow ? "上次配额窗口已过，当前额度待复查。" : "此前额度受限，发送已暂停。"}${next}`, "quota-scope account-send-guidance"));
       }
       if (op?.failure?.category === "locallyPaused" && op.failure.stage === "queued" && !op.refresh_only && !op.login_only && op.message_status === "not_sent") {
         card.append(element("p", "本次未发送：被已有的本地限制拦截，未查询新配额。", "quota-scope"));
@@ -913,10 +916,11 @@ export function init({ autoLoad = true } = {}) {
       const failureExplanation = quotaFailureExplanation(account, upstreamPause, accounts);
       if (failureExplanation) card.append(element("p", failureExplanation, "quota-scope"));
       const summary = element("p", undefined, "quota-scope account-quota-summary");
-      summary.textContent = latestReading ? `${windowExpired ? "上次窗口已用" : "已用"}：${usageSummary(latestReading)}` : "配额未知：尚无观测";
+      summary.textContent = latestReading ? `${expired.length && !currentWindow ? "上次窗口已用" : "已用"}：${usageSummary(latestReading)}` : "配额未知：尚无观测";
       card.append(summary);
+      if (display.assessment && latestReading) card.append(element("p", display.assessment, "quota-scope quota-assessment"));
       if (latestReading) {
-        card.append(element("p", `观测于 ${timestamp(latestReading.observed_at)} · ${display.source}${display.note ? " · " + display.note : ""}${windowExpired ? " · 窗口已过期，读数待更新" : ""}`, "quota-scope"));
+        card.append(element("p", `观测于 ${timestamp(latestReading.observed_at)} · ${display.source}${display.machine ? " · " + display.machine : ""}${display.note ? " · " + display.note : ""}${expired.length ? " · " + expired.join("、") + "窗口已过期，读数待更新" : ""}`, "quota-scope"));
         const reading = element("dl", undefined, "codex-account-reading");
         for (const [label, reset, relative] of [
           ["5 小时", latestReading.five_hour_resets_at, fiveHourReset],

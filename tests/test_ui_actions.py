@@ -129,6 +129,13 @@ quota.updateCodexQuotaReadings([duplicate]);
 assert.equal(quota.quotaDisplayReading({key:"codex"},first,[first,first]).seven_day_used_pct,60);
 assert.equal(quota.accountCardQuota(duplicate,rows).reading.seven_day_used_pct,88);
 assert.equal(quota.accountCardQuota(duplicate,rows).source,"账号操作中的配额查询");
+const denied = {...duplicate,operation:{after:{...duplicate.operation.after, ordinary_usage_allowed:false,observed_at:new Date().toISOString()}}};
+quota.updateCodexQuotaReadings([denied]);
+const prior = {...first,updated_at:old.observed_at,quota_observation:{source:"active_query",observed_at:old.observed_at}};
+assert.match(quota.accountCardQuota(denied,[prior]).assessment,/报告使用受限/);
+const allowed = {...denied,operation:{after:{...denied.operation.after,ordinary_usage_allowed:true}}};
+quota.updateCodexQuotaReadings([allowed]);
+assert.doesNotMatch(quota.accountCardQuota(allowed,[{...prior,quota_usage_denied:true}]).assessment,/报告使用受限/);
 """
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

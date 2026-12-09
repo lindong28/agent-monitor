@@ -185,7 +185,7 @@ def codex_quota_update(block, machine, evidence):
     for key in ("fixed", "follow_running"):
         if type(policy.get(key)) is bool:
             update[key] = policy[key]
-    for key in ("running_tasks", "interval_seconds"):
+    for key in ("running_tasks", "coding_tasks", "interval_seconds"):
         if type(policy.get(key)) is int and policy[key] >= 0:
             update[key] = policy[key]
     skip = block.get("refresh_skip")
@@ -196,6 +196,7 @@ def codex_quota_update(block, machine, evidence):
         read_at = evidence.get("observed_at")
     return {**update, "machine": machine, "profile": profile,
             "update_reason": text(policy.get("update_reason")), "eligibility_error": text(policy.get("eligibility_error")),
+            "coverage_required_after": text(policy.get("coverage_required_after")),
             "last_used_at": text(policy.get("last_used_at")), "usage_error": text(policy.get("usage_error")),
             "observed_at": read_at, "query_state": text(block.get("query_state")),
             "attempted_at": text(block.get("refresh_attempted_at")), "reason": text(block.get("refresh_error")),
@@ -482,6 +483,11 @@ class QuotaView:
                 for bucket in ordered
             ]
             for entry, bucket in zip(entries, ordered):
+                selected = bucket["latest"][1]
+                if (provider == "codex" and (entry.get("quota_observation") or {}).get("source") == "active_query"
+                        and entry.get("account_label") and codex_accounts.quota_denied(
+                            {**selected, "rate_limit_reached_type": text(selected.get("rate_limit_reached_type"))})):
+                    entry["quota_usage_denied"] = True
                 if bucket["quota_updates"]:
                     entry["quota_updates"] = sorted(bucket["quota_updates"], key=lambda row: (row["machine"], row["profile"] or ""))
                 if bucket["confirmations"]:
@@ -601,6 +607,7 @@ class QuotaView:
                 # Account memory does not retain a machine source. The replaced
                 # live reading's host cannot vouch for these remembered numbers.
                 entry["reading_from"] = record.get("reading_from")
+                entry.pop("quota_usage_denied", None)  # Memory did not store the decision on this reading.
                 # Memory has no reading-plan provenance. Keep today's credential
                 # plan separate rather than attach a stale cache's plan to its quota.
                 entry["reading_plan"] = None

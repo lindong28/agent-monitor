@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 import sys
 import threading
 from types import SimpleNamespace
@@ -91,6 +92,26 @@ def main():
                     daily_cost_30d=[], top_projects_week=[], model_mix_month=[], sync=sync)
     if args.automatic_egress:
         from agent_monitor.network.automatic_egress import Skipped
+        # Same workspace, distinct members. Keep a failed machine visible next to a current weekly reading.
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(days=2)).isoformat()
+        fresh = (now - timedelta(minutes=10)).isoformat()
+        future = (now + timedelta(days=2)).timestamp()
+        skipped = dict(machine=machine.name, profile='alpha', eligible=True, native=False, observed_at=old,
+                       query_state='skipped', disabled=False, interval_seconds=3600, usage_pending=False)
+        rows[0].update(machines=[machine.name, 'reader'], reading_from='reader', updated_at=fresh,
+                       quota_observation=dict(source='active_query', observed_at=fresh), five_hour_used_pct=None,
+                       seven_day_used_pct=35, seven_day_resets_at=future,
+                       quota_updates=[skipped, dict(skipped, machine='reader', observed_at=fresh, query_state='succeeded')])
+        rows[1].update(reading_from=machine.name, updated_at=old, quota_observation=dict(source='active_query', observed_at=old),
+                       five_hour_resets_at=now.timestamp()-1, seven_day_resets_at=now.timestamp()-1,
+                       quota_updates=[dict(skipped, profile='beta')])
+        def sample(name, stamp=fresh, **fields):
+            return {**rows[0], 'account_label': name+'@example.test', 'machines': ['reader'], 'updated_at': stamp,
+                    'quota_observation': dict(source='active_query', observed_at=stamp),
+                    'quota_updates': [dict(skipped, machine='reader', profile=name, observed_at=stamp, query_state='succeeded')], **fields}
+        rows.extend([sample('exhausted', seven_day_used_pct=100), sample('restricted', quota_usage_denied=True), sample('idle', old),
+                     sample('later', quota_updates=[dict(skipped, machine='reader', last_used_at=now.isoformat())])])
         overview['rate_limits']['codex']['refresh_errors'] = [
             dict(machine=machine.name, account_id='workspace', account_label=name+'@example.test',
                  account_profile=name, query_state='skipped', reason=str(Skipped(reason)),

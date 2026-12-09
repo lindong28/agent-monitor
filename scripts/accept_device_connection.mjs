@@ -312,6 +312,7 @@ try {
     await click('#codex-batch-mode',"document.querySelector('#codex-batch-panel').hidden");
     assert(await read("[...document.querySelectorAll('[data-id=\"1\"] > .codex-account-footer button')].some(b=>b.textContent.includes('发送'))"));
     assert(await read("document.querySelector('[data-id=\"0\"] .account-quota-summary').innerText.includes('7%')"));
+    assert.match(await read("document.querySelector('[data-id=\"0\"] .quota-assessment').innerText"),/7 天剩余 83%，5 小时重置时间未知，整体待核/);
     await click('[data-reader-state="codex-account:1:send"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
     assert.deepEqual((await stats()).starts,[],'cancelling single send never submits');
@@ -410,6 +411,16 @@ try {
     console.log('PASS: saved-login action preserves original operation and credential binding; preview cancellation sends nothing; one confirmed verification and reload retain the result. Synthetic API fixture only.');
   } else if (args['automatic-egress-only']) {
     await until('retained quota and local statistics',()=>read("document.querySelector('#today-cost').textContent.includes('12') && document.body.innerText.includes('alpha@example.test')"));
+    const verdict = name => read(`document.querySelector('tr[data-account-label*="${name}@"] .quota-assessment').innerText`);
+    assert.match(await verdict('alpha'),/7 天剩余 65%，5 小时余量未知，整体待核/);
+    const sources = await read(`document.querySelector('tr[data-account-label*="alpha@"] .quota-updated-cell').innerText`);
+    assert.match(sources,/读数来自 reader/);
+    assert.match(sources,/fixture-machine.*已跳过/);
+    assert.match(await verdict('beta'),/已到窗口重置时间，当前配额待更新/);
+    assert.match(await verdict('exhausted'),/7 天配额已用尽/);
+    assert.match(await verdict('restricted'),/上次配额查询报告使用受限/);
+    assert.match(await verdict('idle'),/上次读数：7 天剩余 65%/);
+    assert.match(await verdict('later'),/后续任务尚待新读数覆盖/);
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
     await click('a[data-collection-link]',"!!document.querySelector('#quota-diagnostic-table')");
@@ -426,7 +437,7 @@ try {
     assert.match(text,/下一个正常采集周期/); assert.doesNotMatch(text,/先处理前序机器/);
 
     assert.equal((await stats()).provider_requests,0);
-    assert.equal(await read("[...document.querySelectorAll('#quota-diagnostic-table button')].some(b=>b.checkVisibility())"),false,'automatic skips do not prescribe account recovery');
+    assert.deepEqual(await read("[...document.querySelectorAll('#quota-diagnostic-table button')].filter(b=>b.checkVisibility()).map(b=>b.innerText)"),['复制采集诊断','复制采集诊断'],'automatic skips allow copying diagnostics without a recovery action');
     assert.equal(await read("document.querySelector('#quota-diagnostic-table').getBoundingClientRect().left >= document.querySelector('main').getBoundingClientRect().left"),true,'diagnostic prose remains within content');
     await bt('screenshot',path.join(root,'automatic-egress.png'));
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);

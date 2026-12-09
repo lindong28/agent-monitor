@@ -564,6 +564,33 @@ for (const [changed,expected] of [
   if(changed.eligibility_error) assert(opened.includes(changed.eligibility_error));
   for(const text of ['来源机器：beta','该来源上次有效读数','正常采集间隔 30 分钟','legacy 未提供本轮按使用更新的范围']) assert(opened.includes(text),text);
 }
+const selectedRead='2026-10-16T11:58:00Z', pastReset=(fixedNow-1000)/1000;
+for (const [change, expected, absent] of [
+  [{}, '两个配额窗口均有余量', '待核'],
+  [{quota_usage_denied:true},'上次配额查询报告使用受限','均有余量'],
+  [{five_hour_used_pct:null}, '7 天剩余 65%，5 小时余量未知，整体待核', '均有余量'],
+  [{seven_day_used_pct:100,five_hour_used_pct:null},'7 天配额已用尽','整体待核'],
+  [{five_hour_used_pct:99.9,seven_day_used_pct:null},'5 小时剩余不足 1%','已用尽'],
+  [{seven_day_resets_at:pastReset},'5 小时剩余 80%，7 天已到重置时间，整体待核','配额已用尽'],
+  [{seven_day_resets_at:pastReset,five_hour_resets_at:pastReset},'已到窗口重置时间，当前配额待更新','均有余量'],
+  [{updated_at:'2026-10-15T10:00:00Z',quota_updates:[]},'上次读数：两个配额窗口均有余量','待更新'],
+  [{quota_updates:[{...usageOwner,last_used_at:'2026-10-16T11:59:00Z'}]},'后续任务尚待新读数覆盖','均未取得'],
+  [{quota_updates:[{...usageOwner,coverage_required_after:'2026-10-16T11:59:00Z'}]},'后续任务尚待新读数覆盖','均未取得'],
+  [{quota_updates:[{...usageOwner,coding_tasks:1}]},'任务仍在运行，余量可能变化','后续任务'],
+  [{account_label:null},'当前配额待核实','均有余量'],
+  [{quota_observation:null},'当前配额待核实','均有余量'],
+  [{updated_at:'2026-10-17T11:58:00Z'},'当前配额待核实','均有余量'],
+]) {
+  const row={...account('assessment'), reading_from:'fresh', updated_at:selectedRead,
+    machines:['fresh','skipped'], five_hour_used_pct:20, seven_day_used_pct:35,
+    quota_updates:[{...usageOwner,machine:'skipped',query_state:'skipped'}], ...change};
+  if (row.quota_observation) row.quota_observation = {...row.quota_observation,observed_at:row.updated_at};
+  ui.renderQuotaAccounts({codex:{accounts:[row]}});
+  const rendered=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='assessment');
+  const verdict=descendants(rendered.cells[0]).find(node=>node.className.includes('quota-assessment')).textContent;
+  assert(verdict.includes(expected) && !verdict.includes(absent), verdict);
+  if (change.five_hour_used_pct===99.9) assert(rendered.cells[1].textContent.includes('不足 1%'));
+}
 Date.now=realNow;
 const original=JSON.stringify(data);
 const rows=()=>table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId);

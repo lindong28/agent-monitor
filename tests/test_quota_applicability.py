@@ -362,11 +362,12 @@ class QuotaApplicabilityTests(unittest.TestCase):
         previous = (self.now - timedelta(hours=3)).isoformat()
         policy = dict(profile="work", eligible=True, fixed=False, follow_running=False,
                       follow_used=True, disabled=False, usage_pending=True, last_used_at=self.now.isoformat(),
-                      running_tasks=0, interval_seconds=3600, update_reason="after_use")
+                      running_tasks=0, coding_tasks=1, interval_seconds=3600, update_reason="after_use",
+                      coverage_required_after=self.now.isoformat())
         paused = self.entry(account_profile="work", five_hour_pct=7, seven_day_pct=8, quota_update=policy,
                             quota_observation={"source": "active_query", "observed_at": previous},
                             refresh_attempted_at=self.now.isoformat(), refresh_error="原机器暂停", query_state="paused")
-        latest = self.entry(seven_day_pct=15, quota_update=dict(policy, native=True, profile=None, follow_used=False,
+        latest = self.entry(seven_day_pct=15, ordinary_usage_allowed=False, quota_update=dict(policy, native=True, profile=None, follow_used=False,
                             usage_pending=None, last_used_at=None, running_tasks=None, update_reason="native_schedule"))
         collision = dict(paused, account_label="other@example.test", quota_update=dict(policy, eligible=False,
                          disabled=None, eligibility_error="停用状态未核实"), refresh_error=None, query_state=None)
@@ -379,9 +380,11 @@ class QuotaApplicabilityTests(unittest.TestCase):
             rows = server.QUOTA_VIEW.live_from_admission(admission)["codex"]["accounts"]
         row = next(account for account in rows if account["account_label"] == self.account.label)
         self.assertEqual((row["reading_from"], row["seven_day_used_pct"]), ("fresh", 15))
+        self.assertIs(row["quota_usage_denied"], True)
         blocked, fresh = row["quota_updates"]
         self.assertEqual((blocked["machine"], blocked["profile"], blocked["observed_at"], blocked["reason"],
                           blocked["update_reason"]), ("blocked", "work", previous, "原机器暂停", "after_use"))
+        self.assertEqual((blocked["coding_tasks"], blocked["coverage_required_after"]), (1, self.now.isoformat()))
         self.assertEqual((fresh["machine"], fresh["native"], fresh["profile"], fresh["usage_pending"], fresh["query_state"]),
                          ("fresh", True, None, None, None))
         other = next(account["quota_updates"] for account in rows if account["account_label"] == "other@example.test")

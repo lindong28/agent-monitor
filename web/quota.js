@@ -220,6 +220,7 @@
         display[key] = typeof reading[key] === "number" && Number.isFinite(reading[key]) ? reading[key] : null;
       }
     }
+    display.quota_usage_denied = usageDenied(reading);
     display.reading_plan = typeof reading.plan === "string" && reading.plan ? reading.plan : null;
     display.account_plan = display.reading_plan || display.credential_plan || null;
     display.plan_verification = display.account_plan ? null : "unverified";
@@ -231,8 +232,56 @@
       : {codex_session: "会话日志", active_query: "主动查询", claude_statusline: "状态栏"}[row.quota_observation?.source] || "旧记录未注明";
   }
 
+  function usageDenied(reading) {
+    return reading?.quota_usage_denied === true || reading?.ordinary_usage_allowed === false
+      || reading?.spend_control_reached === true || Boolean(reading?.rate_limit_reached_type);
+  }
+
+  function quotaAssessment(reading, observedAt, updates = [], now = Date.now()) {
+    const observed = Date.parse(observedAt);
+    if (!Number.isFinite(observed) || observed > now) return "当前配额待核实";
+    if (usageDenied(reading)) return "上次配额查询报告使用受限，当前状态待复查";
+    const windows = QUOTA_COLUMNS.map(spec => {
+      const used = reading?.[spec.used];
+      const reset = quotaResetState(reading?.[spec.reset], now);
+      return {label: spec.key === "5h" ? "5 小时" : "7 天", used, reset,
+        current: quotaUsage(used).known && reset === "future"};
+    });
+    const current = windows.filter(item => item.current);
+    if (!current.length) return windows.some(item => item.reset === "passed")
+      ? "已到窗口重置时间，当前配额待更新" : "当前配额待核实";
+    const exhausted = current.filter(item => item.used === 100);
+    let result;
+    if (exhausted.length) result = exhausted.map(item => item.label).join("、") + "配额已用尽";
+    else if (current.length === windows.length) result = "两个配额窗口均有余量";
+    else {
+      const known = current[0], missing = windows.find(item => !item.current);
+      const left = 100 - known.used;
+      const remaining = left < 1 ? "剩余不足 1%" : "剩余 " + Math.round(left) + "%";
+      const missingReason = missing.reset === "passed" ? "已到重置时间"
+        : quotaUsage(missing.used).known ? "重置时间未知" : "余量未知";
+      result = known.label + remaining + "，" + missing.label + missingReason + "，整体待核";
+    }
+    const sinceReading = updates.some(update => Date.parse(update.last_used_at) > observed
+      || Date.parse(update.coverage_required_after) > observed);
+    if (sinceReading) return "上次读数：" + result + "。后续任务尚待新读数覆盖";
+    if (updates.some(update => update.coding_tasks > 0)) return "上次读数：" + result + "。任务仍在运行，余量可能变化";
+    return now - observed > QUOTA_STALE_MS ? "上次读数：" + result : result;
+  }
+
+  function accountQuotaAssessment(provider, row) {
+    if (row.account_state !== "known" || quotaPresence(row) !== "in_use"
+        || (row.quota_status && row.quota_status !== "current")) return "";
+    const identified = provider.key === "codex" ? typeof row.account_label === "string" && row.account_label.trim() && namedCodexObservation(row)
+      : row.quota_observation?.source === "active_query" || row.quota_observation?.source === "claude_statusline";
+    const observedAt = row.quota_observation?.observed_at;
+    const dated = Date.parse(observedAt) === Date.parse(row.updated_at);
+    return quotaAssessment(row, identified && dated ? observedAt : null, row.quota_updates || []);
+  }
+
   function accountCardQuota(profile, rows) {
     const local = latestCodexQuotaReading(profile);
+    const accountAction = {reading: local, source: "账号操作记录", assessment: quotaAssessment(local, local?.observed_at)};
     const matches = (rows || []).filter(row => matchesCodexProfile(row, profile));
     let note = rows ? "总览未找到匹配的账号与工作区" : "总览配额尚未取得";
     if (matches.length) {
@@ -242,7 +291,7 @@
         if (!namedCodexObservation(matches[0])) {
           const note = matches[0].quota_observation?.source === "codex_session"
             ? "总览会话日志的账号归属未核实" : "总览旧记录未注明可核实的账号来源";
-          return {reading:local, source:"账号操作记录", note};
+          return {...accountAction, note, assessment: quotaAssessment(local, local?.observed_at, matches[0].quota_updates || [])};
         }
         const row = quotaDisplayReading({key:"codex"}, matches[0], rows);
         if (Number.isFinite(Date.parse(row.updated_at))) {
@@ -251,13 +300,14 @@
             reading[spec.used] = row[spec.used];
             reading[spec.reset] = row[spec.reset];
           }
-          return {reading, source:quotaReadingSource(row),
+          return {reading, source:quotaReadingSource(row), assessment: accountQuotaAssessment({key:"codex"}, row),
+            machine: row.quota_source === "account_action" ? null : row.reading_from,
             note: row.quota_source !== "account_action" && row.presence === "remembered" ? "总览历史记录" : ""};
         }
         note = "总览未取得有效观测时间";
       }
     }
-    return {reading:local, source:"账号操作记录", note};
+    return {...accountAction, note};
   }
 
   function quotaAccountDisabled(provider, account) {
@@ -2103,7 +2153,7 @@
       row.classList.add("stale");
     }
 
-    row.appendChild(quotaAccountCell(provider, account));
+    row.appendChild(quotaAccountCell(provider, account, accountQuotaAssessment(provider, display)));
     QUOTA_COLUMNS.forEach(spec => row.appendChild(quotaWindowCell(provider, spec, display)));
     row.appendChild(quotaUpdatedCell(provider, display, stale, quotaRefreshNotice(provider, account)));
     row.appendChild(quotaProviderCell(provider));
@@ -2279,7 +2329,7 @@
     else note("保存的套餐来源未记录，不代表当前订阅。");
   }
 
-  function quotaAccountCell(provider, account) {
+  function quotaAccountCell(provider, account, assessment) {
     const cell = document.createElement("td");
     cell.className = "quota-identity";
     const wrap = document.createElement("div");
@@ -2295,6 +2345,12 @@
       status.className = "status-pill bad";
       status.textContent = "已停用";
       wrap.appendChild(status);
+    }
+    if (assessment) {
+      const judgment = document.createElement("span");
+      judgment.className = "quota-history-note quota-assessment";
+      judgment.textContent = assessment;
+      wrap.appendChild(judgment);
     }
     if (account.account_state !== "known" && account.account_state !== "signed_out") {
       const note = document.createElement("span");
@@ -2570,8 +2626,9 @@
 
     const amount = document.createElement("span");
     amount.className = "quota-window-value";
-    amount.textContent = `${used}%`;
-    amount.title = `本窗口已用 ${used}%`;
+    const nearLimit = used === 100 && account[spec.used] < 100;
+    amount.textContent = nearLimit ? ">99%" : `${used}%`;
+    amount.title = `本窗口已用 ${amount.textContent}`;
     usage.appendChild(amount);
     usage.appendChild(quotaMeter(used));
 
@@ -2579,7 +2636,7 @@
     remaining.className = "quota-window-remaining";
     const recency = windowRecency(account, spec, Date.now());
     remaining.dataset.recency = recency;
-    remaining.textContent = `${recency === "passed" ? "上次剩余" : "剩余"} ${100 - used}%${recency === "unknown" ? "（重置时间未知）" : ""}`;
+    remaining.textContent = `${recency === "passed" ? "上次剩余" : "剩余"} ${nearLimit ? "不足 1%" : (100 - used) + "%"}${recency === "unknown" ? "（重置时间未知）" : ""}`;
     usage.appendChild(remaining);
     line.appendChild(usage);
     cell.appendChild(line);
@@ -2809,6 +2866,10 @@
       node.textContent = text;
       cell.appendChild(node);
     };
+    if (quotaPresence(account) === "in_use" && account.updated_at) {
+      if (account.quota_source === "account_action") note("读数来自账号操作");
+      else if (account.reading_from) note("读数来自 " + account.reading_from);
+    }
     if (provider.key === "codex" && quotaPresence(account) === "in_use") {
       const updates = Array.isArray(account.quota_updates) ? account.quota_updates : [];
       const addDetail = text => {
