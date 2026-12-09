@@ -410,6 +410,45 @@ class QuotaApplicabilityTests(unittest.TestCase):
         self.assertEqual((other[0]["machine"], other[0]["disabled"], other[0]["eligibility_error"], other[0]["reason"]),
                          ("blocked", None, "停用状态未核实", None))
 
+    def test_current_alert_and_source_history_when_native_is_idle_or_peer_covers(self):
+        from types import SimpleNamespace
+        from agent_monitor.runtime import hub
+        stamp = datetime.now(timezone.utc)
+        pair = {"observed_at": stamp.timestamp() - 30, "valid_until": stamp.timestamp() + 3600}
+        policy = dict(native=True, profile=None, disabled=False, follow_used=True, usage_pending=False, eligible=False)
+        skipped = dict(query_state="skipped", refresh_error="上次出口检查失败",
+                       refresh_skip={"checked_at": stamp.isoformat(), "reason": "unknown"})
+        for change, outcome, alerts in (
+            ({"update_reason": "native_idle"}, {}, 0),
+            ({"update_reason": "native_unverified", "usage_error": "读取失败"}, {}, 1),
+            ({"update_reason": "after_use", "eligible": True}, {}, 1),
+            ({"update_reason": "native_idle"}, {"refresh_pause": {"id": "active"}}, 1),
+            ({"update_reason": "native_idle"}, {"refresh_skip": None}, 1),
+            ({"update_reason": "peer_covered", "peer_coverage": pair}, {}, 0),
+            ({"update_reason": "peer_covered", "peer_coverage": pair, "last_used_at": stamp.isoformat()}, {}, 1),
+            ({"update_reason": "peer_covered", "peer_coverage": dict(pair, valid_until=stamp.timestamp() - 1)}, {}, 1),
+        ):
+            with self.subTest(change=change, outcome=outcome):
+                block = self.entry(quota_update={**policy, **change}, **{**skipped, **outcome})
+                source = SimpleNamespace(host="mini", meta={"rate_limits": {"codex": block}})
+                with mock.patch.object(hub.hub_config, "enabled", return_value=False):
+                    result = server.QUOTA_VIEW.live_from_admission(SimpleNamespace(admitted=[source]))["codex"]
+                self.assertEqual(len(result["refresh_errors"]), alerts)
+                update, = result["accounts"][0]["quota_updates"]
+                self.assertIs(update["usage_pending"], False)
+                self.assertEqual(update["reason"], skipped["refresh_error"])
+                if "peer_coverage" in change:
+                    self.assertEqual(update["peer_coverage"], change["peer_coverage"])
+
+    def test_idle_source_with_an_earlier_skip_keeps_a_newer_account_reading(self):
+        remembered = self.entry(seven_day_used_pct=31)
+        server.ACCOUNT_MEMORY.upsert({"codex": {"accounts": [remembered]}}, expected_delete_epoch=0)
+        previous = (self.now - timedelta(hours=3)).isoformat()
+        entry = self.entry(updated_at=previous, quota_observation={"source": "active_query", "observed_at": previous},
+                           quota_updates=[{"query_state": "skipped", "update_reason": "native_idle"}])
+        server.QUOTA_VIEW.merge_remembered({"codex": {"accounts": [entry], "refresh_errors": []}})
+        self.assertEqual((entry["updated_at"], entry["seven_day_used_pct"]), (self.now.isoformat(), 31))
+
     def test_new_user_confirmation_wins_over_remote_recovery_for_older_confirmation(self):
         older = {"state": "no_subscription", "source": "user_confirmed", "confirmed_at": self.confirmed,
                  "restored_at": (self.now + timedelta(seconds=1)).isoformat()}

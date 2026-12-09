@@ -181,7 +181,10 @@ def codex_quota_update(block, machine, evidence):
             or (not native and type(policy.get("usage_pending")) is not bool)):
         return None
     update = {key: policy[key] for key in ("eligible", "disabled", "follow_used")}
-    update.update(native=native, usage_pending=None if native else policy["usage_pending"])
+    update.update(native=native, usage_pending=policy.get("usage_pending") if type(policy.get("usage_pending")) is bool else None)
+    peer = policy.get("peer_coverage")
+    if isinstance(peer, dict) and all(quota_number(peer.get(key)) is not None for key in ("observed_at", "valid_until")):
+        update["peer_coverage"] = {key: peer[key] for key in ("observed_at", "valid_until")}
     for key in ("fixed", "follow_running"):
         if type(policy.get(key)) is bool:
             update[key] = policy[key]
@@ -201,6 +204,20 @@ def codex_quota_update(block, machine, evidence):
             "observed_at": read_at, "query_state": text(block.get("query_state")),
             "attempted_at": text(block.get("refresh_attempted_at")), "reason": text(block.get("refresh_error")),
             "skip_checked_at": text(skip.get("checked_at")) if isinstance(skip, dict) else None}
+
+
+def inactive_quota_skip(block, update):
+    if (update["eligible"] or update["disabled"] is not False or update["eligibility_error"] or update["usage_error"]
+            or update["query_state"] != "skipped" or not isinstance(block.get("refresh_skip"), dict)
+            or not text(block["refresh_skip"].get("reason")) or block.get("refresh_pause") or block.get("refresh_failure")):
+        return False
+    if update["update_reason"] == "native_idle":
+        return update["native"] and update["follow_used"]
+    if update["update_reason"] == "peer_covered":
+        from . import quota_coordination
+        return bool(quota_coordination.current_coverage(update.get("peer_coverage"), last_used_at=update["last_used_at"],
+                                                        coverage_required_after=update["coverage_required_after"]))
+    return False
 
 
 def self_machine_name(admission):
@@ -396,6 +413,12 @@ class QuotaView:
                 elif block.get("refresh_error") is not None:
                     value = block["refresh_error"]
                     refresh_error = value if isinstance(value, str) and value.strip() else "配额刷新状态无效，请更新这台机器的 agent-monitor exporter 后重试。"
+                evidence = quota_applicability.observation(block.get("quota_observation")) if isinstance(block, dict) else None
+                update = codex_quota_update(block, current.host, evidence) if provider == "codex" and isinstance(block, dict) else None
+                # The machine still owns this earlier egress check. Keep the diagnosis on its
+                # source row, but do not report it as a current account refresh failure.
+                if refresh_error is not None and update and inactive_quota_skip(block, update):
+                    refresh_error = None
                 if refresh_error is not None:
                     failure_entry = {"machine": current.host, "reason": refresh_error}
                     if isinstance(block, dict):
@@ -418,8 +441,6 @@ class QuotaView:
                     refresh_errors[provider].append(failure_entry)
                 if not isinstance(block, dict):
                     continue
-                evidence = quota_applicability.observation(block.get("quota_observation"))
-                update = codex_quota_update(block, current.host, evidence) if provider == "codex" else None
                 updated_at = parse_observed_at(evidence["observed_at"] if evidence and evidence["observed_at"] else block.get("updated_at"))
                 if updated_at is None:
                     if not (identity_id(block) and (update or refresh_error or provider == "claude" or block.get("account_profile"))):
@@ -591,7 +612,10 @@ class QuotaView:
                 if provider == "codex" and stored_binding <= 0:
                     continue
                 live_binding = quota_applicability.codex_observation_rank(entry) if provider == "codex" else 0
-                if stored_binding <= live_binding and not failed_machines.intersection(entry.get("machines", ())):
+                # A skipped source can be idle or covered now. It can still have
+                # an older local reading than the one already in account memory.
+                skipped = any(update.get("query_state") == "skipped" for update in entry.get("quota_updates", ()))
+                if stored_binding <= live_binding and not skipped and not failed_machines.intersection(entry.get("machines", ())):
                     continue
                 live_time = parse_observed_at(entry.get("updated_at"))
                 live_evidence = quota_applicability.observation(entry.get("quota_observation"))

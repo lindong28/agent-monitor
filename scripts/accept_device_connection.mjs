@@ -13,11 +13,11 @@ const {values:args} = parseArgs({options:{
   'quota-settings-only':{type:'boolean'}, 'dashboard-only':{type:'boolean'}, vendor:{type:'string'}, facade:{type:'boolean'}, 'disclosures-only':{type:'boolean'}, 'network-only':{type:'boolean'}, launchd:{type:'boolean'}, help:{type:'boolean'},
   'account-scopes-only':{type:'boolean'}, 'automatic-egress-only':{type:'boolean'},
   'quota-actions-only':{type:'boolean'}, 'profile-recovery-only':{type:'boolean'},
-  'post-send-only':{type:'boolean'},
+  'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
 }});
 if (args.help) {
   console.log('--post-send-only exercises completed sends with a stable or changed device route and a synthetic Codex peer.');
-  console.log('Usage: npm ci && node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome [--python /path/to/python] [--launchd] [--disclosures-only] [--network-only] [--facade] [--dashboard-only] [--quota-settings-only] [--automatic-egress-only] [--quota-actions-only] [--vendor /path/to/web/vendor]\nRuns six synthetic accounts using the pinned public agent-browser CLI and an isolated headless Chrome. --network-only checks automatic system diagnostics, cache reuse, restart restoration and failure recovery using synthetic probes. --facade runs account actions through the local facade. --dashboard-only checks full overview removal and refresh with persisted synthetic state. --automatic-egress-only checks automatic-region skips and retained readings without provider requests. --quota-settings-only checks account enrollment, cancellation, persistence and disabling on the full dashboard. --agent-browser can select an alternate CLI executable. --launchd additionally creates and removes an isolated macOS test job. No provider account requests.');
+  console.log('Usage: npm ci && node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome [--python /path/to/python] [--launchd] [--disclosures-only] [--network-only] [--facade] [--dashboard-only] [--quota-settings-only] [--peer-coverage-only] [--automatic-egress-only] [--quota-actions-only] [--vendor /path/to/web/vendor]\nRuns six synthetic accounts using the pinned public agent-browser CLI and an isolated headless Chrome. --network-only checks automatic system diagnostics, cache reuse, restart restoration and failure recovery using synthetic probes. --facade runs account actions through the local facade. --dashboard-only checks full overview removal and refresh with persisted synthetic state. --automatic-egress-only checks automatic-region skips and retained readings without provider requests. --quota-settings-only checks account enrollment, cancellation, persistence and disabling on the full dashboard. --agent-browser can select an alternate CLI executable. --launchd additionally creates and removes an isolated macOS test job. No provider account requests.');
   process.exit(0);
 }
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -132,7 +132,7 @@ async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortS
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
   const command = args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
-    args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-settings-only'] || args['automatic-egress-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['automatic-egress-only'] ? ['--automatic-egress'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
+    args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
   if (args['profile-recovery-only']) command.push('--profile-recovery');
   if (args['quota-actions-only'] || args['profile-recovery-only']) command.push('--overview','--vendor',args.vendor || path.join(repo,'web/vendor'));
   fixture=spawn(python,command,{env,cwd:repo,stdio:['ignore','pipe','pipe']});
@@ -169,7 +169,8 @@ const timer=setTimeout(()=>{
 },acceptanceBudgetMs);
 let failure;
 try {
-  if (args['post-send-only']) console.log('Checking completed sends and bounded quota reads in the isolated account UI.');
+  if (args['peer-coverage-only']) console.log('Checking current and expired peer coverage on the overview and settings pages.');
+  else if (args['post-send-only']) console.log('Checking completed sends and bounded quota reads in the isolated account UI.');
   else console.log(args['automatic-egress-only'] ? 'Checking automatic-region skips on the full dashboard; provider execution is disabled.' : args['quota-settings-only'] ? 'Checking full dashboard quota settings with isolated accounts and provider execution disabled.' : args['dashboard-only'] ? 'Checking the full dashboard with isolated persisted account records; provider calls are disabled.' : args['network-only'] ? 'Checking synthetic system diagnostics in an isolated browser; provider calls are disabled by the fixture.' : 'Checking six synthetic accounts in an isolated browser; provider calls are disabled by the fixture.');
   await startFixture();
   assert.equal((await fetch(url,{signal:AbortSignal.timeout(3000)})).status,200,'fixture page reachable');
@@ -411,6 +412,29 @@ try {
     await until('both account holds cleared after explicit actions',()=>read("document.querySelectorAll('[data-reader-state$=\":repair-login\"]').length===0"));
     assert.equal((await stats()).recoveries.length,2,'reload never repeats the verification');
     console.log('PASS: saved-login action preserves original operation and credential binding; preview cancellation sends nothing; one confirmed verification and reload retain the result. Synthetic API fixture only.');
+  } else if (args['peer-coverage-only']) {
+    const home = "#quota-accounts";
+    await until('two account readings', () => read(`document.querySelector('${home}')?.innerText.includes('本轮共用其他机器')`));
+    const overview = await read(`document.querySelector('${home}').innerText`);
+    assert.match(overview, /读数覆盖待复核/);
+    assert.match(overview, /新使用后再查/);
+    assert.doesNotMatch(overview, /历史出口握手失败/);
+    const details = home + ' .quota-observation-details';
+    await click(details + ' > summary', `document.querySelector('${details}').open`);
+    assert.match(await read(`document.querySelector('${details}').innerText`), /历史出口握手失败/);
+    await bt('open', new URL('/collection', url).href);
+    const section = '#quota-auto-settings';
+    const group = section + ' [data-quota-settings-machine="fixture-machine"]';
+    await until('machine settings', () => read(`!!document.querySelector('${group}')`));
+    await click(section + ' > summary', `document.querySelector('${section}').open`);
+    await click(group + ' > summary', `document.querySelector('${group}').open`);
+    await until('settings read', () => read(`document.querySelectorAll('${group} [data-quota-profile]').length === 2`));
+    const panel = await read(`document.querySelector('${group}').innerText`);
+    assert.match(panel, /本机暂无待更新的使用/);
+    assert.match(panel, /原生 Codex 仅在这台机器有新的使用记录时按周期复查/);
+    assert.match(panel, /alpha@example.test[^\n]*同账号在其他机器取得的读数可用至/);
+    assert.match(panel, /beta@example.test[^\n]*使用后的读数待更新/);
+    assert.equal((await stats()).provider_requests, 0);
   } else if (args['automatic-egress-only']) {
     await until('retained quota and local statistics',()=>read("document.querySelector('#today-cost').textContent.includes('12') && document.body.innerText.includes('alpha@example.test')"));
     const verdict = name => read(`document.querySelector('tr[data-account-label*="${name}@"] .quota-assessment').innerText`);

@@ -586,6 +586,26 @@ for (const [readAt,checked,change,hasLater] of [
   assert.equal(visible.includes('账号此后已有新读数'),hasLater,visible);
   assert.equal(visible.includes('等待本来源下轮复查'),!hasLater,visible);
 }
+const coverage={observed_at:(fixedNow-60000)/1000,valid_until:(fixedNow+60000)/1000};
+const inactive={...usageOwner,eligible:false,usage_pending:false,query_state:'skipped',
+  skip_checked_at:'2026-10-16T11:00:00Z',reason:'本机上次出口握手失败'};
+for (const [change,expected] of [
+  [{update_reason:'peer_covered',peer_coverage:coverage},'本轮共用其他机器的同账号读数'],
+  [{update_reason:'peer_covered',peer_coverage:coverage,last_used_at:'2026-10-16T11:59:00.000001Z'},'读数覆盖待复核'],
+  [{update_reason:'peer_covered',peer_coverage:coverage,coverage_required_after:'bad'},'读数覆盖待复核'],
+  [{update_reason:'peer_covered',peer_coverage:{...coverage,valid_until:fixedNow/1000}},'读数覆盖待复核'],
+  [{update_reason:'peer_covered',peer_coverage:{...coverage,observed_at:fixedNow/1000+1}},'读数覆盖待复核'],
+  [{update_reason:'peer_covered',peer_coverage:coverage,query_state:'paused'},'本机采集受暂停保护'],
+  [{native:true,update_reason:'native_idle'},'本机暂无待更新的使用，新使用后再查'],
+  [{native:true,update_reason:'native_unverified',usage_error:'归属无法核实'},'本机使用记录未核实'],
+  [{native:true,eligible:true,update_reason:'after_use'},'上次跳过，等待本来源下轮复查'],
+]) {
+  ui.renderQuotaAccounts({codex:{accounts:[{...cycleAccount,quota_updates:[{...inactive,...change}]}]}});
+  const cell=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used').cells[3];
+  const visible=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join(' ');
+  assert(visible.includes(expected),visible);
+  assert(cell.children.find(n=>n.tagName==='DETAILS').textContent.includes(inactive.reason));
+}
 const selectedRead='2026-10-16T11:58:00Z', pastReset=(fixedNow-1000)/1000;
 for (const [change, expected, absent] of [
   [{}, '两个配额窗口均有余量', '待核'],

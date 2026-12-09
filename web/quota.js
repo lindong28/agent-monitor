@@ -536,19 +536,30 @@
   function renderQuotaSettings(rateLimits) {
     const settings = qs("#quota-auto-settings");
     if (!settings) return;
-    const machines = [...new Set((rateLimits?.codex?.accounts || []).flatMap(row => row.machines || []))].sort();
+    const accounts = rateLimits?.codex?.accounts || [];
+    const machines = [...new Set(accounts.flatMap(row => row.machines || []))].sort();
     for (const machine of machines) {
-      if (Array.from(settings.querySelectorAll("[data-quota-settings-machine]")).some(node => node.dataset.quotaSettingsMachine === machine)) continue;
-      const group = document.createElement("details");
-      group.dataset.quotaSettingsMachine = machine;
-      const title = document.createElement("summary");
-      title.textContent = machine;
-      const content = document.createElement("div");
-      group.append(title, content);
-      settings.appendChild(group);
-      group.addEventListener("toggle", () => {
-        if (group.open && !content.childNodes.length) content.appendChild(createQuotaSettingsPanel(machine));
-      });
+      let group = Array.from(settings.querySelectorAll("[data-quota-settings-machine]")).find(node => node.dataset.quotaSettingsMachine === machine);
+      if (!group) {
+        group = document.createElement("details");
+        group.dataset.quotaSettingsMachine = machine;
+        const title = document.createElement("summary");
+        title.textContent = machine;
+        const status = document.createElement("p");
+        status.dataset.nativeQuotaStatus = "";
+        const content = document.createElement("div");
+        group.append(title, status, content);
+        settings.appendChild(group);
+        group.addEventListener("toggle", () => {
+          if (group.open && !content.childNodes.length) content.appendChild(createQuotaSettingsPanel(machine));
+        });
+      }
+      const status = group.querySelector("[data-native-quota-status]");
+      const native = accounts.flatMap(row => (row.quota_updates || [])
+        .filter(update => update.machine === machine && update.native)
+        .map(update => quotaCycleStatus(update, accountQuotaObservedAt({key: "codex"}, row))));
+      status.hidden = !native.length;
+      status.textContent = native.length ? "原生 Codex 最近一次调度 · " + native.join("；") : "";
     }
   }
 
@@ -580,7 +591,10 @@
     function render(value) {
       state = value; form.textContent = "";
       intro.hidden = false;
-      intro.textContent = `原生 Codex 继续按现有采集周期更新。下列额外登录账号可每 ${Math.round(value.interval_seconds / 60)} 分钟查询一次配额；请求通过 ${machine} 的 Agent Monitor 路由桥。不会发送消息。`;
+      const nativePolicy = value.native_codex_quota_after_use_since
+        ? "原生 Codex 仅在这台机器有新的使用记录时按周期复查。"
+        : "原生 Codex 按固定周期复查。";
+      intro.textContent = nativePolicy + `下列额外登录账号可每 ${Math.round(value.interval_seconds / 60)} 分钟查询一次配额；请求通过 ${machine} 的 Agent Monitor 路由桥。不会发送消息。`;
       const followLabel = document.createElement("label"), follow = document.createElement("input");
       follow.type = "checkbox"; follow.dataset.followRunning = ""; follow.checked = Boolean(value.follow_running);
       followLabel.append(follow, document.createTextNode(" 自动跟随运行中的 codex-account 账号（含以后新增的账号）"));
@@ -615,6 +629,7 @@
         const running = Number(row.running_tasks || 0);
         const activity = running ? `${running} 个任务运行中` : "未检测到运行任务";
         const following = row.disabled === null ? " · 停用状态未核实，跳过" : row.disabled ? " · 已停用，跳过"
+          : currentPeerCoverage(row) ? " · 同账号在其他机器取得的读数可用至 " + coverageExpiry(row)
           : value.follow_running && running ? " · 自动跟随中"
           : row.usage_pending ? " · " + (pendingReason(row.usage_pending_reason) || "使用后的读数待更新") : "";
         label.appendChild(document.createTextNode(` ${row.account_label} · ${row.profile} — ${activity}${following}`));
@@ -2824,11 +2839,38 @@
     }[reason];
   }
 
+  function currentPeerCoverage(row) {
+    const pair = row.peer_coverage;
+    if (!pair || !Number.isFinite(pair.observed_at) || !Number.isFinite(pair.valid_until)) return false;
+    const now = Date.now() / 1000;
+    if (!(0 < pair.observed_at && pair.observed_at <= now && now < pair.valid_until)
+        || !Number.isFinite(new Date(pair.valid_until * 1000).getTime())) return false;
+    return [row.last_used_at, row.coverage_required_after].every(stamp => {
+      if (stamp == null) return true;
+      if (typeof stamp !== "string" || !/(?:Z|[+-]\d{2}:\d{2})$/.test(stamp)) return false;
+      // Exported use times retain microseconds. Date.parse alone drops a newer use in the same millisecond.
+      const extra = stamp.match(/T\d{2}:\d{2}:\d{2}\.\d{3}(\d+)/)?.[1];
+      const use = Date.parse(stamp) / 1000 + Number("0." + (extra || 0)) / 1000;
+      return use <= pair.observed_at;
+    });
+  }
+
+  function coverageExpiry(row) {
+    return formatDate(new Date(row.peer_coverage.valid_until * 1000).toISOString());
+  }
+
   function quotaCycleStatus(update, accountObservedAt) {
     if (update.disabled === null || update.eligibility_error) return "采集资格未核实，跳过";
     if (update.disabled) return "已停用，跳过";
+    if (update.query_state === "paused") return update.eligible ? "在查询范围内，最近采集受暂停保护" : "本机采集受暂停保护";
+    if (!update.eligible && update.update_reason === "peer_covered") {
+      return currentPeerCoverage(update) ? "本轮共用其他机器的同账号读数，" + coverageExpiry(update) + " 到期复核" : "其他机器的读数覆盖待复核，等待本机调度";
+    }
+    if (!update.eligible && update.native && update.follow_used) {
+      if (update.usage_error || update.update_reason === "native_unverified") return "本机使用记录未核实";
+      if (update.update_reason === "native_idle") return "本机暂无待更新的使用，新使用后再查";
+    }
     if (update.eligible) {
-      if (update.query_state === "paused") return "在查询范围内，最近采集受暂停保护";
       if (update.query_state === "skipped") {
         const laterReading = compareQuotaTimes(accountObservedAt, update.skip_checked_at) > 0;
         const outcome = laterReading ? "账号此后已有新读数" : "等待本来源下轮复查";
@@ -2836,7 +2878,7 @@
       }
       if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(update.query_state)) return "在查询范围内，最近采集未取得新读数";
       if (update.query_state === "pending") return "已纳入本轮，待后续采集接续";
-      if (update.native) return "原生 Codex 按正常周期更新";
+      if (update.native && !pendingReason(update.update_reason)) return "原生 Codex 按正常周期更新";
       if (update.fixed) return "按固定设置周期更新";
       if (update.update_reason === "running") return "任务运行中，按周期更新";
       const why = pendingReason(update.update_reason);
@@ -2951,14 +2993,14 @@
         if (update.observed_at) facts.push("该来源上次有效读数 " + formatDate(update.observed_at));
         else facts.push("该来源没有已核实的读数时间");
         if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
-        if (update.skip_checked_at) facts.push("出口检查 " + formatDate(update.skip_checked_at));
+        if (update.skip_checked_at) facts.push("上次跳过的出口检查 " + formatDate(update.skip_checked_at));
         if (update.interval_seconds > 0) facts.push(`正常采集间隔 ${Math.round(update.interval_seconds / 60)} 分钟`);
         if (update.eligibility_error) facts.push(update.eligibility_error);
         if (update.usage_error) facts.push(update.usage_error);
         if (update.reason) facts.push("已记录的采集情况：" + update.reason);
         if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号停用状态后等候正常采集");
         else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
-        else if (update.eligible && update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
+        else if (update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
         else if (update.eligible) facts.push("下一个正常采集周期核对原账号和出口后再更新");
         else if (update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
         addDetail(facts.join("；") + "。");

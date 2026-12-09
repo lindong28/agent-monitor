@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--automatic-egress', action='store_true')
     parser.add_argument('--paused-recovery', action='store_true')
     parser.add_argument('--periodic-use', action='store_true')
+    parser.add_argument('--peer-coverage', action='store_true')
     args = parser.parse_args()
     sys.addaudithook(source_guard)
     try:
@@ -117,6 +118,28 @@ def main():
                  account_profile=name, query_state='skipped', reason=str(Skipped(reason)),
                  refresh_skip=Skipped(reason).details)
             for name, reason in (('alpha', 'china'), ('beta', 'unknown'))]
+    if args.peer_coverage:
+        now = datetime.now(timezone.utc)
+        used = (now - timedelta(minutes=8)).isoformat()
+        fresh = (now - timedelta(minutes=3)).isoformat()
+        peer = dict(observed_at=now.timestamp() - 180, valid_until=now.timestamp() + 2400)
+        past = dict(peer, valid_until=now.timestamp() - 1)
+        policy = dict(machine=machine.name, profile='alpha', eligible=False, disabled=False, native=False,
+                      follow_used=True, update_reason='peer_covered', usage_pending=False, last_used_at=used,
+                      query_state='skipped', skip_checked_at=used, reason='历史出口握手失败')
+        for row, name, pair in zip(rows, ('alpha', 'beta'), (peer, past)):
+            row.update(machines=[machine.name, 'reader'], reading_from='reader', updated_at=fresh,
+                       quota_observation=dict(source='active_query', observed_at=fresh),
+                       quota_updates=[dict(policy, profile=name, peer_coverage=pair)])
+        rows[0]['quota_updates'].append(dict(policy, profile=None, native=True, update_reason='native_idle'))
+        settings_on_machine = quota_settings.on_machine
+
+        def covered_settings(target, request=None):
+            current = settings_on_machine(target, request)
+            current['native_codex_quota_after_use_since'] = used
+            for row in current['accounts']:
+                row.update(usage_pending=True, last_used_at=used, peer_coverage=peer if row['profile'] == 'alpha' else past)
+            return current
     def preview():
         counts['previews'] += 1
         return {'checked_host': machine.name, 'targets': [dict(target=key, ip='192.0.2.1', country_code='US',
@@ -169,6 +192,8 @@ def main():
     http.views = server.create_views()
     http.routes = server.create_routes(http.views)
     with contextlib.ExitStack() as stack:
+        if args.peer_coverage:
+            stack.enter_context(mock.patch.object(quota_settings, 'on_machine', side_effect=covered_settings))
         if args.paused_recovery:
             stack.enter_context(mock.patch.object(server.QUOTA_REFRESH, 'recovery_status', side_effect=recovery_status))
         for patch in (mock.patch.object(hub_reads, 'origin', return_value=None),
