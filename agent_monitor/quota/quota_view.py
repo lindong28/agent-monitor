@@ -375,7 +375,10 @@ class QuotaView:
                         failure_entry.update(account_id=identity_id(block), account_label=block.get("account_label"),
                             failure=diagnostics.safe_failure(block.get("refresh_failure")),
                             pause=block.get("refresh_pause"), query_state=block.get("query_state"))
-                    if provider == "claude" and isinstance(block, dict) and block.get("signed_out") is True:
+                    if (provider == "claude" and isinstance(block, dict) and block.get("signed_out") is True
+                            and not failure_entry.get("account_id") and failure_entry.get("query_state") == "paused"
+                            and isinstance(failure_entry.get("pause"), dict)
+                            and failure_entry["pause"].get("subscription_confirmation")):
                         failure_entry["signed_out"] = True
                     refresh_errors[provider].append(failure_entry)
                 if not isinstance(block, dict):
