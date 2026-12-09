@@ -17,8 +17,17 @@ _lock = threading.Lock()
 _cache = None
 
 
+# Codes from the local bridge only. Never persist arbitrary diagnostic text.
+_GUARD_MESSAGES = {
+    "automatic_route_changed": "本机收到网络配置变更通知，之前的出口检查已失效。",
+    "automatic_admission_expired": "本批出口检查的有效期已结束。",
+    "automatic_route_unobserved": "本机未能核实连接仍使用本批已确认的出口。",
+    "automatic_admission_missing": "本机未找到本批已确认的出口检查记录。",
+}
+
+
 class Skipped(RuntimeError):
-    def __init__(self, reason, targets=()):
+    def __init__(self, reason, targets=(), *, guard_reason=None):
         self.details = {"reason": reason, "checked_at": datetime.now(timezone.utc).isoformat(),
                         "targets": list(targets)}
         message = {
@@ -26,6 +35,9 @@ class Skipped(RuntimeError):
             "unknown": "无法确认模型服务出口地区，本批自动查询已跳过。",
             "route_changed": "模型服务出口线路或检查有效期已变化，本批剩余自动查询已停止。",
         }[reason]
+        if reason == "route_changed" and isinstance(guard_reason, str) and guard_reason in _GUARD_MESSAGES:
+            self.details["guard_reason"] = guard_reason
+            message = _GUARD_MESSAGES[guard_reason] + "本批剩余自动查询已停止。"
         super().__init__(message)
 
 
@@ -73,8 +85,8 @@ def _evidence(route):
                    if result.get("country_code") and not result.get("error") and event.get("route")
                    and event.get("generation") == generation}
         reason = ("china" if any(row.get("country_code") == "CN" for row in targets) else
-                  "unknown" if not origins else
-                  "route_changed" if after.get("generation") != generation else None)
+                  "unknown" if not origins or type(after.get("generation")) is not int else
+                  "route_changed" if after["generation"] != generation else None)
         return generation, origins, targets, reason
 
 
@@ -100,7 +112,8 @@ class Batch:
                     generation, origins, targets, reason = _evidence(route)
                     self.targets = [{k: v for k, v in row.items() if k != "ip"} for row in targets]
                     if reason:
-                        raise Skipped(reason, self.targets)
+                        guard_reason = "automatic_route_changed" if reason == "route_changed" else None
+                        raise Skipped(reason, self.targets, guard_reason=guard_reason)
                     scope = "auto-" + uuid.uuid4().hex
                     self.route = route
                     self.renewal_available = len(origins) == len(account_egress.TARGETS)
@@ -164,7 +177,8 @@ class Batch:
             except network_policy.NetworkPolicyError:
                 raise Skipped("unknown", self.targets) from None
             if not check_renewal_route(env):
-                raise Skipped("route_changed", self.targets)
+                status = network_policy.observations(env[network_policy.INTERNAL])
+                raise Skipped("route_changed", self.targets, guard_reason=status.get("automatic_rejection"))
             return env
 
     def check(self):
@@ -176,8 +190,9 @@ class Batch:
             if type(status.get("generation")) is not int:
                 self.skipped = Skipped("unknown", self.targets)
                 raise self.skipped
-            if status.get("automatic_rejection"):
-                self.skipped = Skipped("route_changed", self.targets)
+            rejection = status.get("automatic_rejection")
+            if rejection:
+                self.skipped = Skipped("route_changed", self.targets, guard_reason=rejection)
                 raise self.skipped
 
 

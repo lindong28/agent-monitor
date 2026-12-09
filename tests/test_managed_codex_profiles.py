@@ -267,6 +267,8 @@ import runpy;""")
                 if scope == "skip":
                     self.assertEqual(alpha["query_state"], "skipped")
                     self.assertEqual(alpha["refresh_skip"]["reason"], "route_changed")
+                    self.assertEqual(saved[0]["refresh_skip"]["guard_reason"], "automatic_route_unobserved")
+                    self.assertIn("未能核实", saved[0]["refresh_error"])
                     self.assertIsNone(alpha["refresh_pause"])
                 if scope == "account":
                     pause = account_holds.controls(root / "state", "shared-workspace", "alpha@example.test").read("codex")["pause"]

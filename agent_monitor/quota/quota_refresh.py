@@ -354,7 +354,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     ):
                         replacement_dispatched = bool(replacement)
                         replacement_unspent = bool(replacement and status.get("quota_connected") is False)
-                        raise automatic_egress.Skipped("route_changed", automatic_batch.targets if automatic_batch else ())
+                        targets = automatic_batch.targets if automatic_batch else ()
+                        raise automatic_egress.Skipped("route_changed", targets, guard_reason=rejection)
                 bridge_explainable = _bridge_explainable_failure(detail) and not detail.get("authentication_recovery")
                 kind = (NotSignedIn if payload.get("signed_out") is True else
                         LocalUnavailable if payload.get("local_unavailable") is True else RefreshError)

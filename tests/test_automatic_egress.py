@@ -111,15 +111,37 @@ class AutomaticEgressTests(unittest.TestCase):
             self.assertEqual(probes.call_count, 2)
             self.assertIsNone(self.admit.call_args.kwargs['origins'])
 
-    def test_midbatch_denial_is_sticky_and_missing_bridge_is_unknown(self):
-        with self.probe(('US', 'US')):
-            batch = gate.Batch(); batch.environment()
-            self.status = {'generation': 5, 'automatic_rejection': 'automatic_route_changed'}
-            with self.assertRaises(gate.Skipped): batch.check()
-            self.status = {'generation': 5}
-            with self.assertRaises(gate.Skipped): batch.environment()
+    def test_midbatch_denial_is_sticky_and_preserves_only_known_guard_reasons(self):
+        reasons = {
+            'automatic_route_changed': '网络配置变更',
+            'automatic_admission_expired': '有效期已结束',
+            'automatic_route_unobserved': '未能核实',
+            'automatic_admission_missing': '未找到',
+            'unrecognized-sensitive-content': None,
+        }
+        for rejection, text in reasons.items():
+            with self.subTest(rejection=rejection), self.probe(('US', 'US')):
+                self.status = {'generation': 4}
+                batch = gate.Batch()
+                batch.environment()
+                self.status = {'generation': 4, 'automatic_rejection': rejection}
+                with self.assertRaises(gate.Skipped) as first:
+                    batch.check()
+                self.status = {'generation': 4}
+                with self.assertRaises(gate.Skipped) as repeated:
+                    batch.environment()
+                self.assertIs(first.exception, repeated.exception)
+                self.assertEqual(first.exception.details['reason'], 'route_changed')
+                if text:
+                    self.assertEqual(first.exception.details['guard_reason'], rejection)
+                    self.assertIn(text, str(first.exception))
+                else:
+                    self.assertNotIn('guard_reason', first.exception.details)
+                    self.assertNotIn(rejection, str(first.exception))
+
         self.status = {'coverage': 'unavailable'}
-        with self.assertRaises(gate.Skipped) as raised: gate.Batch().environment()
+        with self.assertRaises(gate.Skipped) as raised:
+            gate.Batch().environment()
         self.assertEqual(raised.exception.details['reason'], 'unknown')
 
     def test_retry_after_does_not_extend_successful_region_evidence(self):
@@ -143,13 +165,26 @@ class AutomaticEgressTests(unittest.TestCase):
             with self.assertRaises(gate.Skipped): gate.Batch().environment()
             self.assertEqual(run.call_count, 5)
 
-    def test_generation_change_during_probe_is_not_admitted(self):
-        def probe(host, route):
-            self.status = {'generation': 5}
-            return {'host': host, 'country_code': 'US'}, {'route': 'DIRECT', 'generation': 4}
-        with mock.patch.object(gate, '_observed_probe', side_effect=probe):
-            with self.assertRaises(gate.Skipped): gate.Batch().environment()
-        self.admit.assert_not_called()
+    def test_generation_change_and_missing_bridge_during_probe_are_not_admitted(self):
+        for status, expected in [({'generation': 5}, 'route_changed'), ({}, 'unknown')]:
+            with self.subTest(status=status):
+                self.status = {'generation': 4}
+                gate._cache = None
+
+                def probe(host, route):
+                    self.status = status
+                    return {'host': host, 'country_code': 'US'}, {'route': 'DIRECT', 'generation': 4}
+
+                with mock.patch.object(gate, '_observed_probe', side_effect=probe):
+                    with self.assertRaises(gate.Skipped) as raised:
+                        gate.Batch().environment()
+                self.assertEqual(raised.exception.details['reason'], expected)
+                if expected == 'route_changed':
+                    self.assertEqual(raised.exception.details['guard_reason'], 'automatic_route_changed')
+                else:
+                    self.assertNotIn('guard_reason', raised.exception.details)
+                self.admit.assert_not_called()
+
 
 class AutomaticTransportTests(unittest.TestCase):
     def test_real_quota_child_uses_guarded_bridge_and_cn_unknown_send_nothing(self):
