@@ -56,6 +56,9 @@ def main():
             manifest = exporter.export_cached_bundle(output_path=args.out)
             print(json.dumps(manifest, sort_keys=True))
         else:
+            from agent_monitor.quota import quota_coordination
+            if quota_coordination.OFFER_ENV in os.environ:
+                quota_coordination.receive(os.environ[quota_coordination.OFFER_ENV])
             manifest = exporter.export_bundle(output_path=args.out, quota_refresh=not args.cached_quota, gui_quota=args.gui_quota,
                                               **({"automatic_quota": True} if args.automatic_quota else {}),
                                               **({"collection_max_age": int(os.environ[SCHEDULED_ENV])}

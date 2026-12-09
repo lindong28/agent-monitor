@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from agent_monitor import diagnostics
+from agent_monitor.quota import quota_coordination
 from agent_monitor.snapshots import exporter
 from agent_monitor.snapshots import generation
 from agent_monitor.snapshots import staging
@@ -172,6 +173,7 @@ def sync_machine(
     automatic_quota=False,
     accept_first_use_ssh_target=False,
     pricing_offer=None,
+    quota_coverage=None,
     collection_max_age=None,
 ):
     root = Path(root)
@@ -197,6 +199,8 @@ def sync_machine(
                 raise SyncError(
                     "self machine does not use SSH trust on first use"
                 )
+            if quota_coverage is not None:
+                quota_coordination.receive(quota_coverage[1], local_identity)
             with _failure_stage("local_export"):
                 source_manifest = exporter.export_bundle(
                     db_path,
@@ -211,6 +215,10 @@ def sync_machine(
                     or current.meta["source_host_identity"] != pricing_offer[0]
                     or current.meta["machine_config_fingerprint"] != machine_config_fingerprint(machine))):
                 pricing_offer = None
+            if (quota_coverage is not None and (current is None
+                    or current.meta["source_host_identity"] != quota_coverage[0]
+                    or current.meta["machine_config_fingerprint"] != machine_config_fingerprint(machine))):
+                quota_coverage = None
             if current is not None:
                 try:
                     local_bundle.mkdir()
@@ -225,6 +233,7 @@ def sync_machine(
                 transfer_runner=temporary.transfer_runner(runner),
                 **({"collection_max_age": collection_max_age} if collection_max_age is not None else {}),
                 quota_refresh=quota_refresh,
+                **({"quota_coverage": quota_coverage[1]} if quota_coverage is not None else {}),
                 **({"pricing_offer": pricing_offer} if pricing_offer is not None else {}),
                 **({"automatic_quota": True} if automatic_quota else {}),
             )
@@ -237,6 +246,17 @@ def sync_machine(
                 accept_first_use=accept_first_use,
                 root=root,
             )
+
+
+def unique_source_pins(machines, root):
+    pins = {}
+    for machine in machines:
+        try:
+            pins[machine.name] = (Path(root) / machine.name / ".source-identity").read_text().strip()
+        except (OSError, ValueError):
+            continue
+    counts = Counter(pins.values())
+    return {name: pin for name, pin in pins.items() if counts[pin] == 1}
 
 
 def sync_all(
@@ -253,21 +273,13 @@ def sync_all(
     progressive=False,
     on_statistics=None,
     collection_max_age=None,
+    quota_coverage_offers=None,
 ):
     config = load_machine_config(config_path, retirement_root=root)
     from agent_monitor import hub_config as hub
     offer = public_pricing.read_offer() if hub.is_hub() else None
-    eligible = {}
-    if offer is not None:
-        # A configured peer needs a unique, existing pin. Its current generation
-        # and SSH target are checked inside the usual per-machine sync below.
-        for peer in config.machines:
-            try:
-                eligible[peer.name] = (Path(root) / peer.name / ".source-identity").read_text().strip()
-            except (OSError, ValueError):
-                continue
-        counts = Counter(eligible.values())
-        eligible = {name: pin for name, pin in eligible.items() if counts[pin] == 1}
+    coverage = quota_coverage_offers if hub.is_hub() and hub.account_quota_coordination() else None
+    eligible = unique_source_pins(config.machines, root) if offer is not None or coverage else {}
     results = {}
     def collect(machine):
         try:
@@ -280,7 +292,9 @@ def sync_all(
                 quota_refresh=quota_refresh and not progressive,
                 **({"collection_max_age": collection_max_age} if collection_max_age is not None else {}),
                 **({"pricing_offer": (eligible[machine.name], offer)}
-                   if machine.name in eligible and not machine.is_self else {}),
+                   if offer is not None and machine.name in eligible and not machine.is_self else {}),
+                **({"quota_coverage": coverage[machine.name]} if coverage and machine.name in coverage
+                   and eligible.get(machine.name) == coverage[machine.name][0] else {}),
                 **({"automatic_quota": True} if automatic_quota else {}),
                 accept_first_use_ssh_target=machine.name
                 in (accept_first_use_ssh_targets or ()),
@@ -391,7 +405,7 @@ def _command_failure_reason(exc):
     )
 
 
-def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refresh=True, transfer_runner=None, automatic_quota=False, pricing_offer=None, collection_max_age=None):
+def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refresh=True, transfer_runner=None, automatic_quota=False, pricing_offer=None, quota_coverage=None, collection_max_age=None):
     from agent_monitor import hub_config as hub
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError("sync timeout must be positive")
@@ -415,6 +429,8 @@ def _pull_remote_export(ssh_host, local_bundle, *, timeout, runner, quota_refres
             raise SyncError("remote mktemp returned an unsafe path", stage="remote_prepare")
         # Older exporters ignore this process-local hint during a rolling upgrade.
         hint = SCHEDULED_ENV + "=" + str(int(collection_max_age)) + " " if collection_max_age is not None else ""
+        if quota_coverage is not None:
+            hint += quota_coordination.OFFER_ENV + "=" + shlex.quote(quota_coverage) + " "
         if pricing_offer is not None:
             expected_identity, offer = pricing_offer
             hint += OFFER_ENV + "=" + shlex.quote(str(offer.fetched_at)) + " "

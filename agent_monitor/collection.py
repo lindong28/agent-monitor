@@ -351,6 +351,18 @@ class CollectionCoordinator:
         return attempted_at
 
 
+    def _quota_coverage(self):
+        if self.query_view is None or not hub.is_hub() or not hub.account_quota_coordination():
+            return {}
+        from agent_monitor.quota import quota_coordination
+        try:
+            with self.query_view.snapshot() as admission:
+                pins = sync.unique_source_pins(admission.config.machines, self.query_view.root)
+                packets = quota_coordination.offers(admission.admitted, pins, hub.quota_interval())
+                return {name: (pins[name], packet) for name, packet in packets.items()}
+        except query_view.ViewUnavailable:
+            return {}  # No trustworthy shared view; the ordinary sync still runs.
+
     @diagnostics.measured("statistics.sync_round")
     def run_round(self, round_machines=()):
         results = {}
@@ -370,7 +382,9 @@ class CollectionCoordinator:
                 automatic = self._state["round_automatic_quota"]
             # Hub quota has its own worker and does not publish a statistics DB.
             collect = sync_process.sync_all if hub.enabled() else sync.sync_all
+            coverage = self._quota_coverage()
             results = collect(
+                **({"quota_coverage_offers": coverage} if coverage else {}),
                 quota_refresh=quota and not hub.enabled(), progressive=False,
                 **({"collection_max_age": hub.interval()} if automatic and hub.enabled() else {}),
                 **({"automatic_quota": True} if automatic and not hub.enabled() else {}),

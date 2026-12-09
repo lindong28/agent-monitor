@@ -495,6 +495,15 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         except (ValueError, TypeError):
             fresh = False
         do_refresh = refresh and enrolled and identity_key not in queried and not (scheduled and fresh)
+        peer_coverage = selection.get("peer_coverage") if not refresh else None
+        if do_refresh and scheduled and enrollment and automatic_batch and not selection.get('usage_error'):
+            from agent_monitor.quota import quota_coordination
+            peer_coverage = quota_coordination.coverage(
+                root, account.account_id, account.label, last_used_at=selection.get('last_used_at'),
+                coverage_required_after=selection.get('coverage_required_after'), interval_seconds=hub_config.quota_interval(),
+                local_readings=[*same_account, block])
+            if peer_coverage:
+                do_refresh = False
         # A configured native home may itself be one of the discovered profiles.
         same_home = profile.home.resolve() == accounts.CODEX_AUTH.parent.resolve()
         if same_home and refresh_check_time(native) and accounts.quota_identity("codex", native.get("account_id"), native.get("account_label")) == accounts.quota_identity("codex", account.account_id, account.label):
@@ -619,6 +628,9 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 or (settings.get('follow_used') and used_at is not None and (pending or selection.get('coding_tasks', 0) > 0)))),
             'running_tasks': selection.get('running_tasks', 0), 'coding_tasks': selection.get('coding_tasks', 0), 'interval_seconds': hub_config.quota_interval(),
         }
+        if peer_coverage and enrolled and not blocked and not pause:
+            block['quota_update'].update(peer_coverage=peer_coverage, eligible=False,
+                                         usage_pending=False, update_reason="peer_covered")
         # Pin each legacy receipt's first observed exit even when paused or when
         # the outer collection stops early. This metadata never grants recovery.
         if selection.get('legacy_coverage') and (identity_key in queried or selection['legacy_coverage'] != ((cached_block or {}).get('quota_update') or {}).get('legacy_coverage')):

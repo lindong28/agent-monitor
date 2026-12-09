@@ -135,6 +135,14 @@ def catalog(*, activity_records=False, include_activity=True, root=None):
         activity['usage_pending'] = activity['usage_pending_reason'] is not None
         activity['disabled'] = None if eligibility_error else (account['account_id'], account['email'].casefold()) in disabled
         activity['eligibility_error'] = eligibility_error
+        if activity['disabled'] is False and not activity.get('usage_error'):
+            from agent_monitor import hub_config
+            from agent_monitor.quota import quota_coordination
+            peer = quota_coordination.coverage(root or PROJECT_ROOT, account['account_id'], account['email'],
+                last_used_at=activity.get('last_used_at'), coverage_required_after=activity.get('coverage_required_after'),
+                interval_seconds=hub_config.quota_interval(), local_readings=matching)
+            if peer:
+                activity['peer_coverage'] = peer
         if not activity_records:
             activity.pop('_records', None)
         result.append({'key': key, 'profile': identity[0], 'account_id': identity[1], 'account_label': identity[2],
