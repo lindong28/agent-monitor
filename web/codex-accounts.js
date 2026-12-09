@@ -338,7 +338,7 @@ export function init({ autoLoad = true } = {}) {
       quotaBatch = data.quota_batch || null;
       upstreamPause = data.upstream_pause || null;
       unavailable = data.unavailable_accounts || [];
-      window.AgentMonitor.updateCodexQuotaReadings?.(accounts, upstreamPause);
+      window.AgentMonitor.updateCodexQuotaReadings?.(accounts, upstreamPause, data.operator_checked_at);
       notice.textContent = "";
       render();
       updateRefreshAllButton();
@@ -916,7 +916,7 @@ export function init({ autoLoad = true } = {}) {
       const summary = element("p", undefined, "quota-scope account-quota-summary");
       summary.textContent = latestReading ? `${expired.length && !currentWindow ? "上次窗口已用" : "已用"}：${usageSummary(latestReading)}` : "配额未知：尚无观测";
       card.append(summary);
-      if (display.assessment && latestReading) card.append(element("p", display.assessment, "quota-scope quota-assessment"));
+      if (!account.disabled && display.assessment && latestReading) card.append(element("p", display.assessment, "quota-scope quota-assessment"));
       if (latestReading) {
         card.append(element("p", `观测于 ${timestamp(latestReading.observed_at)} · ${display.source}${display.machine ? " · " + display.machine : ""}${display.note ? " · " + display.note : ""}${expired.length ? " · " + expired.join("、") + "窗口已过期，读数待更新" : ""}`, "quota-scope"));
         const reading = element("dl", undefined, "codex-account-reading");

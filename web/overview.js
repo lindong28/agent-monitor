@@ -326,7 +326,7 @@
         if (!response.ok) throw new Error('账号状态未取得');
         const data = await response.json();
         if (!initializationCurrent() || generation !== profileGeneration) return;
-        window.AgentMonitor.updateCodexQuotaReadings(data.accounts || [], data.upstream_pause || null);
+        window.AgentMonitor.updateCodexQuotaReadings(data.accounts, data.upstream_pause || null, data.operator_checked_at);
         const notice = qs('#quota-profile-status');
         if (notice) notice.textContent = '';
       } catch (error) {

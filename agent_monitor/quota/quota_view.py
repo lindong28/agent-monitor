@@ -8,7 +8,7 @@ from agent_monitor.accounts import codex_accounts
 from agent_monitor.snapshots import generation
 from agent_monitor import hub_config as hub
 from agent_monitor import diagnostics
-from agent_monitor.quota import quota_applicability
+from agent_monitor.quota import quota_applicability, quota_settings
 from agent_monitor.quota import reset_credits
 from .account_memory import (NUMERIC_FIELDS, identity_id, account_key, parse_observed_at, quota_number, text)
 
@@ -660,6 +660,25 @@ class QuotaView:
 
     def apply_applicability(self, rate_limits, sync_status=None):
         """Separate current quota from retained facts after whole-reading selection."""
+        codex = rate_limits.get("codex") or {}
+        members = [row for row in codex.get("accounts", ()) if row.get("account_state") == "known"
+                   and identity_id(row) and text(row.get("account_label"))]
+        if members:
+            # Eligibility is current operator state, independent of the age or
+            # origin of an accepted quota reading. Do not discover accounts here.
+            checked_at = time.time()
+            try:
+                states, complete = quota_settings.operator_account_states(self.memory.path.parent.parent)
+            except OSError:
+                states, complete = {}, False
+            for row in members:
+                identity = (row["account_id"], row["account_label"].casefold())
+                # A cached Monitor profile can outlive or be unavailable to the local
+                # registry. A missing record cannot establish that it was re-enabled.
+                managed = (text(row.get("account_profile")) or "").startswith("monitor-")
+                decision = states.get(identity, None if managed else False)
+                row["operator_disabled"] = decision if complete or decision is True else None
+                row["operator_checked_at"] = checked_at
         block = rate_limits.get("claude")
         if not isinstance(block, dict):
             return

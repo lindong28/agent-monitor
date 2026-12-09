@@ -854,6 +854,7 @@ class Manager:
 
     def list(self, eligible_ids=None):
         with self.guard:
+            operator_checked_at = time.time()
             accounts = [self.view(path.parent) for path in sorted(self.root.glob("*/profile.json"))]
             batch = self.read_batch()
             if batch:
@@ -866,7 +867,7 @@ class Manager:
                             if account["id"] in eligible_ids | retained or account["busy"]]
                 for account in accounts:
                     account["eligible"] = account["id"] in eligible_ids
-            return {"accounts": accounts, "message": MESSAGE, "batch": batch,
+            return {"accounts": accounts, "operator_checked_at": operator_checked_at, "message": MESSAGE, "batch": batch,
                     "quota_batch": self.quota_batch_view(),
                     "upstream_pause": self.controls.current("codex").get("pause")}
 

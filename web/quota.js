@@ -42,6 +42,7 @@
   let renderedQuotaRateLimits = null;
   let codexQuotaReadings = [];
   let codexProfileStateKnown = false;
+  let codexOperatorCheckedAt = null;
   let codexSharedPause = null;
   let quotaMachineStates = new Map();
   let quotaMachineReads = new Map();
@@ -96,9 +97,16 @@
     return {...latest, ...fields};
   }
 
-  function updateCodexQuotaReadings(accounts, sharedPause = null) {
+  function updateCodexQuotaReadings(accounts, sharedPause = null, operatorCheckedAt = null) {
     const known = Array.isArray(accounts);
-    const stateChanged = known !== codexProfileStateKnown || JSON.stringify(sharedPause) !== JSON.stringify(codexSharedPause);
+    // A newer read of the same profiles only changes the table if it resolves
+    // a disagreement with an intervening quota snapshot.
+    const resolvedScope = known && renderedQuotaRateLimits?.codex?.accounts?.some(row =>
+      row.operator_checked_at > (codexOperatorCheckedAt || 0) && row.operator_checked_at <= operatorCheckedAt
+      && accounts.some(profile => matchesCodexProfile(row, profile) && Boolean(profile.disabled) !== row.operator_disabled));
+    const stateChanged = known !== codexProfileStateKnown || resolvedScope
+      || JSON.stringify(sharedPause) !== JSON.stringify(codexSharedPause);
+    if (known) codexOperatorCheckedAt = operatorCheckedAt;
     codexProfileStateKnown = known;
     codexSharedPause = sharedPause;
     accounts = known ? accounts : codexQuotaReadings;
@@ -334,6 +342,9 @@
   }
 
   function accountQuotaAssessment(provider, row) {
+    const disabled = quotaAccountDisabled(provider, row);
+    if (disabled === true) return "";
+    if (disabled === null) return "停用状态待核实";
     if (row.account_state !== "known" || (quotaPresence(row) !== "in_use" && row.quota_source !== "account_action")
         || (row.quota_status && row.quota_status !== "current")) return "";
     return quotaAssessment(row, accountQuotaObservedAt(provider, row), row.quota_updates || []);
@@ -371,9 +382,19 @@
   }
 
   function quotaAccountDisabled(provider, account) {
-    return provider.key === "codex" && codexQuotaReadings.some(profile => profile.disabled
-      && profile.account_id === account.account_id
-      && profile.email.toLowerCase() === account.account_label?.toLowerCase());
+    if (provider.key !== "codex" || account.account_state !== "known") return false;
+    const matches = codexQuotaReadings.filter(profile => matchesCodexProfile(account, profile));
+    if ((codexProfileStateKnown || Number.isFinite(codexOperatorCheckedAt)) && matches.length && (account.operator_disabled === undefined
+        || !Number.isFinite(account.operator_checked_at) || codexOperatorCheckedAt >= account.operator_checked_at)) {
+      return matches.some(profile => Boolean(profile.disabled));
+    }
+    if (typeof account.operator_disabled === "boolean") return account.operator_disabled;
+    if (account.operator_disabled === null) return null;
+    // Old quota payloads lack operator state. A Monitor-managed source cannot
+    // be recommended until its matching profile arrives.
+    if (typeof account.account_profile === "string" && account.account_profile.startsWith("monitor-")
+        && (!codexProfileStateKnown || !matches.length)) return null;
+    return matches.some(profile => Boolean(profile.disabled));
   }
 
   function windowRecency(account, spec, nowMs) {
@@ -750,6 +771,7 @@
 
     const remembered = [];
     const currentEntries = [];
+    const unverified = [];
     const unavailable = [];
     const count = qs("#quota-match-count");
     QUOTA_PROVIDERS.forEach((provider) => {
@@ -768,8 +790,9 @@
       }
       sourceAccounts.filter((account) => account.account_state === "known" && quotaMatches(provider, account))
         .forEach((account) => {
-          if (quotaPresence(account) === "remembered" || quotaAccountDisabled(provider, account)) remembered.push({provider, account});
-          else if (quotaPresence(account) === "in_use") currentEntries.push({provider, account});
+          const disabled = quotaAccountDisabled(provider, account);
+          if (quotaPresence(account) === "remembered" || disabled) remembered.push({provider, account});
+          else if (quotaPresence(account) === "in_use") (disabled === null ? unverified : currentEntries).push({provider, account});
         });
     });
 
@@ -779,19 +802,20 @@
       const checking = new Set(currentEntries.filter(({ provider }) => provider.key === "codex")
         .flatMap(({ account }) => account.machines || []).filter(machine => quotaMachinePending.has(machine)));
       let summary = `当前 ${currentEntries.length} 个 · ${historical} ${remembered.length} 个`;
+      if (unverified.length) summary += ` · 停用状态待核 ${unverified.length} 个`;
       if (checking.size) summary += ` · 正在核对 ${checking.size} 台机器的自动查询暂停状态，可继续筛选和排序。`;
       if (count.textContent !== summary) count.textContent = summary;
     }
-    if (currentEntries.length) {
+    if (currentEntries.length || unverified.length) {
       const body = document.createElement("tbody");
-      sortQuotaEntries(currentEntries).forEach(({provider, account}) => body.appendChild(quotaAccountRow(provider, account)));
+      sortQuotaEntries(currentEntries).concat(sortQuotaEntries(unverified)).forEach(({provider, account}) => body.appendChild(quotaAccountRow(provider, account)));
       table.appendChild(body);
     }
     unavailable.forEach(body => table.appendChild(body));
     renderQuotaMachineRecords(rateLimits);
     appendRememberedAccounts(table, sortQuotaEntries(remembered), rememberedExpanded);
     if (remembered.length) initialQuotaHistoryExpanded = false;
-    if (!currentEntries.length && !remembered.length && (quotaFilter.provider !== "all" || quotaFilter.search.trim())) {
+    if (!currentEntries.length && !unverified.length && !remembered.length && (quotaFilter.provider !== "all" || quotaFilter.search.trim())) {
       const body = document.createElement("tbody");
       body.className = "quota-filter-empty";
       const cell = document.createElement("td");
@@ -2448,7 +2472,7 @@
       refresh.setAttribute('aria-label', `${quotaAccountName(account)}（${account.account_id}）的配额刷新`);
       refresh.addEventListener('click', () => refreshQuotaAccount(profile));
       const held = permission === false && Boolean(profile.account_quota_pause);
-      if (!profile.disabled) {
+      if (!profile.disabled && quotaAccountDisabled(provider, account) === false) {
         actions.appendChild(refresh);
         if (held) {
           const recover = document.createElement("button");
@@ -3293,6 +3317,7 @@
     codexProfileStateKnown = false;
     codexSharedPause = null;
     codexQuotaReadings = [];
+    codexOperatorCheckedAt = null;
     accountRefreshes = new Map();
     renderedQuotaRateLimits = null;
     initialQuotaHistoryExpanded = Boolean(options.rememberedExpanded);

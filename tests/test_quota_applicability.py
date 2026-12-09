@@ -410,6 +410,40 @@ class QuotaApplicabilityTests(unittest.TestCase):
         self.assertEqual((other[0]["machine"], other[0]["disabled"], other[0]["eligibility_error"], other[0]["reason"]),
                          ("blocked", None, "停用状态未核实", None))
 
+    def test_operator_decision_on_quota_read_without_account_actions(self):
+        folder = self.root / "state/codex-accounts/fixture"
+        folder.mkdir(parents=True)
+        record = folder / "profile.json"
+        record.write_text(json.dumps({"account_id": "fixture-account", "email": "Fixture@Example.Test",
+                                      "disabled": {"reason": "operatorConfirmedUnavailable"}}))
+        old = (self.now - timedelta(days=32)).isoformat()
+        archived = self.entry(account_profile="monitor-fixture", updated_at=old, quota_usage_denied=False)
+        other = self.entry(account_label="another@example.test")
+        reused_email = self.entry(account_id="another-workspace")
+        limits = {"codex": {"accounts": [archived, other, reused_email]}}
+        with mock.patch.object(server.codex_accounts.manager, "list", side_effect=AssertionError("expensive account action")):
+            server.QUOTA_VIEW.apply_applicability(limits)
+            self.assertEqual([row["operator_disabled"] for row in limits["codex"]["accounts"]], [True, False, False])
+            self.assertEqual((archived["updated_at"], archived["quota_usage_denied"]), (old, False))
+            self.assertGreater(archived["operator_checked_at"], self.now.timestamp() - 1)
+            record.write_text(json.dumps({"account_id": "fixture-account", "email": "fixture@example.test",
+                                          "last_disabled": {"reason": "operatorConfirmedUnavailable"}}))
+            server.QUOTA_VIEW.apply_applicability(limits)
+            self.assertIs(archived["operator_disabled"], False)
+            record.unlink()
+            server.QUOTA_VIEW.apply_applicability(limits)
+            self.assertIsNone(archived["operator_disabled"])
+            self.assertIs(other["operator_disabled"], False)
+            second = folder.parent / "other"
+            second.mkdir()
+            (second / "profile.json").write_text(json.dumps({"account_id": "fixture-account",
+                "email": "another@example.test", "disabled": {"reason": "operatorConfirmedUnavailable"}}))
+            record.write_text("{")
+            server.QUOTA_VIEW.apply_applicability(limits)
+            self.assertIsNone(archived["operator_disabled"])
+            self.assertIs(other["operator_disabled"], True)
+            self.assertIsNone(reused_email["operator_disabled"])
+
     def test_current_alert_and_source_history_when_native_is_idle_or_peer_covers(self):
         from types import SimpleNamespace
         from agent_monitor.runtime import hub

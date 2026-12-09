@@ -92,11 +92,44 @@ def disabled_status(root=None):
 
 def disabled_accounts(root=None):
     disabled = set()
-    for path in (Path(root or PROJECT_ROOT) / 'state/codex-accounts').glob('*/profile.json'):
-        record = json.loads(path.read_text())
+    for record in _operator_profiles(root):
+        if record is None:
+            raise ValueError('账号停用记录无法读取。')
         if record.get('disabled'):
             disabled.add((record.get('account_id'), str(record.get('email', '')).casefold()))
     return disabled
+
+
+def _operator_profiles(root):
+    """Read operator metadata without opening credentials or starting account actions."""
+    directory = Path(root or PROJECT_ROOT) / 'state/codex-accounts'
+    try:
+        children = list(directory.iterdir())
+    except FileNotFoundError:
+        return
+    for child in children:
+        if not child.is_dir():
+            continue
+        try:
+            record = json.loads((child / 'profile.json').read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            record = None
+        yield record if isinstance(record, dict) else None
+
+
+def operator_account_states(root=None):
+    states, complete = {}, True
+    for record in _operator_profiles(root):
+        if record is None:
+            complete = False
+            continue
+        account_id, email = record.get('account_id'), record.get('email')
+        if isinstance(account_id, str) and account_id and isinstance(email, str) and email.strip():
+            identity = (account_id, email.casefold())
+            states[identity] = states.get(identity, False) or bool(record.get('disabled'))
+    return states, complete
 
 
 def catalog(*, activity_records=False, include_activity=True, root=None):

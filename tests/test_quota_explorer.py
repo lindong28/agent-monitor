@@ -175,6 +175,50 @@ assert(!table.textContent.includes('已停用'));
 ui.updateCodexQuotaReadings([]);
 }
 
+// A first quota response can precede or follow the independent account list.
+{
+const self={...account('scope'), account_profile:'monitor-fixture', quota_usage_denied:false,
+  operator_disabled:true, operator_checked_at:20};
+const peer={...self,account_label:'peer@example.test',operator_disabled:false};
+const remote={...account('remote'),operator_disabled:false};
+const member={id:'scope',account_id:'scope',email:'SCOPE@EXAMPLE.TEST'};
+const payload={codex:{accounts:[self,peer,remote]}};
+const count=()=>nodes['#quota-match-count'].textContent;
+const folded=()=>table.tBodies.find(body=>body.id==='quota-past-accounts');
+for (const managementFirst of [false,true]) {
+  ui.resetQuotaReadings();
+  if(managementFirst) ui.updateCodexQuotaReadings([{...member,disabled:false}],null,10);
+  ui.renderQuotaAccounts(payload);
+  assert.match(count(),/当前 2 个 · 已停用与历史 1 个/);
+  assert.equal(folded().children[0].dataset.accountLabel,JSON.stringify(self.account_label));
+  assert(!folded().children[0].cells[0].textContent.includes('允许普通使用'));
+  if(!managementFirst) ui.updateCodexQuotaReadings([{...member,disabled:false}],null,10);
+  assert.match(count(),/当前 2 个 · 已停用与历史 1 个/);
+  ui.updateCodexQuotaReadings([{...member,disabled:false}],null,30);
+  assert.match(count(),/当前 3 个 · 历史 0 个/);
+  ui.updateCodexQuotaReadings(null);
+  assert.match(count(),/当前 3 个 · 历史 0 个/,'a failed action read does not undo a newer confirmed enable');
+  ui.renderQuotaAccounts({codex:{accounts:[{...self,operator_checked_at:40},peer,remote]}});
+  assert.match(count(),/当前 2 个 · 已停用与历史 1 个/);
+}
+ui.resetQuotaReadings();
+ui.renderQuotaAccounts({codex:{accounts:[{...self,operator_disabled:null},remote]}});
+assert.match(count(),/当前 1 个.*停用状态待核 1 个/);
+const unresolved=table.tBodies.flatMap(body=>body.children).find(row=>row.dataset.accountId==='scope');
+assert.match(unresolved.cells[0].textContent,/停用状态待核实/);
+assert(!unresolved.cells[0].textContent.includes('允许普通使用'));
+ui.updateCodexQuotaReadings(null);
+assert.match(count(),/停用状态待核 1 个/);
+ui.updateCodexQuotaReadings([{...member,disabled:true}],null,50);
+assert.match(count(),/当前 1 个 · 已停用与历史 1 个/);
+ui.resetQuotaReadings();
+const legacy={...self}; delete legacy.operator_disabled; delete legacy.operator_checked_at;
+ui.renderQuotaAccounts({codex:{accounts:[legacy,account('unmanaged')]}});
+assert.match(count(),/当前 1 个.*停用状态待核 1 个/);
+ui.updateCodexQuotaReadings([member],null,60);
+assert.match(count(),/当前 2 个 · 历史 0 个/);
+ui.resetQuotaReadings();
+}
 // Restore expansion even when disabled profiles arrive after the overview.
 {
 const row=account('late-disabled');
