@@ -495,7 +495,16 @@ class Manager:
                                and quota_applicability.codex_observation_rank(incoming) > quota_applicability.codex_observation_rank(base)
                                and quota_identity(provider, incoming.get("account_id"), incoming.get("account_label"))
                                == quota_identity(provider, base.get("account_id"), base.get("account_label")))
-            if not stronger_source and _time(base.get("updated_at")) > _time(record["attempted_at"]):
+            if (provider == "claude" and base.get("signed_out") is True and not base.get("account_id")
+                    and isinstance(incoming, dict) and incoming.get("signed_out") is True and not incoming.get("account_id")
+                    and (base.get("refresh_pause") or incoming.get("refresh_pause"))):
+                # No current account binds the two readings. Select a whole owner block
+                # so a replaced or cleared hold cannot inherit an earlier pause or quota.
+                # A failed sync retains its old payload but updates attempted_at.
+                if not error and _time(record["attempted_at"]) > _time(current.meta.get("generated_at")):
+                    base = incoming
+                incoming = None
+            elif not stronger_source and _time(base.get("updated_at")) > _time(record["attempted_at"]):
                 continue
             # Publication is not a query timestamp: passive snapshots may carry
             # cached outcomes. Only an unattempted round can yield to this
@@ -505,7 +514,6 @@ class Manager:
                     and (base.get("signed_out") is True or base.get("refresh_error")
                          or quota_applicability.unavailable(quota_applicability.confirmation(base.get("subscription_confirmation"))))):
                 published_state = (base.get("signed_out", False), base.get("refresh_error"))
-            incoming = (payload or {}).get("rate_limits", {}).get(provider)
             if incoming is not None:
                 identity = lambda block: quota_identity(provider, block.get("account_id"), block.get("account_label"))
                 if identity(incoming) != identity(base):
@@ -530,17 +538,6 @@ class Manager:
                     base_note = quota_applicability.confirmation(base.get("subscription_confirmation"))
                     if incoming_note and (not base_note or quota_applicability.confirmation_time(incoming_note) > quota_applicability.confirmation_time(base_note)):
                         base["subscription_confirmation"] = incoming_note
-                    # This proof belongs to the owner's local subscription state, not to the
-                    # cached query. For the same signed-out pause use the latest owner's
-                    # snapshot, including absence after an explicit restoration.
-                    if (provider == "claude" and base.get("signed_out") and incoming.get("signed_out")
-                            and not base.get("account_id") and _time(current.meta.get("generated_at")) > _time(record["attempted_at"])):
-                        owner_pause = base.get("refresh_pause") or {}
-                        query_pause = incoming.get("refresh_pause") or {}
-                        if owner_pause.get("id") and owner_pause["id"] == query_pause.get("id"):
-                            query_pause.pop("subscription_confirmation", None)
-                            if "subscription_confirmation" in owner_pause:
-                                query_pause["subscription_confirmation"] = owner_pause["subscription_confirmation"]
                     for field in ("refresh_failure", "refresh_pause", "refresh_skip", "query_state"):
                         if field in incoming:
                             base[field] = incoming[field]

@@ -161,6 +161,32 @@ class IndependentQuotaTests(unittest.TestCase):
                     self.assertEqual(result["refresh_error"], "real transport failure" if case == "transport" else skipped)
                     self.assertFalse(result["signed_out"])
 
+    def test_signed_out_claude_pause_follows_latest_owner_snapshot_without_reusing_old_reading(self):
+        manager = quota_sync.Manager(self.path)
+        old = self.payload(account_id=None, account_label=None, signed_out=True, query_state="paused",
+                           refresh_error="pause A", refresh_pause={"id": "A", "subscription_confirmation":
+                               {"state": "no_subscription", "source": "user_confirmed",
+                                "account_id": "former", "confirmed_at": "2026-10-10T00:00:00Z"}})
+        self.run_query(manager, old)
+        record = manager.records["mini"]
+        current = copy.deepcopy(self.current)
+        current.meta["generated_at"] = "2026-10-11T02:00:00Z"
+        for pause_id in ("A", "B", None):
+            owner = {"signed_out": True, "refresh_error": None}
+            if pause_id:
+                owner.update(query_state="paused", refresh_pause={"id": pause_id}, refresh_error="owner pause " + pause_id)
+            current.meta["rate_limits"]["claude"] = owner
+            for attempt, sync_error in (("2026-10-11T01:30:00Z", None),
+                                        ("2026-10-11T02:30:00Z", "transport failed")):
+                with self.subTest(pause_id=pause_id, sync_error=sync_error):
+                    record.update(attempted_at=attempt, error=sync_error)
+                    result = manager.merge(current, self.machine)["claude"]
+                    expected = {**owner, "refresh_error": sync_error, "signed_out": False} if sync_error else owner
+                    self.assertEqual(result, expected)
+            # A genuinely newer owner result in the quota channel also wins as a whole.
+            record.update(attempted_at="2026-10-11T02:30:00Z", error=None)
+            self.assertEqual(manager.merge(current, self.machine)["claude"], old["rate_limits"]["claude"])
+
     def test_repeated_requests_share_active_round_without_tail_retry(self):
         manager = quota_sync.Manager(self.path)
         entered, release = threading.Event(), threading.Event()
