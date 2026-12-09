@@ -38,6 +38,7 @@ class StorageSourceBoundaryTests(unittest.TestCase):
             ("agent_monitor/ingestion/project_identity.py", "_record_project_identity_blocker_locked", "project_identity_write"),
             ("agent_monitor/ingestion/project_identity.py", "_begin_identity_recovery", "project_identity_write"),
             ("agent_monitor/ingestion/project_identity.py", "recover_reviewed", "reviewed_identity_preview_read_only"),
+            ("agent_monitor/ingestion/project_recovery.py", "blocker_evidence", "retained_usage_read_only"),
             ("agent_monitor/ingestion/project_identity.py", "_store_project_identity", "project_identity_write"),
             ("agent_monitor/snapshots/exporter.py", "_vacuum_into_locked", "locked_read_only_vacuum_snapshot"),
             ("agent_monitor/snapshots/generation.py", "snapshot_stats", "immutable_generation_validation"),
