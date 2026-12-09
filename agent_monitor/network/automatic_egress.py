@@ -138,6 +138,19 @@ class Batch:
                     return None
             return dict(self.renewal_env)
 
+    def transport_environment(self, original_env):
+        """Bind one ordinary reader's connection evidence to its own original admission."""
+        self.environment()
+        with self.lock:
+            if not self.renewal_available or self.skipped:
+                return None
+            try:
+                scope = network_policy.narrow_automatic(original_env[network_policy.INTERNAL], transport_reader=True)
+                with network_policy.using_route(self.route):
+                    return network_policy.child_environment(original_env, scope=scope)
+            except network_policy.NetworkPolicyError:
+                return None
+
     def replacement_environment(self):
         """Admit a quota-only child of this batch, without the OAuth origin."""
         self.environment()

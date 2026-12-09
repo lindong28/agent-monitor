@@ -77,18 +77,85 @@ def quota_transport_failure(error, method):
             and error.get("message") == "failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)")
 
 
+TRANSPORT_CLIENT_VERSIONS = {"0.166.0", "0.167.0", "0.174.0"}
+OFFICIAL_BACKEND = "https://chatgpt.com/backend-api/"
+
+
+def strict_quota_transport(message, method):
+    """The unmodified RPC response, before redaction or body/status inference."""
+    return (isinstance(message, dict) and type(message.get("id")) is int and message.keys() <= {"id", "jsonrpc", "error"}
+            and message.get("jsonrpc", "2.0") == "2.0" and isinstance(message.get("error"), dict)
+            and message["error"].keys() <= {"code", "message", "data"}
+            and quota_transport_failure(message["error"], method))
+
+
+def transport_client_ready(client_info, home):
+    if client_version(client_info) not in TRANSPORT_CLIENT_VERSIONS or not client_info["userAgent"].startswith("agent_monitor/"):
+        return False
+    selected = client_info.get("codexHome")
+    return isinstance(selected, str) and Path(selected).is_absolute() and Path(selected).resolve() == home.resolve()
+
+
+def transport_config_ready(response, *, pinned):
+    config = response.get("config") if isinstance(response, dict) else None
+    official = (OFFICIAL_BACKEND, OFFICIAL_BACKEND.rstrip("/"))
+    if not isinstance(config, dict) or config.get("chatgpt_base_url") not in official:
+        return False
+    if not pinned:
+        return True
+    # The probe pins the admitted URL even if the file is edited just after
+    # admission. Inspect the layers below that pin to detect an edited source.
+    layers = response.get("layers")
+    if not isinstance(layers, list) or not layers or config.get("profile") is not None:
+        return False
+    seen = set()
+    for layer in layers:
+        if not isinstance(layer, dict) or not isinstance(layer.get("name"), dict):
+            return False
+        if layer.get("disabledReason") is not None:
+            if not isinstance(layer["disabledReason"], str) or not layer["disabledReason"]:
+                return False
+            continue
+        name, values = layer["name"], layer.get("config")
+        if not isinstance(values, dict) or not isinstance(name.get("type"), str) or name.get("profile") or values.get("profile"):
+            return False
+        kind = name["type"]
+        base = values.get("chatgpt_base_url")
+        if (kind == "sessionFlags" or base is not None) and base not in official:
+            return False
+        seen.add(kind)
+    return {"sessionFlags", "user"} <= seen
+
+
+def transport_feature_ready(response):
+    if not isinstance(response, dict) or response.get("nextCursor") is not None or not isinstance(response.get("data"), list):
+        return False
+    rows = response["data"]
+    if not all(isinstance(row, dict) for row in rows):
+        return False
+    flags = [row.get("enabled") for row in rows if row.get("name") == "runtime_agent_instances"]
+    return len(flags) == 1 and flags[0] is False
+
+
 def reread_block_reason(auth_path, retry):
     if not retry or retry.get("used"):
         return "本次没有可用的补读次数"
+    if client_version(retry.get("client_info")) not in {"0.166.0", "0.167.0"}:
+        return "当前 Codex 版本未核实补读行为"
+    return file_token_block_reason(auth_path, retry.get("original_digest"), retry.get("deadline"))
+
+
+def client_version(client_info):
+    agent = client_info.get("userAgent") if isinstance(client_info, dict) else None
+    return agent.partition("/")[2].partition(" ")[0] if isinstance(agent, str) else None
+
+
+def file_token_block_reason(auth_path, original_digest, deadline):
     try:
-        agent = (retry.get("client_info") or {}).get("userAgent")
-        version = agent.partition("/")[2].partition(" ")[0] if isinstance(agent, str) else None
-        if version not in {"0.166.0", "0.167.0"}:
-            return "当前 Codex 版本未核实补读行为"
-        remaining = retry["deadline"] - time.monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             return "原配额查询已到截止时间"
-        if not retry.get("original_digest") or retry["original_digest"] != credential_digest(auth_path):
+        if not original_digest or original_digest != credential_digest(auth_path):
             return "无法确认仍使用操作开始时的凭据"
         file_auth_recovery_preflight(auth_path)
         token = json.loads(Path(auth_path).read_text())["tokens"]["access_token"]
@@ -108,13 +175,13 @@ def reread_block_reason(auth_path, retry):
             return result
         def invalid_constant(_value):
             raise ValueError("non-JSON JWT claim")
-        claims = json.loads(payload, object_pairs_hook=unique, parse_constant=invalid_constant)
+        claims = json.loads(payload.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
         json.dumps(claims, ensure_ascii=False).encode("utf-8")
         expires = claims["exp"]
         if type(expires) is not int:
             return "无法核实凭据有效期"
         datetime.fromtimestamp(expires, timezone.utc)
-        # Codex 0.166/0.167 auth::AuthManager proactively refreshes in the
+        # The audited Codex file-auth clients proactively refresh in the
         # five-minute expiry window. Reserve the remaining operation deadline.
         if expires <= time.time() + 300 + remaining:
             return "凭据可能在本次查询期间进入刷新窗口"
@@ -400,8 +467,8 @@ def identity_credential_digest(auth_path, account_id, label):
     auth = json.loads(Path(auth_path).read_text())
     current = codex_account_from_payload(auth)
     digest = _access_digest(_access_token(auth))
-    if (current is None or current.account_id != account_id or not digest
-            or (current.label or "").casefold() != label.casefold()):
+    if (not isinstance(label, str) or not label or current is None or current.account_id != account_id
+            or not digest or (current.label or "").casefold() != label.casefold()):
         raise ReadingError("已保存凭据的身份或访问凭据无效。")
     return digest
 
@@ -546,6 +613,8 @@ def read_bound(request, auth_path, account_id, label, *, renew_auth=False, recov
             if reason:
                 if retry is not None:
                     retry["blocked"] = reason
+                    first.failure = {**diagnostics.safe_failure(getattr(first, "failure", None)),
+                                     "quota_retry_blocked": reason}
                 raise
             retry["used"] = True  # Consume before dispatch; cancellation cannot renew it.
             retry["receipt"] = {"quota_rpc_budget_used": 2, "outcome": "quota_failed",

@@ -132,6 +132,48 @@ class TransportRetryTests(unittest.TestCase):
                 with self.assertRaises(Failure): self.read()
                 self.assertEqual(len(self.calls), 1)
 
+    def test_file_expiry_must_use_the_utf8_encoding_read_by_the_client(self):
+        self.assertIsNone(quota.file_token_block_reason(
+            self.auth, self.context["original_digest"], self.context["deadline"]))
+        value = json.loads(self.auth.read_text())
+        encoded = base64.urlsafe_b64encode('{"exp":4102444800}'.encode("utf-16")).decode().rstrip("=")
+        value["tokens"]["access_token"] = "fixture." + encoded + ".fixture"
+        self.auth.write_text(json.dumps(value))
+        self.assertIsNotNone(quota.file_token_block_reason(
+            self.auth, quota.credential_digest(self.auth), self.context["deadline"]))
+
+    def test_scheduled_client_and_unmodified_rpc_response(self):
+        home = self.auth.parent
+        for version in ("0.166.0", "0.167.0", "0.174.0"):
+            info = {"userAgent": "agent_monitor/" + version + " (fixture)", "codexHome": str(home)}
+            self.assertTrue(quota.transport_client_ready(info, home))
+            self.assertFalse(quota.transport_client_ready(info, home / "other"))
+        self.assertFalse(quota.transport_client_ready(dict(info, userAgent="agent_monitor/0.175.0 (fixture)"), home))
+        response = {"id": 2, "error": TRANSPORT}
+        self.assertTrue(quota.strict_quota_transport(response, "account/rateLimits/read"))
+        self.assertFalse(quota.strict_quota_transport(response, "account/read"))
+        for conflict in [dict(response, result={}), dict(response, error=dict(TRANSPORT, status=401)),
+                         dict(response, error=dict(TRANSPORT, data={"status": 429})),
+                         dict(response, error=dict(TRANSPORT, message="failed: 503 Service Unavailable"))]:
+            self.assertFalse(quota.strict_quota_transport(conflict, "account/rateLimits/read"))
+
+    def test_effective_config_does_not_hide_changed_source_or_runtime_auth(self):
+        official = quota.OFFICIAL_BACKEND
+        layers = [{"name": {"type": "sessionFlags"}, "config": {"chatgpt_base_url": official}},
+                  {"name": {"type": "user", "profile": None}, "config": {}}]
+        response = {"config": {"chatgpt_base_url": official}, "layers": layers}
+        self.assertTrue(quota.transport_config_ready(response, pinned=True))
+        for altered in ("https://chatgpt.com/other", "https://example.test/backend-api/"):
+            layers[1]["config"]["chatgpt_base_url"] = altered
+            self.assertFalse(quota.transport_config_ready(response, pinned=True))
+            self.assertFalse(quota.transport_config_ready({"config": {"chatgpt_base_url": altered}}, pinned=False))
+        self.assertFalse(quota.transport_config_ready({"config": response["config"]}, pinned=True))
+        feature = {"name": "runtime_agent_instances", "enabled": False, "defaultEnabled": False}
+        self.assertTrue(quota.transport_feature_ready({"data": [feature], "nextCursor": None}))
+        for rows, cursor in (([], None), ([dict(feature, enabled=True)], None), ([feature, feature], None),
+                             ([dict(feature, enabled=None)], None), ([feature], "another-page")):
+            self.assertFalse(quota.transport_feature_ready({"data": rows, "nextCursor": cursor}))
+
     def test_default_recovery_contract_is_still_one_call(self):
         with self.assertRaises(Failure): self.read(retry=False)
         self.assertEqual(len(self.calls), 1)
@@ -390,6 +432,25 @@ runpy.run_path({str(peer)!r}, run_name="__main__")
         self.assertEqual(state["last_quota_retry"]["first_failure"]["rpc_code"], -32603)
         self.assertIsNone(state.get("pause"))
 
+    def test_workspace_only_native_account_retains_ordinary_scheduled_read(self):
+        from agent_monitor.network import automatic_egress
+        from agent_monitor.quota import quota_unavailable
+        self.install_peer("bounded_persistent")
+        auth = self.root / ".codex/auth.json"
+        record = json.loads(auth.read_text())
+        del record["tokens"]["id_token"]
+        auth.write_text(json.dumps(record))
+        with mock.patch.object(quota_unavailable, "transport_enabled", return_value=True), \
+             mock.patch.object(automatic_egress.Batch, "transport_environment") as scoped:
+            block = self.scheduled_collection()
+        self.assertIsNone(block["account_label"])
+        self.assertEqual(block["query_state"], "paused")
+        self.assertEqual(self.quota_reads(), 2)
+        scoped.assert_not_called()
+        failure = Controls(self.root / "state/upstream_controls").read("codex")["pause"]["failure"]
+        self.assertEqual(failure["quota_retry"]["quota_rpc_budget_used"], 2)
+        self.assertNotIn("official_quota_transport", failure)
+
     def test_scheduled_native_persistent_failure_and_next_cycle_keep_same_pause(self):
         self.install_peer("bounded_persistent")
         first = self.scheduled_collection()
@@ -405,6 +466,16 @@ runpy.run_path({str(peer)!r}, run_name="__main__")
         self.assertEqual(second["query_state"], "paused")
         self.assertEqual(controls.read("codex")["pause"]["id"], pause["id"])
         self.assertEqual(self.quota_reads(), 2)
+
+    def test_scheduled_skip_preserves_reason_without_retrying_or_releasing_pause(self):
+        self.install_peer("bounded_expiring")
+        seed_fresh(self.root / ".codex/auth.json", expires=int(time.time()) + 60)
+        first = self.scheduled_collection()
+        pause = Controls(self.root / "state/upstream_controls").read("codex")["pause"]
+        self.assertEqual(first["refresh_pause"]["id"], pause["id"])
+        self.assertEqual(pause["failure"].get("quota_retry_blocked"), "凭据可能在本次查询期间进入刷新窗口")
+        self.assertEqual(self.scheduled_collection()["query_state"], "paused")
+        self.assertEqual(self.quota_reads(), 1)
 
     def test_explicit_recovery_keeps_its_single_probe(self):
         from agent_monitor.quota import quota_refresh

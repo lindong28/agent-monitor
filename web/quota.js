@@ -891,6 +891,8 @@
       : ["本次暂停的复查机会已使用", "请更新状态核对结果。若仍暂停，" + handoff];
     if (policy.grant === "unknown") return ["定时复查授权状态未核实", "请在原机器查看授权记录，再更新状态。"];
     if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
+    if (policy.state === "not_selected") return ["此账号未参加自动查询", "当前设置会保留暂停。要启用，请在“采集与诊断 → 自动刷新”展开原机器，选择此账号并保存。"];
+    if (policy.state === "follow_running") return ["复查随账号的运行状态安排", "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
     if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
     if (policy.grant === "disabled") return ["本机未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
     if (policy.grant === "enabled" && policy.state === "awaiting_cycle") {

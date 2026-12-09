@@ -1,3 +1,4 @@
+import ssl
 import subprocess
 import time
 import unittest
@@ -5,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import requests
-from urllib3.exceptions import ProtocolError, ReadTimeoutError, SSLError as BodySSLError
+from urllib3.exceptions import MaxRetryError, ProtocolError, ReadTimeoutError, SSLError as BodySSLError
 from agent_monitor.network import account_egress as egress
 from agent_monitor.network import client_network
 
@@ -91,6 +92,10 @@ class EgressTests(unittest.TestCase):
     def test_probe_preserves_safe_transport_stages_without_retrying(self):
         secret = "https://user:SECRET@192.0.2.7/trace?token=SECRET"
         cases = [
+            (requests.exceptions.SSLError(MaxRetryError(None, secret, BodySSLError(ssl.SSLEOFError(8, secret)))),
+             False, "TLS 连接意外关闭"),
+            (requests.exceptions.SSLError(BodySSLError(ssl.SSLCertVerificationError(1, secret))),
+             False, "TLS 证书验证失败"),
             (requests.exceptions.SSLError(secret), False, "TLS 连接失败"),
             (requests.exceptions.ProxyError(secret), False, "代理连接或隧道失败"),
             (requests.ConnectionError(secret), False, "连接中断或无法建立"),

@@ -206,6 +206,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 return provider, query_state(provider, account, block)
             options = {"automatic_batch": automatic_batch} if automatic_batch else {}
             if provider == "codex" and account and automatic_batch and scheduled:
+                options["scheduled_records"] = []
                 # A configured native home can itself be a registered profile.
                 # Bind the actual directory and member before the first read.
                 # Other credentials for the same workspace/member stay separate.
@@ -963,7 +964,7 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
         from agent_monitor.quota import codex_quota
         auth = home / "auth.json" if home else accounts.CODEX_AUTH
         if temporary_503["source_digest"] != codex_quota.recovery_source_digest(auth):
-            raise quota_refresh.LocalUnavailable("503 复查期间账号来源已变化，原暂停保留。")
+            raise quota_refresh.LocalUnavailable("配额复查期间账号来源已变化，原暂停保留。")
     if (source_digest or bound_source) and codex_quota.recovery_source_digest(auth_path) != (source_digest or bound_source):
         raise quota_refresh.LocalUnavailable("探测期间认证来源已变化；未保存读数，暂停保留。")
     if current is None or accounts.quota_identity("codex", current.account_id, current.label) != accounts.quota_identity(
@@ -990,7 +991,7 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                        and row.get("account_label") == block["account_label"]
                        and row.get("quota_observation") == block.get("quota_observation")
                        and quota_applicability.current_window(row) for row in rows):
-                raise quota_refresh.LocalUnavailable("503 复查的新读数未在本机保存，原暂停保留。")
+                raise quota_refresh.LocalUnavailable("配额复查的新读数未在本机保存，原暂停保留。")
             selected_controls.resume("codex", pause_id, saved_quota_503=True)
         return block
     save_cache(root / "state/quota_snapshot.json", payload)

@@ -538,6 +538,19 @@ class TransportRecheckTests(ScheduledReaderFixture):
         pause = self.controls.read("codex")["pause"]
         self.assertEqual(pause["id"], state["pause"]["id"])
 
+    def test_recovery_card_uses_current_profile_selection(self):
+        pause = self.eligible_transport_pause()["pause"]
+        name = "portable"
+        pause["failure"]["account_profile"] = name
+        row = {"profile": name, "account_id": self.account.account_id, "account_label": self.account.label}
+        for selected, follow, expected in [(False, False, "not_selected"), (False, True, "follow_running"),
+                                          (True, False, "awaiting_cycle")]:
+            with self.subTest(selected=selected, follow=follow):
+                settings = {"accounts": [{**row, "enabled": selected}], "follow_running": follow}
+                with mock.patch.object(policy.quota_settings, "read", return_value=settings):
+                    result = policy.transport_status(self.root, pause, self.account, name, self.auth)
+                self.assertEqual(result["state"], expected)
+
     def test_transport_succeeds_once_at_normal_interval_and_saves(self):
         self.assertFalse(policy.change(self.root, "status"))
         state = self.eligible_transport_pause()

@@ -1,4 +1,4 @@
-"""Machine-local, revocable one-probe permission for a confirmed Codex quota 503."""
+"""Independently revocable, machine-bound permissions for one scheduled quota check."""
 import argparse
 import fcntl
 import hashlib
@@ -44,14 +44,14 @@ def installation_digest(root, machine, topology, host):
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def installation(root, *, exporter_owner=None):
+def installation(root, *, exporter_owner=None, transport=False):
     machine = hub_config.local_machine()
     if machine:
         topology = topology_identity()
     else:
         if exporter_owner is None:
             try:
-                receipt = json.loads(policy_path(root).read_text())
+                receipt = json.loads(policy_path(root, transport=transport).read_text())
             except FileNotFoundError:
                 return None
             if not isinstance(receipt, dict) or not receipt.get("enabled"):
@@ -63,24 +63,36 @@ def installation(root, *, exporter_owner=None):
     return installation_digest(root, machine, topology, self_certified_host_identity())
 
 
-def policy_path(root):
-    return Path(root) / "state/codex-quota-503.json"
+def policy_path(root, *, transport=False):
+    return Path(root) / "state" / ("codex-quota-transport.json" if transport else "codex-quota-503.json")
 
 
-def enabled(root):
+def grant_installation(root, transport):
+    return installation(root, transport=True) if transport else installation(root)
+
+
+def enabled(root, *, transport=False):
     try:
-        value = json.loads(policy_path(root).read_text())
+        value = json.loads(policy_path(root, transport=transport).read_text())
     except FileNotFoundError:
         return False
     if not isinstance(value, dict) or value.get("version") != 1 or type(value.get("enabled")) is not bool:
-        raise ValueError("503 复查授权文件无效")
-    return value["enabled"] and bool(value.get("installation")) and value["installation"] == installation(root)
+        raise ValueError("配额复查授权文件无效")
+    return value["enabled"] and bool(value.get("installation")) and value["installation"] == grant_installation(root, transport)
 
 
-def change(root, action, *, exporter_owner=None, expected_installation=None):
-    path = policy_path(root)
+def transport_enabled(root):
+    return enabled(root, transport=True)
+
+
+def change_transport(root, action):
+    return change(root, action, transport=True)
+
+
+def change(root, action, *, exporter_owner=None, expected_installation=None, transport=False):
+    path = policy_path(root, transport=transport)
     if action == "status":
-        return enabled(root)
+        return enabled(root, transport=transport)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -92,7 +104,7 @@ def change(root, action, *, exporter_owner=None, expected_installation=None):
             if previous.get("enabled") and previous.get("exporter_owner") != exporter_owner:
                 raise ValueError("该 exporter 当前许可属于不同的拓扑或机器槽位。")
         if action == "enable":
-            binding = installation(root, exporter_owner=exporter_owner) if exporter_owner else installation(root)
+            binding = installation(root, exporter_owner=exporter_owner) if exporter_owner else grant_installation(root, transport)
             if not binding or (expected_installation is not None and binding != expected_installation):
                 raise ValueError("本机未加入所配置的 Monitor 拓扑。")
             write_message(path, {"version": 1, "enabled": True, "installation": binding,
@@ -101,7 +113,7 @@ def change(root, action, *, exporter_owner=None, expected_installation=None):
             write_message(path, {"version": 1, "enabled": False})
         else:
             raise ValueError("未知授权操作")
-        return enabled(root)
+        return enabled(root, transport=transport)
 
 
 def original_route(batch, env, started_at):
@@ -121,31 +133,88 @@ def original_route(batch, env, started_at):
     return binding[1] if routes == {(binding[0], batch.quota_generation)} else None
 
 
+def transport_failure(failure):
+    return (failure.get("official_quota_transport") is True and not failure.get("official_quota_503")
+            and failure.get("http_status") is None and failure.get("rpc_data") is None
+            and not failure.get("upstream_code") and bool(failure.get("transport_credential_sha256"))
+            and bool(failure.get("transport_client_version")))
+
+
+def binding_matches(pause, account, profile, auth, root, transport):
+    failure = pause.get("failure") or {}
+    if (not account or not auth or not failure.get("quota_egress_sha256") or
+            failure.get("account_profile") != profile or
+            failure.get("account_fingerprint") != quota_refresh.account_fingerprint("codex", account) or
+            failure.get("source_digest") != codex_quota.recovery_source_digest(auth) or
+            not failure.get("quota_installation_sha256") or
+            failure["quota_installation_sha256"] != grant_installation(root, transport)):
+        return False
+    return not transport or (transport_failure(failure) and
+                             failure["transport_credential_sha256"] == codex_quota.credential_digest(auth))
+
+
 def eligible(pause, account, profile, auth, root):
     failure = (pause or {}).get("failure") or {}
     at = (pause or {}).get("at")
-    return (bool(pause) and pause.get("reason") == "quotaRefreshFailed" and not pause.get("probe_attempt")
-            and not pause.get("source") and type(at) in (int, float)
-            and time.time() >= at + hub_config.quota_interval()
-            and failure.get("official_quota_503") is True and failure.get("stage") == "quota_read"
-            and failure.get("kind") == "rpc_error" and failure.get("rpc_code") == -32603
-            and failure.get("http_status") == 503 and not failure.get("authentication_recovery")
-            and not failure.get("quota_retry") and failure.get("quota_egress_sha256")
-            and failure.get("account_profile") == profile
-            and failure.get("account_fingerprint") == quota_refresh.account_fingerprint("codex", account)
-            and failure.get("source_digest") == codex_quota.recovery_source_digest(auth)
-            and enabled(root) and failure.get("quota_installation_sha256") == installation(root))
+    if (not pause or pause.get("reason") != "quotaRefreshFailed" or pause.get("probe_attempt")
+            or pause.get("source") or type(at) not in (int, float) or time.time() < at + hub_config.quota_interval()
+            or failure.get("stage") != "quota_read" or failure.get("kind") != "rpc_error"
+            or failure.get("rpc_code") != -32603 or failure.get("authentication_recovery")):
+        return False
+    transport = transport_failure(failure)
+    if not transport and not (failure.get("official_quota_503") is True and failure.get("http_status") == 503
+                              and not failure.get("quota_retry") and not failure.get("official_quota_transport")):
+        return False
+    return enabled(root, transport=transport) and binding_matches(pause, account, profile, auth, root, transport)
+
+
+def transport_status(root, pause, account, profile, auth):
+    failure = (pause or {}).get("failure") or {}
+    # Old receipts can explain the manual path; only bound raw evidence admits a check.
+    if not failure.get("official_quota_transport") and not codex_quota.quota_transport_failure({
+            "code": failure.get("rpc_code"), "message": failure.get("rpc_message"),
+            "data": failure.get("rpc_data")}, "account/rateLimits/read"):
+        return None
+    try:
+        active_grant = transport_enabled(root)
+        result = {"grant": "enabled" if active_grant else "disabled"}
+        if pause.get("probe_attempt"):
+            result["state"] = "spent"
+        elif not active_grant:
+            result["state"] = "disabled"
+        elif not transport_failure(failure) or not failure.get("quota_egress_sha256"):
+            result["state"] = "insufficient_evidence"
+        elif not binding_matches(pause, account, profile, auth, root, True) or type(pause.get("at")) not in (float, int):
+            result["state"] = "conditions_changed"
+        else:
+            state = "awaiting_cycle"
+            if profile:
+                selection = quota_settings.read(root, include_activity=False)
+                row = next((item for item in selection["accounts"] if
+                            (item["profile"], item["account_id"], item["account_label"]) ==
+                            (profile, account.account_id, account.label)), None)
+                if row is None:
+                    state = "conditions_changed"
+                elif not row["enabled"]:
+                    state = "follow_running" if selection["follow_running"] else "not_selected"
+            result["state"] = state
+            if state in {"awaiting_cycle", "follow_running"}:
+                result["due_at"] = pause["at"] + hub_config.quota_interval()
+        return result
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return {"grant": "unknown", "state": "conditions_changed"}
 
 
 @contextmanager
 def dispatch(root, account, auth, context):
     """Exclude local grant/selection changes until the quota RPC is written."""
-    path = policy_path(root)
+    transport = context.get("policy") == "transport"
+    path = policy_path(root, transport=transport)
     with path.with_suffix(".lock").open("rb") as permit, (path.parent / "quota-settings.lock").open("a") as settings:
         fcntl.flock(permit, fcntl.LOCK_SH)
         fcntl.flock(settings, fcntl.LOCK_SH)
-        if not enabled(root) or installation(root) != context["installation"]:
-            raise quota_refresh.LocalUnavailable("503 复查授权已变化。")
+        if not enabled(root, transport=transport) or grant_installation(root, transport) != context["installation"]:
+            raise quota_refresh.LocalUnavailable("配额复查授权已变化。")
         if context["native"] and auth.resolve() != accounts.CODEX_AUTH.resolve():
             raise quota_refresh.LocalUnavailable("本机默认账号来源已变化。")
         if context["profile"]:
@@ -157,9 +226,12 @@ def dispatch(root, account, auth, context):
             if not profile or not quota_settings.dispatch_selected(profile, context["records"], root):
                 raise quota_refresh.LocalUnavailable("此账号的自动查询已关闭。")
         if context["source_digest"] != codex_quota.recovery_source_digest(auth):
-            raise quota_refresh.LocalUnavailable("503 原事件的账号来源已变化。")
+            raise quota_refresh.LocalUnavailable("配额原事件的账号来源已变化。")
         codex_quota.check_identity(auth, account.account_id, account.label)
-        if not codex_quota.credential_digest(auth):
+        digest = codex_quota.credential_digest(auth)
+        if transport and (not digest or digest != context.get("transport_credential_sha256")):
+            raise quota_refresh.LocalUnavailable("原事件的凭据已变化，保留暂停。")
+        if not digest:
             raise quota_refresh.LocalUnavailable("此账号缺少原配额读取所需的访问凭据。")
         yield
 
@@ -204,21 +276,26 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False):
     failure = pause["failure"]
     context = {"root": str(root.absolute()), "profile": profile, "native": native, "records": records,
                "source_digest": failure["source_digest"], "installation": failure["quota_installation_sha256"]}
+    if transport_failure(failure):
+        context.update(policy="transport", transport_credential_sha256=failure["transport_credential_sha256"],
+                       transport_client_version=failure["transport_client_version"])
     try:
         with dispatch(root, account, auth, context):
             pass
     except codex_quota.ReadingError as exc:
-        raise quota_refresh.LocalUnavailable("503 复查无法核实原账号或凭据来源，保留暂停。",
+        raise quota_refresh.LocalUnavailable("配额复查无法核实原账号或凭据来源，保留暂停。",
                                             failure=exc.failure) from None
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise quota_refresh.LocalUnavailable("503 复查无法核实本机授权，保留暂停。",
+        raise quota_refresh.LocalUnavailable("配额复查无法核实本机授权，保留暂停。",
                                             failure=diagnostics.failure_details(exc, stage="admission")) from None
     batch.environment()
     if not batch.quota_egress or batch.quota_egress[1] != failure["quota_egress_sha256"]:
-        raise quota_refresh.LocalUnavailable("当前出口与 503 原事件不一致，保留暂停。")
+        raise quota_refresh.LocalUnavailable("当前出口与原配额事件不一致，保留暂停。")
+    if context.get("policy") == "transport":
+        context.update(quota_route=batch.quota_egress[0], quota_generation=batch.quota_generation)
     env = batch.replacement_environment()
     request = {"profile": profile, "pause_id": pause["id"], "account_id": account.account_id,
-               "account_label": account.label, "mode": "temporary_quota_503"}
+               "account_label": account.label, "mode": "temporary_quota_transport" if context.get("policy") == "transport" else "temporary_quota_503"}
     admitted = {}
     error = {"kind": "interrupted"}
     try:
@@ -234,7 +311,7 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False):
         # The source or grant may change at the final save, or another local
         # writer can hold the resume lock. Keep this failure with its account.
         error = diagnostics.failure_details(exc)
-        raise quota_refresh.LocalUnavailable("503 复查未完成保存或解除暂停，请查看原事件。", failure=error) from None
+        raise quota_refresh.LocalUnavailable("配额复查未完成保存或解除暂停，请查看原事件。", failure=error) from None
     finally:
         if admitted.get("id"):
             current = controls.read("codex").get("pause") or {}
@@ -269,7 +346,7 @@ def exporter_has_query_account(root):
     return bool(enrolled)
 
 
-def node_result(root, action, machine=None, topology=None, host=None, exporter=None):
+def node_result(root, action, machine=None, topology=None, host=None, exporter=None, *, transport=False):
     local = hub_config.local_machine()
     if exporter is not None:
         if (local is not None or not machine or not topology or host != self_certified_host_identity()
@@ -277,23 +354,23 @@ def node_result(root, action, machine=None, topology=None, host=None, exporter=N
             raise ValueError("目标 exporter 的物理机器或已部署配置发生变化。")
         owner = [machine, topology]
         try:
-            existing = json.loads(policy_path(root).read_text())
+            existing = json.loads(policy_path(root, transport=transport).read_text())
         except FileNotFoundError:
             existing = None
         if existing is not None:
-            enabled(root)  # Validate the existing grant before reporting an outcome.
+            enabled(root, transport=transport)  # Validate the existing grant before reporting an outcome.
             if existing["enabled"] and existing.get("exporter_owner") != owner:
                 raise ValueError("该 exporter 当前许可属于不同的拓扑或机器槽位。")
         revoking_grant = action == "revoke" and existing and existing["enabled"]
         if not revoking_grant and not exporter_has_query_account(root):
             return {"machine": machine, "enabled": False, "applicability": "no_enabled_accounts"}
         binding = installation_digest(root, None, [owner, exporter], host)
-        return {"machine": machine, "enabled": change(root, action, exporter_owner=owner, expected_installation=binding)}
+        return {"machine": machine, "enabled": change(root, action, exporter_owner=owner, expected_installation=binding, transport=transport)}
     if machine and (machine != local or topology != topology_identity() or host != self_certified_host_identity()):
         raise ValueError("目标机器或 Monitor 拓扑身份已变化。")
     if action == "enable" and not local:
         raise ValueError("请从已接纳此 exporter 的 Hub 启用。")
-    return {"machine": local, "enabled": change(root, action)}
+    return {"machine": local, "enabled": change(root, action, transport=transport)}
 
 
 def released_exporter(root, machine):
@@ -309,7 +386,7 @@ def released_exporter(root, machine):
     return None
 
 
-def apply_topology(root, action):
+def apply_topology(root, action, *, transport=False):
     from agent_monitor.runtime import rollout
     from agent_monitor.snapshots import sync
     if not hub_config.is_hub():
@@ -321,7 +398,7 @@ def apply_topology(root, action):
         exporter = None
         try:
             if machine.is_self:
-                row = node_result(root, action, machine.name, topology, self_certified_host_identity())
+                row = node_result(root, action, machine.name, topology, self_certified_host_identity(), transport=transport)
             else:
                 current = generation.read_current_generation(machine.name, root=root / "state/generations")
                 if current is None:
@@ -330,7 +407,7 @@ def apply_topology(root, action):
                     host = current.meta["source_host_identity"]
                 finally:
                     current.close()
-                args = ["~/.local/bin/agent-monitor", "quota-503-policy", action, "--expect-machine",
+                args = ["~/.local/bin/agent-monitor", "quota-transport-policy" if transport else "quota-503-policy", action, "--expect-machine",
                         machine.name, "--expect-topology", topology, "--expect-host", host]
                 exporter = released_exporter(root, machine)
                 if exporter:
@@ -353,7 +430,8 @@ def apply_topology(root, action):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="本机已启用查询的 Codex 账号可在原出口复查一次 HTTP 503。")
+    parser = argparse.ArgumentParser(description="查看、启用或撤销本机指定类型的单次配额复查。")
+    parser.add_argument("--transport", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("action", choices=("status", "enable", "revoke"))
     parser.add_argument("--topology", action="store_true", help="从本套 Hub 逐机办理并回读结果")
     parser.add_argument("--expect-machine", help=argparse.SUPPRESS)
@@ -363,14 +441,14 @@ def main():
     args = parser.parse_args()
     try:
         if args.topology:
-            rows = apply_topology(PROJECT_ROOT, args.action)
+            rows = apply_topology(PROJECT_ROOT, args.action, transport=args.transport)
             print(json.dumps(rows, ensure_ascii=False))
             if any("error" in row for row in rows):
                 parser.exit(1)
             return
-        row = node_result(PROJECT_ROOT, args.action, args.expect_machine, args.expect_topology, args.expect_host, args.expect_exporter)
+        row = node_result(PROJECT_ROOT, args.action, args.expect_machine, args.expect_topology, args.expect_host, args.expect_exporter, transport=args.transport)
     except (ValueError, OSError, RuntimeError) as exc:
-        parser.exit(1, f"503 复查授权未确认：{exc}\n")
+        parser.exit(1, f"配额复查授权未确认：{exc}\n")
     print(json.dumps(row, ensure_ascii=False))
 
 

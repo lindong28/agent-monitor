@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -46,6 +47,23 @@ def parse_trace(body, host):
             "observed_at": time.time(), "error": None if country else "未取得地区信息"}
 
 
+def tls_failure_reason(error):
+    # requests and urllib3 nest the typed TLS error; their text may contain credentials.
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLEOFError):
+            return "出口探测的 TLS 连接意外关闭，未取得 HTTP 响应头。"
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return "出口探测的 TLS 证书验证失败，未取得 HTTP 响应头。"
+        pending.extend((current.__cause__, current.__context__, getattr(current, "reason", None), *current.args))
+    return "出口探测的 TLS 连接失败，未取得 HTTP 响应头；具体原因未核实。"
+
+
 def probe(host):
     # No netrc, cookies, account headers, redirects, or HTTP retries. The parent
     # supplies the shared bridge; the entire child also has a wall-clock budget.
@@ -76,8 +94,8 @@ def probe(host):
         result = unknown(host, "等待出口探测超时，未取得 HTTP 响应头。")
     except requests.Timeout:
         result = unknown(host, "出口探测超时，未重试")
-    except requests.exceptions.SSLError:
-        result = unknown(host, "出口探测的 TLS 连接失败，未取得 HTTP 响应头；具体原因未核实。")
+    except requests.exceptions.SSLError as exc:
+        result = unknown(host, tls_failure_reason(exc))
     except requests.exceptions.ProxyError:
         result = unknown(host, "代理连接或隧道失败，未取得 HTTP 响应头。")
     except requests.ConnectionError:

@@ -169,13 +169,13 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 from agent_monitor.quota import quota_unavailable
                 def check_event(state):
                     if not quota_unavailable.eligible(state.get("pause"), account, account_profile, auth_path, root):
-                        raise LocalUnavailable("503 原事件或本机授权已变化。")
+                        raise LocalUnavailable("配额原事件或本机授权已变化。")
                 options["before_probe"] = check_event
             elif provider == "codex" and automatic_batch and not probe_pause_id:
                 from agent_monitor.quota import quota_unavailable
                 def check_due(state):
                     if quota_unavailable.recent_success(state, account):
-                        raise LocalUnavailable("本周期已取得并保存此账号的 503 复查读数。")
+                        raise LocalUnavailable("本周期已取得并保存此账号的配额复查读数。")
                 options["before_ordinary"] = check_due
             lease = upstream_controls.Controls(root / "state/upstream_controls").acquire(provider,
                 before_start=before_start, **options)
@@ -201,6 +201,10 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
     replacement_dispatched = False
     bridge_explainable = False
     account_rejection = None
+    transport_binding = None
+    transport_proof = None
+    transport_version = None
+    transport_probe = temporary_503 and temporary_503.get("policy") == "transport"
     try:
         auth_failure = None
         automatic_profile = bool(automatic_batch and provider == "codex" and account_profile and codex_home
@@ -242,6 +246,27 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 if strict_env:
                     env = strict_env
                     auto_renewal = {"root": str(root.absolute()), "profile": account_profile, "records": scheduled_records}
+        if (provider == "codex" and automatic_batch and account.label and scheduled_records is not None and not any(
+                (probe_pause_id, renew_auth, pause_scope, post_send_operation_id, replacement, temporary_503, network_route))):
+            # A batch or its shared renewal scope cannot identify this reader.
+            # Keep ordinary collection possible if this optional binding is missing.
+            from agent_monitor.quota import codex_quota, quota_unavailable
+            try:
+                if quota_unavailable.transport_enabled(root):
+                    digest = codex_quota.identity_credential_digest(auth_path, account.account_id, account.label)
+                    file_hash = _file_digest(auth_path)
+                    if file_hash and not codex_quota.file_token_block_reason(auth_path, digest, time.monotonic() + TIMEOUT):
+                        scoped = automatic_batch.transport_environment(env)
+                        if scoped:
+                            transport_binding = {"source_digest": source_at_start, "transport_credential_sha256": digest,
+                                                 "file_sha256": file_hash.hex()}
+                            env = scoped
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                diagnostics.monitor.record_failure("quota_transport_evidence", exc)
+        if transport_probe:
+            probe_file = _file_digest(auth_path)
+            if not probe_file:
+                raise LocalUnavailable("原配额文件无法核实，保留暂停。")
         deadline = time.monotonic() + TIMEOUT
         # Bridge events use UTC timestamps with millisecond precision.
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -262,6 +287,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 target["discovered_source_digest"] = source_at_start
                 if auto_renewal:
                     target["automatic_renewal"] = auto_renewal
+            if transport_binding:
+                target["transport_binding"] = transport_binding
             if replacement:
                 target["replacement"] = replacement
             if temporary_503:
@@ -295,6 +322,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 admitted_probe["authentication_recovery"] = safe_auth_recovery(payload.get("authentication_recovery"))
             if child.returncode or payload.get("error"):
                 detail = diagnostics.safe_failure(payload.get("failure"))
+                transport_proof = payload.get("transport_credential_sha256")
+                transport_version = payload.get("transport_client_version")
                 if provider == "codex" and (pause_scope == "account" or (automatic_profile
                         and payload.get("official_quota_rejection") is True
                         and source_at_start == codex_quota.recovery_source_digest(auth_path))):
@@ -331,6 +360,12 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                         LocalUnavailable if payload.get("local_unavailable") is True else RefreshError)
                 raise kind(payload.get("error") or "配额读取失败，请核对后解除本地暂停。",
                            failure=detail)
+            if transport_probe:
+                if not _transport_route_connected(env, started_at, temporary_503.get("quota_route"), temporary_503.get("quota_generation")):
+                    raise LocalUnavailable("复查缺少原出口的本次连接记录，未采纳读数。")
+                if (probe_file != _file_digest(auth_path)
+                        or not _transport_auth_matches(auth_path, account, temporary_503, deadline)):
+                    raise LocalUnavailable("复查期间原配额文件或凭据已变化，未采纳读数。")
             reading = RateLimits(**payload["reading"])
             retry_receipt = diagnostics.safe_failure({"quota_retry": (reading.quota_observation or {}).get("quota_retry")}).get("quota_retry")
             if retry_receipt:
@@ -393,6 +428,20 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                                  source_digest=source_at_start)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 diagnostics.monitor.record_failure("quota_503_evidence", error)
+        if (transport_binding and child is not None and transport_proof == transport_binding["transport_credential_sha256"]
+                and transport_version in codex_quota.TRANSPORT_CLIENT_VERSIONS and not facts.get("authentication_recovery")):
+            try:
+                binding = quota_unavailable.grant_installation(root, True)
+                egress = automatic_batch.quota_egress
+                if (binding and egress and quota_unavailable.transport_enabled(root)
+                        and _transport_auth_matches(auth_path, account, transport_binding, deadline)
+                        and _transport_route_connected(env, started_at, egress[0], automatic_batch.quota_generation)):
+                    facts.update(official_quota_transport=True, transport_client_version=transport_version,
+                                 quota_egress_sha256=egress[1],
+                                 quota_installation_sha256=binding, source_digest=source_at_start,
+                                 transport_credential_sha256=transport_proof)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                diagnostics.monitor.record_failure("quota_transport_evidence", error)
         try:
             facts["reader_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         except OSError:
@@ -616,6 +665,36 @@ def _file_digest(path):
         return None
 
 
+def _transport_route_connected(env, started_at, route, generation):
+    """Require a connection in this reader's own, non-reused automatic scope."""
+    endpoint = env.get(network_policy.INTERNAL)
+    if (not endpoint or not route or type(generation) is not int
+            or not (urlsplit(endpoint).username or "").startswith("agent-monitor.auto-")):
+        return False
+    status = network_policy.observations(endpoint)
+    events = status.get("events")
+    if (status.get("coverage") != "recent_connections_only" or status.get("generation") != generation
+            or status.get("transport_quota_only_observed") is not True or status.get("automatic_rejection")
+            or not isinstance(events, list) or not 0 < len(events) < 64):
+        return False
+    return all(isinstance(event, dict) and isinstance(event.get("at"), str) and event["at"] >= started_at
+               and event.get("target") == "https://chatgpt.com" and event.get("result") == "connected"
+               and event.get("generation") == generation and event.get("route") == route for event in events)
+
+
+def _transport_auth_matches(auth_path, identity, binding, deadline):
+    """Recheck the file the ordinary quota reader actually uses."""
+    from agent_monitor.quota import codex_quota
+    try:
+        digest = codex_quota.identity_credential_digest(auth_path, identity.account_id, identity.label)
+        return bool(binding.get("source_digest") == codex_quota.recovery_source_digest(auth_path)
+                    and digest == binding.get("transport_credential_sha256")
+                    and (not binding.get("file_sha256") or bytes.fromhex(binding["file_sha256"]) == _file_digest(auth_path))
+                    and not codex_quota.file_token_block_reason(auth_path, digest, deadline))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _read_discovered(request, auth_path, account, retry, env, recovery, original_file):
     from agent_monitor.quota import codex_quota, quota_settings
     from agent_monitor.accounts import account_holds
@@ -711,6 +790,19 @@ def _codex(account, *, recovery=None):
     # Bind the exact home consumed by the child, including the native default.
     home = Path(account.get("codex_home") or env.get("CODEX_HOME") or Path.home() / ".codex")
     auth_path = home / "auth.json"
+    probe = account.get("temporary_503") or {}
+    transport_probe = probe.get("policy") == "transport"
+    binding = probe if transport_probe else account.get("transport_binding")
+    identity = Account(account["account_id"], account.get("label"))
+    transport_deadline = time.monotonic() + TIMEOUT
+    if binding:
+        file_hash = _file_digest(auth_path)
+        if transport_probe and file_hash:
+            binding = {**binding, "file_sha256": file_hash.hex()}
+        if not file_hash or not _transport_auth_matches(auth_path, identity, binding, transport_deadline):
+            if transport_probe:
+                raise LocalUnavailable("原配额文件、凭据或有效期已变化，未启动复查客户端。")
+            binding = None
     try:
         codex_quota.check_identity(auth_path, account["account_id"], account.get("label"))
         if account.get("source_digest") and account["source_digest"] != codex_quota.recovery_source_digest(auth_path):
@@ -750,11 +842,13 @@ def _codex(account, *, recovery=None):
     command = str(shim) if shim.is_file() else shutil.which("codex", path=env["PATH"])
     if not command:
         raise LocalUnavailable("Codex CLI 不可用，请在这台机器上安装后刷新。")
-    if (auto or replacement) and not automatic_egress.check_renewal_route(env):
+    if (auto or replacement or transport_probe) and not automatic_egress.check_renewal_route(env):
         raise LocalUnavailable("无法确认本次自动查询的原出口，未发出请求。")
     try:
         arguments = [command, "app-server", "--listen", "stdio://", "-c", "features.respect_system_proxy=false",
                      "-c", 'cli_auth_credentials_store="file"']
+        if transport_probe:
+            arguments += ["-c", "chatgpt_base_url=" + json.dumps(codex_quota.OFFICIAL_BACKEND)]
         if account.get("renew_auth"):
             if account.get("managed_auth"):
                 arguments += ["-c", 'forced_login_method="chatgpt"']
@@ -797,12 +891,17 @@ def _codex(account, *, recovery=None):
                 message = json.loads(line)
                 if message.get("id") == request_id:
                     if "error" in message:
+                        if method in ("config/read", "experimentalFeature/list"):
+                            # Config responses can contain private values. They never
+                            # become a quota failure or a diagnostic excerpt.
+                            raise LocalUnavailable("未能核实 Codex 客户端配额配置。")
                         # Keep failures visible and preserve the prior reading.
                         facts = _rpc_failure(message["error"], request_id,
                             redactions + codex_quota.credential_secrets(auth_path))
                         if method == "account/read":
                             facts["stage"] = "account_check"
                         error = RefreshError(_codex_rpc_error(message["error"], request_id), failure=facts)
+                        error.strict_transport = codex_quota.strict_quota_transport(message, method)
                         error.quota_transport_failure = codex_quota.quota_transport_failure(message["error"], method)
                         error.authentication_quota_transport = codex_quota.authentication_quota_transport(message["error"], method)
                         error.official_quota_transport = codex_quota.authentication_quota_transport(
@@ -841,26 +940,50 @@ def _codex(account, *, recovery=None):
         with _failure_stage("quota_read"):
             send({"method": "initialized"})
             sequence = 1
+            config_ok = False
+            version = codex_quota.client_version(client_info)
+            if (binding and codex_quota.transport_client_ready(client_info, home)
+                    and (not transport_probe or version == probe.get("transport_client_version"))):
+                # Configuration introspection is local. Keep these IDs separate
+                # from the finite quota-RPC budget and its existing receipts.
+                try:
+                    send({"id": -1, "method": "config/read", "params": {"includeLayers": bool(transport_probe)}})
+                    if codex_quota.transport_config_ready(receive(-1, "config/read"), pinned=bool(transport_probe)):
+                        if version == "0.174.0":
+                            send({"id": -2, "method": "experimentalFeature/list", "params": {"limit": 500}})
+                            config_ok = codex_quota.transport_feature_ready(receive(-2, "experimentalFeature/list"))
+                        else:
+                            # The 0.166/0.167 quota handler uses its startup file
+                            # auth directly, without runtime-agent registration.
+                            config_ok = True
+                except RefreshError:
+                    pass
+            if transport_probe and not config_ok:
+                raise LocalUnavailable("当前 Codex 版本、文件来源、配额地址或认证配置未核实，未发出复查请求。")
+            exact_failures = 0
             def request(method, params, *, admission=None):
-                nonlocal redactions, sequence
+                nonlocal redactions, sequence, exact_failures, config_ok
                 if time.monotonic() >= deadline:
                     raise RefreshError("本次检查已达到总时限，未发出下一阶段请求。", failure={"kind": "timeout", "timeout_seconds": CODEX_RPC_SECONDS})
                 redactions += codex_quota.credential_secrets(auth_path)
                 sequence += 1
+                if config_ok and not transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
+                    config_ok = False  # Continue the ordinary read without a later permission.
                 if account.get("temporary_503"):
                     from agent_monitor.quota import quota_unavailable
                     context = account["temporary_503"]
                     if (method != "account/rateLimits/read" or sequence != 2
                             or not automatic_egress.check_renewal_route(env)):
-                        raise LocalUnavailable("503 复查出口或请求阶段已变化，未查询额度。")
+                        raise LocalUnavailable("配额复查出口或请求阶段已变化，未查询额度。")
                     with quota_unavailable.dispatch(Path(context["root"]), Account(account["account_id"], account["label"]),
                                                     auth_path, context):
+                        if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
+                            raise LocalUnavailable("原配额凭据已变化，未发出复查请求。")
                         send({"id": sequence, "method": method, "params": params})
                 elif replacement:
                     from agent_monitor.quota import quota_settings
                     from agent_monitor.accounts import account_holds
                     root = Path(replacement["root"])
-                    identity = Account(account["account_id"], account["label"])
                     with quota_settings.renewal_dispatch(root, replacement["profile"], identity, auth_path,
                             activity_records=replacement["records"], replacement=True) as allowed:
                         if (not allowed or method != "account/rateLimits/read" or sequence != 2
@@ -878,7 +1001,16 @@ def _codex(account, *, recovery=None):
                 else:
                     with admission or nullcontext():
                         send({"id": sequence, "method": method, "params": params})
-                return receive(sequence, method)
+                try:
+                    return receive(sequence, method)
+                except RefreshError as exc:
+                    if getattr(exc, "strict_transport", False):
+                        exact_failures += 1
+                        if (config_ok and not transport_probe and exact_failures == sequence - 1
+                                and _transport_auth_matches(auth_path, identity, binding, deadline)):
+                            exc.transport_credential_sha256 = binding["transport_credential_sha256"]
+                            exc.transport_client_version = version
+                    raise
             try:
                 retry = {"original_digest": original_digest, "deadline": deadline, "client_info": client_info}
                 options = ({"renew_auth": True, "recovery": recovery} if account.get("renew_auth") else
@@ -889,6 +1021,8 @@ def _codex(account, *, recovery=None):
                     reading = codex_quota.read_bound(request, auth_path, account["account_id"], account.get("label"), **options)
             except codex_quota.ReadingError as exc:
                 raise RefreshError(str(exc), failure=exc.failure) from None
+        if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
+            raise LocalUnavailable("配额复查期间原文件发生变化，未采纳读数。")
         value = _reading((reading["five_hour_used_pct"], reading["five_hour_resets_at"]),
                          (reading["seven_day_used_pct"], reading["seven_day_resets_at"]), plan=reading["plan"])
         if retry.get("receipt"):
@@ -980,6 +1114,8 @@ if __name__ == "__main__":
                           "error": str(exc), "signed_out": isinstance(exc, NotSignedIn),
                           "local_unavailable": isinstance(exc, LocalUnavailable),
                           "quota_transport_failure": getattr(exc, "quota_transport_failure", False),
+                          "transport_credential_sha256": getattr(exc, "transport_credential_sha256", None),
+                          "transport_client_version": getattr(exc, "transport_client_version", None),
                           "failure": diagnostics.failure_details(exc), "authentication_recovery": recovery,
                           "official_quota_rejection": getattr(exc, "official_quota_rejection", False),
                           "account_quota_rejection": getattr(exc, "account_quota_rejection", None)}))

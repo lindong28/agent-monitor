@@ -280,6 +280,11 @@ def local_status(*, profile=None, pause_scope=None):
             pass
     host_identity = generation.self_certified_host_identity()
     context = {}
+    if not pause_scope and state.get("pause"):
+        from agent_monitor.quota import quota_unavailable
+        status = quota_unavailable.transport_status(exporter.ROOT, state["pause"], account, profile, auth)
+        if status:
+            context["transport_recheck"] = status
     account_state = (account_holds.controls(exporter.ROOT / "state", account.account_id, account.label).read("codex")
                      if account else {})
     if not pause_scope and record and account and not blocked_reason and not resolution_reason:
