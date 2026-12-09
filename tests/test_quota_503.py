@@ -1,5 +1,6 @@
 """Run the scheduled reader and official wire format against a local fixture peer."""
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urlsplit
 
 from agent_monitor import hub_config
 from agent_monitor.accounts.upstream_controls import Controls
@@ -25,9 +27,23 @@ real_installation = policy.installation
 
 WIRE_503 = ("failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage"
             " failed: 503 Service Unavailable; content-type=text/html; body=<html>unavailable</html>")
+WIRE_TRANSPORT = ("failed to fetch codex rate limits: error sending request for url "
+                  "(https://chatgpt.com/backend-api/wham/usage)")
 
 
-class RecheckTests(unittest.TestCase):
+def fixture_bridge_status(client_file, route):
+    # The bridge's /status returns only connections visible to this scope.
+    # The shared batch can have a sibling's connection when the reader has none.
+    scope = urlsplit(route).username.partition(".")[2]
+    connected = scope in json.loads(client_file.read_text())["fixtureConnectedScopes"]
+    at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    event = {"scope": scope, "target": "https://chatgpt.com", "route": "DIRECT",
+             "result": "connected", "at": at, "generation": 2}
+    return {"generation": 2, "coverage": "recent_connections_only", "events": [event] if connected else [],
+            "transport_quota_only_observed": connected and scope in {"auto-" + "b"*32, "auto-" + "c"*32}}
+
+
+class ScheduledReaderFixture(unittest.TestCase):
     def setUp(self):
         from tests.test_quota_refresh import ProviderTests
         ProviderTests.setUp(self)  # Isolates discovery and rejects reads from real provider roots.
@@ -44,6 +60,7 @@ class RecheckTests(unittest.TestCase):
         self.batch = mock.Mock(quota_egress=("DIRECT", "e"*64), quota_generation=2, renewal_available=True)
         self.batch.environment.side_effect = lambda: {**os.environ, network_policy.INTERNAL: self.route}
         self.batch.replacement_environment.side_effect = lambda: {**os.environ, network_policy.INTERNAL: self.narrow}
+        self.batch.transport_environment.return_value = None
         self.response = self.auth.parent / "response.json"
         self.response.write_text(json.dumps({"error": {"code": -32603, "message": WIRE_503}}))
         shim = self.root / ".local/libexec/agent-shims/codex"
@@ -61,16 +78,44 @@ for line in sys.stdin:
     with (home / "routes").open("a") as f:
         from urllib.parse import urlsplit
         print(urlsplit(os.environ.get("AGENT_MONITOR_PROXY_INTERNAL", "")).username, file=f)
-    value = json.loads((home / "response.json").read_text()) if m["method"] == "account/rateLimits/read" else {"result": {}}
+    if m["method"] == "account/rateLimits/read":
+        value = json.loads((home / "response.json").read_text())
+    elif (home / "client.json").exists():
+        client = json.loads((home / "client.json").read_text())
+        if m["method"] == "config/read":
+            user = client["fixtureUserConfig"]
+            session = {}
+            for flag, argument in zip(sys.argv, sys.argv[1:]):
+                if flag == "-c" and argument.startswith("chatgpt_base_url="):
+                    session["chatgpt_base_url"] = json.loads(argument.split("=", 1)[1])
+            result = {"config": {"chatgpt_base_url": "https://chatgpt.com/backend-api/", **user, **session},
+                      "origins": {}}
+            if m["params"]["includeLayers"]:
+                result["layers"] = [{"name": {"type": "sessionFlags"}, "config": session},
+                                    {"name": {"type": "user", "profile": None}, "config": user},
+                                    {"name": {"type": "system"}, "config": {}}]
+        else:
+            result = client[m["method"]]
+        value = {"result": result}
+    else:
+        value = {"result": {}}
     print(json.dumps({"id": m["id"], **value}), flush=True)
 """)
         shim.chmod(0o700)
         # Cross the real bounded child-process boundary. Replace only host/bridge
         # observations and machine configuration, never its RPC or control state.
         bootstrap = """
-import runpy, sys
+import os, runpy, sys, time
+from pathlib import Path
 from agent_monitor.network import automatic_egress
 from agent_monitor.quota import quota_unavailable
+# In the expiry test, advance only the synthetic reader's wall clock. Keep
+# the original credential bytes and the process's real monotonic deadline.
+clock = Path(os.environ["CODEX_HOME"]) / "clock-offset"
+if clock.exists():
+    real_time = time.time
+    offset = int(clock.read_text())
+    time.time = lambda: real_time() + offset
 automatic_egress.check_renewal_route = lambda env: True
 if "--fixture-exporter" in sys.argv:
     sys.argv.remove("--fixture-exporter")
@@ -78,7 +123,7 @@ if "--fixture-exporter" in sys.argv:
     quota_unavailable.self_certified_host_identity = lambda: "host"
     quota_unavailable.exporter_identity = lambda root: "d"*64
 else:
-    quota_unavailable.installation = lambda root: "1"*64
+    quota_unavailable.installation = lambda root, **kwargs: "1"*64
 sys.argv[0] = "agent_monitor.quota.quota_refresh"
 runpy.run_module(sys.argv[0], run_name="__main__")
 """
@@ -122,6 +167,8 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         self.response.write_text(json.dumps({"result": {"accountId": "workspace", "rateLimits": {
             "primary": {"usedPercent": 17, "resetsAt": int(time.time())+7200, "windowDurationMins": 300}}}}))
 
+
+class RecheckTests(ScheduledReaderFixture):
     def test_due_once_then_save_and_resume(self):
         state = self.initial()
         self.assertFalse(policy.change(self.root, "status"))
@@ -440,6 +487,212 @@ runpy.run_module(sys.argv[0], run_name="__main__")
             with self.assertRaises(ValueError):
                 policy.node_result(self.root, "enable", "node", "hub", "admitted-old-host")
         self.assertFalse(policy.policy_path(self.root).exists())
+
+
+class TransportRecheckTests(ScheduledReaderFixture):
+    def setUp(self):
+        super().setUp()
+        self.child_route = self.route.replace("a"*32, "c"*32)
+        self.batch.transport_environment.side_effect = lambda original_env: {**original_env, network_policy.INTERNAL: self.child_route}
+        self.client = self.auth.parent / "client.json"
+        observations = mock.patch.object(network_policy, "observations", side_effect=lambda route: fixture_bridge_status(self.client, route))
+        observations.start()
+        self.addCleanup(observations.stop)
+        auth = json.loads(self.auth.read_text())
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 7200}).encode()).decode().rstrip("=")
+        self.token = "fixture." + claims + ".fixture"
+        auth["tokens"]["access_token"] = self.token
+        self.auth.write_text(json.dumps(auth))
+        self.client.write_text(json.dumps({
+            "initialize": {"userAgent": "agent_monitor/0.174.0 (fixture)", "codexHome": str(self.auth.parent)},
+            "experimentalFeature/list": {"data": [{"name": "runtime_agent_instances", "enabled": False}], "nextCursor": None},
+            "fixtureUserConfig": {},
+            "fixtureConnectedScopes": ["auto-" + letter*32 for letter in "abc"],
+        }))
+        self.response.write_text(json.dumps({"error": {"code": -32603, "message": WIRE_TRANSPORT}}))
+
+    def set_connected_scopes(self, letters):
+        client = json.loads(self.client.read_text())
+        client["fixtureConnectedScopes"] = ["auto-" + letter*32 for letter in letters]
+        self.client.write_text(json.dumps(client))
+
+    def pause_after_first_read(self):
+        result = self.tick()
+        self.assertEqual(result["query_state"], "paused", result.get("refresh_error"))
+        self.assertEqual(self.count(), 1)
+        return self.controls.read("codex")
+
+    def eligible_transport_pause(self):
+        policy.change_transport(self.root, "enable")
+        state = self.pause_after_first_read()
+        facts = state["pause"]["failure"]
+        self.assertIs(facts.get("official_quota_transport"), True)
+        self.assertEqual(facts.get("transport_client_version"), "0.174.0")
+        self.assertEqual(facts.get("transport_credential_sha256"), hashlib.sha256(self.token.encode()).hexdigest())
+        self.assertEqual(facts.get("quota_egress_sha256"), self.batch.quota_egress[1])
+        return state
+
+    def assert_still_paused(self, state, reads=1):
+        self.tick()
+        self.assertEqual(self.count(), reads)
+        pause = self.controls.read("codex")["pause"]
+        self.assertEqual(pause["id"], state["pause"]["id"])
+
+    def test_transport_succeeds_once_at_normal_interval_and_saves(self):
+        self.assertFalse(policy.change(self.root, "status"))
+        state = self.eligible_transport_pause()
+        self.successful_response()
+        self.assert_still_paused(state)
+        self.due(state)
+        result = self.tick()
+        self.assertEqual(result["query_state"], "succeeded", result.get("refresh_error"))
+        self.assertEqual(self.count(), 2)
+        local = self.controls.read("codex")
+        self.assertNotIn("pause", local)
+        request = local["last_recovery"]["request"]
+        self.assertEqual((request["mode"], request["pause_id"]), ("temporary_quota_transport", state["pause"]["id"]))
+        saved = quota_service.read_cache(self.root / "state/quota_snapshot.json")["codex"]
+        self.assertEqual(saved["five_hour_pct"], 17)
+        calls = (self.auth.parent / "calls").read_text().splitlines()
+        routes = (self.auth.parent / "routes").read_text().splitlines()
+        quota_routes = [route for method, route in zip(calls, routes, strict=True) if method == "account/rateLimits/read"]
+        self.assertEqual(quota_routes, ["agent-monitor.auto-" + "c"*32, "agent-monitor.auto-" + "b"*32])
+        self.assertEqual(self.tick()["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 2)
+
+    def test_transport_without_original_permission_cannot_be_retroactively_admitted(self):
+        self.assertFalse(policy.change_transport(self.root, "status"))
+        state = self.pause_after_first_read()
+        self.due(state)
+        self.successful_response()
+        self.assert_still_paused(state)
+        policy.change(self.root, "enable")
+        self.assert_still_paused(state)
+        policy.change_transport(self.root, "enable")
+        self.assert_still_paused(state)
+
+    def test_failed_transport_probe_stays_spent_after_restart_and_regrant(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.assert_still_paused(state, reads=2)
+        self.controls = Controls(self.controls.root)
+        spent = self.controls.read("codex")["pause"]["probe_attempt"]["id"]
+        self.assertTrue(spent)
+        self.successful_response()
+        self.assert_still_paused(state, reads=2)
+        policy.change_transport(self.root, "revoke")
+        policy.change_transport(self.root, "enable")
+        self.assert_still_paused(state, reads=2)
+        self.assertEqual(self.controls.read("codex")["pause"]["probe_attempt"]["id"], spent)
+
+    def test_existing_503_permission_cannot_arm_a_future_transport_probe(self):
+        policy.change(self.root, "enable")
+        state = self.pause_after_first_read()
+        self.due(state)
+        self.successful_response()
+        self.assert_still_paused(state)
+        policy.change_transport(self.root, "enable")
+        self.assert_still_paused(state)
+
+    def test_older_client_keeps_immediate_read_budget_separate_from_scheduled_probe(self):
+        client = json.loads(self.client.read_text())
+        client["initialize"]["userAgent"] = "agent_monitor/0.167.0 (fixture)"
+        self.client.write_text(json.dumps(client))
+        policy.change_transport(self.root, "enable")
+        self.assertEqual(self.tick()["query_state"], "paused")
+        state = self.controls.read("codex")
+        self.assertEqual(state["pause"]["failure"].get("transport_client_version"), "0.167.0")
+        self.assertEqual(self.count(), 2)
+        self.successful_response()
+        self.assert_still_paused(state, reads=2)
+        self.due(state)
+        self.assertEqual(self.tick()["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 3)
+
+    def test_revoked_transport_permission_cannot_be_replaced_by_503_permission(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        policy.change(self.root, "enable")
+        policy.change_transport(self.root, "revoke")
+        self.successful_response()
+        self.assert_still_paused(state)
+
+    def test_sibling_connection_cannot_admit_transport_probe(self):
+        policy.change_transport(self.root, "enable")
+        self.set_connected_scopes("ab")
+        state = self.pause_after_first_read()
+        self.due(state)
+        self.set_connected_scopes("abc")
+        self.successful_response()
+        self.assert_still_paused(state)
+
+    def test_http_503_is_not_admitted_by_transport_permission(self):
+        self.response.write_text(json.dumps({"error": {"code": -32603, "message": WIRE_503}}))
+        policy.change_transport(self.root, "enable")
+        state = self.pause_after_first_read()
+        self.assertEqual(state["pause"]["failure"]["http_status"], 503)
+        self.due(state)
+        self.successful_response()
+        self.assert_still_paused(state)
+
+    def test_user_endpoint_change_is_not_hidden_by_probe_override(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        client = json.loads(self.client.read_text())
+        client["fixtureUserConfig"]["chatgpt_base_url"] = "https://other.invalid/backend-api/"
+        self.client.write_text(json.dumps(client))
+        self.assert_still_paused(state)
+
+    def test_same_credential_entering_refresh_window_cannot_probe(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        (self.auth.parent / "clock-offset").write_text("7100")
+        self.assert_still_paused(state)
+
+    def test_client_version_change_cannot_probe(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        client = json.loads(self.client.read_text())
+        client["initialize"]["userAgent"] = "agent_monitor/0.175.0 (fixture)"
+        self.client.write_text(json.dumps(client))
+        self.assert_still_paused(state)
+
+    def test_probe_reading_requires_its_own_connection_to_save(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.set_connected_scopes("ac")
+        self.successful_response()
+        self.assert_still_paused(state, reads=2)
+        saved = quota_service.read_cache(self.root / "state/quota_snapshot.json").get("codex") or {}
+        self.assertNotEqual(saved.get("five_hour_pct"), 17)
+        self.set_connected_scopes("abc")
+        self.assert_still_paused(state, reads=2)
+
+    def test_original_identity_source_credential_and_egress_are_required(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        original = self.auth.read_bytes()
+        for field, changed in [("account_id", "different-workspace"), ("access_token", self.token + "-rotated")]:
+            with self.subTest(field=field):
+                value = json.loads(original)
+                value["tokens"][field] = changed
+                self.auth.write_text(json.dumps(value))
+                self.assert_still_paused(state)
+                self.auth.write_bytes(original)
+        moved = self.auth.with_name("different-source.json")
+        self.auth.rename(moved)
+        self.auth.symlink_to(moved)
+        self.assert_still_paused(state)
+        self.auth.unlink()
+        moved.rename(self.auth)
+        with mock.patch.object(self.batch, "quota_egress", ("DIRECT", "f"*64)):
+            self.assert_still_paused(state)
+        self.assertEqual(self.tick()["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 2)
 
 
 class OriginalEgressTests(unittest.TestCase):
