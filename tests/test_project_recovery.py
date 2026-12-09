@@ -3,6 +3,8 @@ import io
 import json
 import shlex
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,20 +24,20 @@ class ProjectRecoveryTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.store = ProjectIdentityStore(self.root / 'project_identity.db')
         self.paths = ['/work/mixed', '/work/unique']
-        with sqlite3.connect(self.store.path) as conn:
+        with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
             conn.execute(PROJECT_IDENTITY_SCHEMA)
             conn.execute(PROJECT_IDENTITY_BLOCKER_SCHEMA)
             for path in self.paths:
                 conn.execute('INSERT INTO project_identity_blocker VALUES (?,?,?,?,?,?,?)',
                              (path, 'unreconciled_remote', 'github.com/upstream/repo', None,
                               '2026-09-29T00:00:00+00:00', '2026-12-09T00:00:00+00:00', 'active'))
-        with sqlite3.connect(self.root / 'rollup.db') as conn:
+        with contextlib.closing(sqlite3.connect(self.root / 'rollup.db')) as conn, conn:
             conn.executescript(rollup.SCHEMA)
             conn.execute("INSERT INTO rollup_meta VALUES ('bucket_timezone', ?)", (rollup.BUCKET_TIMEZONE_NAME,))
         with rollup.rollup_lock(self.root / 'rollup.db'):
             pass
         self.archive = self.root / 'usage_archive.sqlite3'
-        with sqlite3.connect(self.archive) as conn:
+        with contextlib.closing(sqlite3.connect(self.archive)) as conn, conn:
             conn.executescript('''CREATE TABLE usage_events(dedup_key TEXT PRIMARY KEY,entry TEXT);
                 CREATE TABLE prepared_usage(dedup_key TEXT PRIMARY KEY,entry TEXT,attributed INTEGER);
                 CREATE TABLE archive_meta(key TEXT PRIMARY KEY,value TEXT);
@@ -68,6 +70,21 @@ class ProjectRecoveryTests(unittest.TestCase):
             code = rollup_identity.main(args)
         return code, out.getvalue(), err.getvalue()
 
+    def isolated_cli(self, args):
+        # Keep stderr scoped to the command, including warnings from its dependencies.
+        bootstrap = (
+            "import sys\n"
+            "from agent_monitor.accounting import rollup_identity\n"
+            "from agent_monitor.ingestion.project_identity import ProjectIdentityStore\n"
+            "rollup_identity.ingestion.IDENTITY_STORE = ProjectIdentityStore(sys.argv[1])\n"
+            "sys.exit(rollup_identity.main(sys.argv[2:]))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, '-W', 'default::ResourceWarning', '-c', bootstrap, str(self.store.path), *args],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode, result.stdout, result.stderr
+
     def test_blockers_explains_both_sources_and_unknown_price_without_transcript(self):
         code, out, err = self.cli(['blockers', '--path', self.paths[0]])
         out += self.cli(['blockers', '--path', self.paths[1]])[1]
@@ -84,12 +101,12 @@ class ProjectRecoveryTests(unittest.TestCase):
     def test_direct_preview_apply_keeps_other_blocker_and_history(self):
         before = {p: p.read_bytes() for p in (self.archive, self.root / 'rollup.db')}
         args = ['recover-reviewed', '--path', self.paths[0], '--project', 'github.com/personal/repo']
-        code, out, err = self.cli(args)
+        code, out, err = self.isolated_cli(args)
         self.assertEqual((code, err), (0, ''))
         command = next(line.strip() for line in out.splitlines() if line.strip().startswith('agent-monitor rollup recover-reviewed'))
         self.assertIn('--expected-blocker', command)
         self.assertIsNone(self.store.stored_identity(self.paths[0]))
-        code, out, err = self.cli(shlex.split(command)[2:])
+        code, out, err = self.isolated_cli(shlex.split(command)[2:])
         self.assertEqual((code, err), (0, ''))
         self.assertEqual(self.store.stored_identity(self.paths[0]), 'github.com/personal/repo')
         self.assertEqual([b['source_path'] for b in self.store.list_blockers()], [self.paths[1]])
@@ -97,10 +114,12 @@ class ProjectRecoveryTests(unittest.TestCase):
 
     def test_apply_without_preview_and_changed_blocker_are_refused(self):
         args = ['recover-reviewed', '--path', self.paths[0], '--project', 'github.com/personal/repo']
-        self.assertEqual(self.cli(args + ['--apply'])[0], 2)
+        code, _, err = self.isolated_cli(args + ['--apply'])
+        self.assertEqual(code, 2)
+        self.assertIn('RECOVERY REFUSED:', err)
         code, out, err = self.cli(args)
         command = next(line.strip() for line in out.splitlines() if line.strip().startswith('agent-monitor rollup recover-reviewed'))
-        with sqlite3.connect(self.store.path) as conn:
+        with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
             conn.execute("UPDATE project_identity_blocker SET resolved_candidate='github.com/changed/repo' WHERE source_path=?", (self.paths[0],))
         self.assertEqual(self.cli(shlex.split(command)[2:])[0], 2)
         self.assertIsNone(self.store.stored_identity(self.paths[0]))
@@ -200,12 +219,12 @@ class ProjectRecoveryTests(unittest.TestCase):
         changed = command.copy()
         changed[changed.index('--project') + 1] = 'github.com/other/repo'
         self.assertEqual(self.cli(changed)[0], 2)
-        with sqlite3.connect(self.store.path) as conn:
+        with contextlib.closing(sqlite3.connect(self.store.path)) as conn, conn:
             conn.execute("UPDATE project_identity_blocker SET last_seen='later'")
         self.assertEqual(self.cli(command)[0], 0)
 
     def test_legacy_prepared_amount_and_read_only_evidence(self):
-        with sqlite3.connect(self.archive) as conn:
+        with contextlib.closing(sqlite3.connect(self.archive)) as conn, conn:
             conn.execute('UPDATE prepared_usage SET entry=? WHERE dedup_key=?',
                          (json.dumps({'cost_usd': 2.5}), '0'))
         before = {p: p.read_bytes() for p in (self.store.path, self.archive, self.root / 'rollup.db')}
@@ -216,7 +235,7 @@ class ProjectRecoveryTests(unittest.TestCase):
 
     def test_non_ascii_path_uses_sqlite_json_spelling(self):
         path = '/work/项目'
-        with sqlite3.connect(self.archive) as conn:
+        with contextlib.closing(sqlite3.connect(self.archive)) as conn, conn:
             row = json.loads(conn.execute("SELECT entry FROM usage_events WHERE dedup_key='0'").fetchone()[0])
             row['project'] = path
             conn.execute("UPDATE usage_events SET entry=? WHERE dedup_key='0'", (json.dumps(row),))
