@@ -535,8 +535,34 @@ ui.renderQuotaAccounts({codex:{accounts:[staleAction]}});
 const staleRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='stale-action');
 assert(staleRow.cells[3].textContent.includes('读数来源：账号操作中的配额查询'));
 assert(!staleRow.cells[3].textContent.includes('读数过期'));
-assert(staleRow.cells[3].textContent.includes('读数已超过更新时限'));
+assert(staleRow.cells[3].textContent.includes('上次读数距今已超过 6 小时'));
 assert(!staleRow.cells[3].textContent.includes('读数可能过期'));
+const usageOwner={machine:'alpha',profile:'work',eligible:true,follow_used:true,usage_pending:true,
+  last_used_at:'2026-10-16T11:57:00Z',observed_at:'2026-10-15T10:05:00Z',interval_seconds:1800};
+const otherOwner={...usageOwner,machine:'beta',usage_pending:false,eligible:false,observed_at:'2026-10-16T11:58:00Z'};
+const cycleAccount={...account('used'),machines:['alpha','beta','legacy'],reading_from:'beta',quota_updates:[usageOwner,otherOwner]};
+for (const [changed,expected] of [
+  [{},'使用后的读数待更新'],[{disabled:true},'已停用，跳过'],[{query_state:'paused'},'在查询范围内，最近采集受暂停保护'],
+  [{query_state:'skipped'},'在查询范围内，最近采集已跳过'],[{eligible:false,follow_used:false},'使用后的读数待更新，未开启按使用更新'],
+  [{eligible:false,usage_pending:false,last_used_at:null,usage_error:'本机记录无法读取'},'使用记录未核实'],
+  [{disabled:null,eligible:false,eligibility_error:'设置暂不可读'},'采集资格未核实，跳过'],
+  [{update_reason:'window_reset'},'已到配额窗口重置时间，待正常周期更新'],
+  [{update_reason:'after_use'},'最近使用尚未被读数覆盖，待正常周期更新'],
+  [{update_reason:'missing_reading'},'使用后尚无有效读数，待正常周期更新'],
+  [{update_reason:'running'},'任务运行中，按周期更新'],
+  [{fixed:true,update_reason:'fixed'},'按固定设置周期更新'],
+  [{query_state:'pending'},'已纳入本轮，待后续采集接续'],
+  [{native:true,profile:null,last_used_at:null,usage_pending:null},'原生 Codex 按正常周期更新'],
+]) {
+  ui.renderQuotaAccounts({codex:{accounts:[{...cycleAccount,quota_updates:[{...usageOwner,...changed},otherOwner]}]}});
+  const cell=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used').cells[3];
+  const inline=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join(' ');
+  assert(inline.includes((changed.native ? 'alpha / 原生 Codex · ' : 'alpha / work · ')+expected));
+  assert(inline.includes('beta / work · 读数已覆盖最近使用'));
+  const opened=cell.children.find(n=>n.tagName==='DETAILS').textContent;
+  if(changed.eligibility_error) assert(opened.includes(changed.eligibility_error));
+  for(const text of ['来源机器：beta','该来源上次有效读数','正常采集间隔 30 分钟','legacy 未提供本轮按使用更新的范围']) assert(opened.includes(text),text);
+}
 Date.now=realNow;
 const original=JSON.stringify(data);
 const rows=()=>table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId);

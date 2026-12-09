@@ -356,6 +356,39 @@ class QuotaApplicabilityTests(unittest.TestCase):
             result = server.QUOTA_VIEW.live_from_admission(admission)
         self.assertEqual(result["codex"]["accounts"][0]["seven_day_used_pct"], 80)
 
+    def test_snapshot_updates_stay_on_their_account_machine_and_profile(self):
+        from agent_monitor.runtime import hub
+        from types import SimpleNamespace
+        previous = (self.now - timedelta(hours=3)).isoformat()
+        policy = dict(profile="work", eligible=True, fixed=False, follow_running=False,
+                      follow_used=True, disabled=False, usage_pending=True, last_used_at=self.now.isoformat(),
+                      running_tasks=0, interval_seconds=3600, update_reason="after_use")
+        paused = self.entry(account_profile="work", five_hour_pct=7, seven_day_pct=8, quota_update=policy,
+                            quota_observation={"source": "active_query", "observed_at": previous},
+                            refresh_attempted_at=self.now.isoformat(), refresh_error="原机器暂停", query_state="paused")
+        latest = self.entry(seven_day_pct=15, quota_update=dict(policy, native=True, profile=None, follow_used=False,
+                            usage_pending=None, last_used_at=None, running_tasks=None, update_reason="native_schedule"))
+        collision = dict(paused, account_label="other@example.test", quota_update=dict(policy, eligible=False,
+                         disabled=None, eligibility_error="停用状态未核实"), refresh_error=None, query_state=None)
+        def source(host, block):
+            return SimpleNamespace(host=host, meta={"rate_limits": {"codex": block}})
+        legacy = dict(latest, quota_update=None)
+        admission = SimpleNamespace(admitted=[source("fresh", latest), source("blocked", {"managed_accounts": [paused, collision]}),
+                                              source("legacy", legacy)])
+        with mock.patch.object(hub.hub_config, "enabled", return_value=False):
+            rows = server.QUOTA_VIEW.live_from_admission(admission)["codex"]["accounts"]
+        row = next(account for account in rows if account["account_label"] == self.account.label)
+        self.assertEqual((row["reading_from"], row["seven_day_used_pct"]), ("fresh", 15))
+        blocked, fresh = row["quota_updates"]
+        self.assertEqual((blocked["machine"], blocked["profile"], blocked["observed_at"], blocked["reason"],
+                          blocked["update_reason"]), ("blocked", "work", previous, "原机器暂停", "after_use"))
+        self.assertEqual((fresh["machine"], fresh["native"], fresh["profile"], fresh["usage_pending"], fresh["query_state"]),
+                         ("fresh", True, None, None, None))
+        other = next(account["quota_updates"] for account in rows if account["account_label"] == "other@example.test")
+        self.assertEqual(len(other), 1)
+        self.assertEqual((other[0]["machine"], other[0]["disabled"], other[0]["eligibility_error"], other[0]["reason"]),
+                         ("blocked", None, "停用状态未核实", None))
+
     def test_new_user_confirmation_wins_over_remote_recovery_for_older_confirmation(self):
         older = {"state": "no_subscription", "source": "user_confirmed", "confirmed_at": self.confirmed,
                  "restored_at": (self.now + timedelta(seconds=1)).isoformat()}

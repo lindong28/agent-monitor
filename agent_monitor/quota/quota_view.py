@@ -168,6 +168,40 @@ def account_entry(block, machines, self_machine=None, reading_from=None):
     }
 
 
+def codex_quota_update(block, machine, evidence):
+    """Keep scheduling and its observed outcome on the same machine/profile."""
+    policy = block.get("quota_update")
+    if not isinstance(policy, dict) or not identity_id(block) or not text(block.get("account_label")):
+        return None
+    profile = text(block.get("account_profile"))
+    native = policy.get("native") is True
+    if (text(policy.get("profile")) != profile or native != (profile is None)
+            or any(type(policy.get(key)) is not bool for key in ("eligible", "follow_used"))
+            or "disabled" not in policy or (policy["disabled"] is not None and type(policy["disabled"]) is not bool)
+            or (not native and type(policy.get("usage_pending")) is not bool)):
+        return None
+    update = {key: policy[key] for key in ("eligible", "disabled", "follow_used")}
+    update.update(native=native, usage_pending=None if native else policy["usage_pending"])
+    for key in ("fixed", "follow_running"):
+        if type(policy.get(key)) is bool:
+            update[key] = policy[key]
+    for key in ("running_tasks", "interval_seconds"):
+        if type(policy.get(key)) is int and policy[key] >= 0:
+            update[key] = policy[key]
+    skip = block.get("refresh_skip")
+    read_at = None
+    if (evidence and quota_applicability.codex_observation_rank(block) > 0
+            and any((pct := quota_number(block.get(key))) is not None and 0 <= pct <= 100
+                    for key in ("five_hour_pct", "seven_day_pct"))):
+        read_at = evidence.get("observed_at")
+    return {**update, "machine": machine, "profile": profile,
+            "update_reason": text(policy.get("update_reason")), "eligibility_error": text(policy.get("eligibility_error")),
+            "last_used_at": text(policy.get("last_used_at")), "usage_error": text(policy.get("usage_error")),
+            "observed_at": read_at, "query_state": text(block.get("query_state")),
+            "attempted_at": text(block.get("refresh_attempted_at")), "reason": text(block.get("refresh_error")),
+            "skip_checked_at": text(skip.get("checked_at")) if isinstance(skip, dict) else None}
+
+
 def self_machine_name(admission):
     """Which declared machine is this one, via the config's own accessor.
 
@@ -384,9 +418,10 @@ class QuotaView:
                 if not isinstance(block, dict):
                     continue
                 evidence = quota_applicability.observation(block.get("quota_observation"))
+                update = codex_quota_update(block, current.host, evidence) if provider == "codex" else None
                 updated_at = parse_observed_at(evidence["observed_at"] if evidence and evidence["observed_at"] else block.get("updated_at"))
                 if updated_at is None:
-                    if not (identity_id(block) and (refresh_error or provider == "claude" or block.get("account_profile"))):
+                    if not (identity_id(block) and (update or refresh_error or provider == "claude" or block.get("account_profile"))):
                         continue
                     # A failed quota request does not sign the current account out.
                     # Keep its presence so account memory can supply an older value.
@@ -405,6 +440,7 @@ class QuotaView:
                         # the number in front of the reader belongs to.
                         "latest_host": current.host,
                         "machines": [current.host],
+                        "quota_updates": [],
                         "confirmations": [],
                         "failures": [],
                     }
@@ -423,6 +459,8 @@ class QuotaView:
                         bucket["latest"] = (updated_at, block)
                         bucket["latest_host"] = current.host
                 bucket = buckets[key]
+                if update is not None:
+                    bucket["quota_updates"].append(update)
                 note = quota_applicability.confirmation(block.get("subscription_confirmation"))
                 if note:
                     bucket["confirmations"].append(note)
@@ -444,6 +482,8 @@ class QuotaView:
                 for bucket in ordered
             ]
             for entry, bucket in zip(entries, ordered):
+                if bucket["quota_updates"]:
+                    entry["quota_updates"] = sorted(bucket["quota_updates"], key=lambda row: (row["machine"], row["profile"] or ""))
                 if bucket["confirmations"]:
                     entry["subscription_confirmation"] = max(bucket["confirmations"], key=quota_applicability.confirmation_time)
                 if any(failure.get("http_status") == 403 for failure in bucket["failures"] if isinstance(failure, dict)):

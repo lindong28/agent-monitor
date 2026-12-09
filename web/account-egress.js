@@ -17,8 +17,9 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const sending = Array.isArray(targets) && ["batch-start", "batch-retry"].includes(payload.approval_action);
   const needsApproval = Boolean(payload.approval_action);
   const hasRenewals = payload.approval_action === "quota-settings" && targets?.some(account => account.renewal);
-  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
+  const followUsed = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-used");
   const followRunning = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-running");
+  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : followUsed || followRunning ? "保存自动查询设置" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
   const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
   let receipt = null, deadline = null, expiryTimer, retryTimer;
   let retryAt = 0;
@@ -60,14 +61,18 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     if (["refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {
       const settings = payload.approval_action === "quota-settings";
       const fixed = settings ? targets.filter(account => account.fixed) : targets;
-      dialog.append(node("p", settings
-        ? (followRunning
-          ? `将按页面所示周期自动查询这台机器上现在及以后注册的、正在运行 codex-account 任务的账号，直到关闭跟随。任务退出后停止跟随；以下 ${fixed.length} 个固定勾选账号仍会持续查询。不会发送消息：`
-          : `将持续为以下 ${fixed.length} 个账号按页面所示周期查询配额，直到取消勾选。新发现或身份变化的账号不会自动加入；不会发送消息：`)
+      if (followUsed) {
+        dialog.append(node("p", "将启用「按使用和窗口变化更新配额」。这台机器上现在和以后注册的账号有使用记录时，持续使用按正常周期查询，短任务退出后仍会补齐读数，已知配额窗口重置后再取新值。停用的账号跳过，已有暂停仍受保护。可在自动刷新设置中关闭。"));
+      }
+      if (followRunning) {
+        dialog.append(node("p", "将按页面所示周期自动查询这台机器上现在及以后注册的、正在运行 codex-account 任务的账号。最后一个任务退出后停止按运行状态跟随。"));
+      }
+      if (!settings || fixed.length || !(followUsed || followRunning)) dialog.append(node("p", settings
+        ? `将持续为以下 ${fixed.length} 个账号按固定设置的周期查询配额，直到取消勾选。不会发送消息。`
         : `本次将逐个查询以下 ${targets.length} 个账号的配额，不发送消息：`));
       const identities = node("ul", undefined, "account-egress-identities");
       for (const account of fixed) identities.append(node("li", `${account.email}（${account.account_id}）`));
-      dialog.append(identities);
+      if (fixed.length) dialog.append(identities);
       const replacements = settings ? targets.filter(account => account.replacement) : [];
       if (replacements.length) {
         dialog.append(node("p", "以下账号定时查询遇到 401 token_revoked 后，如原位置已有同账号的新凭据，允许沿已核实的配额出口检查一次。有效读数保存后解除账号暂停。可在自动刷新中撤销。"));

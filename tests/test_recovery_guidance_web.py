@@ -71,6 +71,7 @@ async function render(changes={}, error=false) {
     ['enabled','insufficient_evidence',/原暂停.*证据不足/],
     ['enabled','conditions_changed',/复查条件.*变化/],
     ['enabled','not_selected',/未参加自动查询/],
+    ['enabled','used_recovery_not_authorized',/受暂停保护/],
     ['enabled','follow_running',/随账号的运行状态安排/],
     ['enabled','spent',/复查机会已使用/],
     ['unknown','conditions_changed',/授权状态未核实/],

@@ -59,7 +59,7 @@
           <p class="scope-note">金额来自日志记录或估算，不是服务商账单。</p>
           <div class="table-wrap" tabindex="0" role="region" aria-label="数据源与查看入口"><table class="guide-source-table"><thead><tr><th>数据源</th><th>提供什么</th><th>查看入口</th></tr></thead><tbody>
             <tr><th>Claude Code / Codex</th><td data-label="提供什么">本地日志采集出的 token、估算成本和留存会话。采集前已删除的日志无法恢复。</td><td data-label="查看入口"><a href="/explore">透视归因</a> · <a href="/sessions">会话明细</a></td></tr>
-            <tr><th>服务商账号</th><td data-label="提供什么">账号的 5 小时和 7 天配额窗口及查询时间。采集失败保留旧读数，页面日期不改变配额窗口。</td><td data-label="查看入口"><a href="/#quota-explorer">配额与账号</a></td></tr>
+            <tr><th>服务商账号</th><td data-label="提供什么">账号的 5 小时和 7 天配额窗口及查询时间。采集失败保留旧读数，页面日期不改变配额窗口。可在原机器的自动刷新设置中启用「按使用和窗口变化更新配额」。持续使用时按正常周期查询，短任务退出后仍会补齐读数，已知窗口重置后再取新值。停用或暂停时保留上次读数，首页可查看每台机器的原因。</td><td data-label="查看入口"><a href="/#quota-explorer">配额与账号</a> · <a href="/collection#quota-diagnostics">自动刷新与诊断</a></td></tr>
             <tr><th>服务端网络</th><td data-label="提供什么">运行 Web 服务的主机出口与网络诊断，不是浏览器设备的网络。</td><td data-label="查看入口"><a href="/network">检测主机与结果</a></td></tr>
           </tbody></table></div>
         </section>

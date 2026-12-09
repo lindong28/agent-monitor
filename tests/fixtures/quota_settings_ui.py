@@ -21,6 +21,7 @@ def main():
     parser.add_argument('--vendor', type=Path, required=True)
     parser.add_argument('--automatic-egress', action='store_true')
     parser.add_argument('--paused-recovery', action='store_true')
+    parser.add_argument('--periodic-use', action='store_true')
     args = parser.parse_args()
     sys.addaudithook(source_guard)
     try:
@@ -72,6 +73,18 @@ def main():
     rows = [dict(account_state='known', account_id='workspace', account_label=name+'@example.test',
                  updated_at=observed, five_hour_used_pct=12, seven_day_used_pct=23,
                  machines=[machine.name], presence='in_use') for name in ('alpha', 'beta')]
+    if args.periodic_use:
+        recent = '2026-11-03T04:00:00+00:00'
+        used = {'machine': machine.name, 'profile': 'alpha', 'follow_used': True, 'usage_pending': True,
+                'eligible': True, 'disabled': False, 'last_used_at': recent, 'observed_at': observed,
+                'running_tasks': 0, 'interval_seconds': 3600, 'update_reason': 'after_use'}
+        rows[0].update(machines=[machine.name, 'other-machine'], reading_from='other-machine', updated_at=recent,
+                       quota_observation={'source': 'active_query', 'observed_at': recent},
+                       quota_updates=[used, dict(used, machine='other-machine', usage_pending=False,
+                                                eligible=False, observed_at=recent, update_reason=None)])
+        rows[1].update(reading_from=machine.name, quota_observation={'source': 'active_query', 'observed_at': observed},
+                       quota_updates=[dict(used, profile='beta', update_reason='window_reset', query_state='paused',
+                                           reason='fixture 暂停', attempted_at=recent)])
     overview = dict(today={'cost_usd': 12}, week={'cost_usd': 34}, range={'cost_usd': 56, 'total_tokens': 100},
                     rate_limits={'claude': {'accounts': []}, 'codex': {'accounts': rows}},
                     daily_cost_30d=[], top_projects_week=[], model_mix_month=[], sync=sync)

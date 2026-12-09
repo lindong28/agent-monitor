@@ -478,6 +478,15 @@
       const explanation = document.createElement("p");
       explanation.textContent = "任务运行期间按上述周期查询，最后一个任务退出后停止跟随。下列固定勾选的账号退出后仍会查询。只检测新版启动器登记的任务。";
       form.append(explanation);
+      if (typeof value.follow_used === "boolean") {
+        const used = document.createElement("input"), label = document.createElement("label"), line = document.createElement("p");
+        used.type = "checkbox"; used.dataset.followUsed = ""; used.checked = value.follow_used;
+        label.append(used, document.createTextNode(" 按使用和窗口变化更新配额"));
+        line.appendChild(label); form.appendChild(line);
+        const scope = document.createElement("p");
+        scope.textContent = "这台机器上现在和以后注册的账号有使用记录时生效。持续使用按正常周期更新，短任务退出后仍会补齐读数，已知配额窗口重置后再取新值。其余时间保留上次可信读数。停用的账号跳过，已暂停的查询按原规则恢复。";
+        form.appendChild(scope);
+      }
       const renewalHelp = document.createElement("p");
       renewalHelp.textContent = "可为指定账号授权自动续期。该账号自动查询遇到 token_expired 时，系统可用同一凭据来源和已核实的出口刷新一次认证，保存同身份凭据后复验一次配额。失败时保留暂停，可在此撤销授权。";
       if (value.unavailable_renewals) {
@@ -495,7 +504,9 @@
         label.appendChild(checkbox);
         const running = Number(row.running_tasks || 0);
         const activity = running ? `${running} 个任务运行中` : "未检测到运行任务";
-        const following = value.follow_running && running ? " · 自动跟随中" : "";
+        const following = row.disabled === null ? " · 停用状态未核实，跳过" : row.disabled ? " · 已停用，跳过"
+          : value.follow_running && running ? " · 自动跟随中"
+          : row.usage_pending ? " · " + (pendingReason(row.usage_pending_reason) || "使用后的读数待更新") : "";
         label.appendChild(document.createTextNode(` ${row.account_label} · ${row.profile} — ${activity}${following}`));
         if (row.activity_checked_at) {
           const observed = document.createElement("small");
@@ -529,7 +540,7 @@
         }
       }
       if (!value.accounts.length) {
-        const empty = document.createElement("p"); empty.textContent = "这台机器尚未发现额外登录账号；开启跟随后，新注册账号运行任务时也会加入。"; form.append(empty);
+        const empty = document.createElement("p"); empty.textContent = "这台机器尚未发现额外登录账号。上方选项同样适用于以后注册的账号。"; form.append(empty);
       }
       save.hidden = false;
     }
@@ -548,28 +559,30 @@
       const selected = Array.from(form.querySelectorAll("input[data-quota-profile]:checked")).map(node => node.value).sort();
       const previous = state.accounts.filter(row => row.enabled).map(row => row.key).sort();
       const follow_running = form.querySelector("[data-follow-running]").checked;
+      const usedControl = form.querySelector("[data-follow-used]");
+      const follow_used = usedControl?.checked;
       const renewals = Array.from(form.querySelectorAll("[data-quota-renewal]:checked"), node => node.value).sort();
       const previousRenewals = state.accounts.filter(row => row.renewal_enabled).map(row => row.renewal_key).sort();
       const replacements = Array.from(form.querySelectorAll("[data-quota-replacement]:checked"), node => node.value).sort();
       const previousChecks = state.accounts.filter(row => row.replacement_enabled).map(row => row.renewal_key).sort();
       if (!state.unavailable_replacements && JSON.stringify(replacements) === JSON.stringify(previousChecks)
-          && !state.unavailable_renewals && follow_running === Boolean(state.follow_running) && JSON.stringify(selected) === JSON.stringify(previous)
+          && !state.unavailable_renewals && follow_running === Boolean(state.follow_running) && follow_used === state.follow_used && JSON.stringify(selected) === JSON.stringify(previous)
           && JSON.stringify(renewals) === JSON.stringify(previousRenewals)) { notice.textContent = "设置未变化。"; return; }
       busy = true; read.disabled = save.disabled = true;
       let submitted = false;
       try {
         let confirmation;
-        if (selected.some(key => !previous.includes(key)) || (follow_running && !state.follow_running)
+        if (selected.some(key => !previous.includes(key)) || (follow_running && !state.follow_running) || (follow_used && !state.follow_used)
             || renewals.some(key => !previousRenewals.includes(key)) || replacements.some(key => !previousChecks.includes(key))) {
           const rows = state.accounts.filter(row => selected.includes(row.key) || renewals.includes(row.renewal_key) || replacements.includes(row.renewal_key));
           confirmation = await window.AgentMonitor.previewUpstream?.(
             rows.map(row => ({email: row.account_label, account_id: row.account_id, profile: row.profile,
               fixed: selected.includes(row.key), renewal: renewals.includes(row.renewal_key), replacement: replacements.includes(row.renewal_key)})),
-            {approval_action: "quota-settings", approval_scope: [machine, ...selected, ...(follow_running ? ["follow-running"] : []), ...renewals.map(key => "renew:" + key), ...replacements.map(key => "replace:" + key)], approval_expected: state.revision, approval_machine: machine});
+            {approval_action: "quota-settings", approval_scope: [machine, ...selected, ...(follow_running ? ["follow-running"] : []), ...(follow_used ? ["follow-used"] : []), ...renewals.map(key => "renew:" + key), ...replacements.map(key => "replace:" + key)], approval_expected: state.revision, approval_machine: machine});
           if (!confirmation) { notice.textContent = "已取消，设置未改变。"; return; }
         }
         submitted = true;
-        render(await request({method: "POST", body: JSON.stringify({machine, revision: state.revision, selected, follow_running, renewals, replacements, confirmation})}));
+        render(await request({method: "POST", body: JSON.stringify({machine, revision: state.revision, selected, follow_running, follow_used, renewals, replacements, confirmation})}));
         notice.textContent = `设置已保存。${renewals.length} 个账号已授权自动续期，${replacements.length} 个账号已授权替换凭据复验。关闭查询或撤销续期后，已发出的请求会完成。`;
       } catch (error) {
         notice.textContent = submitted && !error.rejected ? "保存结果未确认；请先更新设置状态，勿重复提交。" : error.message;
@@ -893,6 +906,7 @@
     if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
     if (policy.state === "not_selected") return ["此账号未参加自动查询", "当前设置会保留暂停。要启用，请在“采集与诊断 → 自动刷新”展开原机器，选择此账号并保存。"];
     const due = Number.isFinite(policy.due_at) ? `最早复查时间为 ${when(policy.due_at * 1000)}。` : "";
+    if (policy.state === "used_recovery_not_authorized") return ["新使用的配额查询受暂停保护", "按使用更新配额的设置只允许正常查询。本次暂停需另行处理，请核对原机器、账号和出口，再从恢复卡继续。"];
     if (policy.state === "follow_running") return ["复查随账号的运行状态安排", due + "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
     if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
     if (policy.grant === "disabled") return ["本机未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
@@ -2684,6 +2698,32 @@
     return `${Math.floor(elapsed / 86400000)} 天前`;
   }
 
+  function pendingReason(reason) {
+    return {after_use: "最近使用尚未被读数覆盖", window_reset: "已到配额窗口重置时间", missing_reading: "使用后尚无有效读数"}[reason];
+  }
+
+  function quotaCycleStatus(update) {
+    if (update.disabled === null || update.eligibility_error) return "采集资格未核实，跳过";
+    if (update.disabled) return "已停用，跳过";
+    if (update.eligible) {
+      if (update.query_state === "paused") return "在查询范围内，最近采集受暂停保护";
+      if (update.query_state === "skipped") return "在查询范围内，最近采集已跳过";
+      if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(update.query_state)) return "在查询范围内，最近采集未取得新读数";
+      if (update.query_state === "pending") return "已纳入本轮，待后续采集接续";
+      if (update.native) return "原生 Codex 按正常周期更新";
+      if (update.fixed) return "按固定设置周期更新";
+      if (update.update_reason === "running") return "任务运行中，按周期更新";
+      const why = pendingReason(update.update_reason);
+      if (why) return why + "，待正常周期更新";
+      if (update.usage_pending) return "使用后的读数待更新";
+      return "已纳入正常周期更新";
+    }
+    if (update.usage_pending) return update.follow_used ? "使用后的读数待更新，本次未纳入" : "使用后的读数待更新，未开启按使用更新";
+    if (update.usage_error) return "使用记录未核实";
+    if (update.last_used_at) return "读数已覆盖最近使用";
+    return update.follow_used ? "未记录需要更新的新使用" : "未纳入本轮更新";
+  }
+
   function quotaUpdatedCell(provider, account, stale, refreshNotice) {
     const cell = document.createElement("td");
     cell.className = "quota-updated-cell";
@@ -2764,10 +2804,42 @@
       node.textContent = text;
       cell.appendChild(node);
     };
+    if (provider.key === "codex" && quotaPresence(account) === "in_use") {
+      const updates = Array.isArray(account.quota_updates) ? account.quota_updates : [];
+      const addDetail = text => {
+        const item = document.createElement("span");
+        item.className = "quota-history-note"; item.textContent = text;
+        details.appendChild(item);
+      };
+      for (const update of updates) {
+        const owner = [update.machine, update.native ? "原生 Codex" : update.profile].filter(Boolean).join(" / ");
+        note(owner + " · " + quotaCycleStatus(update));
+        const facts = [owner];
+        if (pendingReason(update.update_reason)) facts.push(pendingReason(update.update_reason));
+        if (update.last_used_at) facts.push("最近使用 " + formatDate(update.last_used_at));
+        if (update.observed_at) facts.push("该来源上次有效读数 " + formatDate(update.observed_at));
+        else facts.push("该来源没有已核实的读数时间");
+        if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
+        if (update.skip_checked_at) facts.push("出口检查 " + formatDate(update.skip_checked_at));
+        if (update.interval_seconds > 0) facts.push(`正常采集间隔 ${Math.round(update.interval_seconds / 60)} 分钟`);
+        if (update.eligibility_error) facts.push(update.eligibility_error);
+        if (update.usage_error) facts.push(update.usage_error);
+        if (update.reason) facts.push("已记录的采集情况：" + update.reason);
+        if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号停用状态后等候正常采集");
+        else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
+        else if (update.eligible && update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
+        else if (update.eligible) facts.push("下一个正常采集周期核对原账号和出口后再更新");
+        else if (update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
+        addDetail(facts.join("；") + "。");
+      }
+      const coveredMachines = new Set(updates.map(update => update.machine));
+      const missing = (account.machines || []).filter(machine => !coveredMachines.has(machine));
+      if (missing.length) addDetail(missing.join("、") + " 未提供本轮按使用更新的范围。");
+    }
     if (stale && (quotaPresence(account) !== "remembered" || account.quota_source === "account_action")) {
       const age = document.createElement("span");
       age.className = "quota-history-note";
-      age.textContent = "读数已超过更新时限，可能早于一次登录变更；不代表当前剩余额度。";
+      age.textContent = "上次读数距今已超过 6 小时，期间可能发生使用或登录变更。实际采集周期由原机器设置决定。";
       details.appendChild(age);
     }
     const sourceUnavailable = (renderedQuotaRateLimits?.[provider.key]?.signed_out_machines || [])

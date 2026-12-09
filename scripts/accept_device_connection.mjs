@@ -132,7 +132,7 @@ async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortS
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
   const command = args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
-    args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-settings-only'] || args['automatic-egress-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['automatic-egress-only'] ? ['--automatic-egress'] : [])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
+    args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-settings-only'] || args['automatic-egress-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['automatic-egress-only'] ? ['--automatic-egress'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
   if (args['profile-recovery-only']) command.push('--profile-recovery');
   if (args['quota-actions-only'] || args['profile-recovery-only']) command.push('--overview','--vendor',args.vendor || path.join(repo,'web/vendor'));
   fixture=spawn(python,command,{env,cwd:repo,stdio:['ignore','pipe','pipe']});
@@ -432,6 +432,11 @@ try {
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);
     console.log('PASS: CN and unknown automatic skips, retained quota and local statistics, next-cycle guidance and independent check time; no provider execution.');
   } else if (args['quota-settings-only']) {
+    await until('source-specific updates',()=>read("document.querySelector('#quota-accounts')?.innerText.includes('fixture-machine / alpha · 最近使用尚未被读数覆盖')"));
+    assert.match(await read("document.querySelector('#quota-accounts').innerText"),/other-machine \/ alpha · 读数已覆盖最近使用/);
+    const pausedRow = '#quota-accounts tr[data-account-label*="beta@example.test"]';
+    await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow}').innerText.includes('已到配额窗口重置时间')`);
+    assert.match(await read(`document.querySelector('${pausedRow}').innerText`),/fixture 暂停/);
     await click('a[data-collection-link]',"!!document.querySelector('#quota-auto-settings')");
     await until('quota settings entry',()=>read("!!document.querySelector('[data-quota-settings-machine]')"));
     await click('#quota-auto-settings > summary',"document.querySelector('#quota-auto-settings').open");
@@ -539,7 +544,28 @@ try {
     assert.equal(await read(`document.querySelector('${group} [data-follow-running]').checkVisibility()`),true);
     await bt('screenshot',path.join(root,'quota-settings-empty.png'));
 
-    console.log('PASS: full dashboard settings, separate per-source renewal grant, cancellation and local revocation, exact enrollment persistence, new profile exclusion, polling preservation, disable/reload; no provider execution.');
+    const used = group+' [data-follow-used]';
+    const savedSettings = () => JSON.parse(fs.readFileSync(path.join(root,'state/quota-settings.json'),'utf8'));
+    assert.equal(await read(`document.querySelector('${used}').checked`),false);
+    await click(used,`document.querySelector('${used}').checked`);
+    await click(save,"!!document.querySelector('dialog[open]')");
+    await until('use scope preview',()=>read("!document.querySelector('dialog.account-egress-dialog .btn-primary').disabled"));
+    const consent = await read("document.querySelector('dialog.account-egress-dialog').innerText");
+    for (const scope of ['短任务退出后','已知配额窗口重置','已有暂停']) assert.ok(consent.includes(scope));
+    await click('dialog.account-egress-dialog button:not(.btn-primary)',"!document.querySelector('dialog.account-egress-dialog')");
+    assert.equal(savedSettings().follow_used,false);
+    await click(save,"!!document.querySelector('dialog[open]')");
+    await until('use scope confirmation',()=>read("!document.querySelector('dialog.account-egress-dialog .btn-primary').disabled"));
+    await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${group} [role="status"]').textContent.includes('设置已保存')`);
+    assert.equal(savedSettings().follow_used,true);
+    assert.equal(savedSettings().follow_running,false);
+    const beforeRevoke = await stats();
+    await click(used,`!document.querySelector('${used}').checked`);
+    await click(save,`document.querySelector('${group} [role="status"]').textContent.includes('设置已保存')`);
+    assert.equal(savedSettings().follow_used,false);
+    assert.equal((await stats()).previews,beforeRevoke.previews);
+    assert.equal((await stats()).provider_requests,0);
+    console.log('PASS: per-source usage and window status, usage opt-in with preview and local revoke, full dashboard settings, separate per-source renewal grant, cancellation and local revocation, exact enrollment persistence, new profile exclusion, polling preservation, disable/reload; no provider execution.');
   } else if (args['dashboard-only']) {
     await until('overview data',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));
     assert.doesNotMatch(await read('document.body.innerText'),/前往 Hub|到 Hub|统计来自 Hub/);
