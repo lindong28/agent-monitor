@@ -104,6 +104,36 @@
       `${listed}的较新记录尚未计入，当前金额小计可能不完整。`;
   }
 
+  function renderSourceDiagnostics(statistics) {
+    const total = statistics.source_error_count;
+    const summary = Number.isInteger(total) && total >= 0
+      ? `本次快照报告 ${integer(total)} 条源错误`
+      : "本次快照的源错误条数未提供";
+    const descriptions = {
+      child_counter_baseline: "Codex 子会话的起始用量无法核实。已能测量的后续增量继续计入。原机在子会话记录补齐或采集器支持其计数方式后复查。",
+      unresolved_ancestor: "Codex 会话引用的历史记录缺失或有多个匹配。原机找到唯一匹配的原始记录后可重新核算受影响的用量。",
+      missing_fork_cutoff: "旧 Codex 会话缺少从父会话复制到哪里的信息。原机需要带有复制截止位置的原始记录才能区分继承用量和新增用量。",
+      conflicting_usage: "同一请求留下相互矛盾的用量记录。需要原机有可核实且一致的记录，才能确认这部分用量。",
+      other: "其他用量来源异常，需由该机维护者核对本机诊断。",
+    };
+    const counts = statistics.source_error_counts;
+    const lines = Object.entries(descriptions)
+      .filter(([key]) => Number.isSafeInteger(counts?.[key]) && counts[key] > 0)
+      .map(([key, description]) => `<li><strong>${integer(counts[key])} 条</strong> · ${description}</li>`);
+    const unknown = counts == null && total !== 0;
+    const inspect = unknown || counts?.other > 0
+      ? "<p>如需逐条核对，可由该机维护者运行 <code>agent-monitor rollup --check</code>，这会重新扫描本机源文件。</p>"
+      : "";
+    const blocked = statistics.blocked_source_count;
+    const blockedDetail = Number.isSafeInteger(blocked) && blocked > 0
+      ? `<p>另有 ${integer(blocked)} 个来源的项目归属有待确认，这些用量已计入模型和 Agent 合计，按项目查看时可能缺少相应记录。该机维护者可用 <code>agent-monitor rollup blockers</code> 查看待确认的项目映射。</p>`
+      : "";
+    return `<p>${summary}。这是源诊断条数，不是失败调用次数或缺失用量条数。</p>`
+      + (lines.length ? `<ul>${lines.join("")}</ul>` : "")
+      + (unknown ? "<p>本次快照尚未提供原因分类。下一份带分类的原机快照到达后会显示明细。</p>" : "")
+      + blockedDetail + inspect;
+  }
+
   function renderMachineStatus(machine, expanded = false) {
     const chips = [];
     const refreshAttemptFailed = ["failure", "malformed_result"].includes(machine.last_attempt_outcome);
@@ -167,10 +197,7 @@
       consequence = "数据已更新，另有提示，见采集详情。";
     }
     if (incompleteScan) consequence += `${consequence ? " " : ""}已采集数据保留；该快照的源扫描不完整，统计可能不完整。`;
-    const errorCount = machine.statistics?.source_error_count;
-    const scanDetail = incompleteScan
-      ? `<p>${Number.isInteger(errorCount) && errorCount >= 0 ? `本次快照报告 ${integer(errorCount)} 条源错误` : "本次快照的源错误条数未提供"}；这是源诊断条数，不是失败调用次数或缺失用量条数。</p><p>需要核对完整统计时，请由该机维护者运行 <code>agent-monitor rollup --check</code> 查看本机源诊断（会重新扫描源文件）。按具体错误处理后，再核对此处的新快照时间与源扫描状态；仅重新读取本页不会补回源记录。</p>`
-      : "";
+    const scanDetail = incompleteScan ? renderSourceDiagnostics(machine.statistics) : "";
     const consequenceElement = consequence
       ? `<div class="sync-machine-reason">${escapeHtml(consequence)}</div>`
       : "";

@@ -575,6 +575,21 @@ assert(partial.includes(stamp));
 assert.match(partial,/agent-monitor rollup --check/);
 assert.match(nodes['#sync-summary'].textContent,/需要关注/);
 assert.match(nodes['#refresh-status'].textContent,/部分机器需关注/);
+assert.match(partial,/尚未提供原因分类/);
+const classified=render({...base,statistics:{...base.statistics,source_error_count:7,
+  blocked_source_count:2,source_error_counts:{
+    child_counter_baseline:3,unresolved_ancestor:1,missing_fork_cutoff:2,conflicting_usage:1}}});
+assert.match(classified,/3 条<\/strong> · Codex 子会话的起始用量/);
+assert.match(classified,/1 条<\/strong> · Codex 会话引用的历史记录/);
+assert.match(classified,/2 条<\/strong> · 旧 Codex 会话/);
+assert.match(classified,/1 条<\/strong> · 同一请求/);
+assert.match(classified,/另有 2 个来源的项目归属/);
+assert.match(classified,/agent-monitor rollup blockers/);
+assert.doesNotMatch(classified,/rollup --check|尚未提供原因分类/);
+const unclassified=render({...base,statistics:{...base.statistics,source_error_count:1,
+  source_error_counts:{other:1}}});
+assert.match(unclassified,/其他用量来源异常/);
+assert.match(unclassified,/rollup --check/);
 const failed=render({...base,availability:'unreachable',reason:'saved transport diagnostic'});
 assert.match(failed,/刷新失败/);assert.match(failed,/源扫描不完整/);
 assert.match(failed,/saved transport diagnostic/);
