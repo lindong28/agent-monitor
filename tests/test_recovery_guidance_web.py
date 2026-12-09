@@ -59,6 +59,48 @@ async function render(changes={}, error=false) {
   assert.equal(all(p).filter(n=>n.tag==='button' && n.className.includes('btn-primary') && !n.hidden).length,1,'one recommended action');
 
   assert.match(visibleText(p),/配额读取失败，需要一次受控检查/);
+  const policy = (grant, state, extra={}) => ({transport_recheck:{grant,state,...extra}});
+  const transportPause = {...base.pause,failure:{...base.pause.failure,official_quota_transport:true,
+    transport_credential_sha256:'private-credential-digest',quota_egress_sha256:'private-egress-digest'}};
+  assert.doesNotMatch(visibleText(await render({pause:transportPause})),/定时复查已授权|等待.*正常采集周期/);
+  const callsBeforePolicy = calls.length;
+  const approvalsBeforePolicy = confirmationRequests;
+  for (const [grant,state,status] of [
+    ['enabled','awaiting_cycle',/等待.*正常采集周期/],
+    ['disabled','disabled',/未授权定时复查/],
+    ['enabled','insufficient_evidence',/原暂停.*证据不足/],
+    ['enabled','conditions_changed',/复查条件.*变化/],
+    ['enabled','spent',/复查机会已使用/],
+    ['unknown','conditions_changed',/授权状态未核实/],
+  ]) {
+    const panel = await render({pause:transportPause,...policy(grant,state,{due_at:1797000000})});
+    assert.match(visibleText(panel), status);
+    assert.match(panel.textContent,/fixture-host.*agent-monitor quota-transport-policy status/);
+    assert.match(panel.textContent,/agent-monitor quota-transport-policy revoke/);
+    assert.doesNotMatch(panel.textContent,/private-credential-digest|private-egress-digest/);
+    if (state==='awaiting_cycle') {
+      assert.match(visibleText(panel),/最早/);
+      assert.equal(all(panel).find(n=>n.className?.includes('btn-primary') && !n.hidden)?.attrs['data-recovery-action'],'read');
+    }
+    if (state==='spent') assert.doesNotMatch(visibleText(panel),/定时复查未完成/);
+    await all(panel).find(n=>n.textContent==='复制诊断信息' && n.tag==='button').click();
+    assert.match(all(panel).find(n=>n.tag==='textarea').value,status);
+  }
+  const receipt={request:{mode:'temporary_quota_transport',pause_id:base.pause.id,
+    account_id:base.account.account_id,account_label:base.account.account_label},ok:false};
+  const used=await render({pause:{...transportPause,probe_attempt:{id:'used'}},
+    ...policy('enabled','spent'),last_recovery:receipt});
+  assert.match(visibleText(used),/定时复查未完成/);
+  assert.match(visibleText(used),/复制诊断信息.*维护者/);
+  assert.match(visibleText(used),/fixture-host · fixture@example.test · 未成功/);
+  const unrelated = await render({pause:transportPause,...policy('enabled','spent'),
+    last_recovery:{...receipt,pause_id:base.pause.id,request:{...receipt.request,pause_id:'other-pause'}}});
+  assert.doesNotMatch(visibleText(unrelated),/本次定时复查未完成/);
+  const recovered=await render({pause:null,last_recovery:{...receipt,ok:true}});
+  assert.match(visibleText(recovered),/定时复查.*已保存配额/);
+  assert.doesNotMatch(visibleText(recovered),/定时复查已授权/);
+  assert(calls.slice(callsBeforePolicy).every(([,method])=>method==='GET'));
+  assert.equal(confirmationRequests,approvalsBeforePolicy);
   const sent = await render({pause:{...base.pause, reason:"quotaReadFailed", source:{action:"send"}}});
   assert.match(visibleText(sent),/消息已完成，发送后的配额读取失败/);
   assert.match(visibleText(sent),/只补读该账号的配额/);

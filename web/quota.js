@@ -763,6 +763,10 @@
         action: "先打开“查看当前状态与恢复”，通过本次确认的出站路径只检查一次；若仍失败，需由 Agent Monitor 管理员核对该机器的账号、部署与上游认证。",
       };
     }
+    if (detail.official_quota_transport === true) {
+      return {key: "read_error", label: "配额读取失败", summary: "官方客户端读取配额时报告传输错误，原因未核实",
+        action: "打开“查看当前状态与恢复”，查看原机器的定时复查条件、检查结果或人工处理入口。"};
+    }
     if (detail.kind === "rpc_error" || detail.stage === "quota_read"
         || reason.includes("kind=rpc_error") || reason.includes("stage=quota_read")) {
       return {
@@ -880,6 +884,22 @@
       && !state.account?.account_quota_pause ? result : null;
   }
 
+  function transportRecheckCopy(policy, failed, when) {
+    const handoff = "请展开“技术详情与复制诊断”，将“复制诊断信息”的内容交给原机器的维护者核对账号、客户端和既定出口。";
+    if (policy.state === "spent") return failed
+      ? ["本次定时复查未完成", "暂停保留，本次机会已用完。" + handoff]
+      : ["本次暂停的复查机会已使用", "请更新状态核对结果。若仍暂停，" + handoff];
+    if (policy.grant === "unknown") return ["定时复查授权状态未核实", "请在原机器查看授权记录，再更新状态。"];
+    if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
+    if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
+    if (policy.grant === "disabled") return ["本机未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
+    if (policy.grant === "enabled" && policy.state === "awaiting_cycle") {
+      const due = Number.isFinite(policy.due_at) ? `最早复查时间为 ${when(policy.due_at * 1000)}。` : "";
+      return ["定时复查已授权，等待下一次正常采集周期", due + "轮到原账号时，系统会核对原凭据和出口，符合条件才查一次。配额保存后恢复，复查失败则继续暂停。"];
+    }
+    return ["定时复查条件未核实", "请在原机器查看授权并更新状态，保留本次暂停。"];
+  }
+
   function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
@@ -900,6 +920,11 @@
     const guidance = make("p");
     const target = make("p", "", "recovery-target");
     const result = make("p", "", "recovery-result");
+    const policyStatus = make("p");
+    const policyHelp = make("details");
+    policyHelp.hidden = policyStatus.hidden = true;
+    const policyCommand = make("p");
+    policyHelp.append(make("summary", "管理本机定时复查授权"), policyCommand);
     const actions = make("div", "", "codex-account-controls");
     const loginControls = make("div", "", "recovery-login-controls");
     loginControls.hidden = true;
@@ -946,7 +971,7 @@
     const technicalBody = make("div", "", "disclosure-body recovery-technical-body");
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
-    panel.append(title, guidance, target, result, loginControls, actions, effect, notice, networkReading, steps, technical);
+    panel.append(title, guidance, target, result, policyStatus, loginControls, actions, effect, notice, networkReading, steps, policyHelp, technical);
     let state = null, busy = false, pendingRequest = null, unrecordedRequest = null, refreshPending = false;
     let reviewingPause = null;
     let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
@@ -1011,7 +1036,13 @@
       }
     }
     function render(value) {
-      const a = value?.account || {}, pause = value?.pause, last = value?.last_recovery;
+      const a = value?.account || {}, pause = value?.pause;
+      let last = value?.last_recovery;
+      const scheduledResult = last?.request?.mode === "temporary_quota_transport";
+      if (scheduledResult && !last.request.machine) {
+        // Scheduled receipts are recorded locally on the status owner.
+        last = {...last, request:{...last.request, machine:value.machine}};
+      }
       const sharedPause = value?.shared_pause || (value?.pause_scope !== "account" && a.account_quota_pause ? pause : null);
       const layeredPause = Boolean(sharedPause && (value?.pause_scope === "account" ? pause : a.account_quota_pause));
       const settled = settledAccountQuota(value);
@@ -1148,7 +1179,28 @@
           guidance.textContent = "此账号的暂停记录无法读取。先修复状态记录，再更新状态；不能直接清除暂停。";
         }
       }
-      if (!["local-commit","auth-unresolved","failed","unreadable","identity","source-mismatch","upstream-auth","read-error","used"].includes(mode)) {
+      const policy = pause && !scoped && value?.pause_scope !== "account" ? value?.transport_recheck : null;
+      const policyPrimary = policy && ["used", "failed", "read-error", "paused"].includes(mode);
+      policyHelp.hidden = !policy && !scheduledResult;
+      policyStatus.hidden = true;
+      policyStatus.textContent = "";
+      policyCommand.textContent = "";
+      if (!policyHelp.hidden) {
+        const grant = ({enabled:"已授权", disabled:"未授权", unknown:"状态未核实"})[policy?.grant];
+        policyCommand.textContent = (grant ? `本机定时复查授权：${grant}。` : "")
+          + `在 ${value.machine} 运行 agent-monitor quota-transport-policy status 查看当前授权。`
+          + (policy?.grant === "disabled" ? "在已配置的成员机上，可运行 agent-monitor quota-transport-policy enable，允许以后每次符合条件的暂停复查一次。若此机仅导出数据，请交给管理它的 Hub 维护者办理。" : "")
+          + "要撤销后续定时复查，运行 agent-monitor quota-transport-policy revoke。";
+      }
+      if (policy) {
+        const copy = transportRecheckCopy(policy, scheduledResult && last?.ok === false && lastRequest.machine === value.machine && lastRequest.pause_id === pause.id, when);
+        if (policyPrimary) [title.textContent, guidance.textContent] = copy;
+        else {
+          policyStatus.hidden = false;
+          policyStatus.textContent = copy.join("。");
+        }
+      }
+      if (policyPrimary || !["local-commit","auth-unresolved","failed","unreadable","identity","source-mismatch","upstream-auth","read-error","used"].includes(mode)) {
         steps.hidden = true; help.textContent = "查看排查步骤";
       }
       target.textContent = value && mode !== "ready" ? `检查对象：${value.machine} · ${a.account_label || "账号未识别"}` : "";
@@ -1157,6 +1209,7 @@
       result.textContent = value ? (last
         ? `最近检查：${when(last.observed_at)} · ${checkedTarget} · ${last.ok ? "当次成功" : "未成功"}。当前状态以本卡片为准。`
         : `暂停记录：${when(pause?.at ? pause.at * 1000 : null)}。`) : "";
+      if (scheduledResult && last.ok) result.textContent += " 该次定时复查已保存配额。";
       if (last?.ok && last.authentication_recovery?.outcome === "quota_confirmed") {
         result.textContent += last.request?.mode === "verify_login"
           ? " 已使用保存的同账号凭据复验并保存配额，本次没有重新申请授权。"
@@ -1208,11 +1261,11 @@
       if (!reviewPause.hidden) {
         guidance.textContent = "原设备码轮询已经结束，原消息未发送，配额未读取。现有记录无法排除认证服务的共同故障。可先检查原设备出口，再核对这一笔共享暂停。";
       }
-      help.hidden = !reviewPause.hidden || !(mode === "account-blocked" && layeredPause) && !["send-failed", "local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
+      help.hidden = policyPrimary || !reviewPause.hidden || !(mode === "account-blocked" && layeredPause) && !["send-failed", "local-commit", "auth-unresolved", "failed", "unreadable", "identity", "source-mismatch", "upstream-auth", "read-error", "used"].includes(mode);
       resume.hidden = mode !== "ready" || !onContinue;
       read.disabled = busy;
       read.textContent = mode === "active" ? "更新进度" : "更新状态";
-      const primary = !reviewPause.hidden ? reviewPause : !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["send-failed","local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
+      const primary = policyPrimary ? read : !reviewPause.hidden ? reviewPause : !commit.hidden ? commit : !relogin.hidden ? relogin : mode === "account-blocked" && layeredPause ? help : renewAuth || ["replacement", "paused", "source-mismatch", "upstream-auth", "read-error"].includes(mode) ? probe : ["send-failed","local-commit","auth-unresolved","failed","unreadable","identity"].includes(mode) ? help : !resume.hidden ? resume : read;
       for (const button of [read,probe,relogin,commit,reviewPause,help,resume]) button.className = "btn" + (button === primary ? " btn-primary" : "");
       steps.replaceChildren();
       const list = make("ol");
@@ -1428,7 +1481,7 @@
       if (typeof message === "string" && !controller.signal.aborted) notice.textContent = message;
     });
     copy.addEventListener("click", async () => {
-      const text = ["Agent Monitor 恢复诊断", state ? "当前状态读取于 " + state.observed_at : "当前状态未核实；以下可能含历史记录", title.textContent, guidance.textContent, target.textContent, result.textContent, notice.textContent, context.textContent, details.textContent].join("\n\n");
+      const text = ["Agent Monitor 恢复诊断", state ? "当前状态读取于 " + state.observed_at : "当前状态未核实；以下可能含历史记录", title.textContent, guidance.textContent, policyStatus.textContent, target.textContent, result.textContent, policyCommand.textContent, notice.textContent, context.textContent, details.textContent].join("\n\n");
       report.value = text; report.hidden = true;
       try {
         if (!window.navigator?.clipboard?.writeText) throw new Error("clipboard unavailable");
