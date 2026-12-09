@@ -289,14 +289,18 @@
     return now - observed > QUOTA_STALE_MS ? "上次读数：" + result : result;
   }
 
-  function accountQuotaAssessment(provider, row) {
-    if (row.account_state !== "known" || (quotaPresence(row) !== "in_use" && row.quota_source !== "account_action")
-        || (row.quota_status && row.quota_status !== "current")) return "";
+  function accountQuotaObservedAt(provider, row) {
     const identified = provider.key === "codex" ? typeof row.account_label === "string" && row.account_label.trim() && namedCodexObservation(row)
       : row.quota_observation?.source === "active_query" || row.quota_observation?.source === "claude_statusline";
     const observedAt = row.quota_observation?.observed_at;
     const dated = compareQuotaTimes(observedAt, row.updated_at) === 0;
-    return quotaAssessment(row, identified && dated ? observedAt : null, row.quota_updates || []);
+    return identified && dated && Date.parse(observedAt) <= Date.now() ? observedAt : null;
+  }
+
+  function accountQuotaAssessment(provider, row) {
+    if (row.account_state !== "known" || (quotaPresence(row) !== "in_use" && row.quota_source !== "account_action")
+        || (row.quota_status && row.quota_status !== "current")) return "";
+    return quotaAssessment(row, accountQuotaObservedAt(provider, row), row.quota_updates || []);
   }
 
   function accountCardQuota(profile, rows) {
@@ -2784,12 +2788,16 @@
     }[reason];
   }
 
-  function quotaCycleStatus(update) {
+  function quotaCycleStatus(update, accountObservedAt) {
     if (update.disabled === null || update.eligibility_error) return "采集资格未核实，跳过";
     if (update.disabled) return "已停用，跳过";
     if (update.eligible) {
       if (update.query_state === "paused") return "在查询范围内，最近采集受暂停保护";
-      if (update.query_state === "skipped") return "在查询范围内，最近采集已跳过";
+      if (update.query_state === "skipped") {
+        const laterReading = compareQuotaTimes(accountObservedAt, update.skip_checked_at) > 0;
+        const outcome = laterReading ? "账号此后已有新读数" : "等待本来源下轮复查";
+        return `上次跳过，${outcome} · ${update.reason || "原因未记录"}`;
+      }
       if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(update.query_state)) return "在查询范围内，最近采集未取得新读数";
       if (update.query_state === "pending") return "已纳入本轮，待后续采集接续";
       if (update.native) return "原生 Codex 按正常周期更新";
@@ -2897,9 +2905,10 @@
         item.className = "quota-history-note"; item.textContent = text;
         details.appendChild(item);
       };
+      const observedAt = account.account_state === "known" && !historicalOnly ? accountQuotaObservedAt(provider, account) : null;
       for (const update of updates) {
         const owner = [update.machine, update.native ? "原生 Codex" : update.profile].filter(Boolean).join(" / ");
-        note(owner + " · " + quotaCycleStatus(update));
+        note(owner + " · " + quotaCycleStatus(update, observedAt));
         const facts = [owner];
         if (pendingReason(update.update_reason)) facts.push(pendingReason(update.update_reason));
         if (update.last_used_at) facts.push("最近使用 " + formatDate(update.last_used_at));

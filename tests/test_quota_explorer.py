@@ -543,7 +543,7 @@ const otherOwner={...usageOwner,machine:'beta',usage_pending:false,eligible:fals
 const cycleAccount={...account('used'),machines:['alpha','beta','legacy'],reading_from:'beta',quota_updates:[usageOwner,otherOwner]};
 for (const [changed,expected] of [
   [{},'使用后的读数待更新'],[{disabled:true},'已停用，跳过'],[{query_state:'paused'},'在查询范围内，最近采集受暂停保护'],
-  [{query_state:'skipped'},'在查询范围内，最近采集已跳过'],[{eligible:false,follow_used:false},'使用后的读数待更新，未开启按使用更新'],
+  [{query_state:'skipped'},'上次跳过，等待本来源下轮复查 · 原因未记录'],[{eligible:false,follow_used:false},'使用后的读数待更新，未开启按使用更新'],
   [{eligible:false,usage_pending:false,last_used_at:null,usage_error:'本机记录无法读取'},'使用记录未核实'],
   [{disabled:null,eligible:false,eligibility_error:'设置暂不可读'},'采集资格未核实，跳过'],
   [{update_reason:'window_reset'},'已到配额窗口重置时间，待正常周期更新'],
@@ -563,6 +563,28 @@ for (const [changed,expected] of [
   const opened=cell.children.find(n=>n.tagName==='DETAILS').textContent;
   if(changed.eligibility_error) assert(opened.includes(changed.eligibility_error));
   for(const text of ['来源机器：beta','该来源上次有效读数','正常采集间隔 30 分钟','legacy 未提供本轮按使用更新的范围']) assert(opened.includes(text),text);
+}
+const checkedAt='2026-10-16T11:57:00.123450Z';
+for (const [readAt,checked,change,hasLater] of [
+  ['2026-10-16T11:57:00.123451Z',checkedAt,{},true],
+  [checkedAt,checkedAt,{},false],
+  ['2026-10-16T11:50:00Z',checkedAt,{},false],
+  ['2026-10-16T11:58:00Z',null,{},false],
+  ['2026-10-16T11:58:00Z',checkedAt,{quota_status:'historical'},false],
+  ['2026-10-16T11:58:00Z',checkedAt,{unverified_session:true,quota_observation:null},false],
+  ['2026-10-16T11:58:00Z',checkedAt,{updated_at:'2026-10-16T11:59:00Z'},false],
+  ['2026-10-17T11:58:00Z',checkedAt,{},false],
+]) {
+  const reason='出口检查的有效期已过，本批自动查询已停止。';
+  const skip={...usageOwner,query_state:'skipped',skip_checked_at:checked,reason};
+  const row={...cycleAccount,updated_at:readAt,quota_observation:{source:'active_query',observed_at:readAt},
+    quota_updates:[skip,otherOwner],...change};
+  ui.renderQuotaAccounts({codex:{accounts:[row]}});
+  const cell=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used').cells[3];
+  const visible=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join(' ');
+  assert(visible.includes(reason),visible);
+  assert.equal(visible.includes('账号此后已有新读数'),hasLater,visible);
+  assert.equal(visible.includes('等待本来源下轮复查'),!hasLater,visible);
 }
 const selectedRead='2026-10-16T11:58:00Z', pastReset=(fixedNow-1000)/1000;
 for (const [change, expected, absent] of [
