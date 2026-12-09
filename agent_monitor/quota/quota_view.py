@@ -275,7 +275,7 @@ class QuotaView:
                 result, expected_delete_epoch=expected_delete_epoch
             )
         self.merge_remembered(result)
-        self.apply_applicability(result)
+        self.apply_applicability(result, sync_status=sync_status)
         return result
 
 
@@ -375,6 +375,8 @@ class QuotaView:
                         failure_entry.update(account_id=identity_id(block), account_label=block.get("account_label"),
                             failure=diagnostics.safe_failure(block.get("refresh_failure")),
                             pause=block.get("refresh_pause"), query_state=block.get("query_state"))
+                    if provider == "claude" and isinstance(block, dict) and block.get("signed_out") is True:
+                        failure_entry["signed_out"] = True
                     refresh_errors[provider].append(failure_entry)
                 if not isinstance(block, dict):
                     continue
@@ -573,7 +575,7 @@ class QuotaView:
             )
 
 
-    def apply_applicability(self, rate_limits):
+    def apply_applicability(self, rate_limits, sync_status=None):
         """Separate current quota from retained facts after whole-reading selection."""
         block = rate_limits.get("claude")
         if not isinstance(block, dict):
@@ -585,6 +587,21 @@ class QuotaView:
         except (OSError, ValueError):
             notes, state_error = {}, True
             logger.warning("quota applicability state unreadable; current Claude quotas withheld")
+        signed_out_pauses = []
+        for failure in block.get("refresh_errors", ()):
+            pause = failure.get("pause") or {}
+            evidence = pause.get("subscription_confirmation")
+            note = quota_applicability.confirmation(evidence)
+            if (not note or not failure.get("signed_out") or failure.get("account_id")
+                    or failure.get("failure") or failure.get("query_state") != "paused"
+                    or not pause.get("id") or not isinstance(evidence.get("account_id"), str) or state_error):
+                continue
+            account_id = evidence["account_id"]
+            key = "claude:" + account_id
+            local_note = notes.get(key)
+            if not local_note or quota_applicability.confirmation_time(note) > quota_applicability.confirmation_time(local_note):
+                notes[key] = note
+            signed_out_pauses.append((failure, account_id))
         now = time.time()
         for account in block.get("accounts", ()):
             evidence = quota_applicability.observation(account.get("quota_observation"))
@@ -598,6 +615,7 @@ class QuotaView:
                 # request already in flight when the user confirms cannot retire it.
                 try:
                     note = applicability_store.adopt("claude", account["account_id"], note)
+                    notes["claude:" + account["account_id"]] = note
                 except (OSError, ValueError):
                     state_error = True
                     logger.warning("quota applicability evidence could not be persisted")
@@ -636,4 +654,17 @@ class QuotaView:
                 if status != "current" or type(reset) not in (int, float) or not math.isfinite(reset) or reset <= now:
                     account[prefix + "_used_pct"] = None
                     account[prefix + "_resets_at"] = None
+        # A different owner may have restored this account in the same snapshot.
+        # Classify its signed-out pauses only after incorporating the account rows.
+        for failure, account_id in signed_out_pauses:
+            if not state_error and quota_applicability.unavailable(notes.get("claude:" + account_id)):
+                block["refresh_errors"].remove(failure)
+                block.setdefault("historical_query_failures", []).append({**failure, "account_id": account_id})
+                if failure["machine"] not in block.setdefault("signed_out_machines", []):
+                    block["signed_out_machines"].append(failure["machine"])
+        if block.get("historical_query_failures") and block.get("unavailable_reason") is not None:
+            block["signed_out_machines"].sort()
+            block["unavailable_reason"] = quota_unavailable_reason(
+                "claude", sync_status, block["signed_out_machines"], block["refresh_errors"]
+            )
 

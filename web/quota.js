@@ -1686,6 +1686,20 @@
         body.remove();
       }
     }
+    const priorSubscriptions = Array.from(table.children).find(body => body.claudeSubscriptionHistory);
+    priorSubscriptions?.remove();
+    const historicalClaude = rateLimits?.claude?.historical_query_failures || [];
+    if (historicalClaude.length) {
+      const history = document.createElement("tbody");
+      history.claudeSubscriptionHistory = true;
+      for (const failure of historicalClaude) {
+        const row = document.createElement("tr"), cell = document.createElement("td");
+        cell.colSpan = 10;
+        cell.textContent = `${failure.machine} · Claude：用户已确认原账号无有效订阅。上次采集时自动查询仍暂停，历史 403 已留存，当前无需操作。订阅恢复后，再由维护者在原设备核验该账号的配额。`;
+        row.appendChild(cell); history.appendChild(row);
+      }
+      table.appendChild(history);
+    }
     if (knownMachine && (!pauseId || sourceFailure) && !Array.from(table.children).some(body =>
         body.quotaRecoveryMachine === requestedMachine && body.quotaRecoveryPause === pauseId && body.machinePauseId === machinePauseId)) {
       const body = document.createElement('tbody'), row = document.createElement('tr'), cell = document.createElement('td');

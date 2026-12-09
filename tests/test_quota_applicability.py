@@ -159,6 +159,81 @@ class QuotaApplicabilityTests(unittest.TestCase):
         self.store.confirm("claude", self.account.account_id, (self.now + timedelta(seconds=1)).isoformat())
         self.assertEqual(self.project(self.entry())["quota_status"], "no_subscription")
 
+    def test_signed_out_claude_pause_matches_only_confirmed_account(self):
+        from types import SimpleNamespace
+        from parsers import codex_profiles
+
+        controls = upstream_controls.Controls(self.root / "state/upstream_controls")
+        fingerprint = quota_refresh.account_fingerprint("claude", self.account)
+        lease = controls.acquire("claude")
+        lease.pause("quotaRefreshFailed", failure={"stage": "quota_read", "http_status": 403,
+                                                  "account_fingerprint": fingerprint})
+        lease.close()
+        original_pause = controls.read("claude")["pause"]
+        def export_and_project(account=None, older_query=None, sync_error=None):
+            from agent_monitor.quota import quota_sync
+            from agent_monitor import hub_config
+            with mock.patch.object(codex_profiles, "session_links") as links, \
+                    mock.patch.object(quota_service, "managed_codex_rate_limits", return_value=[]), \
+                    mock.patch.object(quota_service.accounts, "claude_account", return_value=account), \
+                    mock.patch.object(quota_service.accounts, "codex_account", return_value=None), \
+                    mock.patch.object(quota_service.claude_status, "load_rate_limits", return_value=None), \
+                    mock.patch.object(quota_service.codex, "load_rate_limits", return_value=None):
+                links.return_value.errors = []
+                result = quota_service.rate_limits(refresh=False, root=self.root)
+            machine = SimpleNamespace(ssh_host="fixture", is_self=False)
+            manager = quota_sync.Manager(self.root / "quota_sync.json")
+            if older_query:
+                manager.records["fixture"] = {"ssh_host": "fixture", "attempted_at": self.confirmed,
+                    "error": sync_error, "payload": {"rate_limits": {"claude": older_query}, "source_host_identity": "fixture"}}
+            snapshot = {"rate_limits": result, "source_host_identity": "fixture", "generated_at": self.now.isoformat()}
+            admission = SimpleNamespace(admitted=[SimpleNamespace(host="fixture", meta=snapshot)],
+                                        config=SimpleNamespace(by_name={"fixture": machine}))
+            with mock.patch.object(hub_config, "enabled", return_value=True), mock.patch.object(server.QUOTA_VIEW, "quota_refresh", manager):
+                projected = server.QUOTA_VIEW.live_from_admission(admission)
+            server.QUOTA_VIEW.apply_applicability(projected)
+            return result["claude"], projected["claude"]
+
+        self.store.confirm("claude", "different-account", self.confirmed)
+        self.assertEqual(len(export_and_project()[1]["refresh_errors"]), 1)
+        self.store.confirm("claude", self.account.account_id, self.confirmed)
+        block, view = export_and_project()
+        self.assertTrue(block["signed_out"])
+        self.assertFalse(block.get("account_id"))
+        self.assertEqual(view["accounts"], [])
+        self.assertEqual(view["refresh_errors"], [])
+        self.assertEqual(view["historical_query_failures"][0]["pause"]["id"], original_pause["id"])
+        self.assertEqual(view["historical_query_failures"][0]["account_id"], self.account.account_id)
+        self.assertEqual(view["signed_out_machines"], ["fixture"])
+        self.assertEqual(view["unavailable_reason"], "没有机器登录 claude，没有配额可报。")
+        self.assertEqual(controls.read("claude")["pause"], original_pause)
+        self.assertEqual(len(export_and_project(Account("another-login"))[1]["refresh_errors"]), 1)
+        legacy_query = {**block, "refresh_pause": {"id": original_pause["id"]}}
+        self.assertEqual(export_and_project(older_query=legacy_query)[1]["refresh_errors"], [])
+        transport_failure = export_and_project(older_query=block, sync_error="transport failed")[1]
+        self.assertEqual([failure["reason"] for failure in transport_failure["refresh_errors"]], ["transport failed"])
+        self.assertTrue(self.store.restore("claude", self.account.account_id, self.entry()))
+        self.assertEqual(len(export_and_project()[1]["refresh_errors"]), 1)
+        self.assertEqual(len(export_and_project(older_query=block)[1]["refresh_errors"]), 1)
+        # A cached exporter confirmation cannot overrule a newer local restoration.
+        old = {"claude": {"refresh_errors": [{"machine": "fixture", "query_state": "paused", "signed_out": True,
+                                             "pause": block["refresh_pause"]}]}}
+        server.QUOTA_VIEW.apply_applicability(old)
+        self.assertEqual(len(old["claude"]["refresh_errors"]), 1)
+        self.assertNotIn("historical_query_failures", old["claude"])
+
+    def test_same_round_remote_restoration_keeps_signed_out_pause_active_on_first_read(self):
+        confirmed = {"state": "no_subscription", "source": "user_confirmed", "confirmed_at": self.confirmed}
+        failure = {"machine": "signed-out", "query_state": "paused", "signed_out": True, "pause": {
+            "id": "original", "subscription_confirmation": {"account_id": self.account.account_id, **confirmed}}}
+        restored = self.entry(subscription_confirmation={**confirmed, "restored_at": self.now.isoformat()})
+        view = {"accounts": [restored], "refresh_errors": [failure], "signed_out_machines": []}
+        self.assertIsNone(self.store.get("claude", self.account.account_id))
+        server.QUOTA_VIEW.apply_applicability({"claude": view})
+        self.assertEqual(view["refresh_errors"], [failure])
+        self.assertNotIn("historical_query_failures", view)
+        self.assertEqual(restored["quota_status"], "current")
+
     def test_confirmation_moves_expected_403_to_history_only(self):
         self.store.confirm("claude", self.account.account_id, self.confirmed)
         entry = self.entry("claude_statusline")

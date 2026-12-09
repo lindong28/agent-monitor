@@ -6,6 +6,7 @@ HTTP failures or credential plan names. All times describe the fact they name.
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -139,6 +140,20 @@ class Store:
         if provider != "claude" or not account_id:
             return None
         return self.read().get(self.key(provider, account_id))
+
+    def confirmed_paused_account(self, failure):
+        """Identify an inactive Claude subscription from an owner-recorded quota refusal."""
+        if failure.get("stage") != "quota_read" or failure.get("http_status") != 403:
+            return None
+        fingerprint = failure.get("account_fingerprint")
+        if not fingerprint:
+            return None
+        for key, value in self.read().items():
+            provider, _, account_id = key.partition(":")
+            if (provider == "claude" and account_id and unavailable(value)
+                    and hashlib.sha256(key.encode()).hexdigest() == fingerprint):
+                return {"account_id": account_id, **confirmation(value)}
+        return None
 
     @contextlib.contextmanager
     def locked(self):

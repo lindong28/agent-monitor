@@ -16,7 +16,7 @@ const assert=require('node:assert/strict');
     return {tag,children:[],dataset:{},listeners:{},style:{},hidden:false,
       set textContent(v){text=String(v);this.children=[];},
       get textContent(){return text+this.children.map(c=>c.textContent).join('');},
-      append(...c){this.children.push(...c);},appendChild(c){this.children.push(c);return c;},
+      append(...c){this.children.push(...c);},appendChild(c){c.parent=this;this.children.push(c);return c;},remove(){if(this.parent)this.parent.children=this.parent.children.filter(c=>c!==this);},
       replaceChildren(...c){text='';this.children=c;},setAttribute(){},
       addEventListener(k,f){this.listeners[k]=f;},scrollIntoView(){},focus(){}};
   }
@@ -39,6 +39,11 @@ const assert=require('node:assert/strict');
   const links=flatten(cell).filter(n=>n.tag==='a');
   assert.equal(links.length,0,'unknown machine incident must not offer recovery on an account row');
   assert.match(cell.textContent,/触发账号未核实/);
+  ui.renderQuotaDiagnostics({claude:{accounts:[],refresh_errors:[],
+    historical_query_failures:[{machine:'fixture-claude',account_id:'confirmed',pause:{id:'historical'}}]}});
+  assert.match(table.textContent,/fixture-claude.*用户已确认.*当前无需操作.*订阅恢复后/);
+  assert(!flatten(table).some(n=>n.tag==='button'));
+  assert.equal(calls.length,0);
   const data={codex:{accounts:[account,{...account,account_id:'other'}]}};
   ui.renderQuotaMachineNotice(data);
   const machineLinks=flatten(notice).filter(n=>n.tag==='a' && n.href.includes('quota-recovery'));

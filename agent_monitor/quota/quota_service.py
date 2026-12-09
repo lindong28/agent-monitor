@@ -119,6 +119,13 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
             from agent_monitor import diagnostics
             failure = diagnostics.safe_failure(pause.get("failure"))
+            if provider == "claude" and account is None and block.get("signed_out"):
+                try:
+                    note = quota_applicability.Store(root / "state").confirmed_paused_account(failure)
+                except (OSError, ValueError):
+                    note = None  # Keep the original refusal visible when confirmation is unavailable.
+                if note:
+                    projection["subscription_confirmation"] = note
             if failure.get("account_fingerprint") == quota_refresh.account_fingerprint(provider, account):
                 block["refresh_failure"] = failure
         else:
