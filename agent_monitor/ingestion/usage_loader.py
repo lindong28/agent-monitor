@@ -25,6 +25,8 @@ class UsageLoader:
     def __init__(self, identity_store, *, cache=None):
         self.identity_store = identity_store
         self.cache = cache
+        self.source_headers = {}
+        self.source_archive_path = None
         self._lock = threading.RLock()
 
     def load_rollup_entries(self):
@@ -40,6 +42,8 @@ class UsageLoader:
                 source_errors = []
                 authority = None
                 session_metadata = []
+                self.source_headers = {}
+                self.source_archive_path = archive_path
                 prepared = False
                 if not (read_only or diagnostic) and self.cache is not None and not isinstance(self.cache, UsageArchive):
                     # Retain the existing injectable cache interface for callers.
@@ -48,6 +52,7 @@ class UsageLoader:
                     entries = self.cache.load()
                 else:
                     archive = UsageArchive(archive_path or Path(self.identity_store.path).with_name("usage_archive.sqlite3"))
+                    self.source_archive_path = archive.path
                     if not (read_only or diagnostic):
                         self.cache = archive
                     prepare = None
@@ -76,7 +81,7 @@ class UsageLoader:
                         # projection; this round's immutable result stays intact.
                         for blocker in entries.blocked_sources:
                             if blocker['reason'] == 'unreconciled_remote':
-                                self.identity_store.reconsider_legacy_blocker(blocker['source_path'])
+                                self.identity_store.reconsider_legacy_blocker(blocker['source_path'], archive_path=archive.path)
                 loaded = entries if prepared else self.enrich_entries(
                     self.deduped(entries, source_errors),
                     read_only=read_only or diagnostic,
@@ -135,6 +140,14 @@ class UsageLoader:
             for path in accepted:
                 contexts[path] = (models, history, complete)
             metadata = codex.session_metadata(history, models)
+            for path in accepted:
+                cached = history.headers.get(path)
+                if cached:
+                    from .project_recovery import display_remote
+                    header = cached[1]
+                    git = header.get('git')
+                    remote = display_remote(git.get('repository_url')) if isinstance(git, dict) else None
+                    self.source_headers[str(path)] = (header.get('cwd'), remote)
             copy_homes.append((history, complete))
             for row in metadata:
                 row["account"] = None if links.excludes(row["session_id"]) else account
@@ -233,6 +246,15 @@ class UsageLoader:
 
     def enrichment_context(self, project_paths, read_only=False, diagnostic=False):
         """Resolve dependencies once, independently of retained event count."""
+        from .project_recovery import source_project_evidence
+        evidence = {}
+
+        def source_evidence(path):
+            if path not in evidence:
+                evidence[path] = source_project_evidence(self.identity_store, path, self.source_headers,
+                                                         archive_path=self.source_archive_path)
+            return evidence[path]
+
         projects = {}
         pending = []
         blocked = {}
@@ -252,6 +274,7 @@ class UsageLoader:
                     identity_cache,
                     persist=not read_only,
                     ignore_persisted_blocker=diagnostic,
+                    source_evidence=source_evidence,
                 )
             except ProjectIdentityBlocked:
                 pending.append(path)
@@ -263,6 +286,7 @@ class UsageLoader:
                     identity_cache,
                     persist=not read_only,
                     ignore_persisted_blocker=diagnostic,
+                    source_evidence=source_evidence,
                 )
             except ProjectIdentityBlocked as exc:
                 if read_only:

@@ -91,3 +91,98 @@ class ProjectAttributionUpgradeTests(unittest.TestCase):
         with mock.patch('agent_monitor.ingestion.project_recovery.blocker_evidence', side_effect=AssertionError('no legacy blocker')):
             self.collect_rollup()
         self.assertEqual(self.loader.identity_store.stored_identity(self.path), self.project)
+
+    def test_proven_new_source_passes_read_only_and_write_amid_many_legacy_names(self):
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity_blocker')
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            for n in range(18):
+                conn.execute("INSERT INTO daily_rollup(date,agent_id,project,model) VALUES ('2026-06-13','codex',?,'unknown')", ('unrelated-%d' % n,))
+        self.source('new')
+        before = self.loader.identity_store.path.read_bytes()
+        checked = self.loader.load_all_entries(read_only=True, diagnostic=True)
+        self.assertEqual(checked.blocked_sources, [])
+        self.assertEqual({entry.project for entry in checked}, {self.project})
+        self.assertEqual(self.loader.identity_store.path.read_bytes(), before)
+        self.collect_rollup()
+        self.assertEqual(self.loader.identity_store.stored_identity(self.path), self.project)
+
+    def test_retained_assignment_prevents_relabel_after_identity_loss_and_header_change(self):
+        self.assert_retained_assignment_prevents_relabel(False)
+
+    def test_existing_destination_name_does_not_override_retained_path_assignment(self):
+        self.assert_retained_assignment_prevents_relabel(True)
+
+    def assert_retained_assignment_prevents_relabel(self, existing_destination):
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity_blocker')
+        self.source('one')
+        self.collect_rollup()
+        changed = 'github.com/owner/changed'
+        if existing_destination:
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("INSERT INTO daily_rollup(date,agent_id,project,model,input_tokens) VALUES ('2026-06-13','codex',?,'unknown',1)", (changed,))
+        self.source('one', origin=changed)
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity')
+            conn.execute('INSERT INTO project_identity VALUES (?,?,?)', ('/another/checkout', self.project, 'remote'))
+            conn.execute('INSERT INTO project_identity VALUES (?,?,?)', ('/historical/checkout', 'old-unrelated', 'remote'))
+        self.loader.identity_store.project_cache.clear()
+        with mock.patch.object(self.loader.identity_store, 'resolve_project', return_value=(changed, 'remote')):
+            self.collect_rollup()
+            self.collect_rollup()
+        self.assertIsNone(self.loader.identity_store.stored_identity(self.path))
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT project FROM daily_rollup WHERE date='2026-10-09'").fetchall(), [(self.project,)])
+
+    def test_missing_retained_source_is_not_covered_by_one_new_matching_header(self):
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity_blocker')
+        self.source('old')
+        self.collect_rollup()
+        (self.sessions / 'old.jsonl').unlink()
+        self.source('new', origin='github.com/owner/changed')
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity')
+        self.loader.identity_store.project_cache.clear()
+        with mock.patch.object(self.loader.identity_store, 'resolve_project', return_value=('github.com/owner/changed', 'remote')):
+            self.collect_rollup()
+        self.assertIsNone(self.loader.identity_store.stored_identity(self.path))
+
+    def test_explicit_archive_supplies_its_own_prior_assignment(self):
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity_blocker')
+        custom = self.root / 'custom-archive.sqlite3'
+        self.source('one')
+        self.loader.load_all_entries(archive_path=custom)
+        changed = 'github.com/owner/changed'
+        self.source('one', origin=changed)
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity')
+        self.loader.identity_store.project_cache.clear()
+        with mock.patch.object(self.loader.identity_store, 'resolve_project', return_value=(changed, 'remote')):
+            checked = self.loader.load_all_entries(archive_path=custom, read_only=True, diagnostic=True)
+            self.assertEqual(checked.blocked_sources[0]['pin_candidate'], self.project)
+            loaded = self.loader.load_all_entries(archive_path=custom)
+            self.assertEqual(loaded.blocked_sources[0]['pin_candidate'], self.project)
+        self.assertIsNone(self.loader.identity_store.stored_identity(self.path))
+
+    def test_explicit_archive_recovery_does_not_borrow_complete_sibling_sources(self):
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity_blocker')
+        custom = self.root / 'custom-archive.sqlite3'
+        self.source('old')
+        self.loader.load_all_entries(archive_path=custom)
+        (self.sessions / 'old.jsonl').unlink()
+        self.source('new')
+        self.loader.load_all_entries()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO daily_rollup(date,agent_id,project,model) VALUES ('2026-06-13','codex','another-old','unknown')")
+        with closing(sqlite3.connect(custom)) as conn, conn:
+            conn.execute("DELETE FROM archive_meta WHERE key='usage_projection_context'")
+        with closing(sqlite3.connect(self.loader.identity_store.path)) as conn, conn:
+            conn.execute('DELETE FROM project_identity')
+        self.loader.identity_store.project_cache.clear()
+        self.loader.load_all_entries(archive_path=custom)
+        self.assertIsNone(self.loader.identity_store.stored_identity(self.path))
+        self.assertEqual(self.loader.identity_store.list_blockers()[0]['reason'], 'historical_identity_review_required')

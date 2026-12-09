@@ -120,7 +120,7 @@ class ProjectIdentityStore:
             with self._lock:
                 return self.resolve(path, cache)
 
-    def resolve(self, path, cache, persist=True, ignore_persisted_blocker=False):
+    def resolve(self, path, cache, persist=True, ignore_persisted_blocker=False, source_evidence=None):
         if not ignore_persisted_blocker:
             active_blocker = self._project_identity_blocker(path)
             if active_blocker is not None:
@@ -144,6 +144,15 @@ class ProjectIdentityStore:
             project,
             immutable=ignore_persisted_blocker,
         )
+        if resolution == 'remote' and legacy_project != path:
+            observed, previous = source_evidence(path) if source_evidence else (None, None)
+            changed = previous not in (None, project) or (previous is None and observed not in (None, project))
+            unproven = legacy_project is None and unclaimed_projects and previous != project and observed != project
+            if changed or unproven:
+                raise ProjectIdentityUnavailable(
+                    'Source history for %s does not establish its current repository identity' % path,
+                    source_path=path, reason='unreconciled_remote', resolved_project=project,
+                    pin_candidate=previous or _sole_project(unclaimed_projects))
         if legacy_project is not None:
             project = legacy_project
             resolution = "legacy"
@@ -167,16 +176,20 @@ class ProjectIdentityStore:
         cache[path] = project
         return project
 
-    def reconsider_legacy_blocker(self, path):
+    def reconsider_legacy_blocker(self, path, *, archive_path=None):
         """Recheck an old global-history veto after the source archive commits."""
         with self.rollup_lock(), self._lock:
-            return self._reconsider_legacy_blocker_locked(path)
+            return self._reconsider_legacy_blocker_locked(path, archive_path=archive_path)
 
-    def _reconsider_legacy_blocker_locked(self, path):
+    def _reconsider_legacy_blocker_locked(self, path, *, archive_path=None):
         from .project_recovery import blocker_evidence
 
         blocker = self._project_identity_blocker(path)
         if blocker is None or blocker['reason'] != 'unreconciled_remote':
+            return
+        if blocker['pin_candidate'] and blocker['pin_candidate'] != blocker['resolved_candidate']:
+            # A retained historical identity is not the old global-only veto.
+            # Keep the original blocker and its recovery candidate unchanged.
             return
         project, resolution = self.resolve_project(path)
         eligible = (resolution == 'remote' and project == blocker['resolved_candidate']
@@ -188,7 +201,7 @@ class ProjectIdentityStore:
             except ProjectIdentityConflict:
                 eligible = False
         if eligible:
-            evidence = blocker_evidence(self, path)
+            evidence = blocker_evidence(self, path, archive_path=archive_path)
             eligible = (evidence['current_remote'] == project
                         and evidence['source_evidence_available']
                         and not evidence['source_unavailable'] and not evidence['source_omitted']

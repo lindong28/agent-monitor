@@ -13,10 +13,13 @@ _RESPONSE_COUNTER_FINGERPRINT = "4b98f5ae7c0a695c2172f81cde2d6c31e794cb887932a92
 # This release changes project attribution and the session projection after
 # raw parsing. Known counter gaps retain their targeted reparse path.
 _PROJECTION_FINGERPRINT = "c12dfdc5927ea686fb85dbb4b7d9b1f047d1bf1a78c74f7ff627cfd1815235b0"
+# Cached source identity evidence affects only attribution, not raw parsing.
+_IDENTITY_EVIDENCE_FINGERPRINT = "3cb2f9dbb8f0b56f843dd0171f097a0fa44dc5d618bbe16e96ad4f3a006a490c"
 
 
 def compatible_fingerprint(fingerprint):
-    if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT):
+    if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT,
+                       _IDENTITY_EVIDENCE_FINGERPRINT):
         return _PREVIOUS_FINGERPRINT
     return fingerprint
 
