@@ -793,29 +793,6 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
   background: var(--bg-hover);
 }
 
-.quota-window-line {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: 8px;
-}
-
-.quota-window-usage {
-  display: grid;
-  /* Reserve room for 100%; every row uses the same track origin and scale. */
-  grid-template-columns: 3rem 72px;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 8px;
-}
-.quota-window-line .quota-meter { width: 100%; }
-.quota-window-remaining {
-  grid-column: 1 / -1;
-  color: var(--ink-muted);
-  font: 400 12px/16px var(--font-sans);
-}
-
 .quota-window-value {
   justify-self: end;
   text-align: right;
@@ -830,50 +807,12 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
   color: var(--ink-muted);
 }
 
-/* Usage, drawn. Two numbers are only comparable after reading both; two bars
-   are comparable at a glance, which is the whole reason the reader is here. */
-.quota-meter {
-  flex: 0 0 auto;
-  overflow: hidden;
-  width: 96px;
-  height: 4px;
-  border-radius: var(--r-pill);
-  background: var(--line);
-}
-
-/* Scaled, not width-animated: width is a layout property, so transitioning it
-   makes the browser re-lay-out every frame. `transform` composites instead.
-   --ink-muted, not --ink-subtle: this is a 4px graphic object carrying a
-   comparison, and subtle-on-line measured 2.56:1, under the 3:1 that graphics
-   need. This role measures 4.47:1 on the same track. */
-.quota-meter-fill {
-  display: block;
-  width: 100%;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--ink-muted);
-  transform: scaleX(var(--quota-fill, 0));
-  transform-origin: left center;
-  transition: transform var(--dur) var(--ease);
-}
-
-/* High usage is the one thing on this page that should interrupt a scan. The
-   colour is never alone: the cell also carries a "running low" / "almost out"
-   pill, so the state survives for a reader who cannot see the difference. */
 .quota-window-cell.low .quota-window-value {
   color: var(--warn);
 }
 
-.quota-window-cell.low .quota-meter-fill {
-  background: var(--warn);
-}
-
 .quota-window-cell.critical .quota-window-value {
   color: var(--danger);
-}
-
-.quota-window-cell.critical .quota-meter-fill {
-  background: var(--danger);
 }
 
 .quota-window-reset,
@@ -2062,7 +2001,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 #session-dates label { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-muted); font-size: 12px; }
 #session-dates input { width: 140px; }
 
-/* Keep each account's ten fields together when columns no longer fit. */
+/* Mixed windows can wrap as a pair below the account on narrow screens. */
 @media (max-width: 900px) {
   #quota-accounts { display: block; min-width: 0; width: 100%; overflow: visible; }
   #quota-accounts thead { display: none; }
@@ -2072,58 +2011,38 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-accounts td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 4px; color: var(--ink-muted); font-size: 12px; }
   #quota-accounts .quota-identity { position: static; width: auto; min-width: 0; max-width: none; box-shadow: none; }
   #quota-accounts :is(td:first-child, .quota-updated-cell, td[colspan]) { grid-column: 1 / -1; }
-  #quota-accounts .quota-window-usage { grid-template-columns: auto minmax(0, 64px); flex: 0 1 auto; gap: 4px; }
   #quota-accounts .quota-account-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   #quota-accounts .quota-window { min-width: 0; }
   #quota-accounts .quota-window-reason { max-width: none; }
   #sync-summary { overflow-wrap: anywhere; }
 }
 
-/* Keep every quota field in the default comparison, including the reset
-   against which the weekly meter is read. */
-.overview-quota-jump { font-size: 13px; white-space: nowrap; }
-.main #kpi-quota-title { scroll-margin-top: 16px; }
 .quota-search-label .visually-hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 #quota-explorer .quota-mobile-sort { align-items: center; gap: 4px; font-size: 12px; }
-#quota-explorer #quota-window-control[hidden] { display: none; }
+#quota-explorer :is(#quota-window-control, #quota-most-weekly)[hidden] { display: none; }
+#quota-accounts[data-short-unknown="true"] [data-window="five_hour"] { display: none; }
+.quota-metric-guide { color: var(--ink-muted); font-size: 13px; margin: 4px 0 10px; }
+.quota-metric-guide summary { cursor: pointer; }
+.quota-metric-guide p { margin: 4px 0; }
+.quota-reading-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0; }
+.quota-reading-fields dt { color: var(--ink-muted); }
+.quota-reading-fields dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 @media (min-width: 901px) {
-  #quota-accounts { width: 100%; min-width: 940px; table-layout: fixed; }
-  #quota-accounts:has(.quota-observation-details[open]) { table-layout: auto; }
-  #quota-accounts :is(th, td) { min-width: 0; padding-inline: 6px; overflow-wrap: anywhere; }
-  #quota-accounts th:nth-child(1) { width: 18%; }
-  #quota-accounts th:nth-child(2), #quota-accounts th:nth-child(3) { width: 9%; }
-  #quota-accounts th:nth-child(5) { width: 6%; }
-  #quota-accounts th:nth-child(6) { width: 9%; }
-  #quota-accounts th:nth-child(9) { width: 7%; }
-  #quota-accounts .quota-identity { min-width: 0; }
-  #quota-accounts .quota-window-usage { flex: 1; min-width: 0; grid-template-columns: max-content minmax(0, 1fr); gap: 4px; }
-  #quota-accounts td .status-pill.identity { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-  #quota-accounts .quota-account-cell > .quota-account-label { flex-basis: 100%; }
-  #quota-accounts .quota-window-line { width: 100%; }
-  #quota-accounts .quota-sort-button { white-space: normal; }
-  #quota-accounts :is(.quota-reset-time-trigger, .quota-window-reset, .quota-observation-details > summary) { white-space: normal; }
-}
-@media (min-width: 901px) and (max-width: 1450px) {
-  #quota-accounts .quota-window-usage { grid-template-columns: 1fr; justify-items: center; gap: 2px; }
-  #quota-accounts .quota-window-value { justify-self: center; }
-  #quota-accounts .quota-meter { max-width: 72px; }
+  #quota-accounts { width: 100%; min-width: 0; }
+  #quota-accounts .quota-identity { max-width: none; width: 38%; }
+  #quota-accounts th, #quota-accounts td { white-space: normal; }
+  #quota-accounts .quota-window-cell { min-width: 80px; }
+  #quota-accounts .quota-updated-cell { min-width: 110px; }
 }
 @media (max-width: 900px) {
-  .main #kpi-quota-title { scroll-margin-top: calc(var(--header-h) + 8px); }
-  #quota-explorer { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 8px; margin: 8px 0; align-items: center; }
-  #quota-explorer .quota-search-label { grid-row: 2; grid-column: 1 / -1; }
-  #quota-most-weekly { justify-self: end; }
-  #quota-explorer .quota-mobile-sort { display: flex; white-space: nowrap; }
-  #quota-window-control { justify-self: end; }
-  #quota-explorer select { min-width: 0; max-width: 100%; }
-  #quota-clear { grid-column: 1 / -1; justify-self: start; }
-  #quota-accounts .quota-row > td { padding: 5px 8px; }
-  #quota-accounts .quota-identity[data-label]::before { display: none; }
+  #quota-accounts[data-short-unknown="true"] thead { display: block; }
+  #quota-accounts[data-short-unknown="true"] tr { grid-template-columns: minmax(0, 1.55fr) minmax(72px, .75fr) minmax(70px, 1fr); }
+  #quota-accounts[data-short-unknown="true"] :is(th, td) { min-width: 0; padding: 7px 4px; }
+  #quota-accounts[data-short-unknown="true"] :is(th, td).quota-identity { grid-column: auto; }
+  #quota-accounts[data-short-unknown="true"] td[data-label]::before { display: none; }
+  #quota-accounts[data-short-unknown="true"] .quota-updated-cell { grid-column: auto; }
+  #quota-accounts[data-short-unknown="true"] .quota-updated-cell:has(details[open]) { grid-column: 1 / -1; }
 }
-
-/* Keep each source's explanation and destination together on narrow screens. */
-.network-provider + .network-provider { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
-.network-provider h3 { font-size: 14px; margin: 0 0 8px; }
 @media (max-width: 760px) {
   .guide-source-table { min-width: 0; width: 100%; }
   .guide-source-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

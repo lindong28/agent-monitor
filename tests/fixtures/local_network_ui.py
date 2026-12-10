@@ -114,7 +114,12 @@ def main():
             path = urlsplit(self.path).path
             payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or '{}')
             record(dict(side='hub', method='POST', path=path, payload=payload))
+            if path == '/api/codex-accounts/egress-preview' and payload.get('approval_action') == 'refresh' and payload.get('approval_scope') == ['statistics']:
+                return send(self, dict(checked_host='fixture-hub', confirmation='fixture-statistics-preview',
+                    targets=[dict(host=host, ip='192.0.2.1', country_code='US') for host in ('chatgpt.com', 'auth.openai.com')]))
             if path == '/api/refresh':
+                if parse_qs(urlsplit(self.path).query).get('approval') != ['fixture-statistics-preview']:
+                    return send(self, {'error': 'fixture requires statistics preview confirmation'}, 403)
                 counts['refresh'] += 1
                 overview['today']['cost_usd'] += 1
                 return send(self, {'sync': sync, 'instance_id': 'fixture-hub'})

@@ -10,14 +10,14 @@ import {promisify} from 'node:util';
 import {parseArgs} from 'node:util';
 const {values:args} = parseArgs({options:{
   'agent-browser':{type:'string'}, browser:{type:'string'}, python:{type:'string'},
-  'quota-settings-only':{type:'boolean'}, 'dashboard-only':{type:'boolean'}, vendor:{type:'string'}, facade:{type:'boolean'}, 'disclosures-only':{type:'boolean'}, 'network-only':{type:'boolean'}, launchd:{type:'boolean'}, help:{type:'boolean'},
+  'quota-comparison-only':{type:'boolean'}, 'quota-settings-only':{type:'boolean'}, 'dashboard-only':{type:'boolean'}, vendor:{type:'string'}, facade:{type:'boolean'}, 'disclosures-only':{type:'boolean'}, 'network-only':{type:'boolean'}, launchd:{type:'boolean'}, help:{type:'boolean'},
   'account-scopes-only':{type:'boolean'}, 'automatic-egress-only':{type:'boolean'},
   'quota-actions-only':{type:'boolean'}, 'profile-recovery-only':{type:'boolean'},
   'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
 }});
 if (args.help) {
   console.log('--post-send-only exercises completed sends with a stable or changed device route and a synthetic Codex peer.');
-  console.log('Usage: npm ci && node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome [--python /path/to/python] [--launchd] [--disclosures-only] [--network-only] [--facade] [--dashboard-only] [--quota-settings-only] [--peer-coverage-only] [--automatic-egress-only] [--quota-actions-only] [--vendor /path/to/web/vendor]\nRuns six synthetic accounts using the pinned public agent-browser CLI and an isolated headless Chrome. --network-only checks automatic system diagnostics, cache reuse, restart restoration and failure recovery using synthetic probes. --facade runs account actions through the local facade. --dashboard-only checks full overview removal and refresh with persisted synthetic state. --automatic-egress-only checks automatic-region skips and retained readings without provider requests. --quota-settings-only checks account enrollment, cancellation, persistence and disabling on the full dashboard. --agent-browser can select an alternate CLI executable. --launchd additionally creates and removes an isolated macOS test job. No provider account requests.');
+  console.log('Usage: npm ci && node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome [--python /path/to/python] [--launchd] [--disclosures-only] [--network-only] [--facade] [--dashboard-only] [--quota-settings-only] [--quota-comparison-only] [--peer-coverage-only] [--automatic-egress-only] [--quota-actions-only] [--vendor /path/to/web/vendor]\nRuns six synthetic accounts using the pinned public agent-browser CLI and an isolated headless Chrome. --network-only checks automatic system diagnostics, cache reuse, restart restoration and failure recovery using synthetic probes. --facade runs account actions through the local facade. --dashboard-only checks full overview removal and refresh with persisted synthetic state. --automatic-egress-only checks automatic-region skips and retained readings without provider requests. --quota-settings-only checks account enrollment, cancellation, persistence and disabling on the full dashboard. --agent-browser can select an alternate CLI executable. --launchd additionally creates and removes an isolated macOS test job. No provider account requests.');
   process.exit(0);
 }
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -132,7 +132,7 @@ async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortS
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
   const command = args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
-    args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
+    args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-comparison-only'] || args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['quota-comparison-only'] ? ['--comparison'] : args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
   if (args['profile-recovery-only']) command.push('--profile-recovery');
   if (args['quota-actions-only'] || args['profile-recovery-only']) command.push('--overview','--vendor',args.vendor || path.join(repo,'web/vendor'));
   fixture=spawn(python,command,{env,cwd:repo,stdio:['ignore','pipe','pipe']});
@@ -169,7 +169,8 @@ const timer=setTimeout(()=>{
 },acceptanceBudgetMs);
 let failure;
 try {
-  if (args['peer-coverage-only']) console.log('Checking current and expired peer coverage on the overview and settings pages.');
+  if (args['quota-comparison-only']) console.log('Comparing nine accounts on the dashboard at two viewport widths.');
+  else if (args['peer-coverage-only']) console.log('Checking current and expired peer coverage on the overview and settings pages.');
   else if (args['post-send-only']) console.log('Checking completed sends and bounded quota reads in the isolated account UI.');
   else console.log(args['automatic-egress-only'] ? 'Checking automatic-region skips on the full dashboard; provider execution is disabled.' : args['quota-settings-only'] ? 'Checking full dashboard quota settings with isolated accounts and provider execution disabled.' : args['dashboard-only'] ? 'Checking the full dashboard with isolated persisted account records; provider calls are disabled.' : args['network-only'] ? 'Checking synthetic system diagnostics in an isolated browser; provider calls are disabled by the fixture.' : 'Checking six synthetic accounts in an isolated browser; provider calls are disabled by the fixture.');
   await startFixture();
@@ -266,10 +267,11 @@ try {
   } else if (args['quota-actions-only']) {
     const row='tr[data-account-id="workspace-0"]', refresh=row+' .quota-account-links button';
     await until('overview quota actions',()=>read(`!!document.querySelector('${refresh}') && !document.querySelector('${refresh}').disabled`));
-    await until('overview retains tied account denial',()=>read(`document.querySelector('tr[data-account-id="workspace-2"] .quota-assessment')?.innerText.includes('报告使用受限')`));
+    await until('overview retains tied account denial',()=>read(`document.querySelector('tr[data-account-id="workspace-2"] .quota-assessment')?.innerText.includes('使用受限')`));
     assert(!await read("document.querySelector('#quota-accounts').innerText.includes('管理账号')"));
     assert(!await read("document.querySelector('#quota-accounts').innerText.includes('查询受限，请查看账号')"));
     assert(await read("document.querySelector('tr[data-account-id=\"workspace-5\"] .quota-account-links button').disabled"));
+    await click(row+' .quota-observation-details > summary',`document.querySelector('${row} .quota-observation-details').open`);
     await click(refresh,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
@@ -277,24 +279,19 @@ try {
     await click(refresh,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await click('dialog[open] .btn-primary',`document.querySelector('${row}').innerText.includes('配额已更新')`);
     assert.deepEqual((await stats()).refreshes,['0']);
-    assert(await read(`document.querySelector('${row}').innerText.includes('7%')`));
+    assert(await read(`document.querySelector('${row} [data-window="five_hour"]').innerText.includes('93%')`));
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     const visibleQuota = await read(`(() => {
       const cells = [...document.querySelector('${row}').cells];
-      const field = label => cells.find(cell => cell.dataset.label === label);
-      const weekly = field('7 天已用');
-      const reset = field('7 天重置时间');
-      const provider = field('服务商');
+      const field = label => cells[3].querySelector('[data-quota-field="' + label + '"]');
       return {
-        provider: provider?.checkVisibility() && provider.innerText.trim(),
-        providerInAccount: field('账号').innerText.includes(provider.innerText.trim()),
-        used: weekly?.querySelector('.quota-window-value')?.innerText,
-        meter: !!weekly?.querySelector('.quota-meter')?.offsetWidth,
-        reset: !!reset?.querySelector('button')?.checkVisibility(),
+        provider: field('服务商').innerText.trim(),
+        columns: cells.length,
+        remaining: cells[2].querySelector('.quota-window-value').innerText,
+        reset: field('7 天重置').querySelector('button').checkVisibility(),
       };
     })()`);
-    assert.deepEqual(visibleQuota, {provider:'Codex', providerInAccount:false, used:'17%', meter:true, reset:true},
-      'the default overview separates provider, used quota and reset time');
+    assert.deepEqual(visibleQuota, {provider:'Codex', columns:4, remaining:'83%', reset:true});
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
@@ -412,16 +409,46 @@ try {
     await until('both account holds cleared after explicit actions',()=>read("document.querySelectorAll('[data-reader-state$=\":repair-login\"]').length===0"));
     assert.equal((await stats()).recoveries.length,2,'reload never repeats the verification');
     console.log('PASS: saved-login action preserves original operation and credential binding; preview cancellation sends nothing; one confirmed verification and reload retain the result. Synthetic API fixture only.');
+  } else if (args['quota-comparison-only']) {
+    const table='#quota-accounts', rows=table+' tr[data-account-label]';
+    await until('nine comparable accounts',()=>read(`document.querySelectorAll('${rows}').length === 9`));
+    for (const width of [1440,390]) {
+      await bt('set','viewport',String(width),'900');
+      await bt('scrollintoview','#quota-window-guide');
+      assert.equal(await read("document.querySelector('#quota-most-weekly').checkVisibility()"),false);
+      const shown=await read(`[...document.querySelectorAll('${rows}')].map(row=>row.innerText)`);
+      assert.match(shown[0],/candidate@example.test/);
+      assert.equal(shown[0].match(/93%/g)?.length,1);
+      for (const used of shown.slice(1)) assert.equal(used.match(/0%/g)?.length,1);
+      assert.doesNotMatch(shown.join(' '),/使用受限|允许普通使用|已耗尽|未知|fixture-machine|任务运行/);
+      assert.match(await read("document.querySelector('#quota-window-guide').innerText"),/5 小时余量均未知/);
+      assert(await read(`[...document.querySelectorAll('${rows} [data-window=five_hour]')].every(cell=> !cell.checkVisibility())`));
+      assert(await read(`[...document.querySelectorAll('${rows}')].every(row=>row.getBoundingClientRect().right <= document.documentElement.clientWidth + 1)`));
+      await bt('screenshot',path.join(root,'quota-comparison-'+width+'.png'));
+    }
+    await bt('focus','#quota-window-guide');
+    await bt('press','Enter');
+    assert.match(await read("document.querySelector('.quota-metric-guide').innerText"),/0% 表示该窗口用尽.*未知表示没有读数/);
+    await bt('fill','#quota-search','member-3');
+    await until('search selects one account',()=>read(`document.querySelectorAll('${rows}').length === 1`));
+    const chosen=rows+' .quota-observation-details';
+    await click(chosen+' > summary',`document.querySelector('${chosen}').open`);
+    assert.match(await read(`document.querySelector('${chosen}').innerText`),/工作区成员额度已耗尽/);
+    assert.equal((await stats()).provider_requests,0);
   } else if (args['peer-coverage-only']) {
     const home = "#quota-accounts";
-    await until('two account readings', () => read(`document.querySelector('${home}')?.innerText.includes('本轮共用其他机器')`));
-    const overview = await read(`document.querySelector('${home}').innerText`);
-    assert.match(overview, /读数覆盖待复核/);
-    assert.match(overview, /新使用后再查/);
-    assert.doesNotMatch(overview, /历史出口握手失败/);
-    const details = home + ' .quota-observation-details';
-    await click(details + ' > summary', `document.querySelector('${details}').open`);
-    assert.match(await read(`document.querySelector('${details}').innerText`), /历史出口握手失败/);
+    await until('two account readings', () => read(`document.querySelectorAll('${home} tr[data-account-label]').length === 2`));
+    const reading = name => home + ' tr[data-account-label*="'+name+'@"] .quota-observation-details';
+    assert.doesNotMatch(await read(`document.querySelector('${home}').innerText`), /本轮共用其他机器|新使用后再查|历史出口握手失败/);
+    for (const name of ['alpha','beta']) {
+      await click(reading(name) + ' > summary', `document.querySelector('${reading(name)}').open`);
+      const evidence=await read(`document.querySelector('${reading(name)}').innerText`);
+      if (name === 'alpha') {
+        assert.match(evidence, /本轮共用其他机器/);
+        assert.match(evidence, /新使用后再查/);
+        assert.match(evidence, /历史出口握手失败/);
+      } else assert.match(evidence, /读数覆盖待复核/);
+    }
     await bt('open', new URL('/collection', url).href);
     const section = '#quota-auto-settings';
     const group = section + ' [data-quota-settings-machine="fixture-machine"]';
@@ -437,16 +464,27 @@ try {
     assert.equal((await stats()).provider_requests, 0);
   } else if (args['automatic-egress-only']) {
     await until('retained quota and local statistics',()=>read("document.querySelector('#today-cost').textContent.includes('12') && document.body.innerText.includes('alpha@example.test')"));
-    const verdict = name => read(`document.querySelector('tr[data-account-label*="${name}@"] .quota-assessment').innerText`);
-    assert.match(await verdict('alpha'),/7 天剩余 65%，5 小时余量未知，整体待核/);
-    const sources = await read(`document.querySelector('tr[data-account-label*="alpha@"] .quota-updated-cell').innerText`);
-    assert.match(sources,/读数来自 reader/);
-    assert.match(sources,/fixture-machine.*已跳过/);
-    assert.match(await verdict('beta'),/已到窗口重置时间，当前配额待更新/);
-    assert.match(await verdict('exhausted'),/7 天配额已用尽/);
-    assert.match(await verdict('restricted'),/上次配额查询报告使用受限/);
-    assert.match(await verdict('idle'),/上次读数：7 天剩余 65%/);
-    assert.match(await verdict('later'),/后续任务尚待新读数覆盖/);
+    const row = name => 'tr[data-account-label*="'+name+'@"]';
+    const visible = name => read(`document.querySelector('${row(name)}').innerText`);
+    const order=await read("[...document.querySelectorAll('#quota-accounts tr[data-account-label]')].map(row=>JSON.parse(row.dataset.accountLabel))");
+    assert(order.indexOf('alpha@example.test') < order.indexOf('restricted@example.test'));
+    assert(order.indexOf('alpha@example.test') < order.indexOf('beta@example.test'));
+    assert.match(await visible('alpha'), /未知/);
+    assert.match(await visible('beta'), /上次 88%/);
+    const alpha=await visible('alpha');
+    assert.match(alpha, /65%/);
+    assert.doesNotMatch(alpha, /读数来自|fixture-machine|允许普通使用/);
+    assert.match(await visible('beta'), /重置后待更新/);
+    assert.match(await visible('exhausted'), /0%/);
+    assert.doesNotMatch(await visible('exhausted'), /配额已用尽/);
+    assert.match(await visible('restricted'), /使用受限/);
+    assert.match(await visible('idle'), /65%/);
+    assert.match(await visible('later'), /使用后的余量待更新/);
+    const sourceDetails=row('alpha')+' .quota-observation-details';
+    await click(sourceDetails+' > summary',`document.querySelector('${sourceDetails}').open`);
+    const source=await visible('alpha');
+    assert.match(source,/来源机器：reader/);
+    assert.match(source,/fixture-machine.*跳过/);
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
     await click('a[data-collection-link]',"!!document.querySelector('#quota-diagnostic-table')");
@@ -469,6 +507,9 @@ try {
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);
     console.log('PASS: CN and unknown automatic skips, retained quota and local statistics, next-cycle guidance and independent check time; no provider execution.');
   } else if (args['quota-settings-only']) {
+    const alphaDetails='#quota-accounts tr[data-account-label*="alpha@example.test"] .quota-observation-details';
+    await until('affected account',()=>read(`!!document.querySelector('${alphaDetails}')`));
+    await click(alphaDetails+' > summary',`document.querySelector('${alphaDetails}').open`);
     await until('source-specific updates',()=>read("document.querySelector('#quota-accounts')?.innerText.includes('fixture-machine / alpha · 最近使用尚未被读数覆盖')"));
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/other-machine \/ alpha · 读数已覆盖最近使用/);
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);
@@ -607,10 +648,12 @@ try {
   } else if (args['dashboard-only']) {
     await until('overview data',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));
     assert.doesNotMatch(await read('document.body.innerText'),/前往 Hub|到 Hub|统计来自 Hub/);
-    await click('#codex-account-actions > summary',"document.querySelector('#codex-account-actions').open");
+    await click('a[data-nav][href^="/accounts"]',"!!document.querySelector('#codex-account-actions')");
     await until('account controls',()=>read("!!document.querySelector('#codex-account-list') && document.querySelector('#codex-account-list').innerText.includes('尚无可操作账号')"));
+    await click('#accounts-return',"!!document.querySelector('.quota-past-toggle')");
     await click('.quota-past-toggle',"!document.querySelector('#quota-past-accounts').hidden");
     assert.match(await read("document.querySelector('#quota-past-accounts').innerText"),/fixture-history@example.test/);
+    await click('#quota-past-accounts .quota-observation-details > summary',"document.querySelector('#quota-past-accounts .quota-observation-details').open");
     await bt('scrollintoview','.quota-account-remove');
     await bt('click','.quota-account-remove');
     assert.match(JSON.stringify(await bt('dialog','status')),/fixture-history@example.test/);
@@ -625,7 +668,9 @@ try {
     await bt('open',url);
     await until('overview reload',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));
     assert.equal(await read("document.querySelector('.quota-past-toggle')"),null,'removal survives reload');
-    await click('#refresh',"document.querySelector('#today-cost').textContent.includes('13')");
+    await click('#refresh',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+    assert.equal((await stats()).refresh,0);
+    await click('dialog[open] .btn-primary',"document.querySelector('#today-cost').textContent.includes('13')");
     assert.equal((await stats()).refresh,1,'one explicit refresh at owner');
     assert.equal(new URL((await bt('get','url')).data.url).origin,url);
     await bt('screenshot',path.join(root,'dashboard.png'));

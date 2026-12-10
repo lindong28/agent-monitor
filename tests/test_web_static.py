@@ -1465,7 +1465,7 @@ process.stdout.write(JSON.stringify({
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>\s*</thead>", prose).group(1)
         self.assertEqual(
             [re.sub(r"<[^>]+>", "", cell).replace("↕", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
-            ["账号", "5 小时已用", "7 天已用", "配额更新", "服务商", "套餐记录", "5 小时重置时间", "7 天重置时间 ↑", "reset 额度", "机器"],
+            ["账号", "5 小时余量", "7 天余量", "配额更新"],
         )
         # Two files decide one thing. The header row is static markup; the cells
         # under it are emitted in QUOTA_COLUMNS order. Reorder one and every
@@ -1484,29 +1484,23 @@ process.stdout.write(JSON.stringify({
         self.assertIn("${worst.spec.key} 已用 ${worst.used}%", js)
         # The one thing the numbers cannot say for themselves: rows are per
         # account and must not be added up.
-        self.assertIn("按账号展示当前配额窗口，不随页面日期变化。", prose)
+        self.assertIn("当前配额不随报表日期变化。", prose)
 
     def test_overview_compares_remaining_quota_and_retains_consumption(self):
-        """Show used percentages and bars alongside the remaining quota in the default table."""
+        """Expose the metric explanation once, including the difference between exhaustion and missing data."""
         html = (ROOT / "web" / "index.html").read_text()
         js = app_source()
         prose = " ".join(html.split())
 
         self.assertIn("配额用量", prose)
-        self.assertIn("5 小时已用", prose)
-        self.assertIn("7 天已用", prose)
-        # The figure in the cell is the rounded source usage, not its inverse.
-        self.assertIn("`${used}%`", js)
-        self.assertIn("const used = Math.round(usedPct)", js)
-        # The bar must run the same way as the number beside it. Filling with
-        # what remains would pair a long bar with a small used percentage.
-        self.assertIn("quotaMeter(used)", js)
+        self.assertIn('id="quota-window-guide"', prose)
+        self.assertIn("0% 表示该窗口用尽", prose)
+        self.assertIn("未知表示没有读数", prose)
 
     def test_overview_quota_uses_numeric_headroom_without_duplicate_warnings(self):
         js = app_source()
-        cell = js[js.index("  function quotaWindowCell"):js.index("  function quotaMeter")]
-        self.assertIn("`${used}%`", cell)
-        self.assertIn("quotaMeter(used)", cell)
+        cell = js[js.index("  function quotaWindowCell"):js.index("  function quotaResetCell")]
+        self.assertNotIn("quotaMeter", cell)
         self.assertNotIn("quotaBandPill", cell)
         self.assertIn('cell.appendChild(reset)', cell)
 
@@ -1756,12 +1750,13 @@ const base = {
 
 function reading(row) {
   const windows = [row.cells[1], row.cells[2]];
+  const field = label => descendants(row.cells[3]).find(node => node.dataset.quotaField === label);
   return {
     cellCount: row.cells.length,
     rowClass: row.className,
-    providerText: row.cells[4].textContent,
-    providerPillClass: byClass(row.cells[4], "pill")[0]?.className || "",
-    planText: row.cells[5].textContent,
+    providerText: field("服务商").textContent,
+    providerPillClass: byClass(field("服务商"), "pill")[0]?.className || "",
+    planText: field("套餐").textContent,
     accountText: row.cells[0].textContent,
     updateText: row.cells[3].textContent,
     warningTexts: byClass(row, "status-pill")
@@ -1776,7 +1771,7 @@ function reading(row) {
     amounts: windows.map((cell) => byClass(cell, "quota-window-value")[0]?.textContent || null),
     remaining: windows.map((cell) => byClass(cell, "quota-window-remaining")[0]?.textContent || null),
     fills: windows.map((cell) => byClass(cell, "quota-meter-fill")[0]?.style.values["--quota-fill"] || null),
-    resets: [row.cells[6], row.cells[7]].map((cell) => {
+    resets: [field("5 小时重置"), field("7 天重置")].map((cell) => {
       const reset = byClass(cell, "quota-window-reset")[0];
       return reset ? { text: reset.textContent, title: reset.title || byClass(cell, "quota-tooltip-details")[0]?.textContent || "" } : null;
     }),
@@ -1891,7 +1886,7 @@ process.stdout.write(JSON.stringify({
             },
         )
 
-        self.assertEqual(future["cellCount"], 10)
+        self.assertEqual(future["cellCount"], 4)
         self.assertEqual(future["providerText"], "Claude")
         self.assertIn("agent-claude-code", future["providerPillClass"])
         self.assertEqual(future["planText"], "Max 20×历史记录")
@@ -1907,9 +1902,9 @@ process.stdout.write(JSON.stringify({
             # 5h first, then 7d — the fixture's two windows carry different
             # values, so this pair fails if the columns are ever swapped without
             # the header being swapped with them.
-            self.assertEqual(remembered["amounts"], ["96%", "91%"])
-            self.assertEqual(remembered["remaining"], ["上次剩余 4%", "上次剩余 9%"])
-            self.assertEqual(remembered["fills"], ["0.96", "0.91"])
+            self.assertEqual(remembered["amounts"], ["上次 4%", "上次 9%"])
+            self.assertEqual(remembered["remaining"], [None, None])
+            self.assertEqual(remembered["fills"], [None, None])
 
         self.assertEqual(future["warningTexts"], [])
         self.assertTrue(all(reset["text"].endswith("后重置") for reset in future["resets"]))
@@ -2263,9 +2258,9 @@ process.stdout.write(JSON.stringify({
             payload["unavailable"],
             payload["onlyRemembered"],
         ):
-            with self.subTest("every rendered row spans ten columns"):
+            with self.subTest("every rendered row spans the comparison columns"):
                 self.assertTrue(state)
-                self.assertEqual({row["columnTotal"] for row in state}, {10})
+                self.assertEqual({row["columnTotal"] for row in state}, {4})
 
     def test_only_remembered_rows_offer_confirmed_removal(self):
         script = r'''

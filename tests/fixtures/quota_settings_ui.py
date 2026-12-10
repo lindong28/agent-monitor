@@ -24,6 +24,7 @@ def main():
     parser.add_argument('--paused-recovery', action='store_true')
     parser.add_argument('--periodic-use', action='store_true')
     parser.add_argument('--peer-coverage', action='store_true')
+    parser.add_argument('--comparison', action='store_true')
     args = parser.parse_args()
     sys.addaudithook(source_guard)
     try:
@@ -118,6 +119,16 @@ def main():
                  account_profile=name, query_state='skipped', reason=str(Skipped(reason)),
                  refresh_skip=Skipped(reason).details)
             for name, reason in (('alpha', 'china'), ('beta', 'unknown'))]
+    if args.comparison:
+        now = datetime.now(timezone.utc)
+        observed = (now - timedelta(minutes=5)).isoformat()
+        reset = (now + timedelta(days=3)).timestamp()
+        base = dict(rows[0], updated_at=observed, five_hour_used_pct=None, reading_from=machine.name,
+                    quota_observation=dict(source='active_query', observed_at=observed), seven_day_resets_at=reset)
+        rows[:] = [dict(base, account_label=f'member-{n}@example.test', seven_day_used_pct=100, quota_usage_denied=True,
+                        rate_limit_reached_type='workspace_member_credits_depleted') for n in range(8)]
+        rows.append(dict(base, account_label='candidate@example.test', seven_day_used_pct=7, quota_usage_denied=False,
+                         quota_updates=[dict(machine=machine.name, profile='candidate', query_state='succeeded', coding_tasks=1)]))
     if args.peer_coverage:
         now = datetime.now(timezone.utc)
         used = (now - timedelta(minutes=8)).isoformat()
