@@ -28,18 +28,41 @@ assert.equal(ui.sessionDateGroups(rows.slice(0,2))[0].cost,2);
 state.rows=rows;state.page=9;ui.renderSessions();
 assert.equal(state.page,0);assert.equal(new URLSearchParams(window.location.search).get('page'),'0');
 const heads=()=>nodes['#sessions-body'].children.filter(c=>c.className==='date-group'),visible=()=>nodes['#sessions-body'].children.filter(c=>c.className==='session-row');
-assert.equal(heads().length,3);assert.equal(visible().length,100);
-assert.equal(nodes['#session-list-panel'].dataset.grouped,'true');assert.equal(nodes['#clear-session-filters'].hidden,true);
+assert(nodes['#session-count'].textContent.includes('3 个日期'));assert.equal(heads().length,3);assert.equal(visible().length,100);
+assert.equal(nodes['#session-list-panel'].dataset.paginated,'false');assert.equal(nodes['#clear-session-filters'].hidden,true);
 const more=nodes['#sessions-body'].children.find(c=>c.className==='session-day-more');more.children[0].children[0].listeners.click();assert.equal(visible().length,107);
 assert(heads()[0].children[0].children[0].innerHTML.includes('部分未计价'));assert(heads()[2].children[0].children[0].innerHTML.includes('未知'));
 heads()[0].children[0].children[0].listeners.click();assert.equal(visible().length,0);
 ui.renderSessions();assert.equal(visible().length,0);
-for(const sort of ['cost','tokens']) {nodes['#sort'].value=sort;state.rows=[...rows].reverse();ui.renderSessions();assert.equal(heads().length,0);assert.equal(nodes['#session-list-panel'].dataset.grouped,'false');assert.equal(visible().length,100);assert.equal(visible()[0].dataset.sessionId,'all-unknown');}
+for(const sort of ['cost','tokens']) {nodes['#sort'].value=sort;state.rows=[...rows].reverse();ui.renderSessions();assert.equal(heads().length,0);assert.equal(nodes['#session-list-panel'].dataset.paginated,'true');assert.equal(visible().length,100);assert.equal(visible()[0].dataset.sessionId,'all-unknown');}
 nodes['#sort'].value='time';state.rows=rows;ui.renderSessions();assert.equal(visible().length,0);
 heads()[1].children[0].children[0].listeners.click();assert.equal(visible().length,1);assert(visible()[0].innerHTML.includes('sort=time'));assert(visible()[0].innerHTML.includes('session=zero'));
 nodes['#sessions-body']=node();ui.renderSessions();assert.equal(visible().length,1);
 state.filters.agent='codex';state.rows=rows.slice(0,2);ui.renderSessions();assert(heads()[0].children[0].children[0].innerHTML.includes('2 个会话'));assert.equal(nodes['#session-count'].textContent,'找到 2 个匹配会话');
 assert.equal(nodes['#clear-session-filters'].hidden,false);
+const table=nodes['#session-list-panel'];
+nodes['#sort'].value='cost';state.rows=rows;ui.renderSessions();
+assert.equal(table.dataset.paginated,'true');assert.equal(nodes['#page-next-top'].disabled,false);
+state.page=1;ui.renderSessions();assert.equal(visible().length,9);assert.equal(nodes['#page-prev'].disabled,false);
+state.page=0;state.filters.project='/fixture';
+const identityCell = i => visible()[i].innerHTML.split('class="project-cell">')[1].split('</td>')[0];
+state.rows = [
+  {...rows[0], title: 'Same'},
+  {...rows[1], title: 'Same', project: '/other', ended_at: '2026-10-19T12:00:00Z'},
+  {...rows[2], title: ''},
+];
+window.location.search='?range=custom&start=2026-10-20&end=2026-10-20';
+ui.renderSessions();
+assert.equal(table.dataset.paginated,'false');
+assert(!identityCell(0).includes('<small>fixture</small>'));
+assert(identityCell(1).includes('<small>other</small>'));
+assert(visible()[2].innerHTML.includes('>无标题会话</a>'));
+const recentUsage = i => visible()[i].innerHTML.match(/<td data-label="最近用量"[^>]*>([^<]*)</)[1];
+assert(!recentUsage(0).includes('2026'));
+assert(recentUsage(1).includes('2026'), 'keep the date if the record differs from the selected day');
+state.filters.project='';window.location.search='?range=30d';ui.renderSessions();
+assert(identityCell(0).includes('<small>fixture</small>'));
+assert(recentUsage(0).includes('2026'));
 '''
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -346,7 +346,7 @@
     const reset = qs("#clear-session-filters");
     if (reset) reset.hidden = !filtering;
     const panel = qs("#session-list-panel");
-    if (panel) panel.dataset.grouped = String(grouped);
+    if (panel) panel.dataset.paginated = String(!grouped && matched.length > SESSIONS_PAGE_SIZE);
     if (!matched.length) {
       renderSessionState("empty", filtering ? "没有符合筛选条件的会话。" : "此范围内没有会话。");
       qs("#session-count").textContent = filtering ? "找到 0 个匹配会话" : "0 个会话";
@@ -354,7 +354,13 @@
     }
     tbody.innerHTML = "";
     tbody.setAttribute("aria-busy", "false");
+    const startDate = listParams.get("start");
+    const singleDate = listParams.get("range") === "custom" && startDate === listParams.get("end") ? startDate : null;
     const appendRow = (row) => {
+      const projectInFilter = row.project === sessionsView.filters.project;
+      const project = projectLabel(row.project);
+      const title = row.title || (projectInFilter ? "无标题会话" : project);
+      const showTimeOnly = grouped || (singleDate && dayKey(row.ended_at) === singleDate);
       const tr = document.createElement("tr");
       tr.className = "session-row";
       tr.dataset.sessionId = row.session_id;
@@ -365,9 +371,9 @@
       detailParams.set("session_agent", row.agent_id);
       tr.innerHTML = `
         <td data-label="Agent · 机器"><span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(row.agent_id)}</span><br><small>${escapeHtml(row.machine || "本机")}</small></td>
-        <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(row.title || projectLabel(row.project))}</a>${row.title ? `<small>${escapeHtml(projectLabel(row.project))}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${row.agent_id === "codex" ? `<small>${escapeHtml(codexSessionAccountLabel(row.account))}</small>` : ""}</td>
-        <td data-label="最近用量" class="nowrap">${grouped ? escapeHtml(timeOfDay(row.ended_at)) : formatDate(row.ended_at)}</td>
-        <td data-label="成本" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
+        <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(title)}</a>${row.title && !projectInFilter ? `<small>${escapeHtml(project)}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${row.agent_id === "codex" ? `<small>${escapeHtml(codexSessionAccountLabel(row.account))}</small>` : ""}</td>
+        <td data-label="最近用量" class="nowrap"${showTimeOnly ? ` title="${escapeHtml(formatDate(row.ended_at))}"` : ""}>${escapeHtml(showTimeOnly ? timeOfDay(row.ended_at) : formatDate(row.ended_at))}</td>
+        <td data-label="估算成本" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
         <td data-label="token" class="numeric">${integer(row.tokens)}</td>
       `;
       tr.addEventListener("click", (event) => {
@@ -375,8 +381,10 @@
       });
       tbody.appendChild(tr);
     };
+    let count = filtering ? `找到 ${integer(matched.length)} 个匹配会话` : `${integer(matched.length)} 个会话`;
     if (grouped) {
       const groups = sessionDateGroups(matched);
+      if (groups.length > 1) count += ` · ${integer(groups.length)} 个日期`;
       groups.forEach((group, index) => {
         const expanded = sessionsView.expandedDays.has(group.day) ? sessionsView.expandedDays.get(group.day) : index === 0;
         const heading = document.createElement("tr");
@@ -420,21 +428,13 @@
           }
         }
       });
-      ["", "-top"].forEach(suffix => {
-        const status = qs(`#page-status${suffix}`);
-        if (status) status.textContent = `${integer(groups.length)} 个日期 · 共 ${integer(matched.length)} 个会话`;
-        for (const direction of ["prev", "next"]) {
-          const button = qs(`#page-${direction}${suffix}`);
-          if (button) button.disabled = true;
-        }
-      });
     } else {
       const pageRows = matched.slice(start, start + SESSIONS_PAGE_SIZE);
       pageRows.forEach(appendRow);
       renderSessionPager(matched.length, start, pageRows.length);
     }
     syncStickyHeaderOffset();
-    qs("#session-count").textContent = filtering ? `找到 ${integer(matched.length)} 个匹配会话` : `${integer(matched.length)} 个会话`;
+    qs("#session-count").textContent = count;
   }
 
   function renderSessionState(state, message, load) {
@@ -442,6 +442,8 @@
     if (!tbody) {
       return;
     }
+    const panel = qs("#session-list-panel");
+    if (panel) panel.dataset.paginated = "false";
     tbody.innerHTML = "";
     tbody.setAttribute("aria-busy", state === "loading" ? "true" : "false");
     if (state === "loading" || state === "error") {

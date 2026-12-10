@@ -80,18 +80,9 @@
         <section class="panel" id="session-list-panel">
           <div class="panel-head">
             <h2>会话明细</h2>
+            <button type="button" id="clear-session-filters" hidden>清除查找与筛选</button>
             <span id="session-count" class="status-line">加载中…</span>
           </div>
-          <details class="note-disclosure">
-            <summary>会话与金额怎么读</summary>
-            <p><strong>统计范围：</strong>汇集已纳入机器的会话，仅包含已采集的记录。各机器更新时间与历史覆盖可在<a data-collection-link href="/collection">采集与诊断</a>查看。</p>
-            <p><strong>会话：</strong>Codex 原生子代理按明确的父关系计入主会话；无法关联的记录保留独立显示。独立启动的进程和普通分叉不会自动合并。最近用量不代表会话是否仍在运行。</p>
-            <p><strong>模型与估算：</strong>Codex 模型名来自请求或配置，实际处理请求的模型未知。估算使用计算时的配置价格，不代表历史实际费率。</p>
-            <p><strong>会话目录：</strong>按启动目录归类，可能显示其 Git 仓库标识；同一会话中的跨项目工作不拆分费用。</p>
-            <p><strong>金额：</strong>仅合计可计价记录，全部无法计价时显示未知；估算金额非账单。详情展开后可查看模型与金额依据。</p>
-            <p><strong>用量事件数：</strong>记录中包含的用量事件合计。一条记录可能包含多个事件；事件数不是请求次数。</p>
-            <p><strong>历史留存：</strong>已采集的会话统计不随本地日志清理而丢失，但采集前就删掉的历史找不回来。未升级采集器的机器不在其中。</p>
-          </details>
           <div class="controls sessions-controls">
             <div class="field">
               <label for="session-search">查找会话</label>
@@ -117,9 +108,7 @@
               <label for="filter-cost-status">成本状态</label>
               <select id="filter-cost-status" disabled><option value="">全部成本状态</option><option value="unknown">仅未知成本条目</option></select>
             </div>
-            <button type="button" id="clear-session-filters" hidden>清除查找与筛选</button>
           </div>
-          <p id="session-search-scope" class="scope-note">仅统计匹配记录；金额为可计价部分的估算，非账单。</p>
           <div class="pager pager-top">
             <button id="page-prev-top" type="button" disabled>上一页</button>
             <span id="page-status-top" class="status-line">加载中…</span>
@@ -132,7 +121,7 @@
                   <th>Agent</th>
                   <th>会话</th>
                   <th>最近用量</th>
-                  <th class="numeric">成本</th>
+                  <th class="numeric">估算成本</th>
                   <th class="numeric">token</th>
                 </tr>
               </thead>
@@ -146,6 +135,16 @@
             <span id="page-status" class="status-line">加载中…</span>
             <button id="page-next" type="button" disabled>下一页</button>
           </div>
+          <details class="note-disclosure">
+            <summary>会话与金额怎么读</summary>
+            <p><strong>统计范围：</strong>汇集已纳入机器的会话，仅包含已采集的记录。各机器更新时间与历史覆盖可在<a data-collection-link href="/collection">采集与诊断</a>查看。</p>
+            <p><strong>会话：</strong>Codex 原生子代理按明确的父关系计入主会话；无法关联的记录保留独立显示。独立启动的进程和普通分叉不会自动合并。最近用量不代表会话是否仍在运行。</p>
+            <p><strong>模型与估算：</strong>Codex 模型名来自请求或配置，实际处理请求的模型未知。估算使用计算时的配置价格，不代表历史实际费率。</p>
+            <p><strong>会话目录：</strong>按启动目录归类，可能显示其 Git 仓库标识；同一会话中的跨项目工作不拆分费用。</p>
+            <p id="session-search-scope"><strong>金额：</strong>仅合计筛选范围内可计价的记录，全部无法计价时显示未知；估算金额非账单。详情展开后可查看模型与金额依据。</p>
+            <p><strong>用量事件数：</strong>记录中包含的用量事件合计。一条记录可能包含多个事件；事件数不是请求次数。</p>
+            <p><strong>历史留存：</strong>已采集的会话统计不随本地日志清理而丢失，但采集前就删掉的历史找不回来。未升级采集器的机器不在其中。</p>
+          </details>
         </section>
       </main>
     </div>

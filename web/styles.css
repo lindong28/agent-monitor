@@ -2089,7 +2089,16 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 .account-support { border-top: 1px solid var(--line); padding-top: 16px; }
 .codex-account-card > .account-last-result { grid-column: 1; }
 
-#session-list-panel[data-grouped="true"] .pager button { display: none; }
+#session-list-panel:not([data-paginated="true"]) .pager { display: none; }
+#session-list-panel .panel-head { flex-wrap: wrap; align-items: center; }
+#session-list-panel .panel-head h2 { margin-right: auto; }
+#session-list-panel > .note-disclosure { margin: var(--sp-5) 0 0; }
+
+@media (min-width: 1200px) {
+  .sessions-controls {
+    grid-template-columns: minmax(150px, 1.2fr) minmax(85px, .8fr) minmax(85px, .8fr) minmax(200px, 1.6fr) minmax(90px, 1fr) minmax(100px, 1fr);
+  }
+}
 
 @media (max-width: 760px) {
   #session-list-panel .sticky-head table { min-width: 0; width: 100%; }
