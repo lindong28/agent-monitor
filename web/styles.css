@@ -2109,3 +2109,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #sessions-body .date-group th, #sessions-body .session-day-more td { display: block; }
   #sessions-body .session-day-toggle { width: 100%; }
 }
+
+/* Keep each source's explanation and destination together on narrow screens. */
+.network-provider + .network-provider { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+.network-provider h3 { font-size: 14px; margin: 0 0 8px; }
