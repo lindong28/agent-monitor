@@ -42,8 +42,9 @@
     if (diagnosticBack && params().has("return")) {
       try {
         const target = new URL(params().get("return"), window.location.origin);
-        if (target.origin === window.location.origin && target.pathname === "/collection") {
+        if (target.origin === window.location.origin && ["/collection", "/explore"].includes(target.pathname)) {
           diagnosticBack.href = target.pathname + target.search + target.hash;
+          diagnosticBack.textContent = target.pathname === "/explore" ? "返回原透视范围" : "返回费用诊断";
           diagnosticBack.hidden = false;
         }
       } catch (_) { /* Ignore invalid return URLs; the session remains usable. */ }

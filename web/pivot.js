@@ -568,6 +568,12 @@
     const panel = AgentMonitor.qs("#ranking-panel");
     panel.hidden = !ranked.dimensions.length;
     if (panel.hidden) return;
+    const projectCost = metric === "cost" && ranked.dimensions.length === 1 && ranked.dimensions[0] === "project";
+    const details = AgentMonitor.qs("#ranking-data");
+    if (details && details.dataset.defaultOpen !== String(projectCost)) {
+      details.dataset.defaultOpen = String(projectCost);
+      details.open = projectCost;
+    }
     const metricLabel = AgentMonitor.qs("#metric").selectedOptions[0].textContent;
     const timeDim = data.dimensions.find((dim) => timeDims.has(dim));
     const periodLabel = { day: "每日明细", week: "每周明细", month: "每月明细" }[timeDim] || "分期明细";
@@ -623,8 +629,9 @@
       filterNames.forEach(name => { const value = desiredFilterValue(name); if (value) query.set(name, value); });
       ranked.dimensions.forEach((dim, index) => query.set(dim, row.key[index]));
       if (metric === "unknown_cost") query.set("cost_status", "unknown");
+      query.set("return", "/explore?" + AgentMonitor.params().toString());
       const follow = metric === "unknown_cost" && row.value === 0 ? '<span class="scope-note">没有未知成本记录</span>' : `<a class="panel-link" href="/sessions?${escapeHtml(query.toString())}">${metric === "unknown_cost" ? "查看含未知成本的会话" : "查看会话"}</a>`;
-      return `<li class="ranking-item"><div class="ranking-heading"><div class="ranking-dimensions">${label}</div><strong>${metric === "cost" ? AgentMonitor.costReading(row.value, row.cost_coverage) : formatValue(row.value, metric)}</strong></div>${metric === "cost" && row.value == null ? '<p class="scope-note">无已知金额</p>' : ""}${metric === "cost" && row.cost_coverage?.unknown > 0 ? `<p class="scope-note">${AgentMonitor.costCoverageText(row.cost_coverage)}</p>` : ""}${follow}${periods ? `<details class="ranking-periods" data-key="${escapeHtml(key)}" ${expanded.has(key) ? "open" : ""}><summary>${periodLabel} · ${row.periods.length} 期</summary>${periods}</details>` : ""}</li>`;
+      return `<li class="ranking-item"><div class="ranking-heading"><div class="ranking-dimensions">${label}</div><strong>${metric === "cost" ? AgentMonitor.costReading(row.value, row.cost_coverage) : formatValue(row.value, metric)}</strong></div>${metric === "cost" && row.cost_coverage?.unknown > 0 ? `<p class="scope-note">${AgentMonitor.costCoverageText(row.cost_coverage)}</p>` : ""}${follow}${periods ? `<details class="ranking-periods" data-key="${escapeHtml(key)}" ${expanded.has(key) ? "open" : ""}><summary>${periodLabel} · ${row.periods.length} 期</summary>${periods}</details>` : ""}</li>`;
     }).join("") : `<li class="empty-state">${emptyReading(data.excluded_rollup_dates?.length)}</li>`;
     AgentMonitor.qsa("#group-ranking .ranking-periods[open]").forEach(element => {
       element.scrollTop = expanded.get(element.dataset.key) || 0;

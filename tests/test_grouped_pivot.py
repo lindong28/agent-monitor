@@ -64,7 +64,7 @@ global.document = {readyState: "loading", addEventListener() {}};
 require("./web/app.js")();
 const nodes = new Map();
 const node = id => {
-  if (!nodes.has(id)) nodes.set(id, {style: {}, parentElement: {}, innerHTML: "", textContent: "", scrollTop: 0,
+  if (!nodes.has(id)) nodes.set(id, {style: {}, dataset: {}, parentElement: {}, innerHTML: "", textContent: "", scrollTop: 0,
     selectedOptions: [{textContent: "成本"}], setAttribute(k, v) {this[k] = v;}});
   return nodes.get(id);
 };

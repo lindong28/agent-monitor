@@ -97,7 +97,8 @@
       const observedAt = machine.statistics?.observed_at || machine.generated_at;
       return observedAt ? `${machine.name}（数据截至 ${formatDate(observedAt)}）` : machine.name;
     });
-    const incomplete = admitted.filter(sourceScanIncomplete).map(machine => machine.name);
+    const diagnosticPage = window.location.pathname === "/collection";
+    const incomplete = diagnosticPage ? admitted.filter(sourceScanIncomplete).map(machine => machine.name) : [];
     const messages = [];
     if (outdated.length) messages.push(`${outdated.join("、")}的较新记录可能尚未计入，当前金额小计可能不完整。`);
     if (incomplete.length) messages.push(`${incomplete.join("、")} 有用量记录无法核实。金额只含已采集且能计价的用量。现有诊断无法判断所选日期是否少计。`);

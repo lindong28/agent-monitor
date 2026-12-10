@@ -100,7 +100,7 @@
               <div class="field">
               <label for="metric">统计指标</label>
               <select id="metric">
-                <option value="cost">成本</option>
+                <option value="cost">估算成本</option>
                 <option value="total">总 token</option>
                 <option value="input">输入 token</option>
                 <option value="output">输出 token</option>
@@ -166,14 +166,13 @@
           </details>
           <p id="date-error" class="error" role="alert" hidden></p>
         <p id="unknown-cost-note" class="scope-note" hidden>未知成本包含缺少价格或用量不完整的已观测记录；已知零成本不在其中。历史汇总可能早于保留会话明细，追查到的条目数不保证与汇总相同。</p>
-        <p class="scope-note">费用仅含可计价记录，非账单。<a data-collection-link href="/collection#cost-diagnostics">采集与诊断</a></p>
         <p id="spend-coverage" class="scope-note" hidden></p>
           <details class="note-disclosure">
             <summary>分组、金额与用量事件怎么算</summary>
             <p><strong>会话目录：</strong>按启动目录归类，可能显示其 Git 仓库标识；同一会话中的跨项目工作不拆分费用。</p>
             <p><strong>模型含义：</strong>Codex 模型名来自请求或配置，实际处理请求的模型未知。</p>
             <p><strong>金额来源：</strong>金额来自日志记录或按配置价格估算。估算使用计算时的价格，不代表历史实际费率。</p>
-            <p><strong>金额覆盖：</strong>金额全部已知也不表示采集完整。</p>
+            <p><strong>金额覆盖：</strong>费用仅含可计价记录，非账单。金额全部已知也不表示采集完整。<a data-collection-link href="/collection#cost-diagnostics">查看所选范围的费用诊断</a></p>
             <p><strong>用量事件数：</strong>记录中包含的用量事件合计。一条记录可能包含多个事件；事件数不是请求次数。</p>
             <p><strong>模型费率：</strong>Codex 按已识别模型估算；GLM-5.1/5.2 按随程序提供的 GLM-5 定价推算。模型定价未知时成本显示 —。</p>
           </details>
@@ -192,13 +191,13 @@
           </div>
           <p id="ranking-description" class="status-line"></p>
           <p id="ranking-coverage" class="estimate-note" hidden></p>
-          <div class="ranking-chart-scroll" tabindex="0" role="region" aria-label="分组排名图，可纵向滚动">
-            <div id="ranking-chart-box" class="chart-box"><canvas id="ranking-chart" role="img" aria-label="分组排名；完整标签、精确读数和会话入口见下方排名明细"></canvas></div>
-          </div>
-          <details class="ranking-details chart-data-disclosure">
-            <summary>查看排名明细与会话</summary>
+          <details id="ranking-data" class="ranking-details chart-data-disclosure">
+            <summary>排名明细与会话</summary>
             <ol id="group-ranking" class="group-ranking" aria-label="分组排名明细"></ol>
           </details>
+          <div class="ranking-chart-scroll" tabindex="0" role="region" aria-label="分组排名图，可纵向滚动">
+            <div id="ranking-chart-box" class="chart-box"><canvas id="ranking-chart" role="img" aria-label="分组排名；完整标签、精确读数和会话入口见排名明细"></canvas></div>
+          </div>
         </section>
       </main>
     </div>

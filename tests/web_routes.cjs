@@ -214,6 +214,20 @@ async function checkPivotBehavior(env, ui, enter) {
   await enter('/explore?group_by=project&metric=total');
   assert(!ui.qs('#group-ranking').innerHTML.includes('<details'), 'no time dimension means no period disclosure');
 
+  const report = '/explore?range=custom&start=2026-09-29&end=2026-09-29&group_by=project&metric=cost&machine=B&agent=codex';
+  env.payloads['/api/pivot'] = {dimensions: ['project'], rows: [
+    {key: [filters.project], value: 47.608798, cost_coverage: {known: 3, unknown: 0}},
+    {key: ['unpriced'], value: null, cost_coverage: {known: 0, unknown: 2}},
+  ]};
+  await enter(report);
+  const ranking = ui.qs('#group-ranking').innerHTML;
+  assert.equal(ui.qs('#ranking-data').open, true);
+  assert(ranking.includes('$47.6088'));
+  assert.equal(ranking.split('无已知金额').length - 1, 1, 'one unknown project has one missing-amount label');
+  const drill = new URL(ranking.match(/href="([^"]+)"/)[1].replaceAll('&amp;', '&'), env.window.location.origin);
+  assert.equal(drill.searchParams.get('project'), filters.project);
+  assert.equal(drill.searchParams.get('return'), report);
+
   // Refresh in place, so stale charts/data cannot hide behind a route teardown.
   env.payloads['/api/pivot'] = {dimensions: ['day', 'project'], rows};
   await enter('/explore?group_by=day,project&metric=total');

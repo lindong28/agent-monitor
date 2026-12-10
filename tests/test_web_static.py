@@ -537,7 +537,7 @@ for (const route of ["/", "/explore", "/sessions"]) {
   if (route === "/explore") assert(nodes["#spend-coverage"].hidden, "filtered-out origin");
   window.location.search = "?machine=source";
   window.AgentMonitor.renderSyncStatus({machines: [scan, machine]});
-  assert.match(nodes["#spend-coverage"].textContent, /source.*无法核实.*所选日期是否少计/);
+  assert.doesNotMatch(nodes["#spend-coverage"].textContent, /用量记录无法核实|所选日期是否少计/);
   assert.match(nodes["#spend-coverage"].textContent, /项目归属待确认.*无法核实待归属用量是否已计入总量/);
   window.AgentMonitor.renderSyncStatus({machines: [{...scan, statistics:{scan_complete:true, blocked_source_count:0}}]});
   assert(nodes["#spend-coverage"].hidden);
@@ -580,6 +580,8 @@ for (const [name, basis, expected] of cases) {
   ui.renderSyncStatus({machines:[...machines]});
   const note = nodes["#spend-coverage"].textContent;
   assert.match(note, expected);
+  ui.renderSyncStatus({machines:[{...machines.find(m => m.name === name), statistics:{scan_complete:false, blocked_source_count:1}}]});
+  assert.match(nodes["#spend-coverage"].textContent, /有用量记录无法核实/);
   assert(cases.every(([other]) => other === name || !note.includes(other)));
   ui.renderSyncStatus({machines:[machines.find(m => m.name === name)]});
   assert.match(nodes["#sync-machines"].innerHTML, expected);
