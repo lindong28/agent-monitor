@@ -81,15 +81,15 @@ assert.deepEqual(ui.sortQuotaAccounts({key:'codex'},rawAccounts).map(row=>row.ac
 ui.quotaFilter.sort=initialSort;
 // The selected action reading carries its own plan to the final cell.
 for (const [value, label, detail] of [
-  [null, '未知', '尚未取得 reset 额度记录'],
-  [{available_count:0,credits:[]}, '0 次', 'reset 额度：0 次'],
+  [null, '未知', '尚未取得额外重置次数'],
+  [{available_count:0,credits:[]}, '0 次', '额外重置次数：0 次'],
   [{available_count:3,credits:[{expires_at:1900000000},{expires_at:null},{}]}, '3 次', '到期时间未知'],
   [{available_count:3,credits:[{expires_at:null}]}, '3 次', '仅返回 1 / 3 笔明细'],
   [{available_count:2,credits:null}, '2 次', '服务端未返回到期明细'],
 ]) {
   ui.renderQuotaAccounts({codex:{accounts:[{...account('reset-credit'),reset_credits:value}]}});
   const row=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='reset-credit');
-  const cell=field(row,'reset 额度'),button=cell.children[0],popup=cell.children[1];
+  const cell=field(row,'额外重置次数'),button=cell.children[0],popup=cell.children[1];
   assert.equal(button.textContent,label);
   assert(popup.textContent.includes(detail));
   assert.equal(popup.hidden,true);
@@ -99,17 +99,17 @@ for (const [value, label, detail] of [
   assert.equal(popup.hidden,true);
 }
 const closedCreditRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='reset-credit');
-const closedCreditButton=field(closedCreditRow,'reset 额度').children[0];
+const closedCreditButton=field(closedCreditRow,'额外重置次数').children[0];
 closedCreditButton.focus();
-assert.equal(field(closedCreditRow,'reset 额度').children[1].hidden,false);
-field(closedCreditRow,'reset 额度').listeners.keydown({key:'Escape'});
+assert.equal(field(closedCreditRow,'额外重置次数').children[1].hidden,false);
+field(closedCreditRow,'额外重置次数').listeners.keydown({key:'Escape'});
 ui.renderQuotaAccounts({codex:{accounts:[account('reset-credit')]}});
 const restoredCreditRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='reset-credit');
-assert.equal(document.activeElement,field(restoredCreditRow,'reset 额度').children[0]);
-assert.equal(field(restoredCreditRow,'reset 额度').children[1].hidden,true,'dismissed focused detail stays closed after redraw');
+assert.equal(document.activeElement,field(restoredCreditRow,'额外重置次数').children[0]);
+assert.equal(field(restoredCreditRow,'额外重置次数').children[1].hidden,true,'dismissed focused detail stays closed after redraw');
 document.activeElement=null;
 // Both informational columns share immediate hover and keyboard dismissal.
-for (const label of ['7 天重置', 'reset 额度']) {
+for (const label of ['7 天重置', '额外重置次数']) {
   const cell=field(restoredCreditRow,label), trigger=cell.children[0], detail=cell.children[1];
   assert.equal(trigger.title,undefined,'custom tooltip must not also show a delayed native title');
   assert.equal(trigger.attributes['aria-describedby'],detail.id);
@@ -307,7 +307,7 @@ assert.equal(rememberedAction.quota_source,'account_action');
 assert.equal(ui.accountCardQuota(actionProfile,[actionRow]).note,'');
 ui.updateCodexQuotaReadings([]);
 const codexProvider=ui.QUOTA_PROVIDERS.find(p=>p.key==='codex');
-assert.equal(ui.quotaWindowCell(codexProvider,codexProvider.windows[1],rememberedAction).textContent,'97%');
+assert.equal(ui.quotaWindowCell(codexProvider,codexProvider.windows[1],rememberedAction).children[0].textContent,'97%');
 nodes['#quota-clear'].click();
 assert.equal(nodes['#quota-most-weekly'].hidden,false);
 assert.deepEqual(headers.map(b=>b.parentNode.getAttribute('aria-sort')),['none','none','none','ascending','none']);

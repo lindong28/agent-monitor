@@ -371,6 +371,8 @@
     const query = params();
     if (window.location.pathname === "/") {
       for (const key of ["provider", "search", "window", "sort"]) query.set("quota_" + key, quotaFilter[key]);
+      if (quotaFilter.credits) query.set("quota_credits", "1");
+      else query.delete("quota_credits");
       query.delete("quota_columns");
       query.set("quota_history", String(Boolean(qs("#quota-past-accounts") && !qs("#quota-past-accounts").hidden)));
       query.set("account_actions", String(Boolean(qs("#codex-account-actions")?.open)));

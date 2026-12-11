@@ -271,14 +271,68 @@ try {
     assert(!await read("document.querySelector('#quota-accounts').innerText.includes('管理账号')"));
     assert(!await read("document.querySelector('#quota-accounts').innerText.includes('查询受限，请查看账号')"));
     assert(await read("document.querySelector('tr[data-account-id=\"workspace-5\"] .quota-account-links button').disabled"));
-    await click(row+' .quota-observation-details > summary',`document.querySelector('${row} .quota-observation-details').open`);
+    const balance=selector=>read(`document.querySelector('${selector} [data-label="7 天余量"] .quota-window-value')?.innerText`);
+    const peer='tr[data-account-id="workspace-1"]';
+    await until('verified quota before new use',async()=>await balance(row)==='77%' && await balance(peer)==='95%');
+    const toggleCredits=async()=>{
+      await read("document.querySelector('#quota-compare-credits').scrollIntoView({block:'center'})");
+      await bt('click','#quota-compare-credits');
+    };
+    const creditValues=()=>read(`['workspace-0','workspace-1','workspace-3','workspace-4'].map(id=>document.querySelector('tr[data-account-id="'+id+'"] [data-label="额外重置次数"] button')?.innerText)`);
+    const decisions=await stats();
+    const focusAcrossSnapshots = await read(`(() => {
+      const ui = window.AgentMonitor;
+      const original = ui.quotaSnapshot();
+      const button = () => document.querySelector('${refresh}');
+      button().focus();
+      const before = document.activeElement;
+      ui.renderQuotaAccounts(original);
+      const keptAction = document.activeElement !== before && document.activeElement === button();
+
+      const fresh = structuredClone(original);
+      const account = fresh.codex.accounts.find(account => account.account_id === 'workspace-0');
+      account.updated_at = new Date().toISOString();
+      account.quota_observation.observed_at = account.updated_at;
+      ui.renderQuotaAccounts(fresh);
+      const details = document.querySelector('${row} .quota-observation-details');
+      const keptRow = !details.open && details.contains(button()) && document.activeElement === details.querySelector('summary');
+
+      const search = document.querySelector('#quota-search');
+      search.focus();
+      ui.renderQuotaAccounts(original);
+      return [keptAction, keptRow, document.activeElement === search];
+    })()`);
+    assert.deepEqual(focusAcrossSnapshots,[true,true,true],'redraw retains the visible action, its row when covered, and external focus');
+    for (const width of [1440,390]) {
+      await bt('set','viewport',String(width),'900');
+      assert.match(await read(`document.querySelector('${row}').innerText`),/使用后的余量待更新/);
+      const visible=await read(`[...document.querySelector('${row}').querySelectorAll('button')].filter(b=>b.checkVisibility() && b.innerText.trim()==='刷新配额').length`);
+      assert.equal(visible,1,'the row needing a new reading names one available action with its details closed');
+      assert(!await read(`document.querySelector('${row} .quota-observation-details').open`));
+      assert(await read(`document.querySelector('${row} [data-label="7 天余量"]').innerText.includes('已用')`),'used bar is locally identified at 77% remaining');
+      assert(!await read(`document.querySelector('${row} [data-label="额外重置次数"]')?.checkVisibility()`));
+      await toggleCredits();
+      assert.deepEqual(await creditValues(),['2 次','0 次','未知','上次 1 次 · 到期后待更新']);
+      assert(await read(`document.querySelector('${row} [data-label="额外重置次数"]').getBoundingClientRect().right<=document.documentElement.clientWidth`));
+      assert(!await read(`document.querySelector('${row} .quota-observation-details').open`));
+      await bt('scrollintoview',row);
+      await bt('screenshot',path.join(root,'quota-action-credits-'+width+'.png'));
+      await toggleCredits();
+    }
+    assert.deepEqual((await stats()).refreshes,decisions.refreshes,'comparison does not refresh any account');
+    assert.equal((await stats()).previews,decisions.previews,'comparison requires no provider preview');
     await click(refresh,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
     assert.deepEqual((await stats()).refreshes,[],'cancel never submits');
+    assert.equal(await balance(row),'77%');
+    assert.equal(await balance(peer),'95%');
     await click(refresh,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await click('dialog[open] .btn-primary',`document.querySelector('${row}').innerText.includes('配额已更新')`);
     assert.deepEqual((await stats()).refreshes,['0']);
+    await until('same row consumed its new reading',async()=>await balance(row)==='83%');
+    assert.equal(await balance(peer),'95%');
+    assert(!await read(`document.querySelector('${row}').innerText.includes('使用后的余量待更新')`));
     assert(await read(`document.querySelector('${row} [data-window="five_hour"]').innerText.includes('93%')`));
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     const visibleQuota = await read(`(() => {
@@ -292,6 +346,8 @@ try {
       };
     })()`);
     assert.deepEqual(visibleQuota, {provider:'Codex', columns:7, remaining:'83%', reset:true});
+    await toggleCredits();
+    assert.deepEqual(await creditValues(),['3 次','0 次','未知','上次 1 次 · 到期后待更新'],'compare the fresh response on the same account');
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
@@ -331,7 +387,11 @@ try {
     assert(await read("document.documentElement.scrollWidth<=innerWidth"));
     await bt('screenshot',path.join(root,'accounts-narrow-list.png'));
     assert.deepEqual((await stats()).starts,[],'message entry inspected without sending');
-    console.log('Quota actions: overview cancel/confirm, exact identity, account-page parity and message entry passed.');
+    await bt('open',url);
+    await until('account readings after both refreshes',async()=>await balance(row)==='83%' && await balance(peer)==='83%');
+    await toggleCredits();
+    assert.deepEqual(await creditValues(),['3 次','未知','未知','上次 1 次 · 到期后待更新'],'missing credit summary on a newer response does not borrow a previous zero');
+    console.log('Quota actions: 77% → 83% on the selected account, neighbour unchanged at 95%; comparing reads 3 / 0 / unknown after refresh, then 3 / unknown after the second account returned no count.');
   } else if (args['account-scopes-only']) {
     await configure({account_scopes:true});
     await bt('open',url);

@@ -1,4 +1,5 @@
-"""Six synthetic accounts and controlled exit results; no provider imports/I/O."""
+"""Six synthetic accounts and controlled exit results; no external provider I/O."""
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -32,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from agent_monitor.network import client_network
 from agent_monitor.network.client_connector import Connector
+from agent_monitor.quota.codex_quota import decode
 
 
 def main():
@@ -41,11 +43,15 @@ def main():
     parser.add_argument('--overview', action='store_true', help='Serve the real overview and account pages for quota action acceptance.')
     parser.add_argument('--profile-recovery', action='store_true')
     parser.add_argument('--vendor', type=Path)
+    parser.add_argument('--web-root', type=Path, default=ROOT / 'web', help='Compare another local frontend with the same synthetic accounts.')
     parser.add_argument('--state-root', type=Path, help='Explicit facade installation root for isolated acceptance.')
     args = parser.parse_args()
     accounts = [dict(id=str(i), email=f'fixture{i}@example.test', account_id=f'workspace-{i}',
                      eligible=True, busy=False, has_credentials=True) for i in range(6)]
     if args.overview:
+        now = datetime.now(timezone.utc)
+        first_read = (now - timedelta(minutes=10)).isoformat()
+        new_use = (now - timedelta(minutes=4)).isoformat()
         tied_quota = dict(observed_at='2026-11-01T00:00:00.000001Z', five_hour_used_pct=12, seven_day_used_pct=23,
                          five_hour_resets_at=1893456000, seven_day_resets_at=1893456000)
         accounts[2]['last_quota'] = dict(tied_quota, ordinary_usage_allowed=False)
@@ -167,9 +173,9 @@ def main():
             if args.overview:
                 path = urlsplit(self.path).path
                 if path in ('/', '/accounts', '/collection'):
-                    return self.send((ROOT / 'web' / ('index.html' if path == '/' else path[1:]+'.html')).read_bytes(), 'text/html; charset=utf-8')
+                    return self.send((args.web_root / ('index.html' if path == '/' else path[1:]+'.html')).read_bytes(), 'text/html; charset=utf-8')
                 if path.startswith('/web/') and '..' not in path.split('/'):
-                    file = args.vendor / Path(path).name if path.startswith('/web/vendor/') else ROOT / path.lstrip('/')
+                    file = args.vendor / Path(path).name if path.startswith('/web/vendor/') else args.web_root / path.removeprefix('/web/')
                     body = file.read_bytes()
                     if path.endswith('/device-connection.js'):
                         body = body.replace(b'127.0.0.1:39002', f'127.0.0.1:{pair.server_port}'.encode())
@@ -179,6 +185,15 @@ def main():
                     rows = [dict(account_state='known', account_id=a['account_id'], account_label=a['email'],
                         updated_at='2026-11-01T00:00:00Z', five_hour_used_pct=12, seven_day_used_pct=23,
                         machines=['fixture-hub'] if args.profile_recovery else [], presence='in_use') for a in accounts]
+                    for index, days in ((0, 2), (1, 5), (3, 7), (4, 7)):
+                        rows[index].update(updated_at=first_read, reading_from='fixture-hub',
+                            seven_day_resets_at=(now + timedelta(days=days)).timestamp(),
+                            quota_observation={'source': 'active_query', 'observed_at': first_read})
+                    rows[0].update(quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}],
+                                   reset_credits={'available_count': 2, 'credits': [{'expires_at': None}, {'expires_at': None}]})
+                    rows[1].update(seven_day_used_pct=5, reset_credits={'available_count': 0, 'credits': []})
+                    rows[4]['reset_credits'] = {'available_count': 1, 'credits': [
+                        {'expires_at': (now - timedelta(minutes=2)).timestamp()}]}
                     rows[2].update({key: value for key, value in tied_quota.items() if key != 'observed_at'},
                         updated_at=tied_quota['observed_at'], reading_from='fixture-hub',
                         quota_observation={'source': 'active_query', 'observed_at': tied_quota['observed_at']})
@@ -339,8 +354,13 @@ def main():
                 assert state['preview_payloads'][-1]['profile_ids'] == [payload['id']]
                 state['refreshes'].append(payload['id'])
                 account = next(a for a in accounts if a['id'] == payload['id'])
+                response = {'accountId': account['account_id'], 'rateLimits': {
+                    'primary': {'windowDurationMins': 300, 'usedPercent': 7},
+                    'secondary': {'windowDurationMins': 10080, 'usedPercent': 17, 'resetsAt': 1893456000}}}
+                if account['id'] == '0':
+                    response['rateLimitResetCredits'] = {'availableCount': 3, 'credits': None}
                 account['operation'] = dict(id='refresh-' + str(len(state['refreshes'])), refresh_only=True, stage='succeeded',
-                    detail='配额已更新', after=dict(observed_at='2026-11-11T08:00:00Z', five_hour_used_pct=7, seven_day_used_pct=17, seven_day_resets_at=1893456000))
+                    detail='配额已更新', after=decode(response, account['account_id']))
                 self.send({})
             elif self.path == '/api/codex-accounts/set-disabled':
                 account = next(a for a in accounts if a['id'] == payload['id'])
