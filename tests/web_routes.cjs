@@ -369,7 +369,7 @@ async function run() {
   assert.equal(ui.quotaFilter.provider, 'codex');
   assert.equal(ui.quotaFilter.search, 'fixture');
   assert.equal(ui.quotaFilter.window, 'seven_day');
-  assert.equal(ui.quotaFilter.sort, 'remaining_desc');
+  assert.equal(ui.quotaFilter.sort, 'reset');
   const tokenHistory = env.overview.tokens_over_time;
   delete env.overview.tokens_over_time;
   await [...env.intervals][0].handler();

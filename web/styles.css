@@ -2020,7 +2020,10 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 .quota-search-label .visually-hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 #quota-explorer .quota-mobile-sort { align-items: center; gap: 4px; font-size: 12px; }
 #quota-explorer :is(#quota-window-control, #quota-most-weekly)[hidden] { display: none; }
-#quota-accounts[data-short-unknown="true"] [data-window="five_hour"] { display: none; }
+#quota-accounts[data-short-unknown="true"] [data-window="five_hour"]:not([data-metric="reset"]),
+#quota-accounts[data-short-reset-unknown="true"] [data-window="five_hour"][data-metric="reset"] { display: none; }
+.quota-meter { display: block; width: 64px; max-width: 100%; height: 4px; margin: 4px auto 0; overflow: hidden; border-radius: var(--r-pill); background: var(--line); }
+.quota-meter-fill { display: block; width: 100%; height: 100%; background: var(--ink-muted); transform: scaleX(var(--quota-fill)); transform-origin: left; }
 .quota-metric-guide { color: var(--ink-muted); font-size: 13px; margin: 4px 0 10px; }
 .quota-metric-guide summary { cursor: pointer; }
 .quota-metric-guide p { margin: 4px 0; }
@@ -2029,19 +2032,26 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 .quota-reading-fields dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 @media (min-width: 901px) {
   #quota-accounts { width: 100%; min-width: 0; }
-  #quota-accounts .quota-identity { max-width: none; width: 38%; }
+  #quota-accounts .quota-identity { max-width: none; width: 24%; }
   #quota-accounts th, #quota-accounts td { white-space: normal; }
   #quota-accounts .quota-window-cell { min-width: 80px; }
   #quota-accounts .quota-updated-cell { min-width: 110px; }
 }
 @media (max-width: 900px) {
-  #quota-accounts[data-short-unknown="true"] thead { display: block; }
-  #quota-accounts[data-short-unknown="true"] tr { grid-template-columns: minmax(0, 1.55fr) minmax(72px, .75fr) minmax(70px, 1fr); }
-  #quota-accounts[data-short-unknown="true"] :is(th, td) { min-width: 0; padding: 7px 4px; }
-  #quota-accounts[data-short-unknown="true"] :is(th, td).quota-identity { grid-column: auto; }
-  #quota-accounts[data-short-unknown="true"] td[data-label]::before { display: none; }
-  #quota-accounts[data-short-unknown="true"] .quota-updated-cell { grid-column: auto; }
-  #quota-accounts[data-short-unknown="true"] .quota-updated-cell:has(details[open]) { grid-column: 1 / -1; }
+  #quota-accounts .quota-row[data-account-id] td:first-child { grid-column: auto; }
+  #quota-accounts .quota-window-cell { text-align: left; }
+  #quota-accounts .quota-meter { margin-left: 0; }
+  #quota-accounts[data-short-reset-unknown="true"] thead { display: block; }
+  #quota-accounts[data-short-reset-unknown="true"] tr { grid-template-columns: minmax(0, 1.5fr) minmax(45px, .7fr) minmax(60px, .9fr) minmax(65px, 1fr); }
+  #quota-accounts[data-short-reset-unknown="true"] :is(th, td) { min-width: 0; padding: 6px 4px; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-sort-button { white-space: normal; gap: 2px; }
+  #quota-accounts[data-short-reset-unknown="true"] th:last-child,
+  #quota-accounts[data-short-reset-unknown="true"] td[data-label]::before { display: none; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-provider-cell { align-items: flex-start; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-window-cell { text-align: center; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-meter { margin-inline: auto; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-updated-cell { grid-column: 1 / -1; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-updated-cell[data-label]::before { display: inline; margin-right: 6px; }
 }
 @media (max-width: 760px) {
   .guide-source-table { min-width: 0; width: 100%; }

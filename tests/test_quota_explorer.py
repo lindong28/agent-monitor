@@ -43,7 +43,7 @@ const nodes = Object.fromEntries(ids.map(id=>['#'+id,node(id==='quota-accounts'?
 const buttons = ['all','claude','codex'].map(p=> {const b=node('button'); b.dataset.quotaProvider=p; return b;});
 nodes['#quota-explorer'].children=buttons;
 function descendants(n) {return [n,...n.children.flatMap(descendants)];}
-function field(row,label) {return descendants(row.cells[3]).find(node=>node.dataset.quotaField===label);}
+function field(row,label) {return descendants(row).find(node=>node.dataset.label===label || node.dataset.quotaField===label);}
 global.window={location:{origin:'http://fixture.test',pathname:'/fixture',search:''},history:{replaceState(){}}};
 global.document={readyState:'loading',body:node(),addEventListener(){},querySelector(s){return nodes[s]||descendants(nodes['#quota-accounts']).find(n=>'#'+n.id===s)||null;},
   querySelectorAll(){return [];},createElement:node,createTextNode(t){const n=node();n.textContent=t;return n;}};
@@ -59,7 +59,7 @@ for (const match of fs.readFileSync('./web/index.html','utf8').matchAll(/<button
 }
 table.appendChild(head);
 const headers=head.children.map(th=>th.children[0]);
-assert.equal(headers.length,3);
+assert.equal(headers.length,5);
 function account(id,state='known',presence='in_use',machine='alpha') {
   return {account_id:id,account_label:id+'@example.test',account_state:state,account_plan:'pro',presence,
     quota_observation:{source:'active_query',observed_at:'2026-01-01T00:00:00Z'},
@@ -246,12 +246,11 @@ const samples=[['full',100,1001],['unknown',null,1002],['later',0,1200],['soon',
   ['tie-more',20,1100],['expired',0,999],['invalid',101,1003],['no-reset',0,null]]
   .map(([id,used,reset])=>({...account(id),five_hour_used_pct:used,five_hour_resets_at:reset}));
 assert.equal(ui.quotaFilter.window,'seven_day');
-assert.equal(ui.quotaFilter.sort,'remaining_desc');
-ui.quotaFilter.sort='reset';
+assert.equal(ui.quotaFilter.sort,'reset');
 ui.renderQuotaAccounts({claude:{accounts:[{...account('later'),seven_day_resets_at:4102444801}]},
   codex:{accounts:[account('sooner'),{...account('unknown'),seven_day_resets_at:null}]}});
 assert.deepEqual(table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId).map(r=>r.dataset.accountId),['sooner','later','unknown']);
-assert(!headers.some(button=>button.parentNode.getAttribute('aria-sort')==='ascending'));
+assert.equal(headers[3].parentNode.getAttribute('aria-sort'),'ascending');
 ui.quotaFilter.window='five_hour';
 assert.deepEqual(ui.sortQuotaAccounts(provider,samples,now).map(a=>a.account_id),
   ['full','unknown','invalid','soon','tie-more','later','expired','no-reset']);
@@ -275,23 +274,23 @@ nodes['#quota-window'].value='seven_day';nodes['#quota-window'].listeners.change
 nodes['#quota-sort'].value='reset_desc';nodes['#quota-sort'].listeners.change();
 assert.equal(ui.quotaFilter.sort,'reset_desc');
 assert.equal(ui.quotaFilter.window,'seven_day');
-headers[2].click();
+headers[4].click();
 assert.equal(ui.quotaFilter.sort,'observed');
-headers[2].click();
+headers[4].click();
 assert.equal(ui.quotaFilter.sort,'observed_asc');
 nodes['#quota-most-weekly'].click();
 assert.equal(ui.quotaFilter.sort,'remaining_desc');
 assert.equal(ui.quotaFilter.window,'seven_day');
 assert.equal(nodes['#quota-most-weekly'].hidden,true);
-assert.equal(headers[1].parentNode.getAttribute('aria-sort'),'descending');
+assert.equal(headers[2].parentNode.getAttribute('aria-sort'),'descending');
 ui.renderQuotaAccounts({codex:{accounts:[
   {...account('unknown'),seven_day_used_pct:null}, {...account('full'),seven_day_used_pct:100},
   {...account('unused'),seven_day_used_pct:60}, {...account('expired'),seven_day_used_pct:0,seven_day_resets_at:1},
   {...account('uncertain-reset'),seven_day_used_pct:5,seven_day_resets_at:null}]}});
 const weeklyRows=table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId);
 assert.deepEqual(weeklyRows.map(r=>r.dataset.accountId),['unused','full','uncertain-reset','expired','unknown']);
-assert.deepEqual(weeklyRows.map(r=>r.cells[2].children[0].textContent),['40%','0%','95%','上次 100%','未知']);
-assert(weeklyRows[3].cells[2].textContent.includes('重置后待更新'));
+assert.deepEqual(weeklyRows.map(r=>field(r,'7 天余量').children[0].textContent),['40%','0%','95%','上次 100%','未知']);
+assert(field(weeklyRows[3],'7 天余量').textContent.includes('重置后待更新'));
 ui.quotaFilter.window='five_hour';
 ui.quotaFilter.sort='remaining';
 assert.deepEqual(ui.sortQuotaAccounts(provider,samples,now).map(a=>a.account_id),
@@ -310,8 +309,8 @@ ui.updateCodexQuotaReadings([]);
 const codexProvider=ui.QUOTA_PROVIDERS.find(p=>p.key==='codex');
 assert.equal(ui.quotaWindowCell(codexProvider,codexProvider.windows[1],rememberedAction).textContent,'97%');
 nodes['#quota-clear'].click();
-assert.equal(nodes['#quota-most-weekly'].hidden,true);
-assert.deepEqual(headers.map(b=>b.parentNode.getAttribute('aria-sort')),['none','descending','none']);
+assert.equal(nodes['#quota-most-weekly'].hidden,false);
+assert.deepEqual(headers.map(b=>b.parentNode.getAttribute('aria-sort')),['none','none','none','ascending','none']);
 }
 
 // Current state must supersede historical collection failures without touching quota.
@@ -339,7 +338,7 @@ assert.equal(descendants(currentRow()).find(n=>n.tagName==='BUTTON' && n.textCon
 assert(!currentRow().textContent.includes('额度已用尽'));
 // A quota observation alone must not become a sending restriction.
 ui.updateCodexQuotaReadings([{id:'profile-current',account_id:'current',email:'current@example.test',quota_query_allowed:true,restrictions:{}}]);
-assert(currentRow().cells[2].children[0].textContent==='0%');
+assert(field(currentRow(),'7 天余量').children[0].textContent==='0%');
 assert(!currentRow().textContent.includes('发送已暂停'));
 assert(!descendants(currentRow()).some(n=>n.className==='quota-scope' && n.textContent==='可查询配额'));
 assert.equal(descendants(currentRow()).find(n=>n.tagName==='BUTTON' && n.textContent==='刷新配额').disabled,false);
@@ -347,7 +346,7 @@ ui.updateCodexQuotaReadings([{id:'profile-current',account_id:'current',email:'c
 assert(currentRow().textContent.includes('alpha 自动查询已暂停'));
 assert(!currentRow().textContent.includes('beta 自动查询已暂停'));
 assert(currentRow().textContent.includes('历史采集'));
-assert(currentRow().cells[2].children[0].textContent==='0%');
+assert(field(currentRow(),'7 天余量').children[0].textContent==='0%');
 assert.equal(descendants(currentRow()).find(n=>n.tagName==='BUTTON' && n.textContent==='刷新配额').disabled,false);
 ui.updateQuotaMachineState('alpha', {machine:'alpha',observed_at:new Date().toISOString(),pause:null,active:null});
 assert(!machineLink(), 'the shortcut disappears once the current machine pause clears');
@@ -441,10 +440,10 @@ const unsubscribedRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.acc
 assert(field(unsubscribedRow,'套餐').textContent.includes('无有效订阅'));
 assert(!unsubscribedRow.cells[0].textContent.includes('无有效订阅'));
 assert(!unsubscribedRow.cells[0].textContent.includes('Pro'));
-assert.equal(unsubscribedRow.cells[2].textContent,'不适用');
-assert(unsubscribedRow.cells[3].textContent.includes('历史配额'));
-assert(unsubscribedRow.cells[3].textContent.includes('7%'));
-assert(!unsubscribedRow.cells[3].textContent.includes('分钟前'));
+assert.equal(field(unsubscribedRow,'7 天余量').textContent,'不适用');
+assert(field(unsubscribedRow,'配额更新').textContent.includes('历史配额'));
+assert(field(unsubscribedRow,'配额更新').textContent.includes('7%'));
+assert(!field(unsubscribedRow,'配额更新').textContent.includes('分钟前'));
 ui.renderQuotaAccounts({claude:{accounts:[{...unsubscribed,account_id:null,account_label:null,account_state:'signed_out',
   last_observation:{five_hour_used_pct:0,seven_day_used_pct:7,five_hour_resets_at:1,seven_day_resets_at:2,observed_at:null}}]}});
 assert(nodes['#quota-machine-records'].textContent.includes('已用 7%'));
@@ -527,12 +526,12 @@ for (const [machines, source, expected] of [
   const row=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='source-context');
   assert(!row.cells[0].textContent.includes('观测'), 'quota time must leave identity');
   assert.equal(field(row,'机器').textContent,expected,JSON.stringify({machines,source}));
-  assert.equal(row.cells[3].dataset.label,'配额更新');
-  if (source) assert(row.cells[3].textContent.includes('来源机器：'+source));
-  assert(descendants(row.cells[3]).some(n=>n.tagName==='SUMMARY'&&n.textContent==='3 分钟前'));
-  assert(!row.cells[3].textContent.includes('配额来源未知'));
-  assert.equal(descendants(row.cells[3]).filter(n=>n.tagName==='DETAILS').some(n=>n.textContent.includes('未取得读数来源机器')),source===null);
-  assert(row.cells[3].textContent.includes(ui.formatDate(sample.updated_at)));
+  assert.equal(field(row,'配额更新').dataset.label,'配额更新');
+  if (source) assert(field(row,'配额更新').textContent.includes('来源机器：'+source));
+  assert(descendants(field(row,'配额更新')).some(n=>n.tagName==='SUMMARY'&&n.textContent==='3 分钟前'));
+  assert(!field(row,'配额更新').textContent.includes('配额来源未知'));
+  assert.equal(descendants(field(row,'配额更新')).filter(n=>n.tagName==='DETAILS').some(n=>n.textContent.includes('未取得读数来源机器')),source===null);
+  assert(field(row,'配额更新').textContent.includes(ui.formatDate(sample.updated_at)));
 }
 for (const [stamp,expected] of [
   ['2026-10-16T11:59:40Z','刚刚'], ['2026-10-16T10:00:00Z','2 小时前'],
@@ -541,7 +540,7 @@ for (const [stamp,expected] of [
 ]) {
   ui.renderQuotaAccounts({codex:{accounts:[{...account('age'),updated_at:stamp}]}});
   const row=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='age');
-  assert(descendants(row.cells[3]).some(n=>n.tagName==='SUMMARY'&&n.textContent===expected),expected);
+  assert(descendants(field(row,'配额更新')).some(n=>n.tagName==='SUMMARY'&&n.textContent===expected),expected);
 }
 // A signed-out reading source needs a short status, with recovery in details.
 for (const [provider,label] of [['claude','Claude'],['codex','Codex']]) {
@@ -551,7 +550,7 @@ for (const [provider,label] of [['claude','Claude'],['codex','Codex']]) {
     const signedOut=kind==='healthy-source'?[]:[kind==='other-machine'?'beta':'alpha'];
     ui.renderQuotaAccounts({[provider]:{accounts:[sample],signed_out_machines:signedOut}});
     const row=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='login-context');
-    const cell=row.cells[3], detail=cell.children.find(n=>n.tagName==='DETAILS');
+    const cell=field(row,'配额更新'), detail=cell.children.find(n=>n.tagName==='DETAILS');
     const inline=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join('');
     const affected=kind==='signed-out-source';
     assert(!nodes['#quota-signed-out'].textContent.includes('登录已失效'));
@@ -575,10 +574,10 @@ for (const [provider,label] of [['claude','Claude'],['codex','Codex']]) {
 const staleAction = {...account('stale-action'), updated_at:'2026-10-14T12:00:00Z', quota_source:'account_action'};
 ui.renderQuotaAccounts({codex:{accounts:[staleAction]}});
 const staleRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='stale-action');
-assert(staleRow.cells[3].textContent.includes('读数来源：账号操作中的配额查询'));
-assert(!staleRow.cells[3].textContent.includes('读数过期'));
-assert(staleRow.cells[3].textContent.includes('上次读数距今已超过 6 小时'));
-assert(!staleRow.cells[3].textContent.includes('读数可能过期'));
+assert(field(staleRow,'配额更新').textContent.includes('读数来源：账号操作中的配额查询'));
+assert(!field(staleRow,'配额更新').textContent.includes('读数过期'));
+assert(field(staleRow,'配额更新').textContent.includes('上次读数距今已超过 6 小时'));
+assert(!field(staleRow,'配额更新').textContent.includes('读数可能过期'));
 const usageOwner={machine:'alpha',profile:'work',eligible:true,follow_used:true,usage_pending:true,
   last_used_at:'2026-10-16T11:57:00Z',observed_at:'2026-10-15T10:05:00Z',interval_seconds:1800};
 const otherOwner={...usageOwner,machine:'beta',usage_pending:false,eligible:false,observed_at:'2026-10-16T11:58:00Z'};
@@ -598,7 +597,7 @@ for (const [changed,expected] of [
   [{native:true,profile:null,last_used_at:null,usage_pending:null},'原生 Codex 按正常周期更新'],
 ]) {
   ui.renderQuotaAccounts({codex:{accounts:[{...cycleAccount,quota_updates:[{...usageOwner,...changed},otherOwner]}]}});
-  const cell=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used').cells[3];
+  const cell=field(table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used'),'配额更新');
   const inline=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join(' ');
   assert(!inline.includes('alpha /'));
   assert(cell.children[0].textContent.includes((changed.native ? 'alpha / 原生 Codex · ' : 'alpha / work · ')+expected));
@@ -624,7 +623,7 @@ for (const [readAt,checked,change,hasLater] of [
   const row={...cycleAccount,updated_at:readAt,quota_observation:{source:'active_query',observed_at:readAt},
     quota_updates:[skip,otherOwner],...change};
   ui.renderQuotaAccounts({codex:{accounts:[row]}});
-  const cell=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used').cells[3];
+  const cell=field(table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used'),'配额更新');
   const visible=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join(' ');
   const diagnostic=cell.children[0].textContent;
   assert(!visible.includes(reason),visible);
@@ -647,7 +646,7 @@ for (const [change,expected] of [
   [{native:true,eligible:true,update_reason:'after_use'},'上次跳过，等待本来源下轮复查'],
 ]) {
   ui.renderQuotaAccounts({codex:{accounts:[{...cycleAccount,quota_updates:[{...inactive,...change}]}]}});
-  const cell=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used').cells[3];
+  const cell=field(table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used'),'配额更新');
   const visible=cell.children.filter(n=>n.tagName!=='DETAILS').map(n=>n.textContent).join(' ');
   assert(!visible.includes(expected),visible);
   assert(cell.children[0].textContent.includes(expected),expected);
@@ -679,7 +678,18 @@ for (const [change, expected, absent] of [
   const rendered=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='assessment');
   const verdict=descendants(rendered.cells[0]).find(node=>node.className.includes('quota-assessment'))?.textContent || '';
   assert(verdict.includes(expected) && !verdict.includes(absent), verdict);
-  if (change.five_hour_used_pct===99.9) assert(rendered.cells[1].textContent.includes('不足 1%'));
+  if (change.five_hour_used_pct===99.9) assert(field(rendered,'5 小时余量').textContent.includes('不足 1%'));
+}
+for (const [used,label,exact] of [
+  [10.25,'89.75%','89.75%'], [99.9999,'不足 1%','0.0001%'],
+  [1e-11,'超过 99%','99.99999999999%'], [63.1234,'约 37%','36.8766%'],
+  [0,'100%','100%'], [100,'0%','0%'],
+]) {
+  const row={...account('precision'),five_hour_used_pct:used};
+  ui.renderQuotaAccounts({codex:{accounts:[row]}});
+  const rendered=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='precision');
+  assert.equal(field(rendered,'5 小时余量').children[0].textContent,label);
+  assert.equal(field(rendered,'配额更新').textContent.includes('5 小时精确余量：'+exact),label!==exact);
 }
 // A failed read for the same member stays actionable even on an older snapshot
 // with no scheduling record. A failure from another member must stay scoped.
@@ -688,7 +698,7 @@ for (const failedMember of ['missing','neighbour']) {
   ui.renderQuotaAccounts({codex:{accounts:[member],refresh_errors:[{machine:'alpha',account_id:'missing',
     account_label:failedMember+'@example.test',query_state:'failed',reason:'fixture read error'}]}});
   const memberRow=table.tBodies.flatMap(body=>body.children).find(row=>row.dataset.accountId==='missing');
-  const link=memberRow.cells[3].children.find(n=>n.tagName==='A' && n.href?.includes('#quota-diagnostics'));
+  const link=field(memberRow,'配额更新').children.find(n=>n.tagName==='A' && n.href?.includes('#quota-diagnostics'));
   assert.equal(Boolean(link),failedMember==='missing');
 }
 Date.now=realNow;
@@ -702,8 +712,8 @@ for (const [source, label] of [['codex_session','会话日志'], ['active_query'
   const before=JSON.stringify(sample);
   ui.renderQuotaAccounts({codex:{accounts:[sample]}});
   assert.equal(descendants(rows()[0].cells[0]).find(n=>n.className==='quota-account-label').textContent,'member@example.test');
-  assert(rows()[0].cells[3].textContent.includes(source ? '读数来源：'+label : '旧记录未注明可核实的账号来源'));
-  assert(rows()[0].cells[3].textContent.includes('配置名：work-profile'));
+  assert(field(rows()[0],'配额更新').textContent.includes(source ? '读数来源：'+label : '旧记录未注明可核实的账号来源'));
+  assert(field(rows()[0],'配额更新').textContent.includes('配置名：work-profile'));
   search('work-profile');
   assert.equal(rows().length,1,'profile remains searchable independently of account label');
   search('absent-profile');
@@ -726,15 +736,15 @@ const action={account_id:'shared',email:'ONE@example.test',operation:{after:{obs
 ui.renderQuotaAccounts(projection);
 ui.updateCodexQuotaReadings?.([action]);
 assert(field(rows()[0],'7 天重置').textContent.includes('6 天后重置'), 'fresh action reset must reach quota table');
-assert(rows()[0].cells[2].textContent.includes('97%'));
+assert(field(rows()[0],'7 天余量').textContent.includes('97%'));
 const originalRow=rows()[0];
 ui.updateCodexQuotaReadings([{...action,busy:true,operation:{...action.operation,stage:'login'}}]);
 assert(rows().includes(originalRow),'unchanged readings must preserve table rows during progress polling');
-assert(rows()[0].cells[3].textContent.includes('来自此次账号操作查询'));
+assert(field(rows()[0],'配额更新').textContent.includes('来自此次账号操作查询'));
 assert(!rows()[0].cells[0].textContent.includes('本页查询'));
 assert(!rows()[0].cells[0].textContent.includes('最后观测值，不代表当前状态'), 'fresh action reading must not be labelled as a machine-history reading');
 assert(!field(rows()[0],'套餐').textContent.includes('机器记录'));
-const observationDetails=descendants(rows()[0].cells[3]).find(n=>n.tagName==='DETAILS');
+const observationDetails=descendants(field(rows()[0],'配额更新')).find(n=>n.tagName==='DETAILS');
 assert(observationDetails.textContent.includes('来自此次账号操作查询'));
 assert(observationDetails.textContent.includes('读数来源：账号操作中的配额查询'));
 assert(!observationDetails.textContent.includes('读数来源：会话日志'));
@@ -742,19 +752,19 @@ assert(observationDetails.textContent.includes('套餐'));
 assert.equal(field(rows()[0],'机器').textContent,'—');
 assert(observationDetails.textContent.includes('当前未在已纳入的机器上使用'));
 assert(observationDetails.textContent.includes('独立保存的登录状态见账号操作'));
-assert(!rows()[0].cells[3].children.filter(n=>n.tagName!=='DETAILS').some(n=>n.textContent.includes('查询')),
+assert(!field(rows()[0],'配额更新').children.filter(n=>n.tagName!=='DETAILS').some(n=>n.textContent.includes('查询')),
   'query provenance stays in details, not a repeated row note');
 assert(!field(rows()[0],'服务商').textContent.includes('历史'),'provider cell describes only provider');
-assert(!rows()[0].cells[3].textContent.includes('读数较旧'));
+assert(!field(rows()[0],'配额更新').textContent.includes('读数较旧'));
 Date.now=()=>Date.parse(observed)+3*86400000;
 ui.renderQuotaAccounts(projection);
-assert(!rows()[0].cells[3].textContent.includes('读数较旧'));
-assert(descendants(rows()[0].cells[3]).some(n=>n.tagName==='SUMMARY'&&n.textContent.includes('天前')), 'observation age remains visible');
+assert(!field(rows()[0],'配额更新').textContent.includes('读数较旧'));
+assert(descendants(field(rows()[0],'配额更新')).some(n=>n.tagName==='SUMMARY'&&n.textContent.includes('天前')), 'observation age remains visible');
 Date.now=realNow;
 ui.renderQuotaAccounts(projection);
 assert.equal(rows()[0].dataset.observedAt,past.updated_at,'deletion CAS stays on machine observation');
-assert(rows()[1].cells[2].textContent.includes('9%'),'same workspace different member stays separate');
-assert(rows()[2].cells[2].textContent.includes('9%'),'same email different workspace stays separate');
+assert(field(rows()[1],'7 天余量').textContent.includes('9%'),'same workspace different member stays separate');
+assert(field(rows()[2],'7 天余量').textContent.includes('9%'),'same email different workspace stays separate');
 assert(field(rows()[1],'7 天重置').textContent.includes('上次重置时间已过'));
 assert.equal(JSON.stringify(projection),frozen,'projection must not mutate machine input');
 assert(!table.textContent.includes('fixture collection failure'));
@@ -765,36 +775,36 @@ nodes['#quota-explorer']=explorer;
 // A newer machine observation and an equal timestamp both beat Web observations.
 for (const newer of [observed,'2099-01-01T00:00:00Z']) {
   ui.renderQuotaAccounts({codex:{accounts:[{...past,updated_at:newer,seven_day_used_pct:42}]}});
-  assert(rows()[0].cells[2].textContent.includes('58%'));
-  assert(!rows()[0].cells[3].textContent.includes('来自此次账号操作查询'));
-  assert(!rows()[0].cells[3].textContent.includes('历史读数，不代表当前状态'));
-  assert(descendants(rows()[0].cells[3]).some(n=>n.tagName==='DETAILS'&&n.textContent.includes('历史保存未保留来源机器')));
-  assert(rows()[0].cells[3].textContent.includes('当前未在已纳入的机器上使用'));
+  assert(field(rows()[0],'7 天余量').textContent.includes('58%'));
+  assert(!field(rows()[0],'配额更新').textContent.includes('来自此次账号操作查询'));
+  assert(!field(rows()[0],'配额更新').textContent.includes('历史读数，不代表当前状态'));
+  assert(descendants(field(rows()[0],'配额更新')).some(n=>n.tagName==='DETAILS'&&n.textContent.includes('历史保存未保留来源机器')));
+  assert(field(rows()[0],'配额更新').textContent.includes('当前未在已纳入的机器上使用'));
 }
 ui.renderQuotaAccounts(projection);
 ui.updateCodexQuotaReadings([ {...action,operation:{after:{observed_at:'invalid',seven_day_used_pct:8}},batch_result:action.operation} ]);
-assert(rows()[0].cells[2].textContent.includes('97%'),'retained batch observation survives an unreadable current observation');
+assert(field(rows()[0],'7 天余量').textContent.includes('97%'),'retained batch observation survives an unreadable current observation');
 ui.updateCodexQuotaReadings([{...action,last_quota:action.operation.after,operation:{stage:'failed',quota_status:'not_read'}}]);
-assert(rows()[0].cells[2].textContent.includes('97%'),'failed refresh must retain successful post-send reading');
-assert(rows()[0].cells[3].textContent.includes('来自此次账号操作查询'));
+assert(field(rows()[0],'7 天余量').textContent.includes('97%'),'failed refresh must retain successful post-send reading');
+assert(field(rows()[0],'配额更新').textContent.includes('来自此次账号操作查询'));
 assert.equal(ui.latestCodexQuotaReading({last_quota:action.operation.after}),action.operation.after,'cards share retained quota selection');
 const before={observed_at:new Date(Date.parse(observed)+1000).toISOString(),seven_day_used_pct:100,seven_day_resets_at:null};
 for (const source of ['operation','batch_result']) {
   const candidate={...action,last_quota:action.operation.after,[source]:{stage:'failed',before}};
   ui.updateCodexQuotaReadings([candidate]);
   assert.equal(ui.latestCodexQuotaReading(candidate),before,'cards select newer before observation');
-  assert(rows()[0].cells[2].textContent.includes('0%'),'before reaches quota table');
+  assert(field(rows()[0],'7 天余量').textContent.includes('0%'),'before reaches quota table');
   assert(field(rows()[0],'7 天重置').textContent.includes('重置时间未知'),'new null reset is preserved');
 }
 const matchedRow=()=>rows().find(row=>row.dataset.accountId==='shared' && row.dataset.accountLabel===JSON.stringify('one@example.test'));
 ui.updateCodexQuotaReadings([ {...action,operation:{after:{observed_at:observed,seven_day_used_pct:null,seven_day_resets_at:null}}} ]);
-assert.equal(matchedRow().cells[2].textContent,'未知');
-assert.equal(matchedRow().cells[2].children[0].attributes['aria-label'],'余量未知');
+assert.equal(field(matchedRow(),'7 天余量').textContent,'未知');
+assert.equal(field(matchedRow(),'7 天余量').children[0].attributes['aria-label'],'余量未知');
 assert.equal(descendants(matchedRow()).filter(n=>n.className.includes('quota-account-observation')).length,0);
-assert(matchedRow().cells[3].textContent.includes(ui.formatDate(observed)), 'exact observation time is available in update details');
-assert(!matchedRow().cells[2].textContent.includes('9%'),'unknown new reading never borrows old percentage');
+assert(field(matchedRow(),'配额更新').textContent.includes(ui.formatDate(observed)), 'exact observation time is available in update details');
+assert(!field(matchedRow(),'7 天余量').textContent.includes('9%'),'unknown new reading never borrows old percentage');
 ui.updateCodexQuotaReadings([]);
-assert(matchedRow().cells[2].textContent.includes('9%'),'page cleanup can clear observations');
+assert(field(matchedRow(),'7 天余量').textContent.includes('9%'),'page cleanup can clear observations');
 descendants(table).find(n=>n.className.includes('quota-past-toggle')).click();
 assert(!document.querySelector('#quota-past-accounts').hidden);
 ui.updateCodexQuotaReadings([action]);
@@ -823,7 +833,7 @@ assert.equal(nodes['#quota-clear'].hidden,false);
 ui.removeRenderedAccount('claude','past','2026-01-01T00:00:00Z');
 nodes['#quota-clear'].click(); assert.equal(count(),'当前 2 个 · 历史 0 个'); assert(table.textContent.includes('bob@example.test')); assert(table.textContent.includes('alice@example.test'));
 assert.equal(nodes['#quota-window'].value,'seven_day','reset restores the contracted default window');
-assert.equal(nodes['#quota-sort'].value,'remaining_desc','reset restores the contracted default order');
+assert.equal(nodes['#quota-sort'].value,'reset','reset restores the contracted default order');
 assert.equal(nodes['#quota-clear'].hidden,true,'no active filter needs no reset action');
 assert.equal(JSON.stringify(data),original);
 // A client-side route return replaces controls while retaining module state.

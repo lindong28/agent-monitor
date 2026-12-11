@@ -122,13 +122,19 @@ def main():
     if args.comparison:
         now = datetime.now(timezone.utc)
         observed = (now - timedelta(minutes=5)).isoformat()
-        reset = (now + timedelta(days=3)).timestamp()
-        base = dict(rows[0], updated_at=observed, five_hour_used_pct=None, reading_from=machine.name,
-                    quota_observation=dict(source='active_query', observed_at=observed), seven_day_resets_at=reset)
-        rows[:] = [dict(base, account_label=f'member-{n}@example.test', seven_day_used_pct=100, quota_usage_denied=True,
-                        rate_limit_reached_type='workspace_member_credits_depleted') for n in range(8)]
-        rows.append(dict(base, account_label='candidate@example.test', seven_day_used_pct=7, quota_usage_denied=False,
-                         quota_updates=[dict(machine=machine.name, profile='candidate', query_state='succeeded', coding_tasks=1)]))
+        def reset(days):
+            return (now + timedelta(days=days)).timestamp()
+
+        base = dict(rows[0], updated_at=observed, five_hour_used_pct=None, five_hour_resets_at=None,
+                    quota_observation=dict(source='active_query', observed_at=observed), reading_from=machine.name)
+        rows[:] = [dict(base, account_label=f'member-{n}@example.test', seven_day_used_pct=100, seven_day_resets_at=reset(7),
+                        quota_usage_denied=True, rate_limit_reached_type='workspace_member_credits_depleted') for n in range(6)]
+        rows.append(dict(base, account_label='restricted@example.test', seven_day_used_pct=0, seven_day_resets_at=reset(7),
+                         quota_usage_denied=True, rate_limit_reached_type='workspace_member_credits_depleted'))
+        rows.append(dict(base, account_label='candidate@example.test', seven_day_used_pct=0, seven_day_resets_at=reset(7),
+                         five_hour_used_pct=10, five_hour_resets_at=reset(.05), quota_usage_denied=False))
+        overview['rate_limits']['claude'] = dict(accounts=[dict(base, account_label='near@example.test',
+            seven_day_used_pct=10.25, seven_day_resets_at=reset(6), five_hour_used_pct=20, five_hour_resets_at=reset(.1))])
     if args.peer_coverage:
         now = datetime.now(timezone.utc)
         used = (now - timedelta(minutes=8)).isoformat()

@@ -165,21 +165,24 @@
               <label class="quota-search-label" for="quota-search"><span class="visually-hidden">搜索账号、套餐或机器</span>
                 <input id="quota-search" type="search" autocomplete="off" placeholder="搜索账号、套餐或机器">
               </label>
-              <button id="quota-most-weekly" hidden type="button" class="btn">周余量最多</button>
-              <label class="quota-mobile-sort" for="quota-sort">排序 <select id="quota-sort"><option value="default">原始顺序</option><option value="remaining_desc" selected>剩余额度多优先</option><option value="remaining">剩余额度少优先</option><option value="reset">即将重置优先</option><option value="reset_desc">较晚重置优先</option><option value="observed">最近观测优先</option><option value="observed_asc">较早观测优先</option></select></label>
+              <button id="quota-most-weekly" type="button" class="btn">周余量最多</button>
+              <label class="quota-mobile-sort" for="quota-sort">排序 <select id="quota-sort"><option value="default">原始顺序</option><option value="remaining_desc">剩余额度多优先</option><option value="remaining">剩余额度少优先</option><option value="reset" selected>即将重置优先</option><option value="reset_desc">较晚重置优先</option><option value="observed">最近观测优先</option><option value="observed_asc">较早观测优先</option></select></label>
               <label class="quota-mobile-sort" id="quota-window-control" for="quota-window">窗口 <select id="quota-window" aria-label="排序窗口"><option value="five_hour">5 小时</option><option value="seven_day" selected>7 天</option></select></label>
               <button id="quota-clear" type="button" class="btn" hidden>重置筛选与排序</button>
             </div>
             <p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p>
             <p id="quota-signed-out" class="quota-scope" hidden></p>
-            <details class="quota-metric-guide"><summary id="quota-window-guide">怎样读余量</summary><p>百分比是最近一次读到的剩余额度。0% 表示该窗口用尽；未知表示没有读数。窗口重置后，旧值不能用来判断当前余量。实际调用还取决于登录和网络。</p></details>
+            <details class="quota-metric-guide"><summary id="quota-window-guide">数字是余量，条形是已用量</summary><p>百分比是最近一次读到的剩余额度。0% 表示该窗口用尽；未知表示没有读数。窗口重置后，旧值不能用来判断当前余量。实际调用还取决于登录和网络。</p></details>
             <div class="quota-table-wrap" tabindex="0" role="region" aria-label="按账号的配额">
             <table id="quota-accounts" class="quota-table" aria-describedby="quota-window-guide">
               <thead>
                 <tr>
                   <th scope="col" class="quota-identity">账号</th>
+                  <th scope="col">服务商</th>
                   <th scope="col" class="numeric" data-window="five_hour"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour">5 小时余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
-                  <th scope="col" class="numeric" aria-sort="descending"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" data-window="five_hour" data-metric="reset"><button type="button" class="quota-sort-button" data-quota-sort="reset" data-quota-window="five_hour">5 小时重置 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col" aria-sort="ascending"><button type="button" class="quota-sort-button" data-quota-sort="reset" data-quota-window="seven_day">7 天重置 <span class="quota-sort-icon" aria-hidden="true">↑</span></button></th>
                   <th scope="col"><button type="button" class="quota-sort-button" data-quota-sort="observed">配额更新 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
                 </tr>
               </thead>

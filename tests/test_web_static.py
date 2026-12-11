@@ -1227,7 +1227,7 @@ require("./web/app.js")();
         # The config constrains rendering only if the renderer reads it. Without
         # these, a row that emitted a value for every column would leave the
         # assertions above true while every Codex row grew a 5h figure.
-        self.assertIn("row.appendChild(quotaWindowCell(provider, spec, display))", js)
+        self.assertIn("row.appendChild(quotaWindowCell(provider, spec, display, details))", js)
         # "n/a" and the em dash are different facts: no such window at all, vs
         # no reading for one that exists. One glyph in two weights carries
         # neither to a screen reader nor to anyone who cannot hover a tooltip.
@@ -1464,8 +1464,8 @@ process.stdout.write(JSON.stringify({
         self.assertIn('<table id="quota-accounts"', prose)
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>\s*</thead>", prose).group(1)
         self.assertEqual(
-            [re.sub(r"<[^>]+>", "", cell).replace("↕", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
-            ["账号", "5 小时余量", "7 天余量", "配额更新"],
+            [re.sub(r"<[^>]+>", "", cell).replace("↕", "").replace("↑", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
+            ["账号", "服务商", "5 小时余量", "5 小时重置", "7 天余量", "7 天重置", "配额更新"],
         )
         # Two files decide one thing. The header row is static markup; the cells
         # under it are emitted in QUOTA_COLUMNS order. Reorder one and every
@@ -1500,7 +1500,7 @@ process.stdout.write(JSON.stringify({
     def test_overview_quota_uses_numeric_headroom_without_duplicate_warnings(self):
         js = app_source()
         cell = js[js.index("  function quotaWindowCell"):js.index("  function quotaResetCell")]
-        self.assertNotIn("quotaMeter", cell)
+        self.assertIn('fill.style.setProperty("--quota-fill", String(used / 100))', cell)
         self.assertNotIn("quotaBandPill", cell)
         self.assertIn('cell.appendChild(reset)', cell)
 
@@ -1749,8 +1749,8 @@ const base = {
 };
 
 function reading(row) {
-  const windows = [row.cells[1], row.cells[2]];
-  const field = label => descendants(row.cells[3]).find(node => node.dataset.quotaField === label);
+  const field = label => descendants(row).find(node => node.dataset.label === label || node.dataset.quotaField === label);
+  const windows = [field("5 小时余量"), field("7 天余量")];
   return {
     cellCount: row.cells.length,
     rowClass: row.className,
@@ -1758,7 +1758,7 @@ function reading(row) {
     providerPillClass: byClass(field("服务商"), "pill")[0]?.className || "",
     planText: field("套餐").textContent,
     accountText: row.cells[0].textContent,
-    updateText: row.cells[3].textContent,
+    updateText: field("配额更新").textContent,
     warningTexts: byClass(row, "status-pill")
       .map((node) => node.textContent)
       .filter((text) => text === "余量偏低" || text === "即将用尽"),
@@ -1886,7 +1886,7 @@ process.stdout.write(JSON.stringify({
             },
         )
 
-        self.assertEqual(future["cellCount"], 4)
+        self.assertEqual(future["cellCount"], 7)
         self.assertEqual(future["providerText"], "Claude")
         self.assertIn("agent-claude-code", future["providerPillClass"])
         self.assertEqual(future["planText"], "Max 20×历史记录")
@@ -1904,7 +1904,7 @@ process.stdout.write(JSON.stringify({
             # the header being swapped with them.
             self.assertEqual(remembered["amounts"], ["上次 4%", "上次 9%"])
             self.assertEqual(remembered["remaining"], [None, None])
-            self.assertEqual(remembered["fills"], [None, None])
+            self.assertEqual(remembered["fills"], ["0.96", "0.91"])
 
         self.assertEqual(future["warningTexts"], [])
         self.assertTrue(all(reset["text"].endswith("后重置") for reset in future["resets"]))
@@ -2260,7 +2260,7 @@ process.stdout.write(JSON.stringify({
         ):
             with self.subTest("every rendered row spans the comparison columns"):
                 self.assertTrue(state)
-                self.assertEqual({row["columnTotal"] for row in state}, {4})
+                self.assertEqual({row["columnTotal"] for row in state}, {7})
 
     def test_only_remembered_rows_offer_confirmed_removal(self):
         script = r'''

@@ -53,7 +53,7 @@
   let quotaStateTargets = "";
   let initialQuotaHistoryExpanded = false;
   let accountRefreshes = new Map();
-  const defaultQuotaFilter = { provider: "all", search: "", window: "seven_day", sort: "remaining_desc" };
+  const defaultQuotaFilter = { provider: "all", search: "", window: "seven_day", sort: "reset" };
   const quotaFilter = { ...defaultQuotaFilter };
 
   function restoreQuotaFilter(params) {
@@ -435,7 +435,7 @@
         const recency = windowRecency(reading, spec, now * 1000);
         const blocked = quotaFilter.sort === "remaining_desc" && (quotaDenial(reading) === true || QUOTA_COLUMNS.some(
           other => other.key !== spec.key && reading[other.used] === 100 && windowRecency(reading, other, now * 1000) === "future"));
-        return [blocked ? 3 : {future: 0, unknown: 1, passed: 2}[recency], quotaFilter.sort === "remaining_desc" ? value - 100 : 100 - value];
+        return [blocked ? 3 : {future: 0, unknown: 1, passed: 2}[recency], quotaFilter.sort === "remaining_desc" ? value : -value];
       }
       return value > now ? [quotaFilter.sort === "reset_desc" ? -value : value] : null;
     };
@@ -820,7 +820,9 @@
       const missing = applicable.length > 0 && applicable.length === entries.length && applicable.every(({provider, account}) =>
         !quotaUsage(quotaDisplayReading(provider, account).five_hour_used_pct).known);
       table.dataset.shortUnknown = String(missing);
-      if (guide) guide.textContent = missing ? "5 小时余量均未知 · 怎样读余量" : "怎样读余量";
+      table.dataset.shortResetUnknown = String(missing && applicable.every(({provider, account}) =>
+        quotaResetState(quotaDisplayReading(provider, account).five_hour_resets_at, Date.now()) === "unknown"));
+      if (guide) guide.textContent = (missing ? "5 小时余量均未知 · " : "") + "数字是余量，条形是已用量";
     };
     updateWindowGuide(rememberedExpanded);
     if (count) {
@@ -846,7 +848,7 @@
       const body = document.createElement("tbody");
       body.className = "quota-filter-empty";
       const cell = document.createElement("td");
-      cell.colSpan = 4;
+      cell.colSpan = 7;
       cell.textContent = "没有匹配的账号，可清空筛选。";
       const row = document.createElement("tr");
       row.appendChild(cell);
@@ -2217,7 +2219,7 @@
     const summaryRow = document.createElement("tr");
     summaryRow.className = "quota-row quota-summary";
     const summaryCell = document.createElement("td");
-    summaryCell.colSpan = 4;
+    summaryCell.colSpan = 7;
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "quota-toggle quota-past-toggle";
@@ -2283,7 +2285,11 @@
     const updated = quotaUpdatedCell(provider, display, stale, quotaRefreshNotice(provider, account));
     const details = updated.children[0];
     row.appendChild(quotaAccountCell(provider, account, comparisonException(provider, display), details));
-    QUOTA_COLUMNS.forEach(spec => row.appendChild(quotaWindowCell(provider, spec, display)));
+    row.appendChild(quotaProviderCell(provider));
+    QUOTA_COLUMNS.forEach(spec => {
+      row.appendChild(quotaWindowCell(provider, spec, display, details));
+      row.appendChild(quotaResetCell(provider, spec, display));
+    });
     row.appendChild(updated);
     const fields = document.createElement("dl");
     fields.className = "quota-reading-fields";
@@ -2294,13 +2300,11 @@
       fields.appendChild(term);
       fields.appendChild(value);
     };
-    field("服务商", quotaProviderCell(provider));
     field("套餐", quotaPlanCell(display, provider));
-    QUOTA_COLUMNS.forEach(spec => field((spec.key === "5h" ? "5 小时" : "7 天") + "重置", quotaResetCell(provider, spec, display)));
     field("reset 额度", quotaResetCreditsCell(provider, display));
     field("机器", quotaMachinesCell(account));
     details.appendChild(fields);
-    Array.from(row.children).forEach((cell, index) => { cell.dataset.label = ["账号", "5 小时余量", "7 天余量", "配额更新"][index]; });
+    Array.from(row.children).forEach((cell, index) => { cell.dataset.label = ["账号", "服务商", "5 小时余量", "5 小时重置", "7 天余量", "7 天重置", "配额更新"][index]; });
     return row;
   }
 
@@ -2405,7 +2409,7 @@
   }
 
   function quotaProviderCell(provider) {
-    const cell = document.createElement("dd");
+    const cell = document.createElement("td");
     const wrap = document.createElement("div");
     wrap.className = "quota-provider-cell";
     wrap.appendChild(quotaProviderPill(provider));
@@ -2715,7 +2719,26 @@
     return pill;
   }
 
-  function quotaWindowCell(provider, spec, account) {
+  function quotaHeadroom(used) {
+    if (Number.isInteger(used)) {
+      const exact = (100 - used) + "%";
+      return { label: exact, exact };
+    }
+    // Use the decimal precision of the reported percentage for the detailed
+    // balance. Binary subtraction can erase small usage or invent extra digits.
+    const [mantissa, exponent = "0"] = String(used).split("e");
+    const [whole, fraction = ""] = mantissa.split(".");
+    const places = fraction.length - Number(exponent);
+    const scale = 10n ** BigInt(places);
+    const digits = String(100n * scale - BigInt(whole + fraction)).padStart(places + 1, "0");
+    const exact = digits.slice(0, -places) + "." + digits.slice(-places) + "%";
+    let label = exact;
+    if (used > 99) label = "不足 1%";
+    else if (places > 2) label = used < 1 ? "超过 99%" : "约 " + Math.round(100 - used) + "%";
+    return { label, exact };
+  }
+
+  function quotaWindowCell(provider, spec, account, details) {
     const cell = document.createElement("td");
     cell.className = "numeric quota-window-cell";
     cell.dataset.window = spec.key === "5h" ? "five_hour" : "seven_day";
@@ -2757,24 +2780,39 @@
 
     const amount = document.createElement("span");
     amount.className = "quota-window-value";
-    const left = 100 - account[spec.used];
+    const used = account[spec.used];
+    const { label, exact } = quotaHeadroom(used);
     const recency = windowRecency(account, spec, Date.now());
-    amount.textContent = (recency === "passed" ? "上次 " : "") + (left > 0 && left < 1 ? "不足 1%" : Math.round(left) + "%");
+    amount.textContent = (recency === "passed" ? "上次 " : "") + label;
+    if (label !== exact) {
+      amount.title = exact;
+      if (details) {
+        const precise = document.createElement("p");
+        precise.textContent = (spec.key === "5h" ? "5 小时" : "7 天") + "精确余量：" + exact;
+        details.appendChild(precise);
+      }
+    }
     amount.dataset.recency = recency;
     cell.appendChild(amount);
+    const meter = document.createElement("span");
+    meter.className = "quota-meter";
+    meter.setAttribute("aria-hidden", "true");
+    const fill = document.createElement("span");
+    fill.className = "quota-meter-fill";
+    fill.style.setProperty("--quota-fill", String(used / 100));
+    meter.appendChild(fill);
+    cell.appendChild(meter);
     const reset = document.createElement("span");
     reset.className = "quota-history-note";
     if (recency === "passed") reset.textContent = quotaResetState(account[spec.reset], Date.now()) === "passed" ? "重置后待更新" : "历史读数";
-    else if (recency === "unknown") reset.textContent = "重置时间未知";
-    else if (left === 0 || (["reset", "reset_desc"].includes(quotaFilter.sort) && quotaFilter.window === (spec.key === "5h" ? "five_hour" : "seven_day"))) {
-      reset.textContent = quotaResetText(account[spec.reset], recency, Date.now());
-    }
     if (reset.textContent) cell.appendChild(reset);
     return cell;
   }
 
   function quotaResetCell(provider, spec, account) {
-    const cell = document.createElement("dd");
+    const cell = document.createElement("td");
+    cell.dataset.window = spec.key === "5h" ? "five_hour" : "seven_day";
+    cell.dataset.metric = "reset";
     cell.className = "quota-reset-cell";
     if (account.quota_status === "no_subscription" || !provider.windows.some(window => window.key === spec.key)) {
       cell.textContent = "不适用";
@@ -2803,9 +2841,6 @@
     return cell;
   }
 
-  // Fills with what is used — the column reads "7d used", and a bar running the
-  // other way would pair a long bar with a small number. Both encode usage, so
-  // a nearly full bar means little quota remains.
   function quotaResetText(epoch, resetState, nowMs) {
     if (resetState === "unknown") {
       return "重置时间未知";
@@ -3319,7 +3354,7 @@
     row.appendChild(head);
 
     const detail = document.createElement("td");
-    detail.colSpan = 3;
+    detail.colSpan = 6;
     detail.className = "quota-updated-cell";
     detail.textContent = reason || "无已纳入的数据源";
     row.appendChild(detail);

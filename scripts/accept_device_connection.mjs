@@ -283,15 +283,15 @@ try {
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     const visibleQuota = await read(`(() => {
       const cells = [...document.querySelector('${row}').cells];
-      const field = label => cells[3].querySelector('[data-quota-field="' + label + '"]');
+      const field = label => cells.find(cell => cell.dataset.label === label);
       return {
         provider: field('服务商').innerText.trim(),
         columns: cells.length,
-        remaining: cells[2].querySelector('.quota-window-value').innerText,
+        remaining: field('7 天余量').querySelector('.quota-window-value').innerText,
         reset: field('7 天重置').querySelector('button').checkVisibility(),
       };
     })()`);
-    assert.deepEqual(visibleQuota, {provider:'Codex', columns:4, remaining:'83%', reset:true});
+    assert.deepEqual(visibleQuota, {provider:'Codex', columns:7, remaining:'83%', reset:true});
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
@@ -411,29 +411,58 @@ try {
     console.log('PASS: saved-login action preserves original operation and credential binding; preview cancellation sends nothing; one confirmed verification and reload retain the result. Synthetic API fixture only.');
   } else if (args['quota-comparison-only']) {
     const table='#quota-accounts', rows=table+' tr[data-account-label]';
-    await until('nine comparable accounts',()=>read(`document.querySelectorAll('${rows}').length === 9`));
+    const rowFor=name=>rows+'[data-account-label*="'+name+'@"]';
+    const labels=()=>read(`[...document.querySelectorAll('${rows}')].map(row=>JSON.parse(row.dataset.accountLabel))`);
     for (const width of [1440,390]) {
       await bt('set','viewport',String(width),'900');
+      await bt('open',url);
+      await until('nine comparable accounts',async()=>(await labels()).length===9);
+      const near=rowFor('near'), candidate=rowFor('candidate'), restricted=rowFor('restricted');
+      assert.equal((await labels())[0], 'near@example.test', 'first enter chooses earliest weekly reset');
+      assert.match(await read(`document.querySelector('${near}').innerText`), /89\.75%/);
+      assert.match(await read(`document.querySelector('${near}').innerText`), /Claude/);
+      assert.match(await read(`document.querySelector('${near} [data-label="7 天重置"]').innerText`), /6 天后重置/);
+      assert(await read(`document.querySelector('${near} [data-label="5 小时重置"]').checkVisibility()`));
+      assert.equal(await read(`document.querySelector('${near} [data-window="seven_day"] .quota-meter-fill').style.getPropertyValue('--quota-fill')`),'0.1025');
+      assert.match(await read(`document.querySelector('${restricted}').innerText`), /受限/);
+      assert.doesNotMatch(await read(`document.querySelector('${near}').innerText`), /fixture-machine|任务运行/);
       await bt('scrollintoview','#quota-window-guide');
-      assert.equal(await read("document.querySelector('#quota-most-weekly').checkVisibility()"),false);
-      const shown=await read(`[...document.querySelectorAll('${rows}')].map(row=>row.innerText)`);
-      assert.match(shown[0],/candidate@example.test/);
-      assert.equal(shown[0].match(/93%/g)?.length,1);
-      for (const used of shown.slice(1)) assert.equal(used.match(/0%/g)?.length,1);
-      assert.doesNotMatch(shown.join(' '),/使用受限|允许普通使用|已耗尽|未知|fixture-machine|任务运行/);
-      assert.match(await read("document.querySelector('#quota-window-guide').innerText"),/5 小时余量均未知/);
-      assert(await read(`[...document.querySelectorAll('${rows} [data-window=five_hour]')].every(cell=> !cell.checkVisibility())`));
-      assert(await read(`[...document.querySelectorAll('${rows}')].every(row=>row.getBoundingClientRect().right <= document.documentElement.clientWidth + 1)`));
       await bt('screenshot',path.join(root,'quota-comparison-'+width+'.png'));
+      await bt('click','#quota-most-weekly');
+      assert.equal((await labels())[0],'candidate@example.test', 'shortcut chooses most available weekly headroom');
+      assert.match(await read(`document.querySelector('${candidate}').innerText`), /100%/);
+      assert.match(await read(`document.querySelector('${candidate}').innerText`), /Codex/);
+      assert(!await read(`document.querySelector('${candidate} details').open`));
+      if (width===1440) {
+        await bt('click','button[data-quota-window="seven_day"][data-quota-sort="reset"]');
+        assert.equal((await labels())[0], 'near@example.test');
+        await bt('click','button[data-quota-window="five_hour"][data-quota-sort="reset"]');
+      } else {
+        await bt('select','#quota-sort','reset');
+        assert.equal((await labels())[0], 'near@example.test');
+        await bt('select','#quota-window','five_hour');
+      }
+      assert.equal((await labels())[0],'candidate@example.test','short-window reset compares independently');
+      await bt('fill','#quota-search','member-');
+      await until('six unknown short balances',async()=>(await labels()).length===6);
+      assert.match(await read("document.querySelector('#quota-window-guide').innerText"),/5 小时余量均未知/);
+      assert(await read(`[...document.querySelectorAll('${rows} [data-window=five_hour]')].every(cell=>!cell.checkVisibility())`));
+      assert(await read(`[...document.querySelectorAll('${rows}')].every(row=>row.getBoundingClientRect().right<=document.documentElement.clientWidth+1)`));
+      if (width===390) {
+        await bt('scrollintoview','#quota-window-guide');
+        await bt('screenshot',path.join(root,'quota-no-short-'+width+'.png'));
+        const aligned=await read(`['账号','服务商','7 天余量','7 天重置'].every(label=>{
+          const header=[...document.querySelectorAll('${table} th')].find(node=>node.innerText.includes(label));
+          const cell=document.querySelector('${rows} [data-label="'+label+'"]');
+          return header?.checkVisibility() && cell?.checkVisibility() && Math.abs(header.getBoundingClientRect().left-cell.getBoundingClientRect().left)<2;
+        })`);
+        assert(aligned,'the account, provider and weekly readings each sit below their own visible heading');
+      }
+      await bt('fill','#quota-search','restricted');
+      const details=restricted+' .quota-observation-details';
+      await click(details+' > summary',`document.querySelector('${details}').open`);
+      assert.match(await read(`document.querySelector('${details}').innerText`),/工作区成员额度已耗尽/);
     }
-    await bt('focus','#quota-window-guide');
-    await bt('press','Enter');
-    assert.match(await read("document.querySelector('.quota-metric-guide').innerText"),/0% 表示该窗口用尽.*未知表示没有读数/);
-    await bt('fill','#quota-search','member-3');
-    await until('search selects one account',()=>read(`document.querySelectorAll('${rows}').length === 1`));
-    const chosen=rows+' .quota-observation-details';
-    await click(chosen+' > summary',`document.querySelector('${chosen}').open`);
-    assert.match(await read(`document.querySelector('${chosen}').innerText`),/工作区成员额度已耗尽/);
     assert.equal((await stats()).provider_requests,0);
   } else if (args['peer-coverage-only']) {
     const home = "#quota-accounts";
