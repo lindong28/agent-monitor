@@ -63,6 +63,35 @@ assert(recentUsage(1).includes('2026'), 'keep the date if the record differs fro
 state.filters.project='';window.location.search='?range=30d';ui.renderSessions();
 assert(identityCell(0).includes('<small>fixture</small>'));
 assert(recentUsage(0).includes('2026'));
+// The visible filter supplies only its dimension. A uniform first page is not a filter.
+state.rows = rows.slice(0, 2);
+const sourceHeading = nodes['#session-source-heading'] = node();
+const agent = nodes['#filter-agent'] = node(), machine = nodes['#filter-machine'] = node();
+function checkSource(agentValue, machineValue, label, fragments) {
+  agent.value = state.filters.agent = agentValue;
+  machine.value = state.filters.machine = machineValue;
+  ui.renderSessions();
+  assert.equal(sourceHeading.hidden, !label, 'visibility of the source column');
+  if (label) assert.equal(sourceHeading.textContent, label);
+  const rowHtml = visible()[0].innerHTML;
+  const beforeTitle = rowHtml.slice(0, rowHtml.indexOf('<td class="project-cell">'));
+  assert.equal(beforeTitle.includes('<td'), !!label);
+  if (label) assert(beforeTitle.includes('data-label="' + label + '"'));
+  assert.equal(beforeTitle.includes('>codex<'), fragments.includes('agent'));
+  assert.equal(beforeTitle.includes('>fixture<'), fragments.includes('machine'));
+  assert(rowHtml.includes('session_agent=codex') && rowHtml.includes('session_machine=' + state.rows[0].machine));
+}
+checkSource('codex', 'fixture', '', []);
+checkSource('codex', '', '机器', ['machine']);
+checkSource('', 'fixture', 'Agent', ['agent']);
+checkSource('', '', 'Agent · 机器', ['agent', 'machine']);
+state.rows = [{...rows[0], machine:'other'}];
+checkSource('codex', 'fixture', '机器', []);
+assert(visible()[0].innerHTML.includes('>other<'));
+nodes['#sort'].value = 'time'; state.rows = rows;
+agent.value = state.filters.agent = 'codex'; machine.value = state.filters.machine = 'fixture';
+ui.renderSessions();
+assert.equal(heads()[0].children[0].colSpan, 4);
 '''
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)

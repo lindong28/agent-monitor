@@ -325,6 +325,20 @@
     return [...groups.values()];
   }
 
+  function updateSessionSourceColumn(rows) {
+    const agent = qs("#filter-agent")?.value;
+    const machine = qs("#filter-machine")?.value;
+    const showAgent = !agent || rows.some(row => row.agent_id !== agent);
+    const showMachine = !machine || rows.some(row => row.machine !== machine);
+    const label = [showAgent && "Agent", showMachine && "机器"].filter(Boolean).join(" · ");
+    const heading = qs("#session-source-heading") || qs("#session-list-panel thead th");
+    if (heading) {
+      heading.hidden = !label;
+      heading.textContent = label;
+    }
+    return { showAgent, showMachine, label, columnCount: label ? 5 : 4 };
+  }
+
   function renderSessions() {
     const tbody = qs("#sessions-body");
     const matched = filteredSessions();
@@ -354,6 +368,7 @@
     }
     tbody.innerHTML = "";
     tbody.setAttribute("aria-busy", "false");
+    const source = updateSessionSourceColumn(matched);
     const startDate = listParams.get("start");
     const singleDate = listParams.get("range") === "custom" && startDate === listParams.get("end") ? startDate : null;
     const appendRow = (row) => {
@@ -369,8 +384,12 @@
       detailParams.set("session", row.session_id);
       detailParams.set("session_machine", row.machine || "");
       detailParams.set("session_agent", row.agent_id);
+      const sourceValues = [
+        source.showAgent && `<span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(row.agent_id)}</span>`,
+        source.showMachine && `<small>${escapeHtml(row.machine || "本机")}</small>`,
+      ].filter(Boolean);
       tr.innerHTML = `
-        <td data-label="Agent · 机器"><span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(row.agent_id)}</span><br><small>${escapeHtml(row.machine || "本机")}</small></td>
+        ${source.label ? `<td data-label="${source.label}">${sourceValues.join("<br>")}</td>` : ""}
         <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(title)}</a>${row.title && !projectInFilter ? `<small>${escapeHtml(project)}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${row.agent_id === "codex" ? `<small>${escapeHtml(codexSessionAccountLabel(row.account))}</small>` : ""}</td>
         <td data-label="最近用量" class="nowrap"${showTimeOnly ? ` title="${escapeHtml(formatDate(row.ended_at))}"` : ""}>${escapeHtml(showTimeOnly ? timeOfDay(row.ended_at) : formatDate(row.ended_at))}</td>
         <td data-label="估算成本" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
@@ -391,7 +410,7 @@
         heading.className = "date-group";
         heading.dataset.day = group.day;
         const cell = document.createElement("th");
-        cell.colSpan = 5;
+        cell.colSpan = source.columnCount;
         cell.scope = "colgroup";
         const toggle = document.createElement("button");
         toggle.type = "button";
@@ -413,7 +432,7 @@
             const moreRow = document.createElement("tr");
             moreRow.className = "session-day-more";
             const moreCell = document.createElement("td");
-            moreCell.colSpan = 5;
+            moreCell.colSpan = source.columnCount;
             const more = document.createElement("button");
             more.type = "button";
             more.textContent = `再显示 ${integer(Math.min(SESSIONS_PAGE_SIZE, group.rows.length - limit))} 个会话（已显示 ${integer(limit)} / ${integer(group.rows.length)}）`;
@@ -452,7 +471,7 @@
     const row = document.createElement("tr");
     row.dataset.sessionState = state;
     const cell = document.createElement("td");
-    cell.colSpan = 5;
+    cell.colSpan = updateSessionSourceColumn([]).columnCount;
     cell.className = state === "error" ? "error" : "empty-state";
     const text = message || "加载中…";
     cell.appendChild(document.createTextNode(text));
