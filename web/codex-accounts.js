@@ -232,6 +232,7 @@ export function init({ autoLoad = true } = {}) {
   let unavailable = [];
   let selectedIds = new Set();
   const openBatchQuery = window.location?.hash === "#account-query";
+  let openChannelStatus = window.location?.hash === "#codex-recovery-history";
   let batchMode = openBatchQuery;
   const searchInput = root.querySelector("#codex-account-search");
   const stateFilter = root.querySelector("#codex-account-filter");
@@ -356,6 +357,11 @@ export function init({ autoLoad = true } = {}) {
           const refresh = card?.querySelector('[data-reader-state$=":refresh"]');
           if (refresh && !refresh.disabled) refresh.focus();
         }
+      }
+      if (openChannelStatus) {
+        openChannelStatus = false;
+        openRecovery(true, null, {listLink: back});
+        recoveryHistory?.querySelector("summary")?.focus({preventScroll: true});
       }
       if (window.location?.pathname === '/accounts') window.AgentMonitor.restoreReaderState?.();
       saveDraft();
@@ -618,11 +624,13 @@ export function init({ autoLoad = true } = {}) {
   let recoveryBatchId = null;
   function openRecovery(scroll = true, account = null, origin = null) {
     if (!recoveryBody) return;
+    const listLink = origin?.listLink;
+    const destinationChanged = recoveryOrigin?.listLink !== listLink;
     recoveryOrigin = origin;
     recoveryBatchId = quotaBatch?.id ?? null;
     let panel = recoveryBody.querySelector(".quota-recovery-panel");
     const selectedId = account?.id || null;
-    if (panel && selectedId !== recoveryAccountId) {
+    if (panel && (selectedId !== recoveryAccountId || destinationChanged)) {
       panel.dispose?.();
       panel.remove();
       panel = null;
@@ -631,6 +639,7 @@ export function init({ autoLoad = true } = {}) {
     const pauseKey = recoveryStatusKey(upstreamPause, account);
     if (!panel) {
       panel = window.AgentMonitor.createRecoveryPanel?.("self", {
+        returnToQuotaList: Boolean(listLink),
         ...(selectedId ? {profile: `monitor-${selectedId}`, pauseScope: "account", appendLoginControls} : {}),
         getConnection: () => actions.requireDevice(),
         quotaPauseRouteNote: pause => {
@@ -641,13 +650,17 @@ export function init({ autoLoad = true } = {}) {
           return quotaRouteNote(op?.diagnostics);
         },
         onSaved: () => load(), onContinue: async () => {
+        if (listLink) {
+          listLink.click();
+          return;
+        }
         const origin = recoveryOrigin;
         const batchId = recoveryBatchId;
         const refreshed = await load();
         if (!current() || origin !== recoveryOrigin) return;
         if (!refreshed) return notice.textContent || "请先更新本地状态，再返回账号操作。";
-        if (origin) {
-          const original = accounts.find(item => completeIdentity(item) && identity(item) === identity(origin));
+        if (origin?.account) {
+          const original = accounts.find(item => completeIdentity(item) && identity(item) === identity(origin.account));
           if (original && original.eligible !== false && openAccount(original.id, true)) return;
           return "原账号已移除或身份已变化，请在账号列表核对当前账号。";
         }
@@ -944,7 +957,7 @@ export function init({ autoLoad = true } = {}) {
         const recovery = element("button", "查看通道恢复操作", "btn");
         recovery.type = "button";
         recovery.dataset.readerState = `codex-account:${account.id}:shared-recovery`;
-        recovery.addEventListener("click", () => openRecovery(true, null, account));
+        recovery.addEventListener("click", () => openRecovery(true, null, {account}));
         controls.append(recovery);
       }
       if (account.eligible !== false) {

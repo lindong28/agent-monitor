@@ -840,6 +840,20 @@
     const updateWindowGuide = expanded => {
       const guide = qs("#quota-window-guide");
       const entries = currentEntries.concat(unverified, expanded ? remembered : []);
+      const channelNotice = qs("#quota-channel-pause");
+      if (channelNotice) {
+        channelNotice.hidden = !codexSharedPause || !entries.some(({provider, account}) =>
+          provider.key === "codex" && codexProfile(account)?.id && quotaAccountDisabled(provider, account) === false);
+        if (!channelNotice.hidden) {
+          const matches = [...quotaMachineStates.values()].filter(state => state?.pause?.id
+            && state.pause.id !== "unreadable" && state.pause.id === codexSharedPause.id);
+          const status = matches.length === 1 && !matches[0].active && matches[0].transport_recheck;
+          const waiting = status?.grant === "enabled" && status.state === "awaiting_cycle";
+          const machine = matches.length === 1 ? matches[0].machine : "账号管理所在机器";
+          channelNotice.querySelector("span").textContent = `${machine} 的 Codex 查询通道已暂停，托管账号暂不能手动刷新。`
+            + (waiting ? "可等待原账号在正常采集时复查。" : "");
+        }
+      }
       const applicable = entries.filter(({provider, account}) => account.quota_status !== "no_subscription"
         && provider.windows.some(spec => spec.key === "5h"));
       const missing = applicable.length > 0 && applicable.length === entries.length && applicable.every(({provider, account}) =>
@@ -1123,7 +1137,7 @@
     return ["定时复查条件未核实", "请在原机器查看授权并更新状态，保留本次暂停。"];
   }
 
-  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
+  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, returnToQuotaList = false, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
     const scoped = discoveredProfile || pauseScope === "account";
@@ -1178,7 +1192,7 @@
     confirmReview.type = "button";
     confirmReview.className = "btn";
     const help = make("button", "查看排查步骤");
-    const resume = make("button", !discoveredProfile && profile.startsWith("monitor-") ? "返回配额查询" : "返回账号操作");
+    const resume = make("button", returnToQuotaList ? "返回配额列表" : !discoveredProfile && profile.startsWith("monitor-") ? "返回配额查询" : "返回账号操作");
     const copy = make("button", "复制诊断信息", "btn");
     for (const [button, action] of [[read,"read"],[probe,"probe"],[relogin,"reauthorize"],[checkNetwork,"network"],[commit,"commit"],[reviewPause,"review-shared"],[help,"help"],[resume,"continue"],[copy,"copy"]]) {
       button.type = "button";
@@ -1329,7 +1343,7 @@
         unknown: ["暂时无法确认恢复状态", `点击“更新状态”只重新读取 ${machine} 的本地记录。若仍失败，可在“技术详情与复制诊断”中把机器和失败阶段交给维护者。连接恢复后在这里更新，即可查看是否有需要处理的暂停。`],
         "unknown-outcome": ["本次检查结果尚未确认", "先更新状态核对本次检查的结果，暂不再次提交，避免重复检查。"],
         active: ["已有操作正在进行", "等待当前操作结束后更新状态。已有发送结果和账号选择保留，请勿重复提交。"],
-        ready: ["当前没有通道暂停", onContinue ? "可以返回账号操作，核对待完成的查询或发送。已有结果和选择保留，不会自动发起请求。" : "该机器的通道暂停已解除或当前不存在；其他机器和账号的可用性需分别查看。不会自动发送消息。"],
+        ready: ["当前没有通道暂停", returnToQuotaList ? "回到配额列表核对原账号的读数，需要时可再刷新。" : onContinue ? "可以返回账号操作，核对待完成的查询或发送。已有结果和选择保留，不会自动发起请求。" : "该机器的通道暂停已解除或当前不存在；其他机器和账号的可用性需分别查看。不会自动发送消息。"],
         "send-failed": ["消息发送阶段失败，通道已暂停", "请在原账号查看该次发送记录。展开排查步骤，可将这次通道暂停交给维护者处理。"],
         "account-blocked": ["此账号有本地限制，不执行恢复查询", a.blocked_reason || "请在账号卡片核对状态；已停用账号不应作为其他账号继续查询的前置条件。"],
         unreadable: ["暂停记录无法读取", "发送仍暂停。先按排查步骤修复状态记录，再更新状态；不能直接清除暂停。"],
@@ -2551,7 +2565,7 @@
       refresh.addEventListener('click', () => refreshQuotaAccount(profile));
       const held = permission === false && Boolean(profile.account_quota_pause);
       if (!profile.disabled && quotaAccountDisabled(provider, account) === false) {
-        actions.appendChild(refresh);
+        if (!codexSharedPause || !qs("#quota-channel-pause")) actions.appendChild(refresh);
         if (held) {
           const recover = document.createElement("button");
           recover.type = "button";

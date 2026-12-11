@@ -191,6 +191,9 @@ def main():
                             quota_observation={'source': 'active_query', 'observed_at': first_read})
                     rows[0].update(quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}],
                                    reset_credits={'available_count': 2, 'credits': [{'expires_at': None}, {'expires_at': None}]})
+                    if state['recovery_state'] == 'scheduled':
+                        for row in rows[:2]:
+                            row.update(machines=['fixture-hub'], quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}])
                     rows[1].update(seven_day_used_pct=5, reset_credits={'available_count': 0, 'credits': []})
                     rows[4]['reset_credits'] = {'available_count': 1, 'credits': [
                         {'expires_at': (now - timedelta(minutes=2)).timestamp()}]}
@@ -290,6 +293,8 @@ def main():
                     pause=(dict(id='unreadable') if state['recovery_state']=='unreadable' else pause()) if state['paused'] else None,
                     active=dict(id='active') if state['recovery_state']=='active' else None,
                     account=dict(account_id='' if state['recovery_state']=='identity' else 'workspace-0', account_label='fixture0@example.test', source='managed' if state['recovery_state']=='auth' else 'default', auth_recovery_available=state['recovery_state']=='auth', quota_profile='monitor-fixture' if state['recovery_state']=='auth' else '', credential_path='/fixture/.codex/auth.json'),
+                    **({'transport_recheck': {'grant': 'enabled', 'state': 'awaiting_cycle', 'due_at': now.timestamp()+3600}}
+                       if state['recovery_state'] == 'scheduled' and state['paused'] else {}),
                     last_recovery=state['last_recovery']))
             elif self.path == '/fixture/quota':
                 self.send(quota())
