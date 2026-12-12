@@ -391,7 +391,7 @@
     const groups = data.groups;
     renderProjectComparisons(data.project_comparisons || [], machines);
     qs("#cost-diagnostics-status").textContent = groups.length
-      ? `已留存明细中 ${integer(groups.reduce((total, row) => total + row.entries, 0))} 条金额未知记录`
+      ? `已留存明细中 ${integer(groups.reduce((total, row) => total + row.entries, 0))} 条金额未知记录，未计入小计。`
       : "所选范围内，已留存明细中有 0 条金额未知记录。";
     const incomplete = groups.filter(row => row.reason === "usage_incomplete");
     const other = groups.filter(row => row.reason !== "usage_incomplete");

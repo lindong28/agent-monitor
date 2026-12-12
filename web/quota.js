@@ -2019,6 +2019,7 @@
         jump.textContent = `查看 ${record.machine} 的${{paused:"暂停", skipped:"跳过", pending:"待查", conflict:"待核对", busy:"占用", error:"异常"}[record.kind]}记录`;
         jump.addEventListener("click", () => {
           details.open = true;
+          if (record.followup) record.followup.open = true;
           record.entry.focus();
           record.entry.scrollIntoView({block:"center"});
         });
@@ -2187,7 +2188,7 @@
         : f.account_profile ? `托管账号 ${f.account_profile}` : f.account_profile === "" ? "默认来源" : "来源未记录";
       const ambiguous = accountGroups.size === 1 && failure.account_label && failures.some(other =>
         other.machine === failure.machine && other.account_label === failure.account_label && !group.failures.includes(other));
-      const sourceHint = ambiguous ? " · " + [...new Set(group.failures.map(sourceName))].join("、") : "";
+      const sourceHint = ambiguous ? [...new Set(group.failures.map(sourceName))].join("、") : "";
       record.rosterSummary.textContent = accountGroups.size === 1 && failure.account_label
         ? `${failure.account_label} · 账号与来源` : `账号与来源（${accountGroups.size} 项）`;
       for (const items of accountGroups.values()) {
@@ -2212,7 +2213,10 @@
       else if (failure.pause?.scope === "account" && !accountPauseProfile(failure)) nextStep = "先核对账号来源";
       else if (!record.sourceText) nextStep = "展开错误详情，交原机维护者核对";
       else if (group.kind === "error") nextStep = "先核对错误详情，勿直接重试";
-      record.effect.textContent = `${group.machine || provider.label}${sourceHint} · ${impact}，${nextStep}`;
+      record.effect.textContent = `${group.machine || provider.label}${sourceHint ? " · " + sourceHint : ""} · ${impact}，${nextStep}`;
+      record.automatic = group.machine && !record.panel && group.scope === "machine" &&
+        (group.kind === "pending" || (group.kind === "skipped" && group.failures.every(item => item.query_state === "skipped")))
+        ? {impact, nextStep, sourceHint} : null;
       if (record.sourceText) {
         const statusText = {paused:"已暂停", pending:"待自动续查", conflict:"记录待核对", skipped:failure.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"未完成"}[group.kind];
         record.sourceText.textContent = group.failures.length === 1 ? failure.reason || "未记录错误详情"
@@ -2262,9 +2266,50 @@
         next.push(record);
       } else record.entry.remove();
     }
-    for (const record of next) saved.details.appendChild(record.entry);
+    appendQuotaEvents(saved, next);
     saved.entries = next;
     return body;
+  }
+
+  // Share the next step while keeping each account’s diagnostics and links intact.
+  function appendQuotaEvents(saved, entries) {
+    const batches = new Map();
+    for (const record of entries) {
+      record.followup = null;
+      if (!record.automatic) {
+        saved.details.appendChild(record.entry);
+        continue;
+      }
+      const key = JSON.stringify([record.machine, record.kind]);
+      if (!batches.has(key)) batches.set(key, []);
+      batches.get(key).push(record);
+    }
+    const expanded = new Set();
+    saved.followups?.forEach((node, key) => {
+      if (node.open) expanded.add(key);
+      node.remove();
+    });
+    saved.followups = new Map();
+    for (const [key, batch] of batches) {
+      const [first] = batch;
+      if (batch.length === 1) {
+        saved.details.appendChild(first.entry);
+        continue;
+      }
+      const group = document.createElement("details"), summary = document.createElement("summary");
+      group.className = "note-disclosure quota-auto-followup";
+      group.open = expanded.has(key);
+      const {impact, nextStep} = first.automatic;
+      summary.textContent = `${first.machine} · ${impact} ${batch.length} 条，${nextStep}`;
+      group.appendChild(summary);
+      for (const record of batch) {
+        record.followup = group;
+        record.effect.textContent = record.automatic.sourceHint;
+        group.appendChild(record.entry);
+      }
+      saved.details.appendChild(group);
+      saved.followups.set(key, group);
+    }
   }
 
   function codexMachineNotes(provider, account, concise) {

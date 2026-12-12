@@ -97,7 +97,7 @@ assert(!am.costReading(1,{known:1,unknown:3}).includes('金额记录'));
 const missing={machine:'mac',agent:'claude-code',model:'missing',reason:'usage_incomplete',entries:4};
 const price={machine:'mac',agent:'codex',model:'unpriced',reason:'unknown_model',entries:1};
 am.renderCostDiagnostics({groups:[missing,price]});
-assert(nodes['#cost-diagnostics-status'].textContent.includes('5 条'));
+assert.match(nodes['#cost-diagnostics-status'].textContent,/5 条金额未知记录，未计入小计/);
 assert(nodes['#cost-diagnostics-body'].innerHTML.includes('unpriced'));
 assert(!nodes['#cost-diagnostics-body'].innerHTML.includes('missing'));
 assert(nodes['#incomplete-cost-body'].innerHTML.includes('missing'));

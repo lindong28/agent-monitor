@@ -673,6 +673,10 @@ try {
     assert.doesNotMatch(source,/fixture-machine.*跳过/);
     await click(sourceDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('采集详情')");
     assert.match(await read("document.querySelector('#quota-source-details').innerText"),/fixture-machine.*跳过/);
+    const skippedGroup='#quota-diagnostic-table .quota-auto-followup';
+    await click('#quota-source-details .quota-source-actions button',
+      `document.querySelector('${skippedGroup}')?.open && document.activeElement?.classList.contains('quota-event')`);
+    assert.match(await read('document.activeElement.innerText'),/alpha@example.test/);
     await click('#collection-return',`document.querySelector('${sourceDetails}')?.open`);
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
@@ -680,8 +684,13 @@ try {
     await until('automatic skip disclosure',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('出口地区保护')"));
     await bt('snapshot','-i');
     assert(await read("document.querySelector('#quota-diagnostic-table .quota-failure-details').open"));
+    assert.equal(await read(`document.querySelector('${skippedGroup}').open`),false);
+    const compact=await read("document.querySelector('#quota-diagnostic-table').innerText");
+    assert.match(compact,/fixture-machine.*2 条.*自动复查出口/);
+    assert.doesNotMatch(compact,/@example.test/);
+    await click(skippedGroup+' > summary',`document.querySelector('${skippedGroup}').open`);
     for (let index=0; index<2; index++) {
-      const selector=`#quota-diagnostic-table .quota-failure-details > div:nth-of-type(${index+1}) .recovery-source > summary`;
+      const selector=`${skippedGroup} > div:nth-of-type(${index+1}) .recovery-source > summary`;
       await click(selector,`document.querySelector('${selector}').parentElement.open`);
     }
     const text=await read("document.querySelector('#quota-diagnostic-table').innerText");

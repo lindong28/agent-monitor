@@ -253,6 +253,37 @@ async function render(changes={}, error=false) {
     ]}}]);
   const skipEntry = skipped.quotaDiagnostics.entries[0];
   assert.match(skipEntry.effect.textContent,/跳过或停止/);
+  const automatic = (i, machine='waiting', query_state='skipped') => ({
+    machine, query_state, account_label:'person'+i+'@example.test', account_id:'id'+i,
+    reason:'individual reason '+i
+  });
+  const delays = Array.from({length:6},(_,i)=>automatic(i));
+  const mixed = ui.quotaFailureDetails(provider,[...delays,automatic(6,'other'),automatic(7,'waiting','failed'),
+    automatic(8,'waiting','pending'),automatic(9,'waiting','pending'),own]);
+  const log = mixed.quotaDiagnostics;
+  const rollups = () => log.details.children.filter(n=>n.tag==='details');
+  assert.equal(rollups().length,2,'one automatic follow-up per machine and next step');
+  const [skips, pendingGroup] = rollups();
+  assert.match(skips.children[0].textContent,/waiting.*6 条.*自动复查出口/);
+  assert.match(pendingGroup.children[0].textContent,/2 条.*自动继续/);
+  assert.equal(skips.children.length,7);
+  assert(!skips.open);
+  assert.equal(log.entries[6].entry.parentNode,log.details);
+  assert.equal(log.entries[7].entry.parentNode,log.details);
+  assert.equal(log.entries[10].entry.parentNode,log.details);
+  assert.equal(log.entries[10].kind,'paused');
+  assert(log.details.children.indexOf(log.entries[7].entry)<log.details.children.indexOf(skips));
+  assert.match(log.entries[4].sourceText.textContent,/individual reason 4/);
+  skips.open=true;
+  ui.quotaFailureDetails(provider,delays.slice(2),mixed);
+  assert.equal(rollups().length,1);
+  assert(rollups()[0].open);
+  assert.match(rollups()[0].children[0].textContent,/4 条/);
+  assert.doesNotMatch(rollups()[0].textContent,/person0/);
+  ui.quotaFailureDetails(provider,[delays[2]],mixed);
+  assert.equal(rollups().length,0);
+  assert.equal(log.entries[0].entry.parentNode,log.details);
+  assert.match(log.entries[0].effect.textContent,/自动复查出口/);
   const due = ui.quotaFailureDetails(provider,[
     {machine:'same',account_label:'same@example.org',account_profile:'',query_state:'pending'},
     {machine:'same',account_label:'same@example.org',account_profile:'work',query_state:'failed'},
