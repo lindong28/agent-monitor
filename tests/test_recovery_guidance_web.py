@@ -104,6 +104,23 @@ async function render(changes={}, error=false) {
         recovery.updateCollectionAccounts([{...member,...other}]);
         assert.doesNotMatch(visibleText(recovery),/出口检查后跳过|沿用其他机器/);
       }
+      const mismatch = {...peer, eligible:true, update_reason:"native_schedule",peer_coverage:null,
+        attempted_at:earlier, skip_checked_at:null,reason:"当前出口与原配额事件不一致，保留暂停。"};
+      const checked = await render({pause:{...transportPause,at:now-90},...policy(grant,state,{due_at:now-50})});
+      const show = (change={},who={}) => {
+        checked.updateCollectionAccounts([{...member,...who,quota_updates:[{...mismatch,...change}]}]);
+        return visibleText(checked);
+      };
+      assert.match(show(), /采集记录.*当前出口与原配额事件不一致，保留暂停。/);
+      assert.doesNotMatch(show({}, {account_label:"other"}), /当前出口/);
+      for (const change of [{machine:'other'}, {native:false}, {query_state:'succeeded'},
+          {attempted_at:new Date((now-55)*1000).toISOString()}, {attempted_at:null},
+          {attempted_at:new Date((now+60)*1000).toISOString()}]) {
+        assert.doesNotMatch(show(change), /当前出口/);
+      }
+      const lengthy = show({reason:'verbose'.repeat(500)});
+      assert.doesNotMatch(lengthy,/verbose/);
+      assert.match(lengthy,/采集诊断原文/);
       const newer = await render({pause:{...transportPause,at:now-10},...policy(grant,state)});
       newer.updateCollectionAccounts([member]);
       assert.doesNotMatch(visibleText(newer),/出口检查后跳过|沿用其他机器/);

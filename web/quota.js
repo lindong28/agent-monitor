@@ -1217,6 +1217,12 @@
     if (skipped >= pause.at * 1000 && skipped <= Date.now()) {
       facts.push(formatDate(update.skip_checked_at) + " 出口检查后跳过了查询。");
     }
+    const attempted = Date.parse(update.attempted_at);
+    if (Number.isFinite(policy.due_at) && attempted >= Math.max(pause.at, policy.due_at) * 1000
+        && attempted <= Date.now() && !(skipped >= attempted) && update.reason) {
+      const note = update.reason.length <= 140 ? update.reason : "请在此账号的机器采集详情中查看采集诊断原文。";
+      facts.push(formatDate(update.attempted_at) + " 采集记录 · " + note);
+    }
     const peer = update.peer_coverage;
     if (update.update_reason === "peer_covered" && update.eligible === false && currentPeerCoverage(update)
         && peer.observed_at >= pause.at) {
