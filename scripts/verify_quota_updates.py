@@ -152,10 +152,20 @@ def inspect_account(row, settings, now):
     return dict(active=live, managed_interval=cycle, unknown=unknown, required_at=required_use,
                 coverage_after=after, pending=reason,
                 observed_at=observed, source=row.get("reading_from") if observed else None,
+                valid_at_observation=settled_use(row, observed, observed),
                 issues=issues, sources=sorted(source_id(item) for item in updates))
 
 
-def inspect(overview, machines, baseline=None):
+def confirmed(snapshot, previous):
+    """A later incomplete response cannot undo a previously witnessed update."""
+    seen = snapshot["observed_at"]
+    required = previous.get("coverage_after", previous["required_at"])
+    return (snapshot["active"] is True and snapshot["valid_at_observation"] is True
+            and seen is not None and required is not None and seen >= required
+            and seen > (previous["observed_at"] or 0))
+
+
+def inspect(overview, machines, baseline=None, checkpoints=()):
     now = datetime.now(timezone.utc).timestamp()
     roster = {}
     for machine, data in machines.items():
@@ -201,6 +211,15 @@ def inspect(overview, machines, baseline=None):
                 unassigned.add(name)
     missing = set(roster)
     outstanding = []
+    for checkpoint in checkpoints:
+        if (not baseline or checkpoint["machines"] != sorted(machines)
+                or not baseline["time"] <= checkpoint["time"] <= now or not checkpoint["accounts"]):
+            raise ValueError()
+        for member in checkpoint["accounts"].values():
+            seen = member["observed_at"]
+            if (type(member["valid_at_observation"]) is not bool
+                    or (seen is not None and not 0 < seen <= checkpoint["time"])):
+                raise ValueError()
     if baseline is not None:
         if sorted(machines) != baseline["machines"] or not baseline["accounts"] or baseline["time"] > now:
             raise ValueError()
@@ -213,10 +232,9 @@ def inspect(overview, machines, baseline=None):
                 continue
             if set(previous.get("sources", [])) - set(current["sources"]):
                 current["unknown"] = True
-            if previous["pending"]:
-                seen = current["observed_at"]
-                if (seen is None or seen <= (previous["observed_at"] or 0)
-                        or not settled_use(rows[identity], seen, previous.get("coverage_after", previous["required_at"]))):
+            if previous["pending"] and not confirmed(current, previous):
+                if not any(identity in point["accounts"] and confirmed(point["accounts"][identity], previous)
+                           for point in checkpoints):
                     outstanding.append(identity)
         for identity in baseline["missing"]:
             if identity not in results or not results[identity]["active"]:
@@ -232,14 +250,17 @@ def main():
     parser.add_argument("--port", type=int, default=39001)
     parser.add_argument("--machine", action="append", default=[], help="Also check this device's discovered profiles")
     parser.add_argument("--baseline", type=Path, help="Earlier --json output with the same devices")
+    parser.add_argument("--checkpoint", action="append", default=[], type=Path,
+                        help="Intermediate --json observation with the same devices. Requires --baseline. Repeatable.")
     parser.add_argument("--json", action="store_true", help="Emit pseudonymous evidence for a later comparison")
     args = parser.parse_args()
     try:
         previous = json.loads(args.baseline.read_text()) if args.baseline else None
+        checkpoints = [json.loads(path.read_text()) for path in args.checkpoint]
         machines = {m: read(args.port, "quota-settings?" + urlencode({"machine": m})) for m in set(args.machine)}
-        report = inspect(read(args.port, "overview?sync=0"), machines, previous)
+        report = inspect(read(args.port, "overview?sync=0"), machines, previous, checkpoints)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, OSError, HTTPException):
-        print("Cannot verify quota. Check the local dashboard, device selection and baseline.", file=sys.stderr)
+        print("Cannot verify quota. Check the local dashboard, device selection, baseline and any intermediate snapshots.", file=sys.stderr)
         return 2
     accounts = report["accounts"]
     pending = sum(bool(item["pending"]) for item in accounts.values())
@@ -253,7 +274,7 @@ def main():
         if previous and any("sources" not in item for item in previous["accounts"].values()):
             print("Earlier snapshot lacks source lists. Only member coverage can be compared.")
         if previous:
-            print(f"Original updates still outstanding: {len(report['outstanding'])}. Missing or inactive: {len(report['missing'])}.")
+            print(f"Original updates not verified by these snapshots: {len(report['outstanding'])}. Missing or inactive: {len(report['missing'])}.")
         for source in report["unassigned"]:
             print(source, "unverified source")
         for account in report["missing"]:
@@ -263,7 +284,7 @@ def main():
             if item["managed_interval"]:
                 status += " (managed check: " + item["managed_interval"] + ")"
             if account in report["outstanding"]:
-                status += " (original update outstanding)"
+                status += " (original update not verified)"
             if item["unknown"]:
                 status += " (unverified)"
             failures = ", ".join(f"{machine} {state}" for machine, state in item["issues"])

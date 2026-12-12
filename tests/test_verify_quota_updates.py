@@ -229,6 +229,31 @@ class QuotaResultsTests(unittest.TestCase):
         now.update(five_hour_used_pct=0, five_hour_resets_at=time.time() - 1100)
         self.assertTrue(check(now, baseline=before)["outstanding"])
 
+    def test_checkpoint_confirms_the_original_reset_only_for_the_matching_member(self):
+        old = account("member", 10000, 15000)
+        old["seven_day_resets_at"] = time.time() - 2000
+        before = check(old)
+        seen = check(account("member", 1000, 15000))
+        newer = account("member", 10, 15000, state="paused")
+        newer.update(five_hour_used_pct=0, five_hour_resets_at=time.time() - 20)
+        identity = verify.key(old)
+
+        def inspect(*points):
+            return verify.inspect({"rate_limits": {"codex": {"accounts": [newer]}}}, {}, before, points)
+
+        for point in [check(account("other", 1000, 15000)), check(newer), check(account("member", 3000, 15000))]:
+            self.assertEqual(inspect(point)["outstanding"], [identity])
+        result = inspect(seen, check(newer))
+        self.assertEqual(result["outstanding"], [])
+        self.assertEqual(result["accounts"][identity]["pending"], "window_reset")
+        self.assertEqual(result["accounts"][identity]["issues"], [["laptop", "paused"]])
+        for invalid in [dict(seen, time=before["time"]-1), dict(seen, time=time.time()+1000),
+                        dict(seen, machines=["other"]), dict(seen, accounts={})]:
+            with self.assertRaises(ValueError):
+                inspect(invalid)
+        newer["operator_disabled"] = True
+        self.assertEqual(inspect(seen)["missing"], [identity])
+
     def test_read_uses_only_local_non_syncing_overview_by_default(self):
         row = account("member", 3000, 2000)
         with patch.object(verify, "read", return_value={"rate_limits": {"codex": {"accounts": [row]}}}) as read, \

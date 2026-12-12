@@ -91,6 +91,22 @@ async function render(changes={}, error=false) {
     assert.doesNotMatch(panel.textContent,/private-credential-digest|private-egress-digest/);
     if (state==='awaiting_cycle') {
       assert.match(visibleText(panel),/最早/);
+      const now = Date.now()/1000, earlier = new Date((now-30)*1000).toISOString();
+      const peer = {machine:base.machine, native:true, eligible:false, update_reason:'peer_covered',
+        query_state:'paused',skip_checked_at:earlier,peer_coverage:{observed_at:now-20,valid_until:now+300}};
+      const member = {...base.account, quota_updates:[peer]};
+      const recovery = await render({pause:{...transportPause,at:now-60},...policy(grant,state)});
+      recovery.updateCollectionAccounts([member]);
+      assert.match(visibleText(recovery),/出口检查后跳过.*沿用其他机器.*仍需等原机器/s);
+      for (const other of [{account_label:"other"},{account_id:"other"},
+        {quota_updates:[{...peer,machine:"other"}]},{quota_updates:[{...peer,native:false}]},
+        {quota_updates:[peer,peer]}, {quota_updates:[{...peer,query_state:"succeeded"}]}]) {
+        recovery.updateCollectionAccounts([{...member,...other}]);
+        assert.doesNotMatch(visibleText(recovery),/出口检查后跳过|沿用其他机器/);
+      }
+      const newer = await render({pause:{...transportPause,at:now-10},...policy(grant,state)});
+      newer.updateCollectionAccounts([member]);
+      assert.doesNotMatch(visibleText(newer),/出口检查后跳过|沿用其他机器/);
       assert.equal(all(panel).find(n=>n.className?.includes('btn-primary') && !n.hidden)?.attrs['data-recovery-action'],'read');
     }
     if (state==='spent') assert.doesNotMatch(visibleText(panel),/定时复查未完成/);
@@ -165,6 +181,19 @@ async function render(changes={}, error=false) {
   assert(!source.note.textContent.includes(failure.reason));
   assert.equal(source.sourceText.textContent,failure.reason);
   assert(!source.sourceText.parentNode.open,'raw collection error is closed by default');
+  const stamp = Date.now()/1000;
+  value={...base,pause:{...transportPause,at:stamp-120},...policy('enabled','awaiting_cycle')};
+  const peerRow = {...base.account, quota_updates:[{native:true,machine:base.machine,eligible:false,
+    update_reason:'peer_covered',query_state:'paused',skip_checked_at:new Date((stamp-90)*1000).toISOString(),
+    peer_coverage:{observed_at:stamp-60,valid_until:stamp+100}}]};
+  ui.quotaFailureDetails(provider,[failure],body,[peerRow]);
+  await source.open.click(); await new Promise(r=>setImmediate(r));
+  assert.match(visibleText(source.panel),/出口检查后跳过.*沿用其他机器/s);
+  ui.quotaFailureDetails(provider,[failure],body,[]);
+  assert.doesNotMatch(visibleText(source.panel),/出口检查后跳过|沿用其他机器/);
+  ui.quotaFailureDetails(provider,[failure],body,[peerRow]);
+  assert.match(visibleText(source.panel),/沿用其他机器/);
+  value={...base};
   // Several observations share one machine-wide pause, not independent failures.
   const own = {machine:'alpha',account_id:'workspace-a',account_label:'a@example.test',
     query_state:'paused',pause:{id:'pause-a'},reason:'stage=quota_read; kind=rpc_error',

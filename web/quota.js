@@ -952,7 +952,7 @@
       const failures = rateLimits?.[provider.key]?.refresh_errors || [];
       const previous = previousDiagnostics.get(provider.key);
       if (failures.length || previous?.quotaDiagnostics.entries.some(record => record.panel)) {
-        table.appendChild(quotaFailureDetails(provider, failures, previous));
+        table.appendChild(quotaFailureDetails(provider, failures, previous, rateLimits?.codex?.accounts));
       }
     });
     Array.from(table.querySelectorAll?.(".quota-observation-details") || []).forEach((node) => {
@@ -1204,6 +1204,28 @@
     return ["定时复查条件未核实", "请在原机器查看授权并更新状态，保留本次暂停。"];
   }
 
+  function recheckHistory(value, accounts) {
+    const policy = value?.transport_recheck, pause = value?.pause, account = value?.account;
+    if (policy?.grant !== "enabled" || policy.state !== "awaiting_cycle" || value.active
+        || !Number.isFinite(pause?.at) || account?.source !== "default" || !account.account_id
+        || !account.account_label || value.pause_scope === "account") return "";
+    const matches = accounts.filter(row => row.account_id === account.account_id && row.account_label === account.account_label)
+      .flatMap(row => row.quota_updates || []).filter(u => u.machine === value.machine && u.native === true);
+    if (matches.length !== 1 || matches[0].query_state !== "paused") return "";
+    const update = matches[0], skipped = Date.parse(update.skip_checked_at);
+    const facts = [];
+    if (skipped >= pause.at * 1000 && skipped <= Date.now()) {
+      facts.push(formatDate(update.skip_checked_at) + " 出口检查后跳过了查询。");
+    }
+    const peer = update.peer_coverage;
+    if (update.update_reason === "peer_covered" && update.eligible === false && currentPeerCoverage(update)
+        && peer.observed_at >= pause.at) {
+      facts.push("最近采集沿用其他机器的同账号读数，覆盖至 " + coverageExpiry(update)
+        + "。覆盖期间不重复查询，仍需等原机器轮到此账号。");
+    }
+    return facts.join("");
+  }
+
   function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, returnToQuotaList = false, sourceFailure = null, ambiguousAccount = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
@@ -1222,6 +1244,13 @@
     const title = make("h3", "正在读取恢复状态…");
     title.setAttribute("aria-live", "polite");
     const guidance = make("p");
+    const history = make("p");
+    history.hidden = true;
+    let collectedAccounts = [];
+    function showHistory(value) {
+      history.textContent = recheckHistory(value, collectedAccounts);
+      history.hidden = !history.textContent;
+    }
     const target = make("p", "", "recovery-target");
     const result = make("p", "", "recovery-result");
     const policyStatus = make("p");
@@ -1276,7 +1305,7 @@
     const technicalBody = make("div", "", "disclosure-body recovery-technical-body");
     technicalBody.append(context, details, copy, copyNotice, report);
     technical.appendChild(technicalBody);
-    panel.append(title, guidance, target, result, policyStatus, loginControls, actions, effect, notice, networkReading, steps, policyHelp, technical);
+    panel.append(title, guidance, target, result, history, policyStatus, loginControls, actions, effect, notice, networkReading, steps, policyHelp, technical);
     let state = null, busy = false, pendingRequest = null, unrecordedRequest = null, refreshPending = false;
     let reviewingPause = null;
     let readingForPause = null, checkingNetwork = false, lastNetworkCheck = null;
@@ -1342,6 +1371,7 @@
     }
     function render(value) {
       const a = value?.account || {}, pause = value?.pause;
+      showHistory(value);
       let last = value?.last_recovery;
       const scheduledResult = last?.request?.mode === "temporary_quota_transport";
       if (scheduledResult && !last.request.machine) {
@@ -1757,6 +1787,10 @@
       lastAccountView = view;
       if (state && !busy) render(state);
     };
+    panel.updateCollectionAccounts = accounts => {
+      collectedAccounts = accounts;
+      showHistory(state);
+    };
     panel.updateSourceFailure = failure => { sourceFailure = failure; if (state) render(state); };
     read.addEventListener("click", refresh);
     reviewPause.addEventListener("click", () => {
@@ -2013,12 +2047,15 @@
       cell.append(heading, panel); row.appendChild(cell); body.appendChild(row); table.appendChild(body);
       panel.scrollIntoView?.({block: 'center'});
     }
+    for (const body of Array.from(table.children)) {
+      body.quotaRecoveryPanel?.updateCollectionAccounts(rateLimits?.codex?.accounts || []);
+    }
     const eventCounts = {paused:0, error:0, skipped:0, pending:0, conflict:0, busy:0};
     QUOTA_PROVIDERS.forEach(provider => {
       const old = Array.from(table.children).find(body => body.quotaDiagnostics?.provider === provider.key);
       const failures = rateLimits?.[provider.key]?.refresh_errors || [];
       if (!failures.length && !old) return;
-      const body = quotaFailureDetails(provider, failures, old);
+      const body = quotaFailureDetails(provider, failures, old, rateLimits?.codex?.accounts);
       const {details, entries} = body.quotaDiagnostics;
       if (!old) details.open = true;
       table.appendChild(body);
@@ -2080,7 +2117,7 @@
     if (!table.children.length) table.textContent = '没有已记录的配额更新异常。';
   }
 
-  function quotaFailureDetails(provider, failures, previous) {
+  function quotaFailureDetails(provider, failures, previous, accounts = []) {
     const body = previous || document.createElement("tbody");
     if (!body.quotaDiagnostics) {
       const row = document.createElement("tr"), cell = document.createElement("td");
@@ -2141,6 +2178,7 @@
               Object.assign(options, {profile:accountPauseProfile(sourceFailure), pauseScope:"profile"});
             }
             record.panel = createRecoveryPanel(record.machine, options);
+            record.panel.updateCollectionAccounts(record.collectedAccounts);
             entry.appendChild(record.panel);
           });
           entry.appendChild(open); record.open = open;
@@ -2282,6 +2320,10 @@
       } else record.entry.remove();
     }
     appendQuotaEvents(saved, next);
+    for (const record of next) {
+      record.collectedAccounts = provider.key === "codex" ? accounts : [];
+      record.panel?.updateCollectionAccounts(record.collectedAccounts);
+    }
     saved.entries = next;
     return body;
   }
