@@ -521,10 +521,10 @@ class Rpc:
                 pass  # the peer may have died with an unfinished buffered write
 
 
-def quota_reading(result, account_id):
+def quota_reading(result, account_id, *, on_windows=None):
     from agent_monitor.quota.codex_quota import decode
     try:
-        return decode(result, account_id)
+        return decode(result, account_id, on_windows=on_windows)
     except ValueError as exc:
         raise ActionError(str(exc), 502) from None
 
@@ -1721,6 +1721,17 @@ class Manager:
     def run(self, directory, record, job, lock):
         rpc = None
         lease = None
+        pending_windows = []
+
+        def record_windows(at, shape):
+            pending_windows.append((at, shape))
+
+        def save_windows():
+            # finish_request checks the unchanged lock state before releasing admission.
+            for at, shape in pending_windows:
+                codex_quota.record_windows(lease.state, at, shape)
+            pending_windows.clear()
+
         thread_id = turn_id = None
         slot = False
         login_slot = browser_slot = False
@@ -1907,7 +1918,7 @@ class Manager:
                     after = codex_quota.read_bound(
                         lambda method, params: rpc.request(method, params, quota_deadline),
                         directory / "codex/auth.json", record["account_id"], record["email"],
-                        retry=retry if not (job.get("login_recovery") or recovery) else None)
+                        on_windows=record_windows, retry=retry if not (job.get("login_recovery") or recovery) else None)
                 except ValueError as exc:
                     rpc.diagnostics["rpc_failure"] = getattr(exc, "failure", {})
                     raise ActionError(str(exc), 502) from None
@@ -1988,7 +1999,7 @@ class Manager:
                                 else "官方授权已完成，正在复验本账号配额；本次不发送消息。"))
                     return codex_quota.read_bound(
                         lambda method, params: rpc.request(method, params, time.monotonic() + 20),
-                        directory / "codex/auth.json", record["account_id"], record["email"])
+                        directory / "codex/auth.json", record["account_id"], record["email"], on_windows=record_windows)
                 after = permit_dispatch(read_login_quota)
                 if job.get("verify_saved"):
                     check_saved_login()
@@ -2023,6 +2034,7 @@ class Manager:
                         local_lease = lease.local
                     local_lease.finish_request(local_commit={"profile_id": record["id"],
                         "operation_id": record["operation"]["id"], "observed_at": after["observed_at"]})
+                    save_windows()
                     self.finish_reauthorization(directory, record, job, lease.controls, lease.state, after)
                 except Cancelled:
                     raise
@@ -2035,7 +2047,8 @@ class Manager:
                 self.update(directory, record, stage="succeeded", detail="已完成登录，本次未发送消息或查询配额。请重新选择后续操作。")
                 return
             deadline = time.monotonic() + SEND_SECONDS
-            before = quota_reading(rpc.request("account/rateLimits/read", {}, min(deadline, time.monotonic() + 15)), record["account_id"])
+            before = quota_reading(rpc.request("account/rateLimits/read", {}, min(deadline, time.monotonic() + 15)),
+                                   record["account_id"], on_windows=record_windows)
             self.update(directory, record, before=before)
             self.observe_permission(directory, record, before, explicit=recheck_quota)
             if not before["codex_quota_available"]:
@@ -2097,7 +2110,7 @@ class Manager:
             try:
                 after = codex_quota.read_bound(lambda method, params: rpc.request(method, params, quota_deadline),
                     directory / "codex/auth.json", record["account_id"], record["email"],
-                    retry=retry, allow_empty_first_read=True)
+                    retry=retry, allow_empty_first_read=True, on_windows=record_windows)
                 self.observe_permission(directory, record, after)
                 has_reset = after["seven_day_resets_at"] is not None
                 details = "消息已完成，" + ("自动补读已取得配额。" if retry.get("receipt") else "")
@@ -2270,6 +2283,7 @@ class Manager:
             finally:
                 try:
                     if lease:
+                        save_windows()
                         lease.close(completed="cleanup_error" not in job and not job.get("recovery_committed"))
                 except Exception as exc:
                     job["cleanup_error"] = exc

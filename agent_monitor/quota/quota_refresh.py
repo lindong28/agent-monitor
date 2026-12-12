@@ -317,6 +317,11 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             payload = json.loads(output)
             if not isinstance(payload, dict):
                 raise ValueError()
+            if provider == "codex" and payload.get("windows"):
+                from agent_monitor.quota.codex_quota import record_windows
+                data = payload.get("reading")
+                stamp = data.get("updated_at") if isinstance(data, dict) else None
+                record_windows(lease.state, stamp or datetime.now(timezone.utc).isoformat(), payload["windows"])
             if renew_auth and admitted_probe is not None:
                 from agent_monitor.quota.codex_quota import safe_auth_recovery
                 admitted_probe["authentication_recovery"] = safe_auth_recovery(payload.get("authentication_recovery"))
@@ -696,7 +701,7 @@ def _transport_auth_matches(auth_path, identity, binding, deadline):
         return False
 
 
-def _read_discovered(request, auth_path, account, retry, env, recovery, original_file):
+def _read_discovered(request, auth_path, account, retry, env, recovery, original_file, on_windows=None):
     from agent_monitor.quota import codex_quota, quota_settings
     from agent_monitor.accounts import account_holds
 
@@ -704,7 +709,7 @@ def _read_discovered(request, auth_path, account, retry, env, recovery, original
     source = account["discovered_source_digest"]
 
     def read(**options):
-        return codex_quota.read_bound(request, auth_path, identity.account_id, identity.label, **options)
+        return codex_quota.read_bound(request, auth_path, identity.account_id, identity.label, on_windows=on_windows, **options)
 
     try:
         return read(retry=retry)
@@ -763,7 +768,7 @@ def _read_discovered(request, auth_path, account, retry, env, recovery, original
     recovery["initial_failure"] = first.failure
     try:
         return codex_quota.read_bound(authorized_request, auth_path, identity.account_id, identity.label,
-                                      renew_auth=True, recovery=recovery, renewal_guard=guard)
+                                      renew_auth=True, recovery=recovery, renewal_guard=guard, on_windows=on_windows)
     except RefreshError as second:
         if (getattr(second, "official_quota_transport", False) and getattr(second, "account_quota_rejection", None)
                 and source == codex_quota.recovery_source_digest(auth_path)):
@@ -777,7 +782,7 @@ def _read_discovered(request, auth_path, account, retry, env, recovery, original
         raise
 
 
-def _codex(account, *, recovery=None):
+def _codex(account, *, recovery=None, on_windows=None):
     from agent_monitor.quota import codex_quota
     if account.get("renew_auth"):
         if recovery is None:
@@ -1017,9 +1022,10 @@ def _codex(account, *, recovery=None):
                 options = ({"renew_auth": True, "recovery": recovery} if account.get("renew_auth") else
                            {"retry": retry} if not account.get("recovery_probe") else {})
                 if initial_source:
-                    reading = _read_discovered(request, auth_path, account, retry, env, recovery, original_file)
+                    reading = _read_discovered(request, auth_path, account, retry, env, recovery, original_file, on_windows)
                 else:
-                    reading = codex_quota.read_bound(request, auth_path, account["account_id"], account.get("label"), **options)
+                    reading = codex_quota.read_bound(request, auth_path, account["account_id"], account.get("label"),
+                                                      on_windows=on_windows, **options)
             except codex_quota.ReadingError as exc:
                 raise RefreshError(str(exc), failure=exc.failure) from None
         if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
@@ -1102,12 +1108,16 @@ def _safe_client_excerpt(value, secrets, *, truncated=False, limit=512):
 if __name__ == "__main__":
     recovery = {}
     target = {}
+    windows = {}
     try:
         reader = {"claude": _claude, "codex": _codex}[sys.argv[1]]
         with _reader_lifetime(int(sys.argv[2]), float(sys.argv[3])):
             target = json.load(sys.stdin)
-            reading = reader(target, recovery=recovery) if sys.argv[1] == "codex" else reader(target)
-        print(json.dumps({"reading": dataclasses.asdict(reading), "authentication_recovery": recovery}))
+            if sys.argv[1] == "codex":
+                reading = reader(target, recovery=recovery, on_windows=lambda _, shape: windows.update(shape))
+            else:
+                reading = reader(target)
+        print(json.dumps({"reading": dataclasses.asdict(reading), "windows": windows, "authentication_recovery": recovery}))
     except RefreshError as exc:
         # `signed_out` is the class, carried as data because the parent runs in a
         # different process and only sees this line.
@@ -1117,7 +1127,7 @@ if __name__ == "__main__":
                           "quota_transport_failure": getattr(exc, "quota_transport_failure", False),
                           "transport_credential_sha256": getattr(exc, "transport_credential_sha256", None),
                           "transport_client_version": getattr(exc, "transport_client_version", None),
-                          "failure": diagnostics.failure_details(exc), "authentication_recovery": recovery,
+                          "failure": diagnostics.failure_details(exc), "windows": windows, "authentication_recovery": recovery,
                           "official_quota_rejection": getattr(exc, "official_quota_rejection", False),
                           "account_quota_rejection": getattr(exc, "account_quota_rejection", None)}))
         sys.exit(1)
@@ -1125,7 +1135,7 @@ if __name__ == "__main__":
         # External errors can contain request headers or provider payloads.
         print(json.dumps({"replacement_rpc_started": (target.get("replacement") or {}).get("rpc_started", False),
                           "error": "配额请求失败，请检查这台机器的网络与登录状态后刷新。",
-                          "failure": diagnostics.failure_details(exc), "authentication_recovery": recovery,
+                          "failure": diagnostics.failure_details(exc), "windows": windows, "authentication_recovery": recovery,
                           "official_quota_rejection": getattr(exc, "official_quota_rejection", False),
                           "account_quota_rejection": getattr(exc, "account_quota_rejection", None)}))
         sys.exit(1)

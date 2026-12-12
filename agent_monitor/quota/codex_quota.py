@@ -543,7 +543,7 @@ def file_auth_recovery_preflight(auth_path):
 
 
 def read_bound(request, auth_path, account_id, label, *, renew_auth=False, recovery=None, retry=None,
-               allow_empty_first_read=False, renewal_guard=None):
+               allow_empty_first_read=False, renewal_guard=None, on_windows=None):
     """Quota reading bound to the same identity, with an optional finite reread.
 
     Callers retain transport, cancellation, admission and pause ownership.
@@ -641,7 +641,7 @@ def read_bound(request, auth_path, account_id, label, *, renew_auth=False, recov
         check_identity(auth_path, account_id, label)
         if renewal_guard and before_digest != credential_digest(auth_path):
             raise ReadingError("凭据在复查期间已变化，未采纳配额读数。")
-        reading = decode(result, account_id)
+        reading = decode(result, account_id, on_windows=on_windows)
         if renewal_guard:
             from agent_monitor.quota import quota_applicability
             if not quota_applicability.current_window(reading):
@@ -663,13 +663,65 @@ def read_bound(request, auth_path, account_id, label, *, renew_auth=False, recov
     return reading
 
 
-def decode(result, account_id):
+def window_shape(limit):
+    """Classify only the two slots in the selected bucket, never the response body."""
+    if limit is None:
+        return {"bucket": "missing"}
+
+    def slot(value):
+        if value is None:
+            return "absent"
+        if not isinstance(value, dict):
+            return "invalid"
+        minutes = value.get("windowDurationMins")
+        if minutes is None:
+            return "missing_duration"
+        if type(minutes) not in (int, float) or minutes <= 0 or (isinstance(minutes, float) and not math.isfinite(minutes)):
+            return "invalid_duration"
+        if minutes not in (300, 10080):
+            return "other_duration"
+        used = value.get("usedPercent")
+        duration = "5h" if minutes == 300 else "7d"
+        if used is None:
+            return duration + "_missing_usage"
+        if type(used) not in (int, float) or not 0 <= used <= 100:
+            return duration + "_invalid_usage"
+        return duration + "_reported"
+
+    return {name: slot(limit.get(name)) for name in ("primary", "secondary")}
+
+
+def record_windows(state, observed_at, shape):
+    """Bounded local evidence in the existing locked lease. Never used for admission."""
+    if not isinstance(shape, dict) or not shape:
+        return
+    allowed = {"absent", "invalid", "missing_duration", "invalid_duration", "other_duration",
+               *(prefix + suffix for prefix in ("5h", "7d")
+                 for suffix in ("_missing_usage", "_invalid_usage", "_reported"))}
+    slots = {key: shape.get(key) for key in ("primary", "secondary")}
+    if shape.get("bucket") == "missing":
+        slots = {"bucket": "missing"}
+    elif not all(isinstance(value, str) and value in allowed for value in slots.values()):
+        return
+    try:
+        observed_at = datetime.fromisoformat(observed_at).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        return
+    history = state.get("recent_quota_windows")
+    history = history[-31:] if isinstance(history, list) else []
+    state["recent_quota_windows"] = history + [{"at": observed_at, **slots}]
+
+
+def decode(result, account_id, *, on_windows=None):
     if result.get("accountId") is None:
         raise ReadingError("配额响应未提供账号，无法核验读数归属；请稍后重试。", "account_missing")
     if result.get("accountId") != account_id:
         raise ReadingError("配额响应的账号与所选账号不匹配。")
-    limit = select_codex_rate_limit(result) or {}
+    limit = select_codex_rate_limit(result)
     reading = {"observed_at": datetime.now(timezone.utc).isoformat(), "codex_quota_available": bool(limit)}
+    if on_windows is not None:
+        on_windows(reading["observed_at"], window_shape(limit))
+    limit = limit or {}
     allowed = result.get("ordinaryUsageAllowed")
     reading["ordinary_usage_allowed"] = allowed if type(allowed) is bool else None
     spent = limit.get("spendControlReached")

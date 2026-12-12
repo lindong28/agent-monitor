@@ -74,6 +74,12 @@ When the same pause is seen again, reuse the operator’s recorded decision and 
 
 An automatic egress skip keeps each saved target's country or unknown result, error and observation time in the collection details. Its check time is separate from quota observation time. These details explain which target lacked evidence without issuing another probe; the next normal collection interval retains its existing admission checks and budgets.
 
+## Missing Codex quota windows
+
+Start with **配额更新 → 查看机器采集详情** to identify the observation time, source and machine. For a local app-server query inspect only `recent_quota_windows` in that machine’s `state/upstream_controls/codex.json` or the relevant `accounts/<fingerprint>/codex.json` in the same directory. Match the observation time to `at`. The last 32 classified results per file are local diagnostics. A failed request, an older build or a session-derived reading may have no matching entry. Do not infer the cause from an unmatched timestamp.
+
+After an account match, `bucket: missing` means no ordinary Codex bucket was selected. Check both slots in that bucket. A 300-minute or 10080-minute window yields `5h_reported` or `7d_reported` even at zero. A missing slot, an unrecognized duration and missing or invalid percentages have separate labels. The record describes the received window shape only. It does not authorize use, schedule a retry or retain the provider response.
+
 ## Paused Codex quota queries
 
 If an anonymous preview has an unknown IP or region, consult each target's result. For a connection failure or timeout before HTTP headers, have the named device's operator check its existing network or proxy for that target and time. If the target responded, use the HTTP status or missing exit information to guide investigation. A body timeout reports the HTTP status already received. Earlier records may contain only a generic timeout. After addressing the reported condition, select **重新预览出口** in the same dialog. The action becomes available after the longest cooldown displayed for its targets. It rechecks the original exits without starting an account operation. Return to the original recovery card to read the quota and pause status after a confirmed check. See [incomplete egress previews](../adr/20261206-5ec1-incomplete-egress-preview.md).

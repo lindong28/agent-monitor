@@ -307,7 +307,8 @@ try {
     await until('verified quota before new use',async()=>await balance(row)==='77%' && await balance(peer)==='95%');
     const toggleCredits=async()=>{
       await read("document.querySelector('#quota-compare-credits').scrollIntoView({block:'center'})");
-      await bt('click','#quota-compare-credits');
+      const checked=await read("document.querySelector('#quota-compare-credits').checked");
+      await click('#quota-compare-credits', `document.querySelector('#quota-compare-credits').checked!==${checked}`);
     };
     const creditValues=()=>read(`['workspace-0','workspace-1','workspace-3','workspace-4'].map(id=>document.querySelector('tr[data-account-id="'+id+'"] [data-label="额外重置次数"] button')?.innerText)`);
     const decisions=await stats();
@@ -339,7 +340,8 @@ try {
       const visible=await read(`[...document.querySelector('${row}').querySelectorAll('button')].filter(b=>b.checkVisibility() && b.innerText.trim()==='刷新配额').length`);
       assert.equal(visible,1,'the row needing a new reading names one available action with its details closed');
       assert(!await read(`document.querySelector('${row} .quota-observation-details').open`));
-      assert(await read(`document.querySelector('${row} [data-label="7 天余量"]').innerText.includes('已用')`),'used bar is locally identified at 77% remaining');
+      assert(!await read(`document.querySelector('${row} [data-label="7 天余量"]').innerText.includes('已用')`));
+      assert.equal(await read(`document.querySelector('${row} [data-label="7 天余量"] [role=meter]').getAttribute('aria-valuenow')`),'77');
       const compare = await read(`['workspace-3','workspace-4'].map(id=>{
         const item = document.querySelector('tr[data-account-id="'+id+'"]');
         const value = name => item.querySelector('[data-label="'+name+'"]').innerText;
@@ -413,7 +415,7 @@ try {
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
-    await until('account card retains tied account denial',()=>read(`document.querySelector('[data-id="2"] .quota-assessment')?.innerText.includes('报告使用受限')`));
+    await until('account card retains tied account denial',()=>read(`document.querySelector('[data-id="2"] .quota-assessment')?.innerText.includes('使用受限')`));
     assert.equal(await read("document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]').textContent"),'刷新配额');
     await click('[data-reader-state="codex-account:1:refresh"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await checkRefreshTarget(1);
@@ -430,8 +432,9 @@ try {
     await bt('screenshot',path.join(root,'account-message-entry.png'));
     await click('#codex-batch-mode',"document.querySelector('#codex-batch-panel').hidden");
     assert(await read("[...document.querySelectorAll('[data-id=\"1\"] > .codex-account-footer button')].some(b=>b.textContent.includes('发送'))"));
-    assert(await read("document.querySelector('[data-id=\"0\"] .account-quota-summary').innerText.includes('7%')"));
-    assert.match(await read("document.querySelector('[data-id=\"0\"] .quota-assessment').innerText"),/7 天剩余 83%，5 小时重置时间未知，整体待核/);
+    assert(await read("document.querySelector('[data-id=\"0\"] .account-quota-summary').innerText.includes('5 小时 93%')"));
+    assert.match(await read("document.querySelector('[data-id=\"0\"] .account-quota-summary').innerText"),/余量.*7 天 83%/);
+    assert.match(await read("document.querySelector('[data-id=\"0\"] .quota-assessment').innerText"),/整体待核/);
     await click('[data-reader-state="codex-account:1:send"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
     assert.deepEqual((await stats()).starts,[],'cancelling single send never submits');
@@ -557,23 +560,27 @@ try {
       assert.match(await read(`document.querySelector('${near}').innerText`), /Claude/);
       assert.match(await read(`document.querySelector('${near} [data-label="7 天重置"]').innerText`), /6 天后重置/);
       assert(await read(`document.querySelector('${near} [data-label="5 小时重置"]').checkVisibility()`));
-      assert.equal(await read(`document.querySelector('${near} [data-window="seven_day"] .quota-meter-fill').style.getPropertyValue('--quota-fill')`),'0.1025');
+      assert.equal(await read(`document.querySelector('${near} [data-window="seven_day"] .quota-meter-fill').style.getPropertyValue('--quota-fill')`),'0.8975');
       assert.match(await read(`document.querySelector('${restricted}').innerText`), /受限/);
       assert.doesNotMatch(await read(`document.querySelector('${near}').innerText`), /任务运行/);
       await bt('scrollintoview','#quota-window-guide');
       await bt('screenshot',path.join(root,'quota-comparison-'+width+'.png'));
-      await bt('click','#quota-most-weekly');
+      await click('#quota-most-weekly', "document.querySelector('#quota-sort').value==='remaining_desc'");
       assert.deepEqual((await labels()).slice(0,3),['restricted@example.test','candidate@example.test','near@example.test'],
         'ties keep input order, including restricted records');
       assert.match(await read(`document.querySelector('${restricted}').innerText`), /使用受限/);
-      assert.match(await read(`document.querySelector('${near}').innerText`), /已用 10\.25%/);
+      assert.doesNotMatch(await read(`document.querySelector('${near}').innerText`), /已用/);
+      const balance=near+' [data-window="seven_day"] .quota-window-value';
+      await bt('focus',balance);
+      assert.match(await read(`document.getElementById(document.querySelector('${balance}').getAttribute('aria-describedby')).innerText`), /余量 89\.75% · 已用 10\.25%/);
+      await bt('press','Escape');
       assert.match(await read(`document.querySelector('${candidate}').innerText`), /100%/);
       assert.match(await read(`document.querySelector('${candidate}').innerText`), /Codex/);
       assert(!await read(`document.querySelector('${candidate} details').open`));
       if (width>=1280) {
-        await bt('click','button[data-quota-window="seven_day"][data-quota-sort="reset"]');
+        await click('button[data-quota-window="seven_day"][data-quota-sort="reset"]', "document.querySelector('#quota-window').value==='seven_day' && document.querySelector('#quota-sort').value==='reset'");
         assert.equal((await labels())[0], 'near@example.test');
-        await bt('click','button[data-quota-window="five_hour"][data-quota-sort="reset"]');
+        await click('button[data-quota-window="five_hour"][data-quota-sort="reset"]', "document.querySelector('#quota-window').value==='five_hour' && document.querySelector('#quota-sort').value==='reset'");
       } else {
         await bt('select','#quota-sort','reset');
         assert.equal((await labels())[0], 'near@example.test');
@@ -582,7 +589,9 @@ try {
       assert.equal((await labels())[0],'candidate@example.test','short-window reset compares independently');
       await bt('fill','#quota-search','member-');
       await until('six unknown short balances',async()=>(await labels()).length===6);
-      assert.match(await read("document.querySelector('#quota-window-guide').innerText"),/5 小时余量均未知/);
+      assert.match(await read("document.querySelector('#quota-window-status').innerText"),/5 小时余量暂无读数/);
+      assert(await read("document.querySelector('#quota-window option[value=five_hour]').disabled"));
+      assert.equal(await read("document.querySelector('#quota-window').value"),'seven_day');
       assert(await read(`[...document.querySelectorAll('${rows} [data-window=five_hour]')].every(cell=>!cell.checkVisibility())`));
       assert(await read(`[...document.querySelectorAll('${rows}')].every(row=>row.getBoundingClientRect().right<=document.documentElement.clientWidth+1)`));
       if (width===390) {
@@ -608,7 +617,11 @@ try {
     assert.doesNotMatch(await read(`document.querySelector('${home}').innerText`), /本轮共用其他机器|新使用后再查|历史出口握手失败/);
     for (const name of ['alpha','beta']) {
       await click(reading(name) + ' > summary', `document.querySelector('${reading(name)}').open`);
-      const evidence=await read(`document.querySelector('${reading(name)}').innerText`);
+      assert.doesNotMatch(await read(`document.querySelector('${reading(name)}').innerText`), /本轮共用其他机器|新使用后再查|历史出口握手失败/);
+      await click(reading(name)+' .quota-source-link', "document.querySelector('#quota-source-details')?.innerText.includes('采集详情')");
+      const evidence=await read("document.querySelector('#quota-source-details').innerText");
+      assert.match(evidence,new RegExp(name+'@'));
+      await click('#collection-return',`document.querySelector('${reading(name)}')?.open`);
       if (name === 'alpha') {
         assert.match(evidence, /本轮共用其他机器/);
         assert.match(evidence, /新使用后再查/);
@@ -651,7 +664,10 @@ try {
     await click(sourceDetails+' > summary',`document.querySelector('${sourceDetails}').open`);
     const source=await visible('alpha');
     assert.match(source,/来源机器：reader/);
-    assert.match(source,/fixture-machine.*跳过/);
+    assert.doesNotMatch(source,/fixture-machine.*跳过/);
+    await click(sourceDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('采集详情')");
+    assert.match(await read("document.querySelector('#quota-source-details').innerText"),/fixture-machine.*跳过/);
+    await click('#collection-return',`document.querySelector('${sourceDetails}')?.open`);
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
     await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-diagnostic-table')");
@@ -677,13 +693,20 @@ try {
     const alphaDetails='#quota-accounts tr[data-account-label*="alpha@example.test"] .quota-observation-details';
     await until('affected account',()=>read(`!!document.querySelector('${alphaDetails}')`));
     await click(alphaDetails+' > summary',`document.querySelector('${alphaDetails}').open`);
-    await until('source-specific updates',()=>read("document.querySelector('#quota-accounts')?.innerText.includes('fixture-machine / alpha · 最近使用尚未被读数覆盖')"));
-    assert.match(await read("document.querySelector('#quota-accounts').innerText"),/other-machine \/ alpha · 读数已覆盖最近使用/);
-    assert.match(await read("document.querySelector('#quota-accounts').innerText"),/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);
+    assert.doesNotMatch(await read(`document.querySelector('${alphaDetails}').innerText`),/legacy-machine \/ alpha|正常采集间隔/);
+    const targets = await read(`[...document.querySelectorAll('${alphaDetails} a')].filter(a=>a.checkVisibility() && a.hash.startsWith('#quota-recovery=')).map(a=>[a.innerText,new URLSearchParams(a.hash.slice(1)).get('quota-recovery')])`);
+    for (const machine of ['fixture-machine','other-machine','legacy-machine']) {
+      assert(targets.some(([label,target])=>target===machine && label.includes(machine)),machine);
+    }
+    await click(alphaDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('fixture-machine / alpha · 最近使用尚未被读数覆盖')");
+    const facts=await read("document.querySelector('#quota-source-details').innerText");
+    assert.match(facts,/other-machine \/ alpha · 读数已覆盖最近使用/);
+    assert.match(facts,/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);
+    await click('#collection-return',`document.querySelector('${alphaDetails}')?.open`);
     const pausedRow = '#quota-accounts tr[data-account-label*="beta@example.test"]';
-    await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow}').innerText.includes('已到配额窗口重置时间')`);
-    assert.match(await read(`document.querySelector('${pausedRow}').innerText`),/fixture 暂停/);
-    await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-auto-settings')");
+    await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow} details').open`);
+    await click(pausedRow+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('已到配额窗口重置时间')");
+    assert.match(await read("document.querySelector('#quota-source-details').innerText"),/fixture 暂停/);
     await until('quota settings entry',()=>read("!!document.querySelector('[data-quota-settings-machine]')"));
     await click('#quota-auto-settings > summary',"document.querySelector('#quota-auto-settings').open");
     const group='[data-quota-settings-machine="fixture-machine"]';

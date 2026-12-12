@@ -183,13 +183,20 @@ class ProviderTests(unittest.TestCase):
         account = accounts.Account("account-a", "fixture@example.test")
         for allowed in (True, False, None):
             with self.subTest(allowed=allowed):
+                windows = {}
                 reading = self.codex_cli({"accountId": account.account_id, "ordinaryUsageAllowed": allowed,
                     "rateLimits": {"limitId": "codex", "spendControlReached": False,
-                        "secondary": {"usedPercent": 0, "windowDurationMins": 10080, "resetsAt": 4102444800}}})
-                payload = json.dumps({"reading": dataclasses.asdict(reading)})
+                        "secondary": {"usedPercent": 0, "windowDurationMins": 10080, "resetsAt": 4102444800}}},
+                    on_windows=lambda _, shape: windows.update(shape))
+                payload = json.dumps({"reading": dataclasses.asdict(reading), "windows": windows})
                 child = SimpleNamespace(pid=0, returncode=0, communicate=lambda *a, **k: (payload, ""))
                 with mock.patch.object(quota_refresh.subprocess, "Popen", return_value=child):
                     restored = quota_refresh.load_rate_limits("codex", account, root=self.root)
+                from agent_monitor.accounts.upstream_controls import Controls
+                state = Controls(self.root / "state/upstream_controls").read("codex")
+                self.assertEqual(state["recent_quota_windows"][-1], {
+                    "at": restored.updated_at, "primary": "absent", "secondary": "7d_reported"})
+                self.assertNotIn("windows", dataclasses.asdict(restored))
                 for field in ("codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type"):
                     self.assertEqual(getattr(restored, field), getattr(reading, field))
 
@@ -495,7 +502,7 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(result["signed_out"], signed_out)
                     self.assertEqual(result["refresh_error"], None if signed_out else "still offline")
 
-    def codex_cli(self, response, account_id="account-a", error=None, error_id=2, changed_account=None, explicit_home=False, client_log="", client_info=None):
+    def codex_cli(self, response, account_id="account-a", error=None, error_id=2, changed_account=None, explicit_home=False, client_log="", client_info=None, on_windows=None):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             import base64
@@ -521,7 +528,7 @@ class ProviderTests(unittest.TestCase):
                 target = {"account_id": account_id, "label": "fixture@example.com"}
                 if explicit_home:
                     target["codex_home"] = str(auth.parent)
-                return quota_refresh._codex(target)
+                return quota_refresh._codex(target, on_windows=on_windows)
 
     def test_normal_quota_failure_retains_bounded_child_context(self):
         for explicit in (False, True):

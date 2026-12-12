@@ -805,7 +805,18 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
   background: var(--bg-hover);
 }
 
-.quota-window-value {
+#quota-accounts button.quota-window-value {
+  padding: 0;
+  min-height: 0;
+  color: var(--ink);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  cursor: pointer;
+  white-space: normal;
+}
+#quota-accounts button.quota-window-value:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#quota-accounts .quota-window-value {
   justify-self: end;
   text-align: right;
   font: 600 16px/22px var(--font-sans);
@@ -819,11 +830,11 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
   color: var(--ink-muted);
 }
 
-.quota-window-cell.low .quota-window-value {
+#quota-accounts .quota-window-cell.low .quota-window-value {
   color: var(--warn);
 }
 
-.quota-window-cell.critical .quota-window-value {
+#quota-accounts .quota-window-cell.critical .quota-window-value {
   color: var(--danger);
 }
 
@@ -1959,7 +1970,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-accounts .quota-machines-cell { min-width: 86px; max-width: 155px; }
   #quota-accounts .quota-machines-cell span { display: inline-block; max-width: 100%; }
   #quota-accounts td[data-label="套餐"] { min-width: 92px; }
-  .quota-updated-cell .quota-observation-details[open] { min-width: 320px; }
+  .quota-updated-cell .quota-observation-details[open] { min-width: 210px; }
 }
 
 .session-back { display: inline-flex; align-items: center; gap: 8px; }
@@ -2038,9 +2049,11 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 #quota-explorer :is(#quota-window-control, #quota-most-weekly, #quota-credits-control)[hidden] { display: none; }
 #quota-accounts[data-short-unknown="true"] [data-window="five_hour"]:not([data-metric="reset"]),
 #quota-accounts[data-short-reset-unknown="true"] [data-window="five_hour"][data-metric="reset"] { display: none; }
-.quota-used-line { display: grid; width: 64px; max-width: 100%; gap: 3px; margin: 3px auto 0; }
-.quota-used-label { color: var(--ink-muted); font: 400 11px/15px var(--font-sans); white-space: nowrap; }
-.quota-meter { display: block; width: 100%; height: 4px; overflow: hidden; border-radius: var(--r-pill); background: var(--line); }
+#quota-window-status { margin: 0 0 6px; font-weight: 600; color: var(--ink); }
+.quota-sort-button:disabled { cursor: default; color: var(--ink-muted); }
+.quota-balance-line { margin: 3px auto 0; }
+.quota-history-window { display: block; font-size: 12px; color: var(--ink-muted); }
+.quota-meter { display: block; width: 64px; max-width: 100%; height: 4px; overflow: hidden; border-radius: var(--r-pill); background: var(--line); }
 #quota-credits-control { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 #quota-credits-control input { margin: 0; }
 .quota-meter-fill { display: block; width: 100%; height: 100%; background: var(--ink-muted); transform: scaleX(var(--quota-fill)); transform-origin: left; }
@@ -2062,7 +2075,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-accounts .quota-row[data-account-id] td:first-child { grid-column: auto; }
   #quota-accounts .quota-updated-cell:not(:has(details[open])) { grid-column: auto; }
   #quota-accounts .quota-window-cell { text-align: left; }
-  #quota-accounts .quota-used-line { margin-left: 0; }
+  #quota-accounts .quota-balance-line { margin-left: 0; }
   #quota-accounts[data-short-reset-unknown="true"] thead { display: block; }
   #quota-accounts[data-short-reset-unknown="true"] :is(thead tr, tr.quota-row[data-account-id]) { grid-template-columns: minmax(0, 1.5fr) minmax(45px, .7fr) minmax(60px, .9fr) minmax(65px, 1fr); }
   #quota-accounts[data-short-reset-unknown="true"] :is(th, td) { min-width: 0; padding: 6px 4px; }
@@ -2071,7 +2084,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-accounts[data-short-reset-unknown="true"] td[data-label]::before { display: none; }
   #quota-accounts[data-short-reset-unknown="true"] .quota-provider-cell { align-items: flex-start; }
   #quota-accounts[data-short-reset-unknown="true"] .quota-window-cell { text-align: center; }
-  #quota-accounts[data-short-reset-unknown="true"] .quota-used-line { margin-inline: auto; }
+  #quota-accounts[data-short-reset-unknown="true"] .quota-balance-line { margin-inline: auto; }
   #quota-accounts[data-short-reset-unknown="true"] :is(#quota-credits-heading, .quota-plan-heading, .quota-machines-heading) { display: none; }
   #quota-accounts[data-short-reset-unknown="true"] td:is([data-label="套餐"], .quota-machines-cell) { grid-column: span 2; }
   #quota-accounts[data-short-reset-unknown="true"] td:is([data-label="套餐"], .quota-machines-cell)::before { display: inline; margin-right: 6px; }

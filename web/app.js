@@ -414,12 +414,12 @@
     return url;
   }
 
-  function collectionUrl(hash = "") {
+  function collectionUrl(hash = "", fromQuota = false) {
     const url = new URL("/collection", window.location.origin);
     for (const key of ["range", "start", "end", "machine", "agent", "model", "project"]) {
       for (const value of params().getAll(key)) url.searchParams.append(key, value);
     }
-    url.searchParams.set("return", currentPageUrl());
+    url.searchParams.set("return", fromQuota ? quotaReturnUrl(true) : currentPageUrl());
     return url.pathname + url.search + hash;
   }
 

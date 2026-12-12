@@ -99,13 +99,14 @@ renderBatch(); assert(observation.textContent.includes("已知 0/1"));
     def test_codex_five_hour_observation_and_absence(self):
         script = r'''
 const fs=require("fs"),assert=require("assert");
-const node=()=>({dataset:{},children:[],textContent:"",classList:{add(){}},style:{setProperty(){}},setAttribute(){},appendChild(child){this.children.push(child);}});
+const node=()=>({dataset:{},children:[],textContent:"",classList:{add(){}},style:{setProperty(){}},setAttribute(){},addEventListener(){},appendChild(child){this.children.push(child);}});
 global.document={readyState:"loading",addEventListener(){},createElement:node};global.window={};
 require("./web/app.js")();
 const ui=window.AgentMonitor,provider=ui.QUOTA_PROVIDERS.find(p=>p.key==="codex");
-const text=n=>n.textContent+n.children.map(text).join(" ");
-const known=text(ui.quotaWindowCell(provider,ui.QUOTA_WINDOW_5H,{five_hour_used_pct:73,five_hour_resets_at:Date.now()/1000+3600}));
-assert(known.includes("27%"));assert(known.includes("已用 73%"));assert(!known.includes("不适用"));
+const text=n=>n.hidden ? "" : n.textContent+n.children.map(text).join(" ");
+const field=ui.quotaWindowCell(provider,ui.QUOTA_WINDOW_5H,{five_hour_used_pct:73,five_hour_resets_at:Date.now()/1000+3600});
+assert.equal(text(field).trim(),"27%");
+assert(field.children.some(child=>child.hidden && child.textContent.includes("已用 73%")));
 const absent=text(ui.quotaWindowCell(provider,ui.QUOTA_WINDOW_5H,{}));
 assert(absent.includes("未知"));assert(!absent.includes("—"));assert(!absent.includes("没有"));
 '''

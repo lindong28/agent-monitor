@@ -82,7 +82,7 @@ function node(tag) {
   return item;
 }
 const quota = require('./web/quota.js')({
-  platform: {window: {}, document: {createElement: node}}, formatDate: value => value,
+  platform: {window: {}, document: {createElement: node}}, formatDate: value => value, collectionUrl: hash => '/collection'+hash,
 });
 const codex = {key: 'codex'}, claude = {key: 'claude'};
 const known = {account_id: 'acct', account_label: 'fixture@example.test', account_state: 'known',
@@ -108,7 +108,7 @@ assert.ok(!details.textContent.includes('套餐来源'));
 assert.equal(details.textContent.split(known.updated_at).length - 1, 1);
 assert.equal(details.textContent.split('主动查询').length - 1, 1);
 assert.ok(details.textContent.includes('来源机器：source-machine'));
-assert.ok(details.textContent.includes('promax'));
+assert.ok(!details.textContent.includes('promax'));
 assert.ok(!details.textContent.includes('本地登录信息'));
 assert.ok(!details.textContent.includes('更新时间未知'));
 assert.ok(details.textContent.includes(known.updated_at));
@@ -128,7 +128,7 @@ const legacy = detailText(legacyAccount);
 assert.ok(quota.quotaPlanCell(legacyAccount, codex).textContent.includes('来源未记录'));
 assert.ok(!quota.quotaPlanCell({...known, reading_plan:null}, codex).textContent.includes('登录信息'));
 assert.ok(quota.quotaPlanCell({...known, presence:'remembered'}, codex).textContent.includes('历史记录'));
-assert.ok(legacy.includes('来源未记录'));
+assert.ok(!legacy.includes('套餐来源'));
 assert.ok(!legacy.includes('配额记录中的套餐未取得'));
 assert.ok(!legacy.includes('未提供套餐'));
 // A newer account-action observation replaces the plan and numbers together.
@@ -734,7 +734,7 @@ renderAccounts(values);
 const list = nodes["#codex-account-list"]; let card = list.children[0];
 values[0].last_quota={observed_at:"2026-11-10T00:00:00Z",seven_day_used_pct:19};
 renderAccounts(values);
-assert(visible(list.children[0]).includes("7 天 19%"), "a newer saved quota wins over an older operation reading");
+assert(visible(list.children[0]).includes("7 天 81%"), "a newer saved quota wins over an older operation reading");
 assert(text(list.children[0].querySelector("details")).includes(oldTime), "the older operation retains its time in history");
 const originalNow=Date.now; let now=Date.now(); Date.now=()=>now;
 values[0].last_quota.five_hour_resets_at=(now+1000)/1000;
@@ -744,7 +744,7 @@ now+=2000; renderAccounts(values);
 assert(visible(list.children[0]).includes("窗口已过期"), "unchanged snapshot refreshes the five-hour expiry state");
 Date.now=originalNow;
 delete values[0].last_quota; renderAccounts(values); card=list.children[0];
-assert(visible(card).includes("7 天 8%"), "latest quota result is readable without opening details");
+assert(visible(card).includes("7 天 92%"), "latest quota result is readable without opening details");
 assert(visible(card).includes(oldTime), "the current observation time is visible on the card");
 assert(!text(card.querySelector("details")).includes("本次操作的最近观测"), "identical primary and operation readings only need one copy");
 assert(text(card.querySelector("details")).includes("本次抽取的消息：现在几点了？"));
@@ -815,7 +815,7 @@ assert.strictEqual(list.children[0], card, "unchanged poll must preserve the foc
 values[0].operation.after.seven_day_used_pct = 9;
 renderAccounts(values);
 assert(list.children[0].querySelector("details").open, "changed result must preserve detail expansion");
-assert(visible(list.children[0]).includes("配额重置时间") && visible(list.children[0]).includes("9%"));
+assert(visible(list.children[0]).includes("配额重置时间") && visible(list.children[0]).includes("7 天 91%"));
 assert(!text(list.children[0]).includes("7 天窗口已用"), "the primary usage is not repeated in details");
 const selected = () => list.children.map(n => n.querySelector("input").checked);
 nodes["#codex-select-all"].listeners.click();
@@ -877,7 +877,7 @@ values[0].operation = {id: "blocked-send", stage: "failed", started_at: oldTime,
 renderAccounts(values);
 assert(visible(list.children[0]).includes("未发送"));
 assert(visible(list.children[0]).includes("上次配额窗口已过，当前额度待复查"));
-assert(visible(list.children[0]).includes("上次窗口已用"));
+assert(visible(list.children[0]).includes("上次余量"));
 assert(visible(list.children[0]).includes("刷新配额"));
 assert(!visible(list.children[0]).includes("最近发送：未完成"));
 values[0].operation = {id: "failed-query", refresh_only: true, stage: "failed", started_at: "2026-11-05T08:27:21Z",
@@ -905,7 +905,7 @@ values[0].restrictions.quota.created_at = oldTime;
 controller.update({accounts: values, upstream_pause: {id: "pause"}});
 failed = list.children[0];
 assert(!visible(failed).includes("可刷新配额"), "paused channel must not recommend a disabled refresh action");
-assert(text(failed).includes("观测于") && text(failed).includes("100%"), "failed read retains dated last successful quota");
+assert(text(failed).includes("观测于") && text(failed).includes("7 天 0%"), "failed read retains dated last successful quota");
 assert(text(failed).includes("RPC -32603 · 上游 HTTP 401 · 上游代码 token_revoked"));
 assert(text(failed).includes("session expired"));
 assert(cardButtons(failed).find(button => button.textContent === "刷新配额").disabled);
@@ -1227,7 +1227,7 @@ require("./web/app.js")();
         # The config constrains rendering only if the renderer reads it. Without
         # these, a row that emitted a value for every column would leave the
         # assertions above true while every Codex row grew a 5h figure.
-        self.assertIn("row.appendChild(quotaWindowCell(provider, spec, display, details))", js)
+        self.assertIn("row.appendChild(quotaWindowCell(provider, spec, display))", js)
         # "n/a" and the em dash are different facts: no such window at all, vs
         # no reading for one that exists. One glyph in two weights carries
         # neither to a screen reader nor to anyone who cannot hover a tooltip.
@@ -1500,7 +1500,7 @@ process.stdout.write(JSON.stringify({
     def test_overview_quota_uses_numeric_headroom_without_duplicate_warnings(self):
         js = app_source()
         cell = js[js.index("  function quotaWindowCell"):js.index("  function quotaResetCell")]
-        self.assertIn('fill.style.setProperty("--quota-fill", String(used / 100))', cell)
+        self.assertIn('fill.style.setProperty("--quota-fill", String(remaining / 100))', cell)
         self.assertNotIn("quotaBandPill", cell)
         self.assertIn('cell.appendChild(reset)', cell)
 
@@ -1560,7 +1560,8 @@ global.document = {
 require("./web/app.js")();
 
 function reading(account) {
-  const cell = window.AgentMonitor.quotaUpdatedCell({key:"codex"}, account, false, null);
+  const cell = makeNode("section");
+  window.AgentMonitor.appendQuotaSourceFacts(cell, {key:"codex"}, account);
   const marker = descendants(cell)
     .find((node) => node.tagName === "SPAN" && node.textContent.includes("两份套餐记录不同"));
   return {
@@ -1904,7 +1905,7 @@ process.stdout.write(JSON.stringify({
             # the header being swapped with them.
             self.assertEqual(remembered["amounts"], ["上次 4%", "上次 9%"])
             self.assertEqual(remembered["remaining"], [None, None])
-            self.assertEqual(remembered["fills"], ["0.96", "0.91"])
+            self.assertEqual(remembered["fills"], ["0.04", "0.09"])
 
         self.assertEqual(future["warningTexts"], [])
         self.assertTrue(all(reset["text"].endswith("后重置") for reset in future["resets"]))

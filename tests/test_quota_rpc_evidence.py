@@ -2,10 +2,45 @@
 import json
 import unittest
 from agent_monitor import diagnostics
+from agent_monitor.quota import codex_quota
 from agent_monitor.quota.codex_quota import rpc_failure
 
 
 class RpcEvidenceTests(unittest.TestCase):
+    def test_selected_windows_explain_missing_data_without_copying_response(self):
+        state = {}
+
+        def capture(at, shape):
+            codex_quota.record_windows(state, at, shape)
+
+        week = {"windowDurationMins": 10080, "usedPercent": 0}
+        short = {"windowDurationMins": 300, "usedPercent": 100}
+        response = {"accountId": "fixture-private",
+                    "rateLimitsByLimitId": {"other": {"primary": short}}}
+        with self.assertRaises(codex_quota.ReadingError):
+            codex_quota.decode(response, "other", on_windows=capture)
+        self.assertFalse(state)
+        codex_quota.decode(response, "fixture-private", on_windows=capture)
+        entries = lambda: state["recent_quota_windows"]
+        self.assertEqual(entries()[-1]["bucket"], "missing")
+        for slot, reason in ((None, "absent"), ({"windowDurationMins": 30}, "other_duration"),
+                             ({"windowDurationMins": "300"}, "invalid_duration"),
+                             ({}, "missing_duration"), ({"windowDurationMins": 300}, "5h_missing_usage"),
+                             ({**short, "usedPercent": "fixture-private"}, "5h_invalid_usage"),
+                             (short, "5h_reported")):
+            response["rateLimitsByLimitId"]["codex"] = {"primary": week, "secondary": slot}
+            reading = codex_quota.decode(response, "fixture-private", on_windows=capture)
+            self.assertEqual(entries()[-1], {"at": reading["observed_at"], "primary": "7d_reported",
+                                             "secondary": reason})
+            self.assertEqual(reading["seven_day_used_pct"], 0)
+            self.assertEqual(reading["five_hour_used_pct"], 100 if slot == short else None)
+        capture("fixture-private", {"bucket": "missing"})
+        capture(reading["observed_at"], {"primary": "fixture-private", "secondary": "absent"})
+        self.assertNotIn("fixture-private", json.dumps(state))
+        for _ in range(35):
+            codex_quota.decode(response, "fixture-private", on_windows=capture)
+        self.assertEqual(len(entries()), 32)
+
     def test_message_and_unknown_data_survive_failure_persistence(self):
         error = {"code": -32603,
                  "message": 'failed to fetch codex rate limits: GET https://example.test/usage failed; body={"status":503,"error":{"message":"upstream busy"}}',

@@ -920,14 +920,18 @@ export function init({ autoLoad = true } = {}) {
         if (op.stage === "login") appendLoginControls(card, account);
         if (ownReading && (!latestReading || ["observed_at", "five_hour_used_pct", "seven_day_used_pct",
             "five_hour_resets_at", "seven_day_resets_at"].some(key => ownReading[key] !== latestReading[key]))) {
-          historyDetail.append(element("p", `本次操作的最近观测：${timestamp(ownReading.observed_at)} · ${usageSummary(ownReading)}`, "quota-scope"));
+          historyDetail.append(element("p", `本次操作的最近观测：${timestamp(ownReading.observed_at)} · 已用 ${usageSummary(ownReading)}`, "quota-scope"));
         }
         if (op.before?.seven_day_resets_at != null) historyDetail.append(element("p", `${op.refresh_only ? "查询前" : "发送前"}的重置时间：${timestamp(op.before.seven_day_resets_at, true)}`, "quota-scope"));
       }
       const failureExplanation = quotaFailureExplanation(account, upstreamPause, accounts);
       if (failureExplanation) card.append(element("p", failureExplanation, "quota-scope"));
       const summary = element("p", undefined, "quota-scope account-quota-summary");
-      summary.textContent = latestReading ? `${expired.length && !currentWindow ? "上次窗口已用" : "已用"}：${usageSummary(latestReading)}` : "配额未知：尚无观测";
+      const balance = used => window.AgentMonitor.quotaUsage(used).known ? window.AgentMonitor.quotaHeadroom(used).label : "未知";
+      summary.textContent = latestReading
+        ? (expired.length && !currentWindow ? "上次余量" : "余量")
+          + " · 5 小时 " + balance(latestReading.five_hour_used_pct) + " · 7 天 " + balance(latestReading.seven_day_used_pct)
+        : "配额未知：尚无观测";
       card.append(summary);
       if (!account.disabled && display.assessment && latestReading) card.append(element("p", display.assessment, "quota-scope quota-assessment"));
       if (latestReading) {

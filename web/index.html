@@ -174,9 +174,10 @@
             <p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p>
             <p id="quota-channel-pause" class="quota-scope" hidden><span></span> <a data-nav href="/accounts#codex-recovery-history">查看通道状态与恢复</a></p>
             <p id="quota-signed-out" class="quota-scope" hidden></p>
-            <details class="quota-metric-guide"><summary id="quota-window-guide">怎样读配额</summary><p>余量是最近一次读到的剩余百分比。条形越满，已用越多。余量 0% 表示该窗口用尽；未知表示没有读数。窗口重置后，旧值不能用来判断当前余量。余量排序只比较所选窗口的记录，不代表不同套餐的实际可用量。还要看其他窗口、使用限制和更新时间。实际调用还取决于登录和网络。</p></details>
+            <details class="quota-metric-guide"><summary id="quota-window-guide">怎样读配额</summary><p>余量是最近一次读到的剩余百分比。条形越满，余量越多。点余量可查精确值和已用比例。余量 0% 表示该窗口用尽；未知表示没有读数，不能据此判断可用。窗口重置后，旧值不能用来判断当前余量。余量排序只比较所选窗口的记录，不代表不同套餐的实际可用量。还要看其他窗口、使用限制和更新时间。实际调用还取决于登录和网络。</p></details>
+            <p id="quota-window-status" class="quota-scope" role="status" hidden></p>
             <div class="quota-table-wrap" tabindex="0" role="region" aria-label="按账号的配额">
-            <table id="quota-accounts" class="quota-table" aria-describedby="quota-window-guide">
+            <table id="quota-accounts" class="quota-table" aria-describedby="quota-window-status quota-window-guide">
               <thead>
                 <tr>
                   <th scope="col" class="quota-identity">账号</th>

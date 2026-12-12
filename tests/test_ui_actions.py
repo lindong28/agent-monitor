@@ -132,10 +132,10 @@ assert.equal(quota.accountCardQuota(duplicate,rows).source,"账号操作中的�
 const denied = {...duplicate,operation:{after:{...duplicate.operation.after, ordinary_usage_allowed:false,observed_at:new Date().toISOString()}}};
 quota.updateCodexQuotaReadings([denied]);
 const prior = {...first,updated_at:old.observed_at,quota_observation:{source:"active_query",observed_at:old.observed_at}};
-assert.match(quota.accountCardQuota(denied,[prior]).assessment,/报告使用受限/);
+assert.match(quota.accountCardQuota(denied,[prior]).assessment,/使用受限/);
 const allowed = {...denied,operation:{after:{...denied.operation.after,ordinary_usage_allowed:true}}};
 quota.updateCodexQuotaReadings([allowed]);
-assert.doesNotMatch(quota.accountCardQuota(allowed,[{...prior,quota_usage_denied:true}]).assessment,/报告使用受限/);
+assert.doesNotMatch(quota.accountCardQuota(allowed,[{...prior,quota_usage_denied:true}]).assessment,/使用受限/);
 """
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -156,23 +156,23 @@ const view=(account=profile, snapshot=row)=>{
 for (const presence of ["in_use","remembered"]) {
   const [display,card]=view(profile,{...row,presence});
   assert.equal(display.quota_usage_denied,true);
-  assert.match(card.assessment,/报告使用受限/);
+  assert.match(card.assessment,/使用受限/);
   if (presence==="in_use") assert.equal(card.machine,"machine");
 }
 const plain={...windows,observed_at:at};
-assert.match(view({...profile,operation:{after:plain}})[1].assessment,/报告使用受限/);
-assert.match(view({...profile,last_quota:plain})[1].assessment,/两个配额窗口均有余量/);
+assert.match(view({...profile,operation:{after:plain}})[1].assessment,/使用受限/);
+assert.equal(view({...profile,last_quota:plain})[1].assessment,"");
 const allowed={...profile,last_quota:{...action,ordinary_usage_allowed:true}};
-assert.doesNotMatch(view(allowed)[1].assessment,/报告使用受限/);
-assert.match(view(allowed,{...row,quota_usage_denied:true})[1].assessment,/报告使用受限/);
+assert.doesNotMatch(view(allowed)[1].assessment,/使用受限/);
+assert.match(view(allowed,{...row,quota_usage_denied:true})[1].assessment,/使用受限/);
 const weekly={...windows,five_hour_used_pct:null,five_hour_resets_at:null};
 const permitted={...profile,last_quota:{...weekly,observed_at:at,codex_quota_available:true,ordinary_usage_allowed:true}};
 const weeklyRow={...row,...weekly};
-assert.match(view(permitted,weeklyRow)[1].assessment,/允许普通使用.*7 天剩余 80%.*5 小时余量未知/);
+assert.equal(view(permitted,weeklyRow)[1].assessment,"");
 assert.doesNotMatch(view(permitted,weeklyRow)[1].assessment,/整体待核/);
 const unconfirmed={...profile,last_quota:{...weekly,observed_at:at}};
 assert.match(view(unconfirmed,weeklyRow)[1].assessment,/整体待核/);
-assert.match(view(unconfirmed,{...weeklyRow,quota_usage_denied:false})[1].assessment,/允许普通使用/);
+assert.equal(view(unconfirmed,{...weeklyRow,quota_usage_denied:false})[1].assessment,"");
 for(const [reason,label] of [["workspace_member_credits_depleted","工作区成员额度已耗尽"],["rate_limit_reached","已达用量上限"]]){
   assert.match(view(permitted,{...weeklyRow,quota_usage_denied:true,rate_limit_reached_type:reason})[1].assessment,new RegExp(label));
 }
@@ -186,7 +186,7 @@ for(const change of [{seven_day_used_pct:19},{five_hour_resets_at:future-1},
   const [display]=view(profile,{...row,...change,quota_observation:{source:"active_query",observed_at:change.updated_at||at}});
   assert(!display.quota_usage_denied,JSON.stringify(change));
 }
-assert.match(view(profile,{...row,updated_at:"2026-12-03T12:00:00.0000010+00:00"})[1].assessment,/报告使用受限/);
+assert.match(view(profile,{...row,updated_at:"2026-12-03T12:00:00.0000010+00:00"})[1].assessment,/使用受限/);
 """
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

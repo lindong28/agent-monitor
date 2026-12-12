@@ -217,6 +217,11 @@ class AccountActionsTests(unittest.TestCase):
         self.assertEqual(account["operation"]["message_status"], "succeeded")
         self.assertEqual(account["operation"]["after"]["seven_day_resets_at"], 1900000002)
         self.assertEqual(account["operation"]["after"]["seven_day_used_pct"], 0)
+        evidence = self.manager.controls.read("codex")["recent_quota_windows"]
+        self.assertEqual([entry["at"] for entry in evidence],
+                         [account["operation"][key]["observed_at"] for key in ("before", "after")])
+        self.assertTrue(all(entry["secondary"] == "7d_reported" and entry["primary"] == "absent"
+                            for entry in evidence))
         serialized = json.dumps(self.manager.list())
         self.assertNotIn("SECRET_FIXTURE_TOKEN", serialized)
         self.assertNotIn("TEST-CODE", serialized)
