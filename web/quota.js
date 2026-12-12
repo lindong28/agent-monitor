@@ -321,9 +321,10 @@
     return "";
   }
 
+  const AFTER_USE_NOTE = "有新使用，余量可能已变";
   function usageSinceObservation(updates, observedAt) {
     if (!observedAt) return "";
-    if (updates.some(update => usageAfterReading(update, observedAt))) return "最近使用尚未被读数覆盖";
+    if (updates.some(update => usageAfterReading(update, observedAt))) return AFTER_USE_NOTE;
     if (updates.some(update => update.coding_tasks > 0)) return "任务仍在运行，余量可能变化";
     return "";
   }
@@ -3361,7 +3362,7 @@
 
   function pendingReason(reason) {
     return {
-      after_use: "最近使用尚未被读数覆盖",
+      after_use: AFTER_USE_NOTE,
       legacy_task_exit: "旧版启动器登记的任务已退出，尚缺退出后的配额读数",
       window_reset: "已到配额窗口重置时间",
       missing_reading: "使用后尚无有效读数",
@@ -3479,7 +3480,7 @@
       const sourceTime = Date.parse(update.observed_at) <= Date.now() ? update.observed_at : null;
       if (sourceTime && !usageAfterReading(update, sourceTime)) return "读数已覆盖最近使用";
       if (accountObservedAt && !usageAfterReading(update, accountObservedAt)) return "账号读数已覆盖最近使用";
-      return "最近使用尚未被读数覆盖";
+      return AFTER_USE_NOTE;
     }
     return update.follow_used ? "未记录需要更新的新使用" : "未纳入本轮更新";
   }

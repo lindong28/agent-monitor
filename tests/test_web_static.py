@@ -751,9 +751,29 @@ const visible = n => n.tag === "details" && !n.open ? text(n.children[0]) : n.te
 renderAccounts(values);
 const list = nodes["#codex-account-list"]; let card = list.children[0];
 assert(visible(card).includes("a@example.test") && visible(card).includes("已发送"));
+const workspaceId = "12345678-0000-4321-abcd-0123456789ab";
+const otherId = "12345678-1234-4321-abcd-0123456789ab";
+const primaryProfile = {...values[0], account_id:workspaceId};
+renderAccounts([primaryProfile, {...values[1],account_id:workspaceId}]);
+assert(visible(list.children[0]).includes("12345678…89ab"));
+assert(!visible(list.children[0]).includes(workspaceId));
+assert(text(list.children[0]).includes(workspaceId));
+renderAccounts([primaryProfile, {...values[1],account_id:otherId,disabled:true}]);
+assert(visible(list.children[0]).includes(workspaceId));
+assert(visible(list.children[1]).includes(otherId));
+renderAccounts([primaryProfile, {...values[1],account_id:"工作室"}]);
+assert(visible(list.children[0]).includes("12345678…89ab"));
+assert(visible(list.children[1]).includes("工作室"));
+for (const query of [workspaceId, "12345678…89ab"]) {
+  nodes["#codex-account-search"].value = query;
+  nodes["#codex-account-search"].listeners.input();
+  assert(!list.children[0].hidden && list.children[1].hidden);
+}
+nodes["#codex-account-search"].value = "";
+nodes["#codex-account-search"].listeners.input();
 const otherBatch = {id:"later",items:[{profile_id:"b",operation:values[1].operation}]};
 renderAccounts(values,otherBatch);
-assert.match(visible(list.children[0]),/此前 · 已发送/);
+assert.match(visible(list.children[0]),/此前已发/);
 renderAccounts([{...values[0],operation:{refresh_only:true},batch_result:{message_status:"unknown"}},values[1]],otherBatch);
 assert.match(visible(list.children[0]),/此前 · 结果未知/);
 assert.doesNotMatch(visible(list.children[0]),/待续/);

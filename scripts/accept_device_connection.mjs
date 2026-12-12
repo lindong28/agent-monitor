@@ -395,7 +395,7 @@ try {
           return info.getBoundingClientRect().right <= region.getBoundingClientRect().right + 1;
         })()`));
         const detailText=await read(`document.querySelector('${row} .quota-observation-details').innerText`);
-        assert.match(detailText,/最近使用尚未被读数覆盖/);
+        assert.match(detailText,/有新使用，余量可能已变/);
         assert.doesNotMatch(detailText,/读数已覆盖最近使用/);
         await click(summary,`!document.querySelector('${row} details').open`);
       }
@@ -753,7 +753,7 @@ try {
     for (const machine of ['fixture-machine','other-machine','legacy-machine']) {
       assert(targets.some(([label,target])=>target===machine && label.includes(machine)),machine);
     }
-    await click(alphaDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('fixture-machine / alpha · 最近使用尚未被读数覆盖')");
+    await click(alphaDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('fixture-machine / alpha · 有新使用，余量可能已变')");
     const facts=await read("document.querySelector('#quota-source-details').innerText");
     assert.match(facts,/other-machine \/ alpha · 读数已覆盖最近使用/);
     assert.match(facts,/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);

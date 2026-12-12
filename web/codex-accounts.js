@@ -230,6 +230,7 @@ export function init({ autoLoad = true } = {}) {
   let loading = null;
   let reloadPending = false;
   let accounts = [];
+  let workspaces = new Map();
   let managementMachine = "";
   let overviewQuotaRows = null;
   let overviewReadFailed = false;
@@ -352,6 +353,7 @@ export function init({ autoLoad = true } = {}) {
 
   function update(data) {
       accounts = data.accounts;
+      workspaces = workspaceLabels();
       managementMachine = typeof data.management_machine === "string" ? data.management_machine.trim() : "";
       const heading = root.querySelector("#codex-accounts-heading");
       if (heading) heading.textContent = managementMachine ? `Codex 账号 · 由 ${managementMachine} 管理` : "Codex 账号";
@@ -394,6 +396,27 @@ export function init({ autoLoad = true } = {}) {
       }
       if (window.location?.pathname === '/accounts') window.AgentMonitor.restoreReaderState?.();
       saveDraft();
+  }
+
+  // Shorten opaque workspace UUIDs only when the label remains unambiguous
+  // across the full roster, including filtered and disabled profiles.
+  function workspaceLabels() {
+    const labels = new Map();
+    const seen = new Map();
+    for (const {account_id: id} of accounts) {
+      if (!id) continue;
+      const label = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)
+        ? id.slice(0, 8) + "…" + id.slice(-4) : id;
+      const key = label.toLowerCase();
+      if (seen.has(key) && seen.get(key) !== id) {
+        labels.set(seen.get(key), seen.get(key));
+        labels.set(id, id);
+      } else if (!labels.has(id)) {
+        seen.set(key, id);
+        labels.set(id, label);
+      }
+    }
+    return labels;
   }
 
   function rosterName(account) {
@@ -885,7 +908,8 @@ export function init({ autoLoad = true } = {}) {
       || state === "enabled" && selectable(account) || state === "picked" && selectedIds.has(account.id)
       || state === "restricted" && (Boolean(account.account_quota_pause) || Object.keys(account.restrictions || {}).length > 0)
       || state === "busy" && account.busy || state === "disabled" && account.disabled;
-    return matchesState && `${account.email} ${account.account_id || ""}`.toLowerCase().includes(query);
+    return matchesState && (`${account.email} ${account.account_id || ""}`.toLowerCase().includes(query)
+      || (workspaces.get(account.account_id) || "").toLowerCase().includes(query));
   }
   function updateRoster(rows, items) {
     // Leave focused controls in place when polling the same selection or receipt.
@@ -1014,6 +1038,7 @@ export function init({ autoLoad = true } = {}) {
     const priority = (account) => account.operation?.stage === "login" ? 0 : account.busy ? 1 : 2;
     const ordered = [...accounts].sort((a, b) => priority(a) - priority(b));
     for (const [index, account] of ordered.entries()) {
+      const workspaceLabel = workspaces.get(account.account_id) || "工作区未知";
       const batchItem = batch?.items.find((item) => item.profile_id === account.id);
       const ownReading = operationReading(account);
       const display = window.AgentMonitor.accountCardQuota(account, overviewQuotaRows);
@@ -1026,7 +1051,7 @@ export function init({ autoLoad = true } = {}) {
       const expired = expiredQuotaWindows(latestReading);
       const currentWindow = [latestReading?.five_hour_resets_at, latestReading?.seven_day_resets_at]
         .some(reset => window.AgentMonitor.quotaResetState(reset, Date.now()) === "future");
-      const signature = JSON.stringify([account, batch?.id, batchItem, display, resetLabel, fiveHourReset, expired,
+      const signature = JSON.stringify([account, workspaceLabel, batch?.id, batchItem, display, resetLabel, fiveHourReset, expired,
         expiredQuotaHold(account), actions.busy, upstreamPause, accounts.some(a => a.busy)]);
       const old = existing.get(account.id);
       existing.delete(account.id);
@@ -1062,7 +1087,7 @@ export function init({ autoLoad = true } = {}) {
       details.id = `codex-profile-${account.id}`;
       const heading = element("summary", undefined, "codex-account-heading");
       const name = element("span", account.email, "account-name");
-      const workspace = element("span", account.account_id || "工作区未知", "codex-workspace");
+      const workspace = element("span", workspaceLabel, "codex-workspace");
       const result = element("span", undefined, "account-last-result");
       const flags = element("span", undefined, "account-flags");
       heading.append(name, workspace, result);
@@ -1134,7 +1159,8 @@ export function init({ autoLoad = true } = {}) {
           : status !== "not_sent" ? "结果未知" : pendingSend(batchItem, account) ? "未发送 · 待续" : "未发送";
         const historical = batch && !batchItem;
         if (outcome && !(account.disabled && status === "not_sent")) {
-          result.append(element("span", historical ? `此前 · ${outcome}` : outcome, "account-outcome"));
+          const earlier = status === "succeeded" ? "此前已发" : `此前 · ${outcome}`;
+          result.append(element("span", historical ? earlier : outcome, "account-outcome"));
         }
         result.dataset.outcome = historical && status === "succeeded" ? "earlier" : status;
         if (last) {
@@ -1249,6 +1275,10 @@ export function init({ autoLoad = true } = {}) {
       }
       if (canAttributePause(account, upstreamPause)) {
         controls.append(button("确认仅此账号异常，解除本次通道暂停", "attribute-account-pause", account));
+      }
+      if (account.account_id && workspaceLabel !== account.account_id) {
+        workspace.title = account.account_id;
+        detailBody.append(element("p", "工作区 " + account.account_id, "quota-scope"));
       }
       detailBody.append(controls);
       for (const [section, label, disclosure] of [

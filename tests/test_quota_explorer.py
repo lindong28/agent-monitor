@@ -715,9 +715,9 @@ assert(field(staleRow,'配额更新').textContent.includes('上次读数距今�
 assert(!field(staleRow,'配额更新').textContent.includes('读数可能过期'));
 // A last-use timestamp alone is not proof of a covering observation.
 for (const [change, expected] of [
-  [{last_used_at:'2026-01-01T00:00:00.000001Z'}, '最近使用尚未被读数覆盖'],
+  [{last_used_at:'2026-01-01T00:00:00.000001Z'}, '有新使用，余量可能已变'],
   [{last_used_at:'2025-12-31T23:59:59Z'}, '账号读数已覆盖最近使用'],
-  [{last_used_at:'2025-12-31T23:59:59Z', coverage_required_after:'2026-01-02T00:00:00Z'}, '最近使用尚未被读数覆盖'],
+  [{last_used_at:'2025-12-31T23:59:59Z', coverage_required_after:'2026-01-02T00:00:00Z'}, '有新使用，余量可能已变'],
   [{last_used_at:'unreadable'}, '使用记录未核实'],
 ]) {
   const row={...account('partial'),quota_updates:[{machine:'alpha',...change}]};
@@ -726,7 +726,7 @@ for (const [change, expected] of [
   const details=field(rendered,'配额更新');
   assert(sourceFacts(details,[row]).includes('alpha · '+expected),expected);
   assert.equal(details.textContent.includes('读数已覆盖最近记录的使用'),expected==='账号读数已覆盖最近使用');
-  assert.equal(table.textContent.includes('使用后的余量待更新'),expected==='最近使用尚未被读数覆盖');
+  assert.equal(table.textContent.includes('使用后的余量待更新'),expected==='有新使用，余量可能已变');
 }
 const usageOwner={machine:'alpha',profile:'work',eligible:true,follow_used:true,usage_pending:true,
   last_used_at:'2026-10-16T11:57:00Z',observed_at:'2026-10-15T10:05:00Z',interval_seconds:1800};
@@ -738,7 +738,7 @@ for (const [changed,expected] of [
   [{eligible:false,usage_pending:false,last_used_at:null,usage_error:'本机记录无法读取'},'使用记录未核实'],
   [{disabled:null,eligible:false,eligibility_error:'设置暂不可读'},'采集资格未核实，跳过'],
   [{update_reason:'window_reset'},'已到配额窗口重置时间，待正常周期更新'],
-  [{update_reason:'after_use'},'最近使用尚未被读数覆盖，待正常周期更新'],
+  [{update_reason:'after_use'},'有新使用，余量可能已变，待正常周期更新'],
   [{update_reason:'legacy_task_exit'},'旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新'],
   [{update_reason:'missing_reading'},'使用后尚无有效读数，待正常周期更新'],
   [{update_reason:'running'},'任务运行中，按周期更新'],
