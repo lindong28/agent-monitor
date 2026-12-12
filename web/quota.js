@@ -993,6 +993,9 @@
   }
 
   function quotaFailureKind(reason, queryState) {
+    // Only called for entries in refresh_errors. A later snapshot can retain
+    // an error alongside the previous successful attempt's state.
+    if (queryState === "succeeded") return "conflict";
     if (queryState === "pending") return "pending";
     if (queryState === "paused") return "paused";
     if (queryState === "blocked" || queryState === "skipped") return "skipped";
@@ -1005,6 +1008,10 @@
   }
 
   function quotaFailureGuidance(failure) {
+    if (failure?.query_state === "succeeded") {
+      return {key:"conflict", label:"记录待核对", summary:"查询标记成功，同时留有错误记录",
+        action:"请到总览核对观测时间和来源，再判断余量是否可用。"};
+    }
     if (failure?.query_state === "pending") {
       return {key:"pending", label:"尚未查询", summary:"本轮未查询", action:"后续采集自动继续，暂不需要处理。"};
     }
@@ -1989,7 +1996,7 @@
       cell.append(heading, panel); row.appendChild(cell); body.appendChild(row); table.appendChild(body);
       panel.scrollIntoView?.({block: 'center'});
     }
-    const eventCounts = {paused:0, error:0, skipped:0, pending:0, busy:0};
+    const eventCounts = {paused:0, error:0, skipped:0, pending:0, conflict:0, busy:0};
     QUOTA_PROVIDERS.forEach(provider => {
       const old = Array.from(table.children).find(body => body.quotaDiagnostics?.provider === provider.key);
       const failures = rateLimits?.[provider.key]?.refresh_errors || [];
@@ -2007,7 +2014,7 @@
         const jump = document.createElement("button");
         jump.type = "button";
         jump.className = "btn";
-        jump.textContent = `查看 ${record.machine} 的${{paused:"暂停", skipped:"跳过", pending:"待查", busy:"占用", error:"异常"}[record.kind]}记录`;
+        jump.textContent = `查看 ${record.machine} 的${{paused:"暂停", skipped:"跳过", pending:"待查", conflict:"待核对", busy:"占用", error:"异常"}[record.kind]}记录`;
         jump.addEventListener("click", () => {
           details.open = true;
           record.entry.focus();
@@ -2018,7 +2025,7 @@
     });
     const shortcut = qs("#quota-event-link");
     if (shortcut) {
-      const labels = {paused:"暂停", error:"查询异常", skipped:"跳过或未执行", pending:"待自动续查", busy:"通道占用"};
+      const labels = {paused:"暂停", error:"查询异常", skipped:"跳过或未执行", pending:"待自动续查", conflict:"记录待核对", busy:"通道占用"};
       const stats = Object.entries(eventCounts).filter(([,count]) => count).map(([kind,count]) => `${labels[kind]} ${count} 条`);
       shortcut.hidden = !stats.length;
       shortcut.textContent = stats.length ? `上次配额更新 · ${stats.join(" · ")} ↓` : "";
@@ -2068,10 +2075,10 @@
     }
     const saved = body.quotaDiagnostics;
     const groups = quotaFailureGroups(provider, failures);
-    const counts = {paused:new Set(), skipped:new Set(), pending:new Set(), busy:new Set(), error:new Set()};
+    const counts = {paused:new Set(), skipped:new Set(), pending:new Set(), conflict:new Set(), busy:new Set(), error:new Set()};
     const accountPauses = groups.filter(group => group.kind === "paused" && group.scope !== "machine").length;
     groups.forEach(group => { if (group.machine && group.scope === "machine") counts[group.kind].add(group.machine); });
-    const labels = [["paused","暂停"],["skipped",failures.some(f => f.query_state === "skipped") ? "本轮跳过或停止" : "本轮未尝试"],["pending","待自动续查"],["busy","通道占用未查询"],["error","查询异常"]];
+    const labels = [["paused","暂停"],["skipped",failures.some(f => f.query_state === "skipped") ? "本轮跳过或停止" : "本轮未尝试"],["pending","待自动续查"],["conflict","记录待核对"],["busy","通道占用未查询"],["error","查询异常"]];
     const statuses = labels.filter(([key]) => counts[key].size).map(([key,label]) => `${counts[key].size} 台${label}`);
     if (accountPauses) statuses.push(`${accountPauses} 条账号暂停`);
     const status = statuses.join("，");
@@ -2163,7 +2170,7 @@
       record.key = group.key; record.kind = group.kind; record.failure = failure;
       record.members = failures.filter(item => item.machine === failure.machine);
       if (record.open) {
-        if (["skipped", "pending"].includes(failure.query_state) || (failure.pause?.scope === "account" && !accountPauseProfile(failure))) record.open.remove();
+        if (["skipped", "pending"].includes(failure.query_state) || group.kind === "conflict" || (failure.pause?.scope === "account" && !accountPauseProfile(failure))) record.open.remove();
         else if (!record.open.parentNode) record.entry.insertBefore(record.open, record.sourceText.parentElement);
       }
       record.accounts.textContent = "";
@@ -2186,24 +2193,26 @@
         const sources = [...new Set(items.map(sourceName))];
         const label = typeof item.account_label === "string" && item.account_label.trim()
           ? item.account_label : failureAccountKey(provider, item) ? item.account_id : "账号身份未确认";
-        const states = [...new Set(items.map(f => ({paused:"受暂停影响", pending:"待自动续查", skipped:f.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"查询未完成"})[quotaFailureKind(f.reason, f.query_state)]))];
+        const states = [...new Set(items.map(f => ({paused:"受暂停影响", pending:"待自动续查", conflict:"记录待核对", skipped:f.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"查询未完成"})[quotaFailureKind(f.reason, f.query_state)]))];
         row.textContent = `${label}${provider.key === "codex" && typeof item.account_id === "string" ? " · 工作区 " + item.account_id : ""} · ${sources.join("、")} · ${states.join("、")}`;
         record.accounts.appendChild(row);
       }
       record.panel?.updateSourceFailure(failure);
       const impact = group.kind === "paused" ? (group.scope === "machine" ? "上次机器查询暂停" : "上次账号查询暂停")
+        : group.kind === "conflict" ? "成功标记与错误记录并存"
         : group.kind === "busy" ? "上次通道占用" : group.kind === "pending" ? "本轮尚未查询"
         : group.kind === "skipped" ? (failure.query_state === "skipped" ? "本轮跳过或停止" : "上次未查询")
         : "上次未取得新读数";
       let nextStep = "核对当前状态";
-      if (group.kind === "pending") nextStep = "后续采集自动继续";
+      if (group.kind === "conflict") nextStep = "到总览核对观测时间和来源";
+      else if (group.kind === "pending") nextStep = "后续采集自动继续";
       else if (failure.query_state === "skipped") nextStep = "下个采集周期自动复查出口";
       else if (failure.pause?.scope === "account" && !accountPauseProfile(failure)) nextStep = "先核对账号来源";
       else if (!record.sourceText) nextStep = "展开错误详情，交原机维护者核对";
       else if (group.kind === "error") nextStep = "先核对错误详情，勿直接重试";
       record.effect.textContent = `${group.machine || provider.label}${sourceHint} · ${impact}，${nextStep}`;
       if (record.sourceText) {
-        const statusText = {paused:"已暂停", pending:"待自动续查", skipped:failure.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"未完成"}[group.kind];
+        const statusText = {paused:"已暂停", pending:"待自动续查", conflict:"记录待核对", skipped:failure.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"未完成"}[group.kind];
         record.sourceText.textContent = group.failures.length === 1 ? failure.reason || "未记录错误详情"
           : group.failures.map(f => `${f.account_label || "账号身份未确认"}${f.account_profile ? " · " + f.account_profile : ""}：${f.reason || "未记录错误详情"}`).join("\n\n");
         if (failure.refresh_skip?.checked_at) {
@@ -2221,11 +2230,16 @@
         record.note.textContent = failure.machine + "：上次配额采集" + statusText + "；"
           + (group.scope !== "machine" ? "账号级暂停 · " : group.kind === "paused" ? "机器暂停 · " : "") + guidance.summary + "。" + guidance.action;
       } else {
-        record.note.textContent = `${failure.machine}：上次配额采集记录；当前暂停状态需另行核对。`
-          + (provider.key === "claude" && failure.machine
-            ? (group.kind === "paused" ? "暂停影响这台机器的 Claude 自动配额查询；" : "本次未取得新的 Claude 配额；")
-              + "已留存用量仍可查看。请由该机器的维护者在原设备运行 agent-monitor upstream-holds status claude，只读取本地保护记录。若仍暂停，将下方诊断交给维护者核对原账号、访问权限与既定出口；不要仅凭旧错误重新登录或解除保护。恢复后从总览更新统计与配额，核对新的额度观测时间。"
-            : "");
+        if (group.kind === "conflict" || group.kind === "pending") {
+          const guidance = quotaFailureGuidance(failure);
+          record.note.textContent = `${failure.machine} · ${guidance.summary}。${guidance.action}`;
+        } else {
+          record.note.textContent = `${failure.machine}：上次配额采集记录；当前暂停状态需另行核对。`
+            + (provider.key === "claude" && failure.machine
+              ? (group.kind === "paused" ? "暂停影响这台机器的 Claude 自动配额查询；" : "本次未取得新的 Claude 配额；")
+                + "已留存用量仍可查看。请由该机器的维护者在原设备运行 agent-monitor upstream-holds status claude，只读取本地保护记录。若仍暂停，将下方诊断交给维护者核对原账号、访问权限与既定出口；不要仅凭旧错误重新登录或解除保护。恢复后从总览更新统计与配额，核对新的额度观测时间。"
+              : "");
+        }
         record.rawText.textContent = [...new Set(group.failures.map(f => f.reason))].join("；");
       }
       if (provider.key === "codex" && failure.pause?.id) {
@@ -2304,7 +2318,7 @@
     if (sourceHealthy && fresh && hasValue) return null;
     const kinds = new Set(failures.map(({ reason, query_state }) => quotaFailureKind(reason, query_state)));
     const state = kinds.has("paused") ? "查询已暂停" : kinds.has("skipped") ? (failures.some(f => f.query_state === "skipped") ? "查询已跳过或停止" : "上次查询未执行")
-      : kinds.has("busy") ? "查询通道占用" : kinds.has("pending") && !kinds.has("error") ? "待自动续查" : null;
+      : kinds.has("conflict") ? "记录待核对" : kinds.has("busy") ? "查询通道占用" : kinds.has("pending") && !kinds.has("error") ? "待自动续查" : null;
     if (state) {
       if (concise) return `主动${state}`;
       const reading = hasValue ? (fresh ? (account.quota_observation?.source === "codex_session" ? "当前读数来自会话日志" : "当前读数仍在更新时限内") : "读数已过期，保留上次读数") : "暂无读数";

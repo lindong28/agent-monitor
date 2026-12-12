@@ -264,6 +264,22 @@ async function render(changes={}, error=false) {
   assert.match(skipEntry.sourceText.textContent,/auth.openai.com.*SG/);
   assert(!all(skipEntry.entry).some(n=>n.tag==='button' && n.textContent==='查看当前状态与恢复'));
   assert.match(skipEntry.note.textContent,/下一个正常采集周期/);
+  const ambiguous = ui.quotaFailureDetails(provider, [{
+    machine:'both',query_state:'succeeded',reason:'a diagnostic was recorded',account_label:'user@example.test',
+  }]);
+  assert.match(ambiguous.quotaDiagnostics.summary.textContent,/记录待核对/);
+  const uncertain = ambiguous.quotaDiagnostics.entries[0];
+  assert.match(uncertain.note.textContent,/标记成功.*错误.*观测时间/);
+  assert.doesNotMatch(uncertain.entry.textContent,/查询未完成|查询失败/);
+  assert.match(uncertain.effect.textContent,/核对.*观测时间/);
+  const ambiguousClaude = ui.quotaFailureDetails({key:'claude',label:'Claude'}, [
+    {machine:'both',query_state:'succeeded',reason:'diagnostic sample',account_label:'user@example.test'},
+  ]).quotaDiagnostics.entries[0];
+  await all(ambiguousClaude.entry).find(n=>n.tag==='button' && n.textContent==='复制采集诊断').click();
+  const conflictReport = all(ambiguousClaude.entry).find(n=>n.tag==='textarea').value;
+  assert.match(conflictReport,/标记成功.*错误.*观测时间/);
+  assert.match(conflictReport,/diagnostic sample/);
+  assert.doesNotMatch(conflictReport,/未取得新的 Claude 配额|upstream-holds/);
   const classified = ui.quotaFailureDetails(provider, [
     {machine:'macbook',reason:'登录账号已变化，等待统计同步确认',query_state:'paused'},
     {machine:'macmini',reason:'配额读取失败，stage=quota_read，kind=rpc_error',query_state:'paused',

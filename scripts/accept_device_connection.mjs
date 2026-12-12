@@ -922,7 +922,7 @@ try {
   // Exercise the complete disclosure unit before any synthetic send action.
   await configure({disclosure:true});
   await bt('open',url);
-  await until('disclosure scenario',()=>read("document.querySelector('#codex-send-receipt').textContent.includes('未发送 2')"));
+  await until('disclosure scenario',()=>read("document.querySelector('#codex-send-receipt').textContent.includes('待续发 2')"));
   await bt('set','viewport','1440','1000');
   const card='#codex-account-list > :first-child', detail=card+' details';
   const firstSummary=await read(`document.querySelector('${detail} > summary').getBoundingClientRect().toJSON()`);
@@ -935,21 +935,35 @@ try {
   fs.writeFileSync(path.join(root,'disclosure-geometry.json'),JSON.stringify({firstSummary,expandedSummary,firstActions,expandedActions},null,2));
   assert(Math.abs(firstActions.x-expandedActions.x)<2 && Math.abs(firstActions.y-expandedActions.y)<2,'adjacent account actions retain their position in document coordinates');
   assert.equal(await read(`(() => {const d=document.querySelector('${detail}');const body=d.querySelector('.disclosure-body');return !!body && body.checkVisibility() && body.getBoundingClientRect().width > 300})()`),true,'account detail has a readable owned body');
-  const detailText=await read(`document.querySelector('${detail} .disclosure-body').innerText`);
-  for (const field of ['workspace-0','已保存','发送成功','历史批次消息','历史连接失败','请描述今天的天气','turn/start','turn/completed','fixture-thread-0','fixture-turn-0','CLI 已确认','21%','清除本页登录态']) assert(detailText.includes(field),'retained detail field: '+field);
+  async function readEvidence(selector) {
+    for (const group of ['history','diagnostics']) {
+      const part = selector + ' details[data-section="' + group + '"]';
+      if (await read(`document.querySelector('${part}')?.open === false`)) {
+        await click(part+' > summary', `document.querySelector('${part}').open`);
+      }
+    }
+    return read(`document.querySelector('${selector} .disclosure-body').innerText`);
+  }
+  assert.match(await read(`document.querySelector('${card} .account-quota-summary').innerText`),/7 天 79%/);
+  const detailText=await readEvidence(card);
+  const grouped=await read(`Object.fromEntries([...document.querySelectorAll('${detail} .account-detail-section')].map(s=>[s.querySelector('h4')?.innerText || s.parentElement.querySelector('summary').innerText,s.innerText]))`);
+  for (const [group,fields] of Object.entries({
+    '历史记录':['发送成功','请描述今天的天气','历史批次消息','历史连接失败'],
+    '配额重置时间与观测依据':['观测于','7 天'],
+    '技术诊断':['turn/start','turn/completed','fixture-thread-0','fixture-turn-0','CLI 已确认'],
+    '账号维护':['workspace-0','清除本页登录态']
+  })) for (const field of fields) assert(grouped[group]?.includes(field),'missing '+field+' in '+group);
   fs.writeFileSync(path.join(root,'account-detail-text.txt'),detailText);
-  const grouped=await read(`Object.fromEntries([...document.querySelectorAll('${detail} .account-detail-section')].map(s=>[s.querySelector('h4').innerText,s.innerText]))`);
-  for (const [group,field] of [['本次操作','请描述今天的天气'],['配额观测','21%'],['历史记录','历史批次消息'],['技术细节','fixture-thread-0'],['账号管理','workspace-0']]) assert(grouped[group]?.includes(field),'field belongs to '+group);
-  assert(!grouped['本次操作'].includes('历史批次消息'),'history is separate from current operation');
   fs.writeFileSync(path.join(root,'account-detail-groups.json'),JSON.stringify(grouped,null,2));
   await bt('scrollintoview',detail+' .disclosure-body');
   await bt('screenshot',path.join(root,'account-detail-groups-1440.png'));
   await bt('scrollintoview',detail+' .disclosure-body button');
   await bt('screenshot',path.join(root,'account-detail-end-1440.png'));
   const pausedCard='#codex-account-list > :nth-child(2)';
-  assert.equal(await read(`document.querySelector('${pausedCard}').innerText.split('服务端明确限制了额度使用').length-1`),1,'one current quota warning per account');
-  assert.match(await read("document.querySelector('#codex-batch-blocked').innerText"),/2.*额度.*仅刷新配额/);
-  assert.equal(await read("document.querySelector('#codex-batch-retry').disabled"),false,'guidance does not change retry authorization');
+  assert.match(await read(`document.querySelector('${pausedCard}').innerText`),/此前额度受限.*刷新配额/);
+  assert.match(await read("document.querySelector('#codex-batch-blocked').innerText"),/2.*发送受限/);
+  assert.match(await read("document.querySelector('#codex-batch-continuation-blocked').innerText"),/2.*额度.*刷新配额/);
+  assert.equal(await read("document.querySelector('#codex-batch-retry').disabled"),true,'restricted members prevent continuing this batch');
   await click('#codex-device-help > summary',"document.querySelector('#codex-device-help').open");
   assert.equal(await read("(() => {const d=document.querySelector('#codex-device-help');return d.querySelector('button').getBoundingClientRect().top>d.querySelector('summary').getBoundingClientRect().bottom})()"),true,'first help action is separated from its summary');
   await click('#codex-sending-help > summary',"document.querySelector('#codex-batch-help').closest('details').open");
@@ -964,23 +978,21 @@ try {
   await bt('screenshot',path.join(root,'disclosure-paused-390.png'));
   await bt('scrollintoview',pausedCard+' .disclosure-body button');
   await bt('screenshot',path.join(root,'disclosure-paused-end-390.png'));
-  assert.deepEqual(await read(`Array.from(document.querySelectorAll('${pausedCard} .account-detail-section > h4'), e=>e.innerText)`),['本次操作','配额观测','历史记录','技术细节','账号管理'],'account details have task-oriented reading groups');
-  assert.match(await read(`document.querySelector('${pausedCard} .account-detail-section:nth-child(4)').innerText`),/quota_exhausted.*HTTP 429/,'current failure category and status remain in technical details');
-  assert.equal(await read(`(() => {const sections=[...document.querySelectorAll('${pausedCard} .account-detail-section')];return sections.every(s=>s.checkVisibility() && s.getBoundingClientRect().right<=innerWidth)})()`),true,'groups remain readable without extra disclosure steps');
+  assert.deepEqual(await read(`Array.from(document.querySelectorAll('${pausedCard} .account-detail-section > h4'), e=>e.innerText)`),['当前状态与操作','配额重置时间与观测依据','账号维护']);
+  assert.match(await readEvidence(pausedCard),/quota_exhausted.*HTTP 429/);
+  assert.equal(await read(`[...document.querySelectorAll('${pausedCard} .account-detail-section')].every(s=>s.checkVisibility() && s.getBoundingClientRect().right<=innerWidth)`),true,'opened disclosure groups remain in view');
   await bt('set','viewport','1440','1000');
   await configure({disclosure:false,quota_failure:true,paused:true});
   await bt('open',url);
   await until('failed quota account',()=>read("document.querySelector('#codex-account-list > :first-child')?.innerText.includes('配额查询失败')"));
   const failedCard='#codex-account-list > :first-child';
   const failureText=await read(`document.querySelector('${failedCard}').innerText`);
-  for (const field of ['配额查询失败','发送仍因此前额度限制暂停','工作区成员额度已耗尽','通道暂停与检查','本次未取得新读数']) assert(failureText.includes(field),'quota failure explanation: '+field);
+  for (const field of ['配额查询失败','发送受限','工作区成员额度已耗尽','通道暂停与检查','本次未取得配额','上次余量','7 天 0%']) assert(failureText.includes(field),'quota failure explanation: '+field);
   assert(!failureText.includes('可仅刷新配额'),'do not recommend disabled refresh');
   await click(failedCard+' details > summary',`document.querySelector('${failedCard} details').open`);
-  const quotaFailureDetails=await read(`document.querySelector('${failedCard} .disclosure-body').innerText`);
-  for (const field of ['最近成功配额观测','100%','RPC -32603','上游 HTTP 401','token_revoked','session expired']) assert(quotaFailureDetails.includes(field),'quota failure evidence: '+field);
-  assert.equal(await read(`Array.from(document.querySelectorAll('${failedCard} button')).find(b=>b.innerText==='仅刷新配额').disabled`),true);
-  fs.writeFileSync(path.join(root,'quota-failure-reading.txt'),failureText+'\n'+quotaFailureDetails);
-  await bt('scrollintoview',failedCard);
+  const quotaFailureDetails=await readEvidence(failedCard);
+  for (const field of ['本次未取得新读数','上次重置时间已过','RPC -32603','上游 HTTP 401','token_revoked','session expired']) assert(quotaFailureDetails.includes(field),'quota failure evidence: '+field);
+  assert.equal(await read(`document.querySelector('${failedCard} [data-reader-state="codex-account:0:refresh"]').disabled`),true);
   await bt('screenshot',path.join(root,'quota-failure-1440.png'));
   await bt('set','viewport','390','844');
   await bt('scrollintoview',failedCard+' .disclosure-body');
@@ -992,7 +1004,7 @@ try {
   await bt('open',url);
   await until('ordinary account list',()=>read(ready));
   await click('#codex-account-list > :first-child details > summary',"document.querySelector('#codex-account-list > :first-child details').open");
-  assert.deepEqual(await read("Array.from(document.querySelectorAll('#codex-account-list > :first-child .account-detail-section > h4'),e=>e.innerText)"),['账号管理'],'empty operation, quota, history and technical groups are omitted');
+  assert.deepEqual(await read("Array.from(document.querySelectorAll('#codex-account-list > :first-child .account-detail-section > h4'),e=>e.innerText)"),['账号维护'],'empty operation, quota, history and technical groups are omitted');
   await click('#codex-account-list > :first-child details > summary',"!document.querySelector('#codex-account-list > :first-child details').open");
   console.log('PASS: account/help disclosures keep their body, action position, warning and retry guidance.');
 
