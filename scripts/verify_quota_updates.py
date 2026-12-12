@@ -111,6 +111,7 @@ def inspect_account(row, settings, now):
             and settled_use(row, observed, after)):
         # Native follow-use is woken only by new activity, not a reset.
         reason = None
+    required_use = after
     if reason == "window_reset":
         after = max(after or 0, reset or 0)
     if live and after is None and any(u.get("usage_pending") for u in tracked):
@@ -126,19 +127,30 @@ def inspect_account(row, settings, now):
         machine = item["machine"]
         clocks[machine] = max(clocks.get(machine, 0), last)
     next_checks = []
-    if reason:
-        for item in updates:
-            if not item.get("eligible") or item.get("native") or not item.get("profile"):
-                continue
-            interval = item.get("interval_seconds")
-            checked = clocks[item["machine"]]
-            if type(interval) is int and interval > 0 and 0 < checked <= now:
-                next_checks.append(checked + interval)
+    due = []
+    for item in updates if live else []:
+        if not item.get("eligible") or item.get("native") or not item.get("profile"):
+            continue
+        interval = item.get("interval_seconds")
+        checked = clocks[item["machine"]]
+        if type(interval) is int and interval > 0 and 0 < checked <= now:
+            next_checks.append(checked + interval)
+            # A fixed selection or a still running task stays enrolled when
+            # the last recorded activity is already covered. A fresh reading
+            # from a peer can cover this interval as well.
+            if (not reason and checked + interval <= now and (periodic(item)
+                    or (item.get("follow_used") and (item.get("coding_tasks") or 0) > 0))
+                    and (observed is None or observed + interval <= now)):
+                due.append(now - interval)
+    if due:
+        reason = "periodic"
+        after = max(due)
     cycle = None
     if reason:
         cycle = ("unverified" if not next_checks else
                  "due" if min(next_checks) <= now else "interval not elapsed")
-    return dict(active=live, managed_interval=cycle, unknown=unknown, required_at=after, pending=reason,
+    return dict(active=live, managed_interval=cycle, unknown=unknown, required_at=required_use,
+                coverage_after=after, pending=reason,
                 observed_at=observed, source=row.get("reading_from") if observed else None,
                 issues=issues, sources=sorted(source_id(item) for item in updates))
 
@@ -174,6 +186,19 @@ def inspect(overview, machines, baseline=None):
         if not any(source == machine and state == failure.get("query_state")
                    for source, state in item["issues"]):
             item["issues"].append([machine, "refresh_error"])
+    # Snapshot data cannot reveal later activity on a disconnected source.
+    for machine in (overview.get("sync") or {}).get("machines", []):
+        if (machine.get("stale") or machine.get("admitted") is False
+                or machine.get("availability") == "unreachable"
+                or machine.get("last_attempt_outcome") in ("failure", "malformed_result")):
+            name = machine["name"]
+            linked = [identity for identity, row in rows.items() if results[identity]["active"]
+                      and (name in row.get("machines", []) or name == row.get("reading_from")
+                           or any(item["machine"] == name for item in row.get("quota_updates", [])))]
+            for identity in linked:
+                results[identity]["issues"].append([name, "sync_unverified"])
+            if not linked and name in machines:
+                unassigned.add(name)
     missing = set(roster)
     outstanding = []
     if baseline is not None:
@@ -191,7 +216,7 @@ def inspect(overview, machines, baseline=None):
             if previous["pending"]:
                 seen = current["observed_at"]
                 if (seen is None or seen <= (previous["observed_at"] or 0)
-                        or not settled_use(rows[identity], seen, previous["required_at"])):
+                        or not settled_use(rows[identity], seen, previous.get("coverage_after", previous["required_at"]))):
                     outstanding.append(identity)
         for identity in baseline["missing"]:
             if identity not in results or not results[identity]["active"]:
@@ -223,12 +248,14 @@ def main():
     if args.json:
         print(json.dumps(report, allow_nan=False, sort_keys=True))
     else:
-        print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use or reset, "
+        print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use, reset or scheduled interval, "
               f"{uncertain} unverified, {affected} with source issues.")
+        if previous and any("sources" not in item for item in previous["accounts"].values()):
+            print("Earlier snapshot lacks source lists. Only member coverage can be compared.")
         if previous:
             print(f"Original updates still outstanding: {len(report['outstanding'])}. Missing or inactive: {len(report['missing'])}.")
         for source in report["unassigned"]:
-            print(source, "unattributed refresh error")
+            print(source, "unverified source")
         for account in report["missing"]:
             print(account[:12], "missing or inactive")
         for account, item in accounts.items():
@@ -236,7 +263,7 @@ def main():
             if item["managed_interval"]:
                 status += " (managed check: " + item["managed_interval"] + ")"
             if account in report["outstanding"]:
-                status += " (original use outstanding)"
+                status += " (original update outstanding)"
             if item["unknown"]:
                 status += " (unverified)"
             failures = ", ".join(f"{machine} {state}" for machine, state in item["issues"])

@@ -39,7 +39,7 @@
         ? "自周一 00:00"
         : "本周";
     }
-    renderQuotaAccounts(data.rate_limits);
+    renderQuotaAccounts(data.rate_limits, {sync:data.sync});
     window.AgentMonitor.refreshQuotaMachineStates?.(data.rate_limits);
     // After the quota table, and guarded: a cached copy of the older HTML has no
     // #range-label, and an unguarded write here would throw before the table,

@@ -40,6 +40,7 @@
     { key: "codex", label: "Codex", pill: "agent-codex", windows: [QUOTA_WINDOW_5H, QUOTA_WINDOW_7D] },
   ];
   let renderedQuotaRateLimits = null;
+  let quotaSourceSync = new Map();
   let codexQuotaReadings = [];
   let codexProfileStateKnown = false;
   let codexOperatorCheckedAt = null;
@@ -822,6 +823,9 @@
       left: Number.isFinite(window.scrollX) ? window.scrollX : 0,
       top: Number.isFinite(window.scrollY) ? window.scrollY : 0,
     };
+    if ("sync" in options) {
+      quotaSourceSync = new Map((options.sync?.machines || []).map(item => [item.name, item]));
+    }
     renderedQuotaRateLimits = rateLimits;
     bindQuotaExplorer();
     const history = qs("#quota-past-accounts");
@@ -3375,13 +3379,24 @@
           ? update.interval_seconds + " 秒" : update.interval_seconds / 60 + " 分钟"));
         if (update.eligibility_error) facts.push(update.eligibility_error);
         if (update.usage_error) facts.push(update.usage_error);
-        if (update.reason) facts.push("已记录的采集情况：" + update.reason);
+        const diagnostic = update.reason && update.query_state !== "skipped";
+        if (update.reason && !diagnostic && !update.eligible) facts.push("已记录的采集情况：" + update.reason);
         if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号停用状态后等候正常采集");
         else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
         else if (update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
         else if (update.eligible) facts.push("轮到本账号时还需核对账号和出口");
         else if (update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
         addDetail(facts.join("；") + "。");
+        if (diagnostic) {
+          const box = document.createElement("details");
+          box.className = "note-disclosure";
+          const title = document.createElement("summary");
+          title.textContent = owner + " · 查看采集诊断原文";
+          const body = document.createElement("p");
+          body.textContent = update.reason;
+          box.append(title, body);
+          details.appendChild(box);
+        }
       }
       const coveredMachines = new Set(updates.map(update => update.machine));
       const missing = (account.machines || []).filter(machine => !coveredMachines.has(machine));
@@ -3431,13 +3446,29 @@
       item.textContent = text;
       details.appendChild(item);
     };
+    const delayed = new Set();
+    if (provider.key === "codex" && !historicalOnly && quotaPresence(account) === "in_use") {
+      const used = updates.filter(item => !item.usage_error && item.disabled !== true
+        && Date.parse(item.last_used_at) <= Date.now()).map(item => item.last_used_at)
+        .sort(compareQuotaTimes).pop();
+      if (used) more("最近记录的使用时间 " + formatDate(used) + "（" + quotaObservationAge(used) + "）");
+      const sources = new Set([...(account.machines || []), account.reading_from, ...updates.map(item => item.machine)]);
+      for (const name of sources) {
+        const source = quotaSourceSync.get(name);
+        if (!source) continue;
+        if (source.stale || source.admitted === false || source.availability === "unreachable"
+            || ["failure", "malformed_result"].includes(source.last_attempt_outcome)) delayed.add(name);
+        if (Date.parse(source.generated_at) <= Date.now())
+          more(name + " 采集时间 " + formatDate(source.generated_at) + "，此后的使用可能还未同步。");
+      }
+    }
     if (observation && !historicalOnly && quotaPresence(account) === "in_use") {
       if (reportRestriction(account) && quotaLimitReason(account)) {
         more(quotaLimitReason(account));
       }
       const pending = usageSinceObservation(updates, observation);
       if (pending) more(pending);
-      else if (updates.some(item => Number.isFinite(Date.parse(item.last_used_at)))
+      else if (!delayed.size && updates.some(item => Number.isFinite(Date.parse(item.last_used_at)))
           && updates.every(item => !item.usage_error && !item.usage_pending
             && [item.last_used_at, item.coverage_required_after].every(time => !time || compareQuotaTimes(time, observation) <= 0))) {
         more("读数已覆盖最近记录的使用");
@@ -3485,6 +3516,7 @@
       const currentWindow = observedAt && QUOTA_COLUMNS.some(spec => quotaUsage(account[spec.used]).known
         && windowRecency(account, spec, Date.now()) === "future");
       const notices = new Set();
+      if (delayed.size) notices.add([...delayed].join("、") + " 同步待核实，余量可能已变");
       if (!historicalOnly && account.account_state === "known") {
         const seen = new Set();
         for (const {update, schedule, notice} of quotaUpdateCycles(account, observedAt)) {
@@ -3802,6 +3834,7 @@
     quotaStateController.abort();
     quotaStateController = new AbortController();
     quotaMachineStates = new Map();
+    quotaSourceSync = new Map();
     quotaMachineReads = new Map();
     quotaMachinePending = new Set();
     quotaStatePending = null;

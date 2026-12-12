@@ -761,6 +761,38 @@ for (const [changed,expected] of [
   if(changed.eligibility_error) assert(opened.includes(changed.eligibility_error));
   for(const text of ['该来源上次有效读数','正常采集间隔 30 分钟','legacy 未提供本轮按使用更新的范围']) assert(opened.includes(text),text);
 }
+for(const [use,visible] of [['2026-10-16T11:59:00Z',true],['invalid',false],['2026-10-17T00:00:00Z',false]]){
+  const sample={...cycleAccount,quota_updates:[{...usageOwner,disabled:false,last_used_at:use}]};
+  ui.renderQuotaAccounts({codex:{accounts:[sample]}});
+  const cell=field(table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used'),'配额更新');
+  assert.equal(cell.children[0].textContent.includes('最近记录的使用时间'),visible);
+}
+for(const stale of [true,false]) {
+  ui.renderQuotaAccounts({codex:{accounts:[cycleAccount]}},{sync:{machines:[
+    {name:"alpha",stale,generated_at:"2026-10-16T11:59:00Z"}]}});
+  const cell=field(table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used'),'配额更新');
+  assert.equal(cell.textContent.includes("同步待核实"),stale);
+  assert(cell.children[0].textContent.includes("alpha 采集时间"));
+}
+{
+  const panel=node("section"), reason="network ".repeat(10)+"x".repeat(4000);
+  const held={...usageOwner,disabled:false,query_state:"paused",eligible:false,reason};
+  ui.appendQuotaSourceFacts(panel,ui.QUOTA_PROVIDERS.find(p=>p.key==="codex"),{...cycleAccount,quota_updates:[held]});
+  const visible=panel.children.filter(n=>n.tagName!=="DETAILS").map(n=>n.textContent).join(" ");
+  assert(visible.includes("按恢复卡处理") && !visible.includes(reason));
+  const more=panel.children.find(n=>n.tagName==="DETAILS");
+  assert(more && !more.open && more.textContent.includes(reason));
+}
+{
+  const historical={...account("history"),presence:"remembered",updated_at:"2026-01-01T00:00:00Z"};
+  ui.renderQuotaAccounts({codex:{accounts:[cycleAccount]},claude:{accounts:[historical]}},
+    {sync:{machines:[{name:"legacy",stale:true}]}});
+  assert(table.textContent.includes("legacy 同步待核实"));
+  ui.removeRenderedAccount("claude","history",historical.updated_at);
+  assert(!ui.quotaSnapshot().claude.accounts.length && table.textContent.includes("legacy 同步待核实"));
+  ui.renderQuotaAccounts({codex:{accounts:[cycleAccount]}},{sync:{machines:[{name:"legacy",stale:false}]}});
+  assert(!table.textContent.includes("legacy 同步待核实"));
+}
 const checkedAt='2026-10-16T11:57:00.123450Z';
 for (const [readAt,checked,change,hasLater] of [
   ['2026-10-16T11:57:00.123451Z',checkedAt,{},true],

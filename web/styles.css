@@ -1070,6 +1070,8 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
 .collection-main .sync-machine details { margin: var(--sp-3) 0 0; }
 .collection-main .cost-scope, .collection-main #spend-coverage { margin: var(--sp-3) 0 0; font-size: 13px; }
 .collection-main #sync-summary { margin-bottom: 0; }
+#quota-source-details { overflow-wrap: anywhere; }
+#quota-source-details .note-disclosure p { white-space: pre-wrap; }
 .collection-main #quota-source-details > button { margin: 0 var(--sp-3) var(--sp-3) 0; }
 .collection-main .quota-event { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-5); margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--line); color: var(--ink); white-space: normal; }
 .collection-main .quota-auto-followup { margin-top: var(--sp-4); }

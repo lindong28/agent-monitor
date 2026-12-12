@@ -141,6 +141,49 @@ class QuotaResultsTests(unittest.TestCase):
             row["quota_updates"][0].update(running_tasks=0, eligible=False)
             self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
 
+    def test_due_periodic_query_and_supported_exemptions(self):
+        for policy in (dict(fixed=True), dict(follow_running=True, running_tasks=1),
+                       dict(follow_used=True, coding_tasks=1)):
+            row = account("member", 9000, 10000)
+            update = row["quota_updates"][0]
+            update.update(usage_pending=False, attempted_at=stamp(9000), interval_seconds=3600, **policy)
+            for state in ("pending", "succeeded"):
+                update["query_state"] = state
+                before = check(row)
+                item = before["accounts"][verify.key(row)]
+                self.assertEqual((item["pending"], item["managed_interval"]), ("periodic", "due"))
+                self.assertGreater(item["observed_at"], item["required_at"])
+                self.assertGreater(item["coverage_after"], item["observed_at"])
+            for change in (dict(eligible=False), dict(native=True, profile=None),
+                           dict(skip_checked_at=stamp(60))):
+                row["quota_updates"] = [dict(update, **change)]
+                self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
+            row["quota_updates"] = [update]
+            row["reading_from"] = "peer"
+            row["quota_observation"]["observed_at"] = stamp(5000)
+            self.assertTrue(check(row, baseline=before)["outstanding"])
+            row["quota_observation"]["observed_at"] = stamp(65)
+            result = check(row, baseline=before)
+            self.assertFalse(result["outstanding"])
+            self.assertIsNone(result["accounts"][verify.key(row)]["pending"])
+
+    def test_disconnected_machine_with_cached_success_needs_verification(self):
+        row = account("member", 300, 400)
+        machine = dict(name="laptop", declared=True, admitted=True, stale=False,
+                       last_attempt_outcome="success", availability="reachable")
+        overview = {"rate_limits": {"codex": {"accounts": [row]}}, "sync": {"machines": [machine]}}
+        with patch.object(verify, "read", return_value=overview), \
+                patch("sys.argv", ["verify_quota_updates.py"]), patch("builtins.print"):
+            self.assertEqual(verify.main(), 0)
+            machine["stale"] = True
+            self.assertEqual(verify.main(), 1)
+            machine.update(stale=False, availability="unreachable")
+            self.assertEqual(verify.main(), 1)
+            machine.update(name="legacy")
+            self.assertEqual(verify.main(), 0)
+            row.update(machines=["laptop", "legacy"], reading_from="legacy")
+            self.assertEqual(verify.main(), 1)
+
     def test_fixed_reset_without_use_and_disappearing_source(self):
         row = account("member", 8000)
         update = row["quota_updates"][0]
