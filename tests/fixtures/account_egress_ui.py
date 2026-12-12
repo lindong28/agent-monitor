@@ -366,6 +366,9 @@ def main():
                 response = {'accountId': account['account_id'], 'rateLimits': {
                     'primary': {'windowDurationMins': 300, 'usedPercent': 7},
                     'secondary': {'windowDurationMins': 10080, 'usedPercent': 17, 'resetsAt': int((now + timedelta(days=7)).timestamp())}}}
+                # Profile 1 keeps an unknown reset, the other refreshes verify both windows.
+                if account['id'] != '1':
+                    response['rateLimits']['primary']['resetsAt'] = int((now + timedelta(hours=3)).timestamp())
                 if account['id'] == '0':
                     response['rateLimitResetCredits'] = {'availableCount': 3, 'credits': None}
                 account['operation'] = dict(id='refresh-' + str(len(state['refreshes'])), refresh_only=True, stage='succeeded',

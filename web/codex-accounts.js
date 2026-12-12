@@ -237,14 +237,17 @@ export function init({ autoLoad = true } = {}) {
   let batch = null;
   let quotaBatch = null;
   let upstreamPause = null;
+  let sharedStatus = null;
+  let sharedRead = null;
   let unavailable = [];
   let selectedIds = new Set();
   const openBatchQuery = window.location?.hash === "#account-query";
   let openChannelStatus = window.location?.hash === "#codex-recovery-history";
-  let batchMode = openBatchQuery;
   const searchInput = root.querySelector("#codex-account-search");
   const stateFilter = root.querySelector("#codex-account-filter");
-  const batchToggle = root.querySelector("#codex-batch-mode");
+  const selectAll = root.querySelector("#codex-select-all");
+  const selectNone = root.querySelector("#codex-select-none");
+  const selectOnly = root.querySelector("#codex-select-only");
   const draftNotice = root.querySelector("#codex-account-draft-status");
   const draftKey = "agent-monitor:account-draft:v1";
   let draft = null;
@@ -262,7 +265,7 @@ export function init({ autoLoad = true } = {}) {
   }
   try {
     const value = JSON.parse(window.sessionStorage?.getItem(draftKey) || "null");
-    if (value && typeof value.search === "string" && ["all", "login", "restricted", "busy", "disabled"].includes(value.filter)
+    if (value && typeof value.search === "string" && ["all", "enabled", "picked", "login", "restricted", "busy", "disabled"].includes(value.filter)
         && typeof value.batchMode === "boolean" && Array.isArray(value.selected) && value.selected.every(completeIdentity)) {
       draft = value;
     }
@@ -275,7 +278,7 @@ export function init({ autoLoad = true } = {}) {
     try {
       if (!window.sessionStorage) throw new Error("Browser storage unavailable");
       window.sessionStorage.setItem(draftKey, JSON.stringify({search: searchInput?.value || "",
-        filter: stateFilter?.value || "all", batchMode, selected}));
+        filter: stateFilter?.value || "all", batchMode: selected.length > 0, selected}));
       draftFeedback(false);
     } catch (_) {
       // A failed replacement must not silently revive a previously cancelled choice.
@@ -355,11 +358,9 @@ export function init({ autoLoad = true } = {}) {
       if (draft) {
         if (searchInput) searchInput.value = draft.search;
         if (stateFilter) stateFilter.value = draft.filter;
-        batchMode = batchMode || draft.batchMode;
         selectedBindings = new Map(draft.selected.map(a => [a.id, identity(a)]));
         selectedIds = new Set(draft.batchMode ? selectedBindings.keys() : []);
         draft = null;
-        renderBatchMode();
       }
       selectedIds = new Set([...selectedIds].filter(id => accounts.some(a => a.id === id
         && a.eligible !== false && !a.disabled && (!selectedBindings.has(id) || selectedBindings.get(id) === identity(a)))));
@@ -459,6 +460,7 @@ export function init({ autoLoad = true } = {}) {
       }
     }
     summary.textContent = totals.join(" · ");
+    summary.hidden = !accounts.some(a => a.busy) && !quotaBatch?.items?.some(i => queryResult(i) !== "succeeded");
   }
 
   function updateRefreshAllButton() {
@@ -466,13 +468,20 @@ export function init({ autoLoad = true } = {}) {
     const available = targets.filter(account => selectedIds?.has(account.id) && !accountRefreshBlocked(account));
     if (refreshSelected) {
       refreshSelected.disabled = refreshingAll || actions.busy || !available.length || Boolean(upstreamPause) || accounts.some(account => account.busy);
-      refreshSelected.textContent = refreshingAll ? "正在提交配额查询…" : `刷新所选配额（${available.length}）`;
+      refreshSelected.textContent = refreshingAll ? "正在提交配额查询…"
+        : selectedIds.size ? `刷新配额（${available.length}）` : "刷新配额";
+    }
+    const exclusions = root.querySelector("#codex-refresh-exclusions");
+    if (exclusions) {
+      const skipped = selectedIds.size - available.length;
+      exclusions.hidden = !skipped || Boolean(upstreamPause);
+      exclusions.textContent = skipped ? `所选中有 ${skipped} 个账号不参与刷新，可在“核对已选账号”中查看。` : "";
     }
     const pending = pendingQuotaAccounts();
     if (quotaRetry) {
       quotaRetry.hidden = !quotaBatch || !pending.length;
       quotaRetry.disabled = refreshingAll || actions.busy || Boolean(upstreamPause) || accounts.some(a => a.busy);
-      quotaRetry.textContent = `继续未完成的 ${pending.length} 个账号配额查询`;
+      quotaRetry.textContent = `继续上批未完成的 ${pending.length} 个配额查询`;
     }
     if (quotaStatus) {
       quotaStatus.hidden = !quotaBatch;
@@ -518,7 +527,7 @@ export function init({ autoLoad = true } = {}) {
     // Reuse the saved overview during one-second operation polls. Its optional
     // read must never delay local account status, actions or their confirmations.
     if (readOverview !== false) readOverviewQuota();
-    loading = readSnapshot().then(ok => {
+    loading = readSnapshot(readOverview !== false).then(ok => {
       loading = null;
       if (reloadPending) { reloadPending = false; return load(); }
       schedule();
@@ -527,14 +536,40 @@ export function init({ autoLoad = true } = {}) {
     return loading;
   }
 
-  async function readSnapshot() {
+  async function readSharedStatus() {
+    sharedRead?.abort();
+    sharedStatus = null;
+    if (!upstreamPause?.id || upstreamPause.id === "unreadable" || !managementMachine) return;
+    const attempt = sharedRead = new AbortController();
+    const timer = setTimeout(() => attempt.abort(), 20000);
+    try {
+      const response = await fetch("/api/quota-recovery?machine=self&summary=1", {
+        method: "GET", headers: {"X-Agent-Monitor":"action"}, signal: attempt.signal,
+      });
+      const value = response.ok ? await response.json() : null;
+      if (!attempt.signal.aborted && current()) sharedStatus = value;
+    } catch (_) {
+      // The local pause remains in force even if the next check can't be read.
+    } finally {
+      clearTimeout(timer);
+      if (current() && sharedRead === attempt) renderPause();
+    }
+  }
+
+  async function readSnapshot(readStatus) {
     try {
       const [data] = await Promise.all([request(), window.AgentMonitor.ensureTimezone()]);
       if (!current()) return;
+      const changed = data.upstream_pause?.id !== upstreamPause?.id;
+      if (changed || readStatus) sharedStatus = null;
       update(data);
+      if (changed || readStatus) readSharedStatus();
       return true;
     } catch (error) {
       if (current() && error.name !== "AbortError") {
+        sharedRead?.abort();
+        sharedStatus = null;
+        renderPause();
         recoveryBody?.querySelector(".quota-recovery-panel")?.setRecoveryAccount?.(null);
         const count = root.querySelector("#codex-account-count");
         if (count) count.textContent = hasSnapshot ? "更新失败，显示上次记录" : "账号读取失败";
@@ -583,8 +618,8 @@ export function init({ autoLoad = true } = {}) {
     const account = accounts.find(value => value.id === id);
     if (action === "repair-login") { openRecovery(true, account); return; }
     if (action === "set-disabled" && !window.confirm(account?.disabled
-      ? `重新启用 ${account.email}？仅改变此账号在 ${managementMachine || "账号管理服务"} 的停用状态；其他限制保留，不会自动查询、登录或发送。`
-      : `停用 ${account.email}？此账号将从 ${managementMachine || "账号管理服务"} 的查询、登录和发送中排除，已有身份、登录态与配额记录保留。`)) return;
+      ? `重新启用 ${rosterName(account)}？仅改变此账号在 ${managementMachine || "账号管理服务"} 的停用状态。其他限制保留，不会自动查询、登录或发送。`
+      : `停用 ${rosterName(account)}？此账号将从 ${managementMachine || "账号管理服务"} 的查询、登录和发送中排除，已有身份、登录态与配额记录保留。`)) return;
     if (action === "attribute-account-pause" && !window.confirm(`我已确认本次暂停仅属于 ${account.email} 的账号问题。\n暂停：${upstreamPause?.id}\n失败操作：${account?.operation?.id}\n\n将本次共享暂停归属到此账号，保留此账号的保护及其他限制，允许其他账号另行查询。这不证明认证、网络或服务已恢复，不发起任何请求。`)) return;
     if (action === "resume" && !window.confirm("我已核对此账号已记录的失败信息、账号状态及服务端要求，确认解除此账号的本地限制。\n\n这不证明上游已恢复；不会自动登录、查询或发送。额度限制和账号管理通道暂停仍保留。")) return;
     if (action === "release-rate-limit" && !window.confirm("仅解除此账号在本页的限流暂停，不会发送消息或查询配额。\n\n这不证明服务端限流已解除；请按服务端指引等待后再尝试。认证和额度限制仍会保留。")) return;
@@ -620,16 +655,35 @@ export function init({ autoLoad = true } = {}) {
     button.disabled = true;
     notice.textContent = action === "forget-login" ? "正在清除本页保存的登录态…" : "正在提交操作…";
     try {
-      await request(action, { id, ...(["resume", "set-disabled", "attribute-account-pause"].includes(action) ? {operation_id: account?.operation?.id} : {}),
+      const receipt = await request(action, { id, ...(["resume", "set-disabled", "attribute-account-pause"].includes(action) ? {operation_id: account?.operation?.id} : {}),
         ...(action === "set-disabled" ? {disabled: !account?.disabled} : {}),
         ...(action === "attribute-account-pause" ? {pause_id: upstreamPause?.id} : {}) });
       if (!current()) return;
       notice.textContent = action === "cancel" ? "正在取消；已发出的消息无法撤回。" : "";
-      await load();
-      if (current() && action === "resume") notice.textContent = "此账号的本地限制已解除，未发出上游请求。账号管理通道暂停和已记录的失败信息保留；后续操作需重新点击。";
-      if (current() && action === "set-disabled") {
-        const updated = accounts.find(value => value.id === id);
-        if (updated) notice.textContent = accountToggleNotice(updated);
+      const reloaded = await load();
+      if (!current()) return;
+      if (!reloaded) {
+        // The switch writes one profile. A failed list read must not turn
+        // a valid acknowledgement into a success notice for the old value.
+        if (action === "set-disabled" && receipt && identity(receipt) === identity(account)
+            && Boolean(receipt.disabled) !== Boolean(account.disabled)
+            && accounts.some(value => identity(value) === identity(receipt))) {
+          const problem = notice.textContent || "列表未更新，请更新账号状态。";
+          // Eligibility comes from the login roster, never from the toggle.
+          accounts = accounts.map(value => identity(value) === identity(receipt)
+            ? {...receipt, eligible:value.eligible} : value);
+          if (receipt.disabled) selectedIds.delete(id);
+          render();
+          saveDraft();
+          notice.textContent = accountToggleNotice(receipt) + " " + problem;
+        }
+        return;
+      }
+      if (action === "resume") notice.textContent = "此账号的本地限制已解除，未发出上游请求。账号管理通道暂停和已记录的失败信息保留；后续操作需重新点击。";
+      if (action === "set-disabled") {
+        const updated = accounts.find(value => identity(value) === identity(account));
+        notice.textContent = updated && Boolean(updated.disabled) !== Boolean(account.disabled)
+          ? accountToggleNotice(updated) : "账号或启停状态已变化，请核对当前列表。";
       }
     } catch (error) {
       if (current() && error.name !== "AbortError") notice.textContent = error.message;
@@ -656,7 +710,7 @@ export function init({ autoLoad = true } = {}) {
       link.href = op.browser_authorization_url;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      container.append(link, element("p", `请在原配对设备上用 ${account.email} 和原工作区完成登录。若浏览器仍在等待，请返回这张卡片核对当前出口。`, "quota-scope"));
+      container.append(link, element("p", `请在原配对设备上用 ${account.email} 和原工作区完成登录。若浏览器仍在等待，请返回此账号核对当前出口。`, "quota-scope"));
     }
     if (op.browser_confirmation_required) {
       const confirm = element("button", "确认原设备出口并继续", actionClass);
@@ -701,7 +755,7 @@ export function init({ autoLoad = true } = {}) {
 
   function renderPause() {
     if (!current()) return;
-    renderAccountPause(upstreamPause, window.AgentMonitor.codexPauseTarget?.(upstreamPause?.id), pauseControls);
+    renderAccountPause(upstreamPause, sharedStatus, pauseControls, managementMachine, accounts);
     const panel = recoveryBody?.querySelector(".quota-recovery-panel");
     if (panel) {
       const selected = accounts.find(account => account.id === recoveryAccountId);
@@ -762,8 +816,7 @@ export function init({ autoLoad = true } = {}) {
           if (original && original.eligible !== false && openAccount(original.id, true)) return;
           return "原账号已移除或身份已变化，请在账号列表核对当前账号。";
         }
-        if ((quotaBatch?.id ?? null) !== batchId) return "配额查询批次已变化，请在「核对最近结果」中查看当前批次。";
-        setBatchMode(true);
+        if ((quotaBatch?.id ?? null) !== batchId) return "配额查询批次已变化，请在「批次记录」中查看当前批次。";
         if (quotaBatch && (quotaRetry.hidden || quotaRetry.disabled)) {
           operationHistory.open = true;
           quotaStatus.scrollIntoView({block: "center"});
@@ -787,7 +840,13 @@ export function init({ autoLoad = true } = {}) {
     if (summary) summary.textContent = selectedId ? "查看此账号的登录修复" : upstreamPause ? "查看通道暂停与检查" : "查看最近恢复记录";
     if (scroll) panel?.scrollIntoView({block: "nearest"});
   }
-  pauseControls.pauseRecovery?.addEventListener("click", () => openRecovery());
+  pauseControls.pauseRecovery?.addEventListener("click", () => {
+    // A shared check can involve another profile. Remember where to return,
+    // without changing the target the server resolves for the shared pause.
+    const open = Array.from(list.children).filter(card => !card.hidden && card.querySelector("details")?.open);
+    const account = open.length === 1 && accounts.find(a => a.id === open[0].dataset.id);
+    openRecovery(true, null, account ? {account} : null);
+  });
   recoveryHistory?.addEventListener("toggle", () => {
     if (recoveryHistory.open && recoveryBody && !recoveryBody.querySelector(".quota-recovery-panel")) openRecovery();
   });
@@ -798,12 +857,20 @@ export function init({ autoLoad = true } = {}) {
   batchNext.addEventListener("click", () => actions.performBatch("batch-start"));
   batchRetry.addEventListener("click", () => actions.performBatch("batch-retry"));
   egressPreview?.addEventListener("click", actions.preview);
-  root.querySelector("#codex-select-all").addEventListener("click", () => {
-    selectedIds = new Set(accounts.filter(a => a.eligible !== false && !a.disabled && matchesAccount(a)).map(a => a.id));
+  function selectable(account) { return account.eligible !== false && !account.disabled; }
+  selectAll.addEventListener("change", () => {
+    for (const account of accounts.filter(a => selectable(a) && matchesAccount(a))) {
+      if (selectAll.checked) selectedIds.add(account.id); else selectedIds.delete(account.id);
+    }
     render();
     saveDraft();
   });
-  root.querySelector("#codex-select-none").addEventListener("click", () => {
+  selectOnly?.addEventListener("click", () => {
+    selectedIds = new Set(accounts.filter(a => selectable(a) && matchesAccount(a)).map(a => a.id));
+    render();
+    saveDraft();
+  });
+  selectNone.addEventListener("click", () => {
     selectedIds.clear();
     render();
     saveDraft();
@@ -815,6 +882,7 @@ export function init({ autoLoad = true } = {}) {
     const query = (searchInput?.value || "").trim().toLowerCase();
     const state = stateFilter?.value || "all";
     const matchesState = state === "all" || state === "login" && accountNeedsLogin(account)
+      || state === "enabled" && selectable(account) || state === "picked" && selectedIds.has(account.id)
       || state === "restricted" && (Boolean(account.account_quota_pause) || Object.keys(account.restrictions || {}).length > 0)
       || state === "busy" && account.busy || state === "disabled" && account.disabled;
     return matchesState && `${account.email} ${account.account_id || ""}`.toLowerCase().includes(query);
@@ -833,7 +901,7 @@ export function init({ autoLoad = true } = {}) {
   let selectionAbove = false;
   const selectionObserver = returnSelection && window.IntersectionObserver && new window.IntersectionObserver(([entry]) => {
     selectionAbove = entry.boundingClientRect.bottom < 0;
-    returnSelection.hidden = !selectionAbove || !batchMode || !selectedIds.size;
+    returnSelection.hidden = !selectionAbove || !selectedIds.size;
   });
   selectionObserver?.observe(root.querySelector("#account-query"));
   returnSelection?.addEventListener("click", () => {
@@ -864,8 +932,7 @@ export function init({ autoLoad = true } = {}) {
         render();
         saveDraft();
         const next = roster.children[position] || roster.children[position - 1];
-        const selectAll = root.querySelector("#codex-select-all");
-        (next?.querySelector("button") || (selectAll.disabled ? batchToggle : selectAll)).focus();
+        (next?.querySelector("button") || (selectAll.disabled ? searchInput : selectAll)).focus();
       });
       row.append(element("span", name));
       if (notes.length) row.append(element("span", notes.join(" · "), "account-check"));
@@ -877,34 +944,38 @@ export function init({ autoLoad = true } = {}) {
 
   function filterAccounts() {
     let visible = 0, selectedOutside = 0;
-    const enabledCards = [];
+    let selectableCount = 0;
+    const byId = new Map(accounts.map(account => [account.id, account]));
     for (const card of list.children) {
-      const account = accounts.find(account => account.id === card.dataset.id);
+      const account = byId.get(card.dataset.id);
       if (!account) continue;
       card.hidden = !matchesAccount(account);
       if (card.hidden && selectedIds.has(account.id)) selectedOutside++;
       if (!card.hidden) visible++;
-      if (!card.hidden && !account.disabled && account.eligible !== false) enabledCards.push(card);
-      const checkbox = card.querySelector(".codex-select-account");
-      if (checkbox) checkbox.hidden = !batchMode;
+      if (!card.hidden && selectable(account)) selectableCount++;
     }
-    const eligible = accounts.filter(account => account.eligible !== false && !account.disabled);
-    root.querySelector("#codex-select-all").disabled = !eligible.some(matchesAccount);
-    root.querySelector("#codex-select-none").disabled = !selectedIds.size;
+    const eligible = accounts.filter(selectable);
+    const selectedHere = selectedIds.size - selectedOutside;
+    selectAll.disabled = !selectableCount;
+    selectAll.checked = selectableCount > 0 && selectedHere === selectableCount;
+    selectAll.indeterminate = selectedHere > 0 && !selectAll.checked;
+    selectNone.hidden = !selectedIds.size;
+    if (selectOnly) selectOnly.hidden = !selectedOutside || !selectableCount;
+    const columns = root.querySelector("#codex-account-columns");
+    if (columns) columns.hidden = !visible;
+    const selectableLabel = root.querySelector("#codex-selectable");
+    if (selectableLabel) selectableLabel.textContent = `账号 · 可选 ${selectableCount}`;
     const selection = root.querySelector("#codex-selection-count");
-    if (selection) selection.textContent = `已选 ${selectedIds.size} / ${eligible.length} 个账号${selectedOutside ? `（筛选外 ${selectedOutside} 个）` : ""}`;
+    if (selection) selection.textContent = selectedIds.size
+      ? `已选 ${selectedIds.size} / ${eligible.length}${selectedOutside ? `（筛选外 ${selectedOutside} 个）` : ""}` : "未选账号";
     if (returnSelection) {
       returnSelection.textContent = `核对并操作已选 ${selectedIds.size} 个账号${selectedOutside ? "（筛选外 " + selectedOutside + " 个）" : ""} ↑`;
-      returnSelection.hidden = !selectionAbove || !batchMode || !selectedIds.size;
+      returnSelection.hidden = !selectionAbove || !selectedIds.size;
     }
     renderSelection();
     const count = root.querySelector("#codex-account-count");
-    if (count) count.textContent = `显示 ${visible} / ${accounts.length} 个账号`;
-    const commonWindow = root.querySelector("#codex-common-window");
-    if (commonWindow) {
-      commonWindow.hidden = enabledCards.length < 2 || !enabledCards.every(card => card.dataset.fiveHourMissing === "true");
-      list.dataset.commonWindow = String(!commonWindow.hidden);
-    }
+    if (count) count.textContent = visible === accounts.length
+      ? `${accounts.filter(a => !a.disabled).length} / ${accounts.length} 启用` : `匹配 ${visible} / ${accounts.length} 个账号`;
     const clear = root.querySelector("#codex-clear-filters");
     if (clear) clear.hidden = !searchInput?.value && (!stateFilter || stateFilter.value === "all");
     const empty = root.querySelector("#codex-account-empty");
@@ -919,21 +990,7 @@ export function init({ autoLoad = true } = {}) {
   });
   searchInput?.addEventListener("input", () => { filterAccounts(); saveDraft(); });
   stateFilter?.addEventListener("change", () => { filterAccounts(); saveDraft(); });
-  function renderBatchMode() {
-    root.querySelector("#codex-batch-panel").hidden = !batchMode;
-    batchToggle?.setAttribute("aria-expanded", String(batchMode));
-    if (batchToggle) batchToggle.textContent = batchMode ? "结束选择" : "批量操作";
-  }
-  function setBatchMode(value) {
-    batchMode = value;
-    renderBatchMode();
-    if (!batchMode) { selectedIds.clear(); render(); }
-    else filterAccounts();
-    saveDraft();
-  }
-  batchToggle?.addEventListener("click", () => setBatchMode(!batchMode));
   if (openBatchQuery) {
-    renderBatchMode();
     root.querySelector("#account-query")?.scrollIntoView({block: "nearest"});
   }
 
@@ -969,10 +1026,8 @@ export function init({ autoLoad = true } = {}) {
       const expired = expiredQuotaWindows(latestReading);
       const currentWindow = [latestReading?.five_hour_resets_at, latestReading?.seven_day_resets_at]
         .some(reset => window.AgentMonitor.quotaResetState(reset, Date.now()) === "future");
-      const duplicateEmail = accounts.some((other) => other.id !== account.id && other.email.toLowerCase() === account.email.toLowerCase());
-      const observedAge = latestReading && window.AgentMonitor.quotaObservationAge(latestReading.observed_at);
-      const signature = JSON.stringify([account, batchItem, display, resetLabel, fiveHourReset, expired, duplicateEmail, observedAge,
-        actions.busy, upstreamPause, accounts.some(a => a.busy)]);
+      const signature = JSON.stringify([account, batch?.id, batchItem, display, resetLabel, fiveHourReset, expired,
+        expiredQuotaHold(account), actions.busy, upstreamPause, accounts.some(a => a.busy)]);
       const old = existing.get(account.id);
       existing.delete(account.id);
       if (old?.dataset.signature === signature) {
@@ -986,92 +1041,112 @@ export function init({ autoLoad = true } = {}) {
       card.dataset.signature = signature;
       const op = account.operation;
       const loginRequired = accountNeedsLogin(account);
-      const heading = element("div", undefined, "codex-account-heading");
-      const tone = account.disabled ? "bad" : op?.stage === "succeeded" ? "ok"
-        : ["failed", "interrupted"].includes(op?.stage) ? "bad"
-        : ["partial", "login", "login_queued"].includes(op?.stage) ? "warn"
-        : account.busy ? "info" : "identity";
-      const operationLabel = account.disabled ? "已停用" : !account.busy && loginRequired && account.has_credentials
-        ? "需要重新登录" : !account.busy && loginRequired ? "需要登录" : op?.failure?.category === "needsLogin"
-        ? "需要重新登录" : op?.stage === "succeeded" ? ""
-        : op?.failure?.category === "needsReauth"
-        ? "配额认证被拒绝"
-        : op?.refresh_only && op.stage === "failed"
-        ? (op.failure?.category === "locallyPaused" ? "配额查询未执行" : "配额查询失败")
-        : op ? sendResultLabel(op) : "";
-      heading.append(element("strong", account.email));
-      if (operationLabel) heading.append(element("span", operationLabel, "status-pill " + tone));
-      if (account.eligible !== false) {
-        const label = element("label", undefined, "codex-select-account");
-        const checkbox = element("input");
-        checkbox.type = "checkbox";
-        checkbox.disabled = Boolean(account.disabled);
-        checkbox.checked = selectedIds.has(account.id);
-        checkbox.setAttribute("aria-label", `选择 ${account.email}（${account.account_id}）`);
-        checkbox.addEventListener("change", () => {
-          if (checkbox.checked) selectedIds.add(account.id); else selectedIds.delete(account.id);
-          renderBatch();
-          updateRefreshAllButton();
-          filterAccounts();
-          saveDraft();
-        });
-        label.append(checkbox);
-        heading.prepend(label);
+      const label = element("label", undefined, "codex-select-account");
+      const checkbox = element("input");
+      checkbox.type = "checkbox";
+      checkbox.disabled = !selectable(account);
+      checkbox.checked = selectedIds.has(account.id);
+      checkbox.dataset.readerState = `codex-account:${account.id}:select`;
+      checkbox.setAttribute("aria-label", `选择 ${account.email}（${account.account_id || "工作区未知"}）`);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selectedIds.add(account.id); else selectedIds.delete(account.id);
+        renderBatch();
+        updateRefreshAllButton();
+        filterAccounts();
+        saveDraft();
+      });
+      label.append(checkbox);
+      card.append(label);
+
+      const details = element("details", undefined, "note-disclosure");
+      details.id = `codex-profile-${account.id}`;
+      const heading = element("summary", undefined, "codex-account-heading");
+      const name = element("span", account.email, "account-name");
+      const workspace = element("span", account.account_id || "工作区未知", "codex-workspace");
+      const result = element("span", undefined, "account-last-result");
+      const flags = element("span", undefined, "account-flags");
+      heading.append(name, workspace, result);
+      details.append(heading);
+      const detailBody = element("div", undefined, "disclosure-body");
+      const currentDetail = element("section", undefined, "account-detail-section");
+      const quotaDetail = element("section", undefined, "account-detail-section");
+      const historyDetail = element("section", undefined, "account-detail-section");
+      const technicalDetail = element("section", undefined, "account-detail-section");
+      const managementDetail = element("section", undefined, "account-detail-section");
+
+      if (new URLSearchParams(window.location?.search || "").get("profile") === account.id) {
+        card.dataset.located = "true";
+        flags.append(element("span", "当前账号", "status-pill info"));
       }
-      if (new URLSearchParams(window.location?.search || "").get('profile') === account.id) {
-        card.dataset.located = 'true';
-        heading.append(element('span', '当前账号', 'codex-batch-result'));
+      if (account.eligible === false) flags.append(element("span", "已移出登录记录", "status-pill warn"));
+      if (account.disabled) {
+        flags.append(element("span", "已停用", "status-pill bad"));
+        currentDetail.append(element("p", "已跳过查询、登录和发送，历史记录保留。", "quota-scope"));
       }
-      card.append(heading);
-      if (account.disabled) card.append(element("p", "已跳过查询、登录和发送；历史记录保留。", "quota-scope"));
+      if (account.busy) {
+        flags.append(element("span", STAGES[op?.stage] || "操作中", "status-pill info"));
+      } else if (op?.refresh_only && op.stage === "failed") {
+        const message = op.failure?.category === "locallyPaused" ? "配额查询未执行" : "配额查询失败";
+        flags.append(element("span", message, "status-pill bad"));
+      } else if (op?.refresh_only && ["cancelled", "interrupted"].includes(op.stage)) {
+        flags.append(element("span", "配额查询未完成", "status-pill warn"));
+      } else if (op?.stage === "partial") {
+        flags.append(element("span", "配额待确认", "status-pill warn"));
+      } else if (op?.login_only && op.stage === "failed") {
+        flags.append(element("span", "登录失败", "status-pill bad"));
+      }
       const restrictionDetails = account.restriction_messages
         ? Object.entries(account.restriction_messages).map(([key, detail]) => key === "quota" ? quotaHoldMessage(account, upstreamPause) : detail)
         : account.restriction_details || [];
-      if (account.restrictions?.quota) {
-        const next = upstreamPause ? "请先查看本页的通道暂停与检查。"
-          : accountRefreshBlocked(account) ? "请先处理此账号的其他限制，再刷新配额。"
-          : "请点击「刷新配额」检查是否恢复；确认可用后再发送。";
-        card.append(element("p", expiredQuotaHold(account) && !upstreamPause && !accountRefreshBlocked(account)
-          ? "上次配额窗口已过，可发起发送；发送前将查询当前配额，确认可用后发送。"
-          : `${expired.length && !currentWindow ? "上次配额窗口已过，当前额度待复查。" : "此前额度受限，发送已暂停。"}${next}`, "quota-scope account-send-guidance"));
-      }
-      if (op?.failure?.category === "locallyPaused" && op.failure.stage === "queued" && !op.refresh_only && !op.login_only && op.message_status === "not_sent") {
-        card.append(element("p", "本次未发送：被已有的本地限制拦截，未查询新配额。", "quota-scope"));
-      }
-      if (restrictionDetails.length) heading.append(element("span", (accountNeedsLogin(account) || account.restrictions?.authentication) ? "登录态不可用" : account.restrictions?.quota ? (expiredQuotaHold(account) ? "发送前复查" : "发送受限") : "账号有限制", "codex-batch-result"));
-      const last = op?.refresh_only || op?.login_only ? batchItem?.operation || account.batch_result : op;
-      if (op?.login_only || (op?.refresh_only && op.stage !== "succeeded")) {
-        card.append(element("p", `最近${op.login_only ? "登录" : "配额查询"}：${sendResultLabel(op)} · ${timestamp(op.started_at)}`, "quota-scope"));
-      }
-      if (last) {
-        const result = account.busy && last === op && last.message_status !== "succeeded"
-          ? sendResultLabel(last)
-          : last.message_status === "succeeded" && last.stage !== "succeeded"
-          ? `发送成功 · ${sendResultLabel(last)}`
-          : ["unknown", "failed"].includes(last.message_status) ? MESSAGE_STATUS[last.message_status] : sendResultLabel(last);
-        card.append(element("p", `${last === op ? "最近发送" : "批次发送"}：${result} · ${timestamp(last.started_at)}`, "quota-scope account-last-result"));
-      }
-      const details = element("details", undefined, "note-disclosure");
-      details.append(element("summary", "详情与维护"));
-      const detailBody = element("div", undefined, "disclosure-body");
-      const currentDetail = element("section", undefined, "account-detail-section");
       for (const detail of restrictionDetails) currentDetail.append(element("p", detail, "quota-scope"));
       if (loginRequired && !account.has_credentials) currentDetail.append(element("p", "登录态：需要官方授权", "quota-scope"));
-      const quotaDetail = element("section", undefined, "account-detail-section");
-      const historyDetail = element("section", undefined, "account-detail-section");
-      if ((op?.refresh_only || op?.login_only) && op.stage === "succeeded") historyDetail.append(element("p", `最近${op.login_only ? "登录" : "配额查询"}：已完成 · ${timestamp(op.recovery_pause_id ? op.after?.observed_at : op.started_at)}`, "quota-scope"));
-      const technicalDetail = element("section", undefined, "account-detail-section");
-      const managementDetail = element("section", undefined, "account-detail-section");
-      if (account.eligible === false) card.append(element("p", "已不在当前登录记录中；保留本轮结果，不纳入下一轮或继续发送。", "quota-scope"));
-      if (account.account_id) (duplicateEmail ? card : managementDetail).append(element("p", `工作区：${account.account_id}`, "quota-scope codex-workspace"));
-
-      if (batchItem) {
-        const result = element("span", `本批：${MESSAGE_STATUS[batchItem.operation?.message_status || "not_sent"]}`, "codex-batch-result");
-        const attention = account.busy || ["unknown", "failed"].includes(batchItem.operation?.message_status);
-        (attention ? heading : historyDetail).append(result);
+      if (account.account_quota_pause) {
+        flags.append(element("span", "此账号配额查询已暂停", "status-pill warn"));
+      } else if (!account.busy && loginRequired) {
+        flags.append(element("span", account.has_credentials ? "需要重新登录" : "需要登录", "status-pill warn"));
+      } else if (account.restrictions?.authentication || op?.failure?.category === "needsReauth") {
+        flags.append(element("span", "配额认证被拒绝", "status-pill warn"));
+      } else if ((account.quota_query_allowed === false && !account.disabled) || Object.keys(account.restrictions || {}).some(k => k !== "quota")) {
+        flags.append(element("span", "账号有限制", "status-pill warn"));
+      }
+      if (account.restrictions?.quota) {
+        const hold = expiredQuotaHold(account) ? "发送前复查" : "发送受限";
+        flags.append(element("span", hold, "status-pill warn"));
+        const next = upstreamPause ? "请先查看本页的通道暂停与检查。"
+          : accountRefreshBlocked(account) ? "请先处理此账号的其他限制，再刷新配额。"
+          : "请点击「刷新配额」检查是否恢复，确认可用后再发送。";
+        currentDetail.append(element("p", expiredQuotaHold(account) && !upstreamPause && !accountRefreshBlocked(account)
+          ? "上次配额窗口已过，可发起发送。发送前将查询当前配额，确认可用后发送。"
+          : `${expired.length && !currentWindow ? "上次配额窗口已过，当前额度待复查。" : "此前额度受限，发送已暂停。"}${next}`, "quota-scope account-send-guidance"));
+      }
+      if (flags.children.length) name.append(flags);
+      if (op?.failure?.category === "locallyPaused" && op.failure.stage === "queued" && !op.refresh_only && !op.login_only && op.message_status === "not_sent") {
+        currentDetail.append(element("p", "本次未发送，被已有的本地限制拦截，未查询新配额。", "quota-scope"));
+      }
+      // A quota read can replace the current operation. Only the latest send
+      // manifest identifies members that can continue from this batch.
+      const last = batchItem ? batchItem.operation : op && !op.refresh_only && !op.login_only ? op : account.batch_result;
+      const sending = account.busy && op && !op.refresh_only && !op.login_only;
+      if (batchItem || last) {
+        const status = last ? last.message_status || "unknown" : "not_sent";
+        const outcome = sending && status !== "succeeded" ? ""
+          : status === "succeeded" ? "已发送" : status === "failed" ? "发送失败"
+          : status !== "not_sent" ? "结果未知" : pendingSend(batchItem, account) ? "未发送 · 待续" : "未发送";
+        const historical = batch && !batchItem;
+        if (outcome && !(account.disabled && status === "not_sent")) {
+          result.append(element("span", historical ? `此前 · ${outcome}` : outcome, "account-outcome"));
+        }
+        result.dataset.outcome = historical && status === "succeeded" ? "earlier" : status;
+        if (last) {
+          const title = batchItem ? "上批发送" : "最近发送";
+          historyDetail.append(element("p", `${title} · ${MESSAGE_STATUS[status] || "结果未知"} · 开始于 ${timestamp(last.started_at)}`, "quota-scope"));
+        }
+      }
+      if ((op?.refresh_only || op?.login_only) && op.stage === "succeeded") {
+        historyDetail.append(element("p", `最近${op.login_only ? "登录" : "配额查询"}：已完成 · 开始于 ${timestamp(op.started_at)}`, "quota-scope"));
       }
       const retained = account.batch_result;
-      if (retained && retained.batch_id !== batch?.id) historyDetail.append(element("p", `保留的批次结果：${MESSAGE_STATUS[retained.message_status] || "状态未知"} · 开始于 ${timestamp(retained.started_at)}`, "quota-scope"));
+      if (retained && retained !== last && retained.batch_id !== batch?.id) historyDetail.append(element("p", `保留的批次结果：${MESSAGE_STATUS[retained.message_status] || "状态未知"} · 开始于 ${timestamp(retained.started_at)}`, "quota-scope"));
       const shownMessageIds = new Set([op?.id]);
       for (const batchMessage of [retained, batchItem?.operation]) {
         if (batchMessage?.message && !shownMessageIds.has(batchMessage.id)) {
@@ -1082,8 +1157,8 @@ export function init({ autoLoad = true } = {}) {
       if (op) {
         const operationDetail = op.stage === "succeeded" ? historyDetail : currentDetail;
         if (op.stage === "succeeded" && !op.refresh_only && op.detail) historyDetail.append(element("p", op.detail, "quota-scope"));
-        if (op.stage !== "succeeded" && !(account.restriction_details || []).includes(op.detail)) currentDetail.append(element("p", `最近${op.login_only ? "登录" : op.refresh_only ? "配额查询" : "发送操作"}（${timestamp(op.started_at)}）：${op.detail}`));
-        if (!op.refresh_only && !op.login_only && (op.diagnostics?.quota_retry || !(op.stage === "succeeded" && op.message_status === "succeeded"))) operationDetail.append(element("p", `消息结果：${MESSAGE_STATUS[op.message_status]}`, "quota-scope"));
+        if (op.stage !== "succeeded" && !(account.restriction_details || []).includes(op.detail)) currentDetail.append(element("p", `最近${op.login_only ? "登录" : op.refresh_only ? "配额查询" : "发送操作"} · 开始于 ${timestamp(op.started_at)} · ${op.detail || sendResultLabel(op)}`));
+        if (!op.refresh_only && !op.login_only && !sending && op.stage !== "succeeded") operationDetail.append(element("p", `消息结果：${MESSAGE_STATUS[op.message_status] || "结果未知"}`, "quota-scope"));
         if (op.message) operationDetail.append(element("p", `本次抽取的消息：${op.message}`, "quota-scope"));
         if (op.failure) technicalDetail.append(element("p", `停止阶段：${STAGES[op.failure.stage] || op.failure.stage} · 错误类别：${op.failure.category}${op.failure.http_status ? " · HTTP " + op.failure.http_status : ""}`, "quota-scope"));
         const diag = op.recovery_pause_id && op.stage === "succeeded" ? null : op.diagnostics;
@@ -1103,13 +1178,11 @@ export function init({ autoLoad = true } = {}) {
         if (op.before?.seven_day_resets_at != null) historyDetail.append(element("p", `${op.refresh_only ? "查询前" : "发送前"}的重置时间：${timestamp(op.before.seven_day_resets_at, true)}`, "quota-scope"));
       }
       const failureExplanation = quotaFailureExplanation(account, upstreamPause, accounts);
-      if (failureExplanation) card.append(element("p", failureExplanation, "quota-scope"));
+      if (failureExplanation) currentDetail.append(element("p", failureExplanation, "quota-scope"));
       const quota = element("div", undefined, "account-balance");
       const summary = element("p", undefined, "quota-scope account-quota-summary");
       const balance = used => window.AgentMonitor.quotaUsage(used).known ? window.AgentMonitor.quotaHeadroom(used).label : "未知";
       if (latestReading) {
-        card.dataset.fiveHourMissing = String(!account.disabled && account.eligible !== false
-          && !window.AgentMonitor.quotaUsage(latestReading.five_hour_used_pct).known);
         summary.append(element("span", expired.length && !currentWindow ? "上次余量" : "余量"),
           element("span", " · 5 小时 " + balance(latestReading.five_hour_used_pct), "account-five-hour"),
           element("span", " · 7 天 " + balance(latestReading.seven_day_used_pct)));
@@ -1117,10 +1190,8 @@ export function init({ autoLoad = true } = {}) {
       quota.append(summary);
       if (!account.disabled && display.assessment && latestReading) quota.append(element("p", display.assessment, "quota-scope quota-assessment"));
       if (latestReading) {
-        const observed = op?.recovery_pause_id ? timestamp(latestReading.observed_at) : observedAge;
-        quota.append(element("p", [`观测于 ${observed}`, display.note,
+        quota.append(element("p", [`观测于 ${timestamp(latestReading.observed_at)}`, display.source, display.machine, display.note,
           expired.length ? expired.join("、") + "窗口已过期，读数待更新" : ""].filter(Boolean).join(" · "), "quota-scope"));
-        quotaDetail.append(element("p", `观测于 ${timestamp(latestReading.observed_at)} · ${display.source}${display.machine ? " · " + display.machine : ""}`, "quota-scope"));
         const reading = element("dl", undefined, "codex-account-reading");
         for (const [label, reset, relative] of [
           ["5 小时", latestReading.five_hour_resets_at, fiveHourReset],
@@ -1134,21 +1205,13 @@ export function init({ autoLoad = true } = {}) {
       } else if (display.note) {
         quota.append(element("p", display.note, "quota-scope"));
       }
-      card.append(quota);
+      quotaDetail.prepend(quota);
       const controls = element("div", undefined, "codex-account-controls");
       if (account.account_quota_pause) {
-        heading.append(element("span", "此账号配额查询已暂停", "codex-batch-result"));
-        card.append(element("p", accountQuotaPauseGuidance(account), "quota-scope account-quota-pause-guidance"));
+        currentDetail.append(element("p", accountQuotaPauseGuidance(account), "quota-scope account-quota-pause-guidance"));
         const repair = button("恢复此账号的额度查询", "repair-login", account);
         repair.disabled = false;
         controls.append(repair);
-      }
-      if (upstreamPause && !account.account_quota_pause && !account.disabled && account.eligible !== false) {
-        const recovery = element("button", "查看通道恢复操作", "btn");
-        recovery.type = "button";
-        recovery.dataset.readerState = `codex-account:${account.id}:shared-recovery`;
-        recovery.addEventListener("click", () => openRecovery(true, null, {account}));
-        controls.append(recovery);
       }
       if (account.eligible !== false) {
         const send = element("button", "发送一条消息", "btn");
@@ -1156,12 +1219,12 @@ export function init({ autoLoad = true } = {}) {
         send.dataset.readerState = `codex-account:${account.id}:send`;
         send.disabled = actions.busy || accounts.some(a => a.busy) || Boolean(upstreamPause) || accountSendBlocked(account);
         send.addEventListener("click", () => actions.performBatch("batch-start", [account.id]));
-        (upstreamPause || account.disabled ? managementDetail : controls).append(send);
+        controls.append(send);
       }
       const refresh = button("刷新配额", "refresh", account);
       const restrictions = account.restrictions || {};
       refresh.disabled ||= accountRefreshBlocked(account) || Boolean(upstreamPause) || Boolean(account.account_quota_pause);
-      (upstreamPause || account.disabled ? managementDetail : controls).append(refresh);
+      controls.append(refresh);
       if (loginRequired && !account.disabled) {
         const login = button("单独登录", "login", account);
         login.disabled ||= Boolean(upstreamPause || account.account_quota_pause || restrictions.authentication || restrictions.unknown || restrictions.rate_limit || restrictions.login_rate_limit);
@@ -1184,14 +1247,10 @@ export function init({ autoLoad = true } = {}) {
         maintenance.append(forget);
         managementDetail.append(maintenance);
       }
-      if (!account.busy) (account.disabled ? controls : managementDetail).append(button(account.disabled ? "重新启用此账号" : "停用此账号", "set-disabled", account));
-      if ((account.disabled || ["token_expired", "token_revoked"].includes(op?.diagnostics?.rpc_failure?.upstream_code)
-          && op.diagnostics.rpc_failure.http_status === 401 && op.diagnostics.rpc_failure.stage === "quota_read"
-          && op.diagnostics.rpc_failure.kind === "rpc_error") && upstreamPause?.reason === "operationFailed" && op?.refresh_only
-          && op.stage === "failed" && op.message_status === "not_sent" && op.diagnostics?.last_request
-          && (!upstreamPause.source || upstreamPause.source.profile_id === account.id && upstreamPause.source.operation_id === op.id)) {
+      if (canAttributePause(account, upstreamPause)) {
         controls.append(button("确认仅此账号异常，解除本次通道暂停", "attribute-account-pause", account));
       }
+      detailBody.append(controls);
       for (const [section, label, disclosure] of [
         [currentDetail, "当前状态与操作"], [quotaDetail, "配额重置时间与观测依据"], [managementDetail, "账号维护"],
         [historyDetail, "历史记录", "history"], [technicalDetail, "技术诊断", "diagnostics"],
@@ -1200,6 +1259,7 @@ export function init({ autoLoad = true } = {}) {
         if (disclosure) {
           const group = element("details", undefined, "note-disclosure");
           group.dataset.section = disclosure;
+          group.id = `${details.id}-${disclosure}`;
           group.open = Boolean(old?.querySelector(`details[data-section="${disclosure}"]`)?.open);
           group.append(element("summary", label), section);
           detailBody.append(group);
@@ -1210,11 +1270,21 @@ export function init({ autoLoad = true } = {}) {
       }
       details.open = Boolean(old?.querySelector("details")?.open);
       const footer = element("div", undefined, "codex-account-footer");
+      const toggle = button("", "set-disabled", account);
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-checked", String(!account.disabled));
+      toggle.setAttribute("aria-label", `启用 ${account.email}（${account.account_id || "工作区未知"}）`);
+      footer.append(toggle);
       details.append(detailBody);
-      footer.append(controls);
-      card.append(footer, details);
+      card.append(details, footer);
+      const focused = old?.contains?.(document.activeElement) ? document.activeElement : null;
       if (old) old.replaceWith(card); else list.append(card);
       if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+      if (focused) {
+        const key = focused.dataset.readerState;
+        const target = key && Array.from(card.querySelectorAll("[data-reader-state]")).find(node => node.dataset.readerState === key);
+        (target && !target.disabled ? target : heading).focus({preventScroll:true});
+      }
     }
     for (const node of existing.values()) node.remove();
     filterAccounts();
@@ -1229,8 +1299,10 @@ export function init({ autoLoad = true } = {}) {
       filterAccounts();
     }
     root.open = true;
+    const details = card.querySelector("details");
+    if (details) details.open = true;
     card.tabIndex = -1;
-    card.scrollIntoView({ block: "center" });
+    card.scrollIntoView({ block: "start" });
     card.focus({ preventScroll: true });
     return true;
   }
@@ -1247,6 +1319,7 @@ export function init({ autoLoad = true } = {}) {
   window.AgentMonitor.onPageCleanup(() => {
     clearTimeout(timer);
     selectionObserver?.disconnect();
+    sharedRead?.abort();
     controller.abort();
     if (window.AgentMonitor.openCodexAccount === openAccount) delete window.AgentMonitor.openCodexAccount;
     document.removeEventListener("visibilitychange", visibility);
@@ -1341,14 +1414,32 @@ export function operationReading(account) {
   return window.AgentMonitor.latestCodexQuotaReading?.({operation: account.operation}) || account.operation?.after;
 }
 
-export function renderAccountPause(pause, target, controls) {
+function canAttributePause(account, upstreamPause) {
+  const op = account.operation;
+  return (account.disabled || ["token_expired", "token_revoked"].includes(op?.diagnostics?.rpc_failure?.upstream_code)
+    && op.diagnostics.rpc_failure.http_status === 401 && op.diagnostics.rpc_failure.stage === "quota_read"
+    && op.diagnostics.rpc_failure.kind === "rpc_error") && upstreamPause?.reason === "operationFailed" && op?.refresh_only
+    && op.stage === "failed" && op.message_status === "not_sent" && op.diagnostics?.last_request
+    && (!upstreamPause.source || upstreamPause.source.profile_id === account.id && upstreamPause.source.operation_id === op.id);
+}
+
+export function renderAccountPause(pause, target, controls, machine, accounts = []) {
   const { pausePanel, pauseSummary, pauseDetail, pauseRecovery } = controls;
   if (!pausePanel) return;
   pausePanel.hidden = !pause;
   if (!pause) return;
-  pauseSummary.textContent = "Codex 查询与发送已暂停，请核对原因后继续。";
+  const matches = machine && target?.machine === machine && pause.id && pause.id !== "unreadable"
+    && target.pause?.id === pause.id && !target.pause_scope;
+  const owner = matches && target.account;
+  const original = accounts.find(a => a.id === pause.source?.profile_id || (owner && a.account_id === owner.account_id
+    && a.email.toLowerCase() === owner.account_label?.toLowerCase()));
+  const guidance = matches && window.AgentMonitor.quotaRecheckSummary?.(target);
+  const disabled = original?.disabled && (`原账号 ${original.email}（${original.account_id}）已停用，`
+    + (canAttributePause(original, pause) ? "可保持停用，点账号名核对是否仅此账号异常。" : "需先启用再检查。"));
+  const next = disabled || guidance?.next;
+  pauseSummary.textContent = next ? "Codex 查询与发送已暂停" : "Codex 查询与发送已暂停，请核对原因后继续。";
   const time = pause.at ? timestamp(pause.at, true) : "未记录";
-  pauseDetail.textContent = `暂停记录：${time} · 已有结果保留`;
+  pauseDetail.textContent = next || `暂停记录：${time} · 已有结果保留`;
   pauseRecovery.disabled = false;
   pauseRecovery.textContent = "查看恢复操作";
 }
@@ -1366,24 +1457,22 @@ export function renderAccountBatch(state, controls) {
     const selectedLoginRequired = eligible.filter(account => selectedIds?.has(account.id) && accountNeedsLogin(account)).length;
     const selectedBlocked = eligible.filter(account => selectedIds?.has(account.id) && accountSendBlocked(account)).length;
     const selectedPaused = eligible.filter(account => selectedIds?.has(account.id) && account.account_quota_pause).length;
-    const selectionCount = root.querySelector("#codex-selection-count");
-    if (selectionCount) selectionCount.textContent = `已选 ${count} / ${eligible.length} 个账号`;
     const continuationPanel = root.querySelector("#codex-batch-continuation");
     if (continuationPanel) continuationPanel.hidden = !batch;
     batchStart.hidden = Boolean(batch);
-    batchStart.textContent = `给所选 ${count} 个账号发送`;
+    batchStart.textContent = count ? `发测试消息（${count}）` : "发测试消息";
     batchStart.disabled = submittingBatch || busy || !count || selectedBlocked > 0 || Boolean(upstreamPause);
     batchNext.hidden = !batch;
-    batchNext.textContent = `给所选 ${count} 个账号发送`;
+    batchNext.textContent = batchStart.textContent;
     batchNext.disabled = submittingBatch || busy || !count || selectedBlocked > 0 || Boolean(upstreamPause);
     if (blockedReason) {
       blockedReason.textContent = upstreamPause ? (count ? "已保留选择，请先查看通道恢复操作。" : "")
         : submittingBatch ? "正在连接、确认或提交本次操作，请等待完成。"
-        : busy ? "有账号操作正在进行；完成或取消后才能开始新一轮。"
+        : busy ? "有账号操作正在进行，完成或取消后才能开始新一轮。"
         : selectedPaused ? `所选账号中有 ${selectedPaused} 个配额查询已暂停，请先「恢复此账号的额度查询」，或取消选择这些账号后发送。`
         : selectedLoginRequired ? `所选账号中有 ${selectedLoginRequired} 个需要登录，请先「单独登录」，或取消勾选这些账号后发送。`
-        : selectedBlocked ? `所选账号中有 ${selectedBlocked} 个发送受限；请在账号卡片按提示刷新配额或处理其他限制，或取消选择后发送。`
-        : !count ? "请至少选择一个账号。" : "";
+        : selectedBlocked ? `所选中有 ${selectedBlocked} 个发送受限，请点账号名刷新配额或处理其他限制，也可取消勾选。`
+        : "";
       blockedReason.hidden = !blockedReason.textContent;
     }
     if (egressPreview) egressPreview.disabled = submittingBatch;
@@ -1424,19 +1513,16 @@ export function renderAccountBatch(state, controls) {
     for (const [key, label] of Object.entries({ waiting: "等待授权", queued: "授权排队", running: "处理中", unsent: "待续发", excluded: "未发且不可续", unknown: "结果未知", failed: "发送失败" })) {
       if (statuses[key]) parts.push(`${label} ${statuses[key]}`);
     }
+    if (statuses.unknown || statuses.failed) parts.push("结果未知或发送失败的请求可能已消耗额度，不会自动重试");
     if (receipt) receipt.textContent = `${parts.join(" · ")} · 开始于 ${timestamp(batch.created_at)}`;
     const currentParts = [];
-    if (upstreamPause && statuses.unsent) currentParts.push("续发前请先处理通道暂停");
-    if (submittingBatch) currentParts.push("正在连接、确认或提交发送");
-    else if (busy) currentParts.push("账号操作进行中");
-    for (const [key, label] of Object.entries({ waiting: "等待授权", queued: "授权排队", running: "处理中", excluded: "未发且不可续", unknown: "结果未知", failed: "发送失败" })) {
+    for (const [key, label] of Object.entries({ waiting: "等待授权", queued: "授权排队", running: "处理中", unknown: "结果未知", failed: "发送失败" })) {
       if (statuses[key]) currentParts.push(`${label} ${statuses[key]}`);
     }
-    if (statuses.unknown || statuses.failed) currentParts.push("可能已消耗额度，不会自动重试");
-    batchStatus.textContent = currentParts.join(" · ");
+    batchStatus.textContent = currentParts.length ? `上批发送 · ${currentParts.join(" · ")}` : "";
     batchRetry.hidden = statuses.unsent === 0;
     batchRetry.disabled = submittingBatch || busy || Boolean(upstreamPause);
-    batchRetry.textContent = `继续 ${statuses.unsent} 个未发送账号`;
+    batchRetry.textContent = `继续上批未发的 ${statuses.unsent} 个`;
     if (observation) observation.textContent = `7 天窗口重置时间已知 ${resetRead}/${batch.items.length}；配额读数不代表发送结果。`;
     const continuationReason = root.querySelector("#codex-batch-continuation-blocked");
     if (continuationReason) { continuationReason.textContent = ""; continuationReason.hidden = true; }
@@ -1447,7 +1533,7 @@ export function renderAccountBatch(state, controls) {
     const blockedUnsent = pending.filter(accountSendBlocked);
     if (blockedUnsent.length) batchRetry.disabled = true;
     if (continuationReason && blockedUnsent.length && !submittingBatch && !busy && !upstreamPause) {
-      continuationReason.textContent = "未发送账号仍有限制，请在对应账号卡片处理后继续；不会重复已成功或结果未知的消息。";
+      continuationReason.textContent = "上批未发送的账号仍有限制，请点账号名处理后继续。";
       continuationReason.hidden = false;
     }
     if (loginUnsent.length) batchRetry.disabled = true;

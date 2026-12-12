@@ -54,39 +54,59 @@
       </aside>
       <main class="main collection-main">
         <div class="page-toolbar"><div class="page-location"><span class="workspace-label">控制台</span><span class="breadcrumb-separator" aria-hidden="true">/</span><h1 class="page-title">采集与诊断</h1></div><button id="refresh" class="btn" type="button">重读机器与配额快照</button></div>
-        <p class="diagnostic-links"><a id="collection-return" href="/">返回总览</a><button id="quota-event-link" type="button" hidden></button><a data-preserve-range href="/guide/collection">采集与接入说明</a><a data-preserve-range id="collection-network" href="/network">服务端网络诊断</a></p>
-        <section id="sync-panel" class="panel" aria-label="机器采集状态">
-          <div class="panel-head"><h2>机器采集</h2><span id="sync-coverage" class="status-line">机器快照可读：—/— 台</span></div>
-          <p class="scope-note">全部机器 · 不随费用筛选变化</p>
-          <p id="sync-summary" class="status-line" aria-live="polite">检查中…</p>
-          <div id="sync-machines" class="sync-machines"></div>
-        </section>
-        <section class="panel" id="cost-diagnostics" aria-labelledby="cost-diagnostics-title">
-          <div class="panel-head"><h2 id="cost-diagnostics-title">费用记录诊断</h2><button id="reload-cost-diagnostics" type="button">重新读取费用诊断</button></div>
-          <div class="diagnostic-links cost-scope"><span id="cost-diagnostics-scope"></span><strong id="cost-diagnostics-status" role="status">读取中…</strong></div>
-          <p id="spend-coverage" hidden></p>
-          <p id="cost-project-comparison" class="scope-note" hidden></p>
-          <div hidden id="cost-diagnostics-table" class="table-wrap"><table class="cost-diagnostic-table"><thead><tr><th>原因</th><th>机器</th><th>Agent / 模型</th><th class="numeric">记录数</th><th>明细</th></tr></thead><tbody id="cost-diagnostics-body"></tbody></table></div>
-          <details id="incomplete-cost-records" class="note-disclosure" hidden>
-            <summary id="incomplete-cost-summary">缺少完整用量的记录</summary>
-            <p class="scope-note">这些记录缺少完整用量，未计入费用；条数不能用于推算漏计金额。可展开会话核对留存的用量依据。</p>
-            <div class="table-wrap"><table class="cost-diagnostic-table"><thead><tr><th>原因</th><th>机器</th><th>Agent / 模型</th><th class="numeric">记录数</th><th>明细</th></tr></thead><tbody id="incomplete-cost-body"></tbody></table></div>
-          </details>
-        </section>
-        <section class="panel" id="quota-diagnostics" aria-labelledby="quota-diagnostics-title"><h2 id="quota-diagnostics-title" tabindex="-1">配额更新</h2>
-          <p class="scope-note"><a id="collection-quota-return" href="/#quota-explorer">查看账号余量和更新时间</a>。单机暂停只影响该机查询。</p>
-          <p id="quota-snapshot-note" role="status" hidden></p>
-          <section id="quota-source-details" hidden></section>
-          <div class="table-wrap"><table id="quota-diagnostic-table" class="quota-table"></table></div>
-          <details id="quota-auto-settings" class="note-disclosure"><summary>自动刷新</summary></details>
-          <div class="machine-quota-observations"><h3 id="machine-quota-title">未归属账号的机器观测</h3>
-            <p id="quota-unattributed-help" class="scope-note" hidden>这些观测未绑定账号，不能用于选择账号；已知账号见<a id="collection-known-accounts" href="/#quota-explorer">总览配额表</a>。</p>
-            <p id="quota-signed-out" class="scope-note" hidden></p>
-            <p id="collection-quota-empty" class="scope-note" hidden>无未归属账号观测。</p>
-
-            <details id="quota-machine-records" class="note-disclosure" hidden></details>
+        <section class="panel collection-check" aria-labelledby="collection-headline">
+          <div class="panel-head"><h2 id="collection-headline" aria-live="polite" tabindex="-1">正在核对采集记录…</h2><span id="sync-coverage" class="status-line">机器快照可读：—/— 台</span></div>
+          <div id="collection-impact"></div>
+          <div class="collection-records">
+            <details id="all-records" class="note-disclosure">
+              <summary>全部记录</summary>
+              <div class="disclosure-body collection-sources">
+                <details id="machine-records" class="note-disclosure">
+                  <summary>机器与扫描记录</summary>
+                  <section id="sync-panel" class="disclosure-body" aria-label="机器采集状态">
+                    <p id="sync-summary" class="status-line" aria-live="polite">检查中…</p>
+                    <div id="sync-machines" class="sync-machines"></div>
+                  </section>
+                </details>
+                <details id="cost-records" class="note-disclosure">
+                  <summary>费用记录</summary>
+                  <section class="disclosure-body" id="cost-diagnostics" aria-labelledby="cost-diagnostics-title">
+                    <div class="panel-head"><h2 id="cost-diagnostics-title" tabindex="-1">费用记录诊断</h2><button id="reload-cost-diagnostics" type="button">重新读取费用诊断</button></div>
+                    <div class="diagnostic-links cost-scope"><span id="cost-diagnostics-scope"></span><strong id="cost-diagnostics-status" role="status">读取中…</strong></div>
+                    <p id="spend-coverage" hidden></p>
+                    <p id="cost-project-comparison" class="scope-note" hidden></p>
+                    <div hidden id="cost-diagnostics-table" class="table-wrap"><table class="cost-diagnostic-table"><thead><tr><th>原因</th><th>机器</th><th>Agent / 模型</th><th class="numeric">记录数</th><th>明细</th></tr></thead><tbody id="cost-diagnostics-body"></tbody></table></div>
+                    <details id="incomplete-cost-records" class="note-disclosure" hidden>
+                      <summary id="incomplete-cost-summary">缺少完整用量的记录</summary>
+                      <p class="scope-note">这些记录缺少完整用量，未计入费用。条数不能用于推算漏计金额。可展开会话核对留存的用量依据。</p>
+                      <div class="table-wrap"><table class="cost-diagnostic-table"><thead><tr><th>原因</th><th>机器</th><th>Agent / 模型</th><th class="numeric">记录数</th><th>明细</th></tr></thead><tbody id="incomplete-cost-body"></tbody></table></div>
+                    </details>
+                  </section>
+                </details>
+                <details id="quota-records" class="note-disclosure">
+                  <summary>配额记录与恢复</summary>
+                  <section class="disclosure-body" id="quota-diagnostics" aria-labelledby="quota-diagnostics-title">
+                    <div class="panel-head"><h2 id="quota-diagnostics-title" tabindex="-1">配额更新</h2><button id="quota-event-link" type="button" hidden></button></div>
+                    <p class="scope-note"><a id="collection-quota-return" href="/#quota-explorer">查看账号余量和更新时间</a>。单机暂停只影响该机查询。</p>
+                    <p id="quota-snapshot-note" role="status" hidden></p>
+                    <section id="quota-source-details" hidden></section>
+                    <div class="table-wrap"><table id="quota-diagnostic-table" class="quota-table"></table></div>
+                    <div class="machine-quota-observations">
+                      <h3 id="machine-quota-title">未归属账号的机器观测</h3>
+                      <p id="quota-unattributed-help" class="scope-note" hidden>这些观测未绑定账号，不能用于选择账号。已知账号见<a id="collection-known-accounts" href="/#quota-explorer">总览配额表</a>。</p>
+                      <p id="quota-signed-out" class="scope-note" hidden></p>
+                      <p id="collection-quota-empty" class="scope-note" hidden>无未归属账号观测。</p>
+                      <details id="quota-machine-records" class="note-disclosure" hidden></details>
+                    </div>
+                  </section>
+                </details>
+                <p class="diagnostic-links"><a data-preserve-range href="/guide/collection">采集与接入说明</a><a data-preserve-range id="collection-network" href="/network">服务端网络诊断</a></p>
+              </div>
+            </details>
+            <details id="quota-auto-settings" class="note-disclosure"><summary>自动刷新设置</summary></details>
           </div>
         </section>
+        <a id="collection-return" href="/" hidden>返回总览</a>
       </main>
     </div>
     <script>

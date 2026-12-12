@@ -158,6 +158,10 @@
   async function refreshQuotaMachineStates(rateLimits) {
     const machines = [...new Set((rateLimits?.codex?.accounts || [])
       .filter(account => quotaPresence(account) === "in_use").flatMap(account => account.machines || []))].sort();
+    return readQuotaMachineStates(machines);
+  }
+
+  async function readQuotaMachineStates(machines) {
     const targets = JSON.stringify(machines);
     if (quotaStatePending) return quotaStatePending;
     if (targets === quotaStateTargets && Date.now() - quotaStateReadAt < 30000) return;
@@ -1767,12 +1771,18 @@
           title.textContent = value.pause ? "原暂停记录已更新" : "原暂停已结束";
           guidance.textContent = value.pause ? "请返回总览核对最新暂停对应的账号，再从该账号行查看恢复。" : "这条记录无需继续恢复。";
         } else render(value);
+        panel.currentReading = value;
         notice.textContent = "";
         document.dispatchEvent?.(new Event("agent-monitor:recovery-state"));
       } catch (error) {
         state = null; busy = false; render(null);
+        if (controller.signal.aborted) return;
+        panel.currentReading = null;
         if (!scoped) updateQuotaMachineState(machine, null, readVersion);
         notice.textContent = `状态读取失败：${error.message}`;
+        // A failed read invalidates any previous advice to wait. Only notify
+        // this view, not listeners that request another account refresh.
+        panel.closest?.("#quota-diagnostic-table")?.updateQuotaIssues?.();
       } finally {
         busy = false; read.disabled = false; panel.setAttribute("aria-busy", "false");
         if (refreshPending && !controller.signal.aborted) refresh();
@@ -2004,12 +2014,94 @@
     return [...groups.values()];
   }
 
-  function renderQuotaDiagnostics(rateLimits) {
+  // Callers match the machine and pause ID before using the owner's policy.
+  function quotaRecheckSummary(value) {
+    const manual = next => ({automatic:false, next});
+    const account = value?.account, policy = value?.transport_recheck;
+    if (!value?.pause?.id || value.pause.id === "unreadable" || value.pause_scope === "account"
+        || !Number.isFinite(Date.parse(value.observed_at)) || !Object.hasOwn(value, "active")) {
+      return manual("请核对当前状态和复查条件");
+    }
+    if (value.active || account?.saving_quota || value.browser_authorizing) return manual("已有操作在进行，请等结果再核对状态");
+    if (account?.blocked_reason) return manual(account.blocked_reason);
+    if (account?.resolution_reason || !account?.account_label || !account.account_id) return manual("请先在原机核对暂停账号");
+    if (account.account_quota_pause) return manual("账号另有暂停，请分别核对账号和机器限制");
+    if (account.local_commit?.pause_id === value.pause.id || value.pause.failure?.stage === "recovery_commit") {
+      return manual("请先核对原机的配额保存结果");
+    }
+    if (account.replacement_credential_available || account.credential_recovery) return manual("请核对原账号的新凭据和恢复选项");
+    if (value.pause.probe_attempt) return manual("本次复查机会已使用，请核对结果");
+    if (!policy) return manual("请核对当前状态和复查条件");
+    if (!["enabled", "disabled"].includes(policy.grant)) return manual("定时复查授权未核实，请在原机核对");
+    if (policy.grant === "enabled" && ["awaiting_cycle", "follow_running"].includes(policy.state)) {
+      const due = new Date(policy.due_at * 1000);
+      if (!Number.isFinite(policy.due_at) || !Number.isFinite(due.getTime())) return manual("最早复查时间未核实，请查看当前状态");
+      const condition = policy.state === "follow_running" ? "，仅当原账号运行任务时" : "";
+      const when = due.getTime() <= Date.parse(value.observed_at) ? "下个采集周期" : `最早 ${formatDate(due.toISOString())} 后`;
+      return {automatic:true, next:`${when}${condition}，符合条件时自动复查`};
+    }
+    if (policy.grant === "disabled") return manual("未授权定时复查，请查看恢复选项");
+    return manual(transportRecheckCopy(policy, false, formatDate)[0] + "，请核对恢复条件");
+  }
+
+  // Follow the same grouping as the records below. A saved pause by itself
+  // never authorizes automatic recovery.
+  function collectionQuotaIssues(provider, {details, entries}) {
+    const issues = [];
+    const batches = new Map();
+    for (const record of entries) {
+      if (!record.identities) continue;
+      const {failure, machine, kind, automatic, followup} = record;
+      if (followup && batches.has(followup)) {
+        batches.get(followup).count++;
+        continue;
+      }
+      const profile = accountPauseProfile(failure);
+      const who = [machine, profile || (record.scope !== "machine" ? failure.account_label : "")].filter(Boolean).join(" · ");
+      const canCheck = Boolean(record.open?.parentNode);
+      const impact = {
+        paused: record.scope === "machine" ? "上次配额查询暂停" : "账号配额未更新",
+        conflict: "成功标记与错误记录并存",
+        busy: "上次通道占用",
+        skipped: "配额未更新",
+        pending: "待自动续查",
+        error: "上次未取得新读数",
+      }[kind];
+      const next = automatic?.nextStep || (kind === "conflict" ? "请到总览核对观测时间和来源"
+        : kind === "paused" && canCheck ? "先核对当前状态和复查条件"
+        : "请核对原机和账号的采集记录");
+      const issue = {
+        target:"quota-diagnostics", key:provider.key + record.key, who:who || "机器未知",
+        impact:`${provider.label} · ${impact}`, count:1, next, automatic:Boolean(automatic), canCheck,
+        reveal(check) {
+          details.open = true;
+          if (followup) followup.open = true;
+          if (check) record.open.click();
+          else if (!followup) record.technical.open = true;
+          return check && record.panel ? record.panel : followup?.querySelector("summary") || record.entry;
+        },
+      };
+      if (provider.key === "codex" && kind === "paused" && machine && failure.pause?.id) {
+        if (record.scope === "machine") {
+          issue.machine = machine;
+          issue.pauseId = failure.pause.id;
+        } else if (profile) {
+          issue.source = failure;
+          issue.panel = () => record.panel;
+        }
+      }
+      if (followup) batches.set(followup, issue);
+      issues.push(issue);
+    }
+    return issues;
+  }
+
+  function renderQuotaDiagnostics(rateLimits, onIssues) {
     const table = qs('#quota-diagnostic-table');
     if (!table) return;
     table.quotaDiagnosticSnapshot = rateLimits;
     if (!table.quotaHashListener && window.addEventListener) {
-      table.quotaHashListener = () => renderQuotaDiagnostics(table.quotaDiagnosticSnapshot);
+      table.quotaHashListener = () => renderQuotaDiagnostics(table.quotaDiagnosticSnapshot, onIssues);
       window.addEventListener("hashchange", table.quotaHashListener);
       window.AgentMonitor?.onPageCleanup?.(() => {
         window.removeEventListener("hashchange", table.quotaHashListener);
@@ -2056,6 +2148,7 @@
     for (const body of Array.from(table.children)) {
       body.quotaRecoveryPanel?.updateCollectionAccounts(rateLimits?.codex?.accounts || []);
     }
+    const issues = [];
     const eventCounts = {paused:0, error:0, skipped:0, pending:0, conflict:0, busy:0};
     QUOTA_PROVIDERS.forEach(provider => {
       const old = Array.from(table.children).find(body => body.quotaDiagnostics?.provider === provider.key);
@@ -2065,6 +2158,7 @@
       const {details, entries} = body.quotaDiagnostics;
       if (!old) details.open = true;
       table.appendChild(body);
+      issues.push(...collectionQuotaIssues(provider, body.quotaDiagnostics));
       for (const record of entries) if (record.identities) eventCounts[record.kind]++;
       if (selected?.provider.key !== provider.key) return;
       const identity = failureAccountKey(provider, selected.account);
@@ -2089,7 +2183,7 @@
       const labels = {paused:"暂停", error:"查询异常", skipped:"跳过或未执行", pending:"待自动续查", conflict:"记录待核对", busy:"通道占用"};
       const stats = Object.entries(eventCounts).filter(([,count]) => count).map(([kind,count]) => `${labels[kind]} ${count} 条`);
       shortcut.hidden = !stats.length;
-      shortcut.textContent = stats.length ? `上次配额更新 · ${stats.join(" · ")} ↓` : "";
+      shortcut.textContent = stats.length ? `展开全部异常 · ${stats.join(" · ")}` : "";
     }
     if (historicalClaude.length) {
       const history = document.createElement("tbody");
@@ -2121,6 +2215,56 @@
       row.appendChild(cell); body.appendChild(row); table.prepend(body);
     }
     if (!table.children.length) table.textContent = '没有已记录的配额更新异常。';
+    if (!onIssues) return;
+    const linked = Array.from(table.children).find(body => body.quotaRecoveryMachine === requestedMachine)?.quotaRecoveryPanel;
+    const linkedMachine = linked && !pauseId ? requestedMachine : null;
+    const machines = [...new Set(issues.map(issue => issue.machine).filter(m => m && m !== linkedMachine))];
+    const unknown = {impact:"当前配额状态未核实", next:"请查看恢复状态，确认是否仍暂停", automatic:false};
+    const update = () => {
+      if (table.quotaDiagnosticSnapshot !== rateLimits) return;
+      const current = [];
+      const seen = new Set();
+      for (const issue of issues) {
+        if (issue.source) {
+          const panel = issue.source === sourceFailure ? linked : issue.panel();
+          const state = panel?.currentReading;
+          if (state?.pause === null) continue;
+          const row = state === null ? {...issue, ...unknown} : {...issue};
+          if (panel && panel === linked) row.reveal = check => check ? panel : issue.reveal(false);
+          current.push(row);
+          continue;
+        }
+        if (!issue.machine) { current.push(issue); continue; }
+        const machine = issue.machine;
+        const state = quotaMachineStates.get(machine);
+        if (quotaMachinePending.has(machine)) { current.push(issue); continue; }
+        if (state?.pause === null) continue;
+        if (state && state.pause.id !== issue.pauseId && machine !== linkedMachine) {
+          current.push({...issue, impact:"原暂停已变更", next:"请核对这台机器的最新状态"});
+          continue;
+        }
+        if (seen.has(machine)) continue;
+        seen.add(machine);
+        const row = state ? {...issue, impact:"Codex 发送和配额刷新暂停", ...quotaRecheckSummary(state)}
+          : {...issue, ...unknown};
+        if (machine === linkedMachine) row.reveal = check => check ? linked : issue.reveal(false);
+        current.push(row);
+      }
+      // An Overview link can open a current machine hold even when no
+      // collection attempt for it has made it into the snapshot yet.
+      if (linkedMachine && !seen.has(linkedMachine) && !issues.some(i => i.machine === linkedMachine)) {
+        const state = quotaMachinePending.has(linkedMachine) ? null : quotaMachineStates.get(linkedMachine);
+        if (state?.pause !== null) current.push({
+          target:"quota-diagnostics", key:"live:"+linkedMachine, who:linkedMachine,
+          ...(state ? {impact:"Codex 发送和配额刷新暂停", ...quotaRecheckSummary(state)} : unknown),
+          reveal:() => linked,
+        });
+      }
+      onIssues(current);
+    };
+    table.updateQuotaIssues = update;
+    if (machines.length) readQuotaMachineStates(machines.sort()).then(update);
+    update();
   }
 
   function quotaFailureDetails(provider, failures, previous, accounts = []) {
@@ -3897,5 +4041,5 @@
     initialQuotaHistoryExpanded = Boolean(options.rememberedExpanded);
   }
   function quotaSnapshot() { return renderedQuotaRateLimits; }
-  return { updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, quotaLimitReason, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, appendQuotaSourceFacts, quotaHeadroom, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
+  return { quotaRecheckSummary, updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, quotaLimitReason, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, appendQuotaSourceFacts, quotaHeadroom, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
 });

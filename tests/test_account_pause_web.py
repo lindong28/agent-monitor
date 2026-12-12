@@ -69,7 +69,7 @@ assert.equal(controls.blockedReason.textContent, "");
 assert(!controls.batchStatus.textContent.includes("暂停"));
 state.selectedIds.clear(); render();
 assert.equal(controls.batchNext.disabled, true);
-assert.match(controls.blockedReason.textContent, /选择/);
+assert(controls.blockedReason.hidden, "the selection count already explains the empty selection");
 state.selectedIds.add("a"); state.accounts[0].busy = true; render();
 assert.equal(controls.batchNext.disabled, true);
 assert.match(controls.blockedReason.textContent, /操作/);
@@ -84,7 +84,7 @@ render();
 assert.match(continuation.textContent, /1.*额度.*刷新配额/);
 assert.equal(controls.batchRetry.disabled, true, "quota-held members must be refreshed before continuation");
 state.selectedIds.clear(); render();
-assert.match(controls.blockedReason.textContent, /选择/);
+assert(controls.blockedReason.hidden, "the selection count already explains the empty selection");
 assert.doesNotMatch(controls.blockedReason.textContent, /未发送账号/);
 state.accounts[0].has_credentials = false; render();
 assert.match(continuation.textContent, /先完成登录或处理其他限制/);
@@ -131,6 +131,24 @@ assert.equal(controls.pauseRecovery.disabled, false, "local status remains reada
 assert.match(controls.pauseSummary.textContent, /核对原因后继续/);
 render(pause, {...target, pause: {id: "p1", probe_attempt: {id: "used"}}});
 assert.equal(controls.pauseRecovery.disabled, false, "used probe still has a readable recovery record");
+window.AgentMonitor.quotaRecheckSummary = () => ({automatic: true, next: "等待自动复查"});
+const summary = {...target, account: {account_id: target.account_id, account_label: target.account_label}};
+for (const stale of [{...summary, machine: "other"}, {...summary, pause: {id: "old"}}, {...summary, pause_scope: "account"}]) {
+  renderAccountPause(pause, stale, controls, target.machine);
+  assert.doesNotMatch(controls.pauseDetail.textContent, /自动复查/);
+}
+const matching = {id: "a", email: target.account_label, account_id: target.account_id};
+const other = {...matching, id: "b", account_id: "other", disabled: true};
+renderAccountPause(pause, summary, controls, target.machine, [other, matching]);
+assert.match(controls.pauseDetail.textContent, /自动复查/);
+renderAccountPause(pause, summary, controls, target.machine, [other, {...matching, disabled: true}]);
+assert.match(controls.pauseDetail.textContent, /已停用/);
+const failure={...pause,reason:"operationFailed",source:{profile_id:"a",operation_id:"read"}};
+renderAccountPause(failure,summary,controls,target.machine,[{...matching,disabled:true,operation:{
+  id:"read",refresh_only:true,stage:"failed",message_status:"not_sent",diagnostics:{last_request:"quota_read"}}}]);
+assert.match(controls.pauseDetail.textContent,/保持停用.*仅此账号异常/);
+assert.doesNotMatch(controls.pauseDetail.textContent,/先启用/);
+assert.doesNotMatch(controls.pauseDetail.textContent, /自动复查/);
 render(null, null);
 assert.equal(controls.pausePanel.hidden, true);
 ''')

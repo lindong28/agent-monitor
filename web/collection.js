@@ -410,6 +410,110 @@
     qs("#incomplete-cost-body").innerHTML = rows(incomplete);
   }
 
+  function machineIssues(sync) {
+    const issues = [];
+    const machines = sync.machines || [];
+    const admitted = machines.filter(machine => machine.admitted);
+    function add(key, rows, who, impact, next, automatic = false) {
+      if (!rows.length) return;
+      issues.push({key, who, impact:`${rows.length} 台${impact}`, next, automatic,
+        target:"sync-panel", machines:rows.map(machine => machine.name)});
+    }
+    const waiting = machine => machine.statistics_syncing || machine.last_attempt_outcome === "collector_busy";
+    add("excluded", machines.filter(m => !m.admitted && !waiting(m)), "用量与费用", "未计入合计",
+      "请核对接入配置和采集状态");
+    add("first", machines.filter(m => !m.admitted && waiting(m)), "用量与费用", "等待首份快照",
+      "暂未计入合计，等采集完成后再看", true);
+    const failed = m => m.availability === "unreachable" || ["failure", "malformed_result"].includes(m.last_attempt_outcome);
+    add("failed", admitted.filter(failed), "用量与费用", "刷新失败",
+      "仍按上次快照统计，请核对原机连接和采集记录");
+    add("stale", admitted.filter(m => !failed(m) && m.stale), "用量与费用", "快照过期",
+      "近期记录可能缺失，请在总览更新统计");
+    add("contact", admitted.filter(m => !failed(m) && !m.stale && m.availability === "unknown" && !waiting(m)),
+      "机器连接", "尚未检查", "仅有上次快照，可在总览更新统计");
+    add("cleanup", admitted.filter(m => m.last_attempt_outcome === "cleanup_failed"),
+      "机器采集", "清理失败", "快照已保留，请核对原机采集日志");
+    const partial = admitted.filter(sourceScanIncomplete);
+    add("inspect", partial.filter(m => sourceNeedsInspection(m.statistics)), "用量与费用", "来源扫描不完整",
+      "仅含已采集的记录，可能少计。请在原机核对来源");
+    add("rescan", partial.filter(m => !sourceNeedsInspection(m.statistics)), "用量与费用", "来源扫描不完整",
+      "只能核对已存明细，可能少计。来源变化后自动复查", true);
+    add("unknown", admitted.filter(m => m.statistics?.scan_complete == null), "用量与费用", "扫描范围未核实",
+      "仅能核对已存记录，无法判断是否少计");
+    const blocked = admitted.filter(m => m.statistics?.blocked_source_count > 0);
+    const independent = m => m.generation_totals_basis === "project_independent_usage";
+    add("projects", blocked.filter(independent), "项目统计", "项目归属待确认",
+      "用量已计入总量，项目小计可能缺失。请在原机核对项目映射");
+    add("totals", blocked.filter(m => !independent(m)), "项目统计", "项目归属待确认",
+      "项目小计和总量都可能少计。请在原机核对项目映射");
+    if (!machines.length) issues.push({key:"empty", who:"机器采集", impact:"未取得机器记录",
+      next:"无法核实统计范围，请检查接入配置", target:"sync-panel"});
+    if (sync.syncing) issues.push({key:"sync", who:"后台更新", impact:sync.phase === "quota" ? "配额查询中" : "统计采集中",
+      next:"等新记录到达后再核对", automatic:true, target:"sync-panel"});
+    return issues;
+  }
+
+  function showIssue(issue, check) {
+    const destination = qs("#" + issue.target);
+    qs("#all-records").open = true;
+    destination.closest("details").open = true;
+    let focus = destination.querySelector("h2");
+    if (issue.reveal) focus = issue.reveal(check);
+    if (issue.target === "sync-panel") {
+      const machines = qsa("#sync-machines details[data-machine]");
+      const match = machines.find(item => item.dataset.machine === issue.machines?.[0]);
+      if (match && issue.machines.length === 1) match.open = true;
+      focus = match?.querySelector("summary") || qs("#machine-records > summary");
+    }
+    if (!focus) return;
+    if (focus.tagName === "SECTION") focus.tabIndex = -1;
+    focus.focus({preventScroll:true});
+    focus.scrollIntoView({block:"center"});
+  }
+
+  function renderImpact(issues, pending) {
+    const area = qs("#collection-impact");
+    const headline = qs("#collection-headline");
+    const rows = issues.filter(issue => !issue.resolved).sort((a,b) => Number(!!a.automatic) - Number(!!b.automatic) || Number(!!b.canCheck) - Number(!!a.canCheck));
+    const checks = rows.filter(issue => !issue.automatic).length;
+    headline.textContent = checks ? `有 ${checks} 项待核对`
+      : pending ? "正在核对采集记录…" : rows.length ? "可以等自动复查" : "本次记录未见待处理项";
+    headline.dataset.tone = checks || rows.length ? "warn" : pending ? "pending" : "ok";
+    const focused = area.contains(document.activeElement) ? document.activeElement : null;
+    const buttons = rows.map(issue => {
+      const row = document.createElement("div");
+      row.className = "collection-issue-row";
+      const label = [issue.who, issue.impact, issue.next];
+      if (issue.count > 1) label[1] += ` ${issue.count} 条`;
+      function button(check) {
+        const action = document.createElement("button");
+        action.type = "button";
+        action.className = check ? "collection-recovery" : "collection-issue";
+        action.dataset.target = issue.target;
+        action.dataset.issue = issue.key;
+        action.setAttribute("aria-controls", issue.target);
+        action.setAttribute("aria-label", label.join("，") + (check ? "，查看当前状态与恢复" : "，查看记录"));
+        action.addEventListener("click", () => showIssue(issue, check));
+        if (check) action.textContent = "状态与恢复";
+        else label.forEach((text, index) => {
+          const item = document.createElement(index === 2 ? "span" : "strong");
+          item.textContent = text;
+          action.appendChild(item);
+        });
+        row.appendChild(action);
+      }
+      button(false);
+      if (issue.canCheck) button(true);
+      return row;
+    });
+    area.replaceChildren(...buttons);
+    if (focused) {
+      const replacement = qsa("#collection-impact button").find(button =>
+        button.dataset.issue === focused.dataset.issue && button.className === focused.className);
+      (replacement || headline).focus({preventScroll:true});
+    }
+  }
+
   async function initCollection() {
     const current = pageScope();
     const back = qs("#collection-return");
@@ -418,6 +522,7 @@
       let url;
       try { url = new URL(raw, window.location.origin); } catch (_) { url = new URL("/", window.location.origin); }
       if (url.origin === window.location.origin && (["/", "/explore", "/sessions", "/network", "/accounts"].includes(url.pathname) || GUIDE_ROUTES.has(url.pathname))) {
+        back.hidden = false;
         back.href = url.pathname + url.search + url.hash;
         if (url.pathname === "/") {
           for (const id of ["#collection-quota-return", "#collection-known-accounts"]) {
@@ -434,7 +539,37 @@
       : query.get("range") === "all" ? "全部历史" : `最近 ${query.get("range").replace("d", " 天")}`;
     const filters = ["machine", "agent", "model", "project"].flatMap(key => query.getAll(key));
     qs("#cost-diagnostics-scope").textContent = dates + (filters.length ? " · " + filters.join("、") : " · 全部来源");
+    const scope = qs("#cost-diagnostics-scope").textContent;
     let restoreIncomplete = window.location.hash === "#incomplete-cost-records";
+    function revealLink() {
+      const hash = window.location.hash || "";
+      const params = new URLSearchParams(hash.slice(1));
+      if (["#cost-diagnostics", "#incomplete-cost-records"].includes(hash)) qs("#cost-records").open = true;
+      if (["#sync-panel", "#sync-machines"].includes(hash)) qs("#machine-records").open = true;
+      if (hash === "#quota-diagnostics" || params.has("quota-source") || params.has("quota-recovery")) qs("#quota-records").open = true;
+      if (["#cost-records", "#machine-records", "#quota-records"].some(id => qs(id).open)) qs("#all-records").open = true;
+      if (hash === "#quota-auto-settings") qs("#quota-auto-settings").open = true;
+    }
+    revealLink();
+    window.addEventListener("hashchange", revealLink);
+    const recoveryChanged = () => qs("#quota-diagnostic-table")?.updateQuotaIssues?.();
+    document.addEventListener("agent-monitor:recovery-state", recoveryChanged);
+    window.AgentMonitor.onPageCleanup(() => {
+      window.removeEventListener("hashchange", revealLink);
+      document.removeEventListener("agent-monitor:recovery-state", recoveryChanged);
+      window.AgentMonitor.resetQuotaReadings();
+    });
+    let scans, costs, quota = [];
+    let snapshotFailed = false;
+    function updateImpact() {
+      if (!current()) return;
+      const scopedCosts = (costs || []).map(issue => ({...issue, who:`费用估算 · ${scope}`}));
+      renderImpact([...(scans || []), ...scopedCosts, ...(snapshotFailed ? [] : quota)], !scans || !costs);
+    }
+    function quotaUpdated(issues) {
+      quota = issues;
+      updateImpact();
+    }
     let costComparisons = [];
     let lastMachines;
     const quotaNote = qs("#quota-snapshot-note");
@@ -449,11 +584,18 @@
       const button = qs("#reload-cost-diagnostics");
       button.disabled = true;
       qs("#cost-diagnostics-status").textContent = "读取中…";
+      costs = null;
+      updateImpact();
       try {
         const data = await api("/api/cost-diagnostics", Object.fromEntries([...new Set(query.keys())].map(key => [key, query.getAll(key)])));
         if (current()) {
           renderCostDiagnostics(data, lastMachines);
           costComparisons = data.project_comparisons || [];
+          const unpriced = data.groups.reduce((sum, row) => sum + row.entries, 0);
+          costs = unpriced ? [{target:"cost-diagnostics", key:"unpriced", who:"费用估算",
+            impact:`已存明细中 ${integer(unpriced)} 条金额未知`,
+            next:"未计入小计，可查看记录"}] : [];
+          updateImpact();
           const incomplete = qs("#incomplete-cost-records");
           if (restoreIncomplete && !incomplete.hidden) {
             incomplete.open = true;
@@ -462,7 +604,11 @@
           restoreIncomplete = false;
         }
       } catch (error) {
-        if (current()) qs("#cost-diagnostics-status").textContent = `费用诊断读取失败：${error.message}。可重新读取。`;
+        if (!current()) return;
+        qs("#cost-diagnostics-status").textContent = `费用诊断读取失败：${error.message}。可重新读取。`;
+        costs = [{target:"cost-diagnostics", key:"cost-error", who:"费用估算",
+          impact:"金额覆盖未核实", next:"请重新读取费用诊断"}];
+        updateImpact();
       } finally { if (current()) button.disabled = false; }
     }
     qs("#reload-cost-diagnostics").addEventListener("click", loadCosts);
@@ -476,7 +622,9 @@
         lastMachines = data.sync.machines;
         renderProjectComparisons(costComparisons, lastMachines);
         renderQuotaMachineRecords(data.rate_limits);
-        window.AgentMonitor.renderQuotaDiagnostics?.(data.rate_limits);
+        scans = machineIssues(data.sync);
+        snapshotFailed = false;
+        window.AgentMonitor.renderQuotaDiagnostics(data.rate_limits, quotaUpdated);
         renderQuotaSignedOut(data.rate_limits, true);
         qs("#collection-quota-empty").hidden = !qs("#quota-machine-records").hidden || !qs("#quota-signed-out").hidden;
         qs("#quota-unattributed-help").hidden = qs("#quota-machine-records").hidden;
@@ -484,7 +632,12 @@
         if (observations) observations.hidden = !qs("#collection-quota-empty").hidden;
       } catch (error) {
         if (!current()) return;
+        snapshotFailed = true;
         const reason = lastMachines ? "显示上次快照" : "尚未取得快照";
+        qs("#sync-coverage").textContent = "机器快照可读范围未核实";
+        scans = [{target:"sync-panel", key:"snapshot-error", who:"机器与配额", impact:"快照读取失败",
+          next:`${reason}，请重读机器与配额快照`}];
+        updateImpact();
         qs("#sync-summary").textContent = `读取失败：${error.message}。${reason}，请重新读取。`;
         snapshotStatus(`配额记录读取失败。${reason}，请重读机器与配额快照。`);
         const coverage = qs("#spend-coverage");

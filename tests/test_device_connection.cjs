@@ -49,7 +49,7 @@ class Element {
   showModal() { this.open = true; }
   close(value = '') { this.open = false; this.returnValue = value; this.emit('close'); }
 }
-function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null, upstream_pause = null, management_machine} = {}) {
+function fixture({failReadback = false, blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null, upstream_pause = null, management_machine} = {}) {
   const nodes = new Map();
   function node(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); }
   const root = new Element('details'); root.querySelector = node;
@@ -79,7 +79,15 @@ function fixture({blocked = false, statusError = false, holdStatus = false, acco
     // Every transport is closed over this fixture; an unexpected endpoint fails.
     assert.notEqual(action, undefined, String(url));
     let data;
+    if (!action && failReadback) throw Error('fixture list unreadable');
     if (!action) data = snapshot;
+    else if (action === 'set-disabled') {
+      calls.push({action,payload});
+      data = {...snapshot.accounts[0], disabled:payload.disabled ? {at:1} : undefined};
+      snapshot.accounts=[data];
+      data = {...data};
+      delete data.eligible;
+    }
     else {
       calls.push({action, payload});
       if (action === 'network-status') {
@@ -139,14 +147,44 @@ test('account management identifies the server handling actions, independent of 
   }
 });
 
-test('a channel pause appears once until there is a selection or a pending continuation', () => {
+test('enable switch distinguishes the acknowledged account from a failed list read', async () => {
+  for (const disabled of [false,true]) for (const failReadback of [true,false]) {
+    const f=fixture({accounts:[{...account('a'),disabled}],failReadback});
+    window.confirm=()=>true;
+    const toggle=()=>f.node('#codex-account-list').children[0].children.at(-1).children[0];
+    assert.equal(toggle()['aria-checked'],String(!disabled));
+    await toggle().emit('click');
+    assert.equal(f.calls.length,1);
+    assert.equal(toggle()['aria-checked'],String(disabled));
+    assert.match(f.error(),disabled ? /已重新启用/ : /已停用/);
+    assert.equal(f.error().includes('fixture list unreadable'),failReadback);
+    assert.match(f.node('#codex-account-count').textContent,disabled ? /1 \/ 1 启用/ : /0 \/ 1 启用/);
+    f.cleanup();
+  }
+});
+
+test('a retained account outside the login roster is not re-enrolled by the switch receipt', async () => {
+  const f=fixture({accounts:[{...account('a'),disabled:true,eligible:false}],failReadback:true});
+  window.confirm=()=>true;
+  const row=()=>f.node('#codex-account-list').children[0];
+  await row().children.at(-1).children[0].emit('click');
+  assert.equal(row().children.at(-1).children[0]['aria-checked'],'true');
+  assert(row().querySelector('input').disabled);
+  assert(f.node('#codex-select-all').disabled);
+  assert.match(f.error(),/fixture list unreadable/);
+  f.cleanup();
+});
+
+test('a channel pause keeps the pending count visible and prevents continuation and new sends', () => {
   for (const status of [null, 'succeeded', 'not_sent']) {
     const batch = status && {id:'prior', items:[{profile_id:'a', operation:{message_status:status}}]};
     const f = fixture({accounts:[account('a')], batch, upstream_pause:{id:'pause'}});
     assert.match(f.node('#codex-pause-summary').textContent, /查询.*发送.*暂停/);
     assert.doesNotMatch(f.node('#codex-pause-summary').textContent, /本机/);
     if (status === 'not_sent') {
-      assert.match(f.node('#codex-batch-status').textContent, /续发.*暂停/);
+      assert.equal(f.node('#codex-batch-status').textContent, '', 'do not repeat the pause notice');
+      assert.equal(f.node('#codex-batch-retry').hidden, false);
+      assert.match(f.node('#codex-batch-retry').textContent, /继续上批未发的 1 个/);
       assert(f.node('#codex-batch-retry').disabled);
     } else {
       assert.equal(f.node('#codex-batch-status').textContent, '');

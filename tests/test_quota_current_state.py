@@ -22,14 +22,16 @@ const assert=require('node:assert/strict');
   }
   const flatten=n=>[n,...n.children.flatMap(flatten)];
   const table=element('table'),notice=element('div'),location=new URL('http://fixture/'),calls=[],cleanup=[];
+  let issues, failRead=false;
   let hold=false, state={machine:'held machine',observed_at:'2026-11-18T00:00:00Z',pause:{id:'current'},active:null,account:{}};
   const account={account_state:'known',account_id:'a',account_label:'one@example.test',
     machines:['held machine','clear'],updated_at:'2026-11-18T00:00:00Z'};
   const ui=require('./web/quota.js')({qs:s=>s==='#quota-diagnostic-table'?table:s==='#quota-machine-notice'?notice:null,
     formatDate:String,fmtAbs:String,currentPageUrl:()=>location.href,collectionUrl:hash=>'/collection?return=%2F'+hash,
-    platform:{document:{createElement:element,dispatchEvent(){}},
+    platform:{document:{createElement:element,dispatchEvent(){table.updateQuotaIssues?.();}},
       window:{location,AgentMonitor:{onPageCleanup:f=>cleanup.push(f)}},fetch:async(url,options)=>{
         calls.push({url,options});
+        if(failRead) throw Error('unavailable');
         if(hold)await new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));
         return {ok:true,json:async()=>state};
       }}});
@@ -52,15 +54,27 @@ const assert=require('node:assert/strict');
   const target=new URL(machineLinks[0].href,'http://fixture');
   assert.equal(target.pathname,'/collection');assert.equal(target.searchParams.get('return'),'/');
   location.hash=target.hash;
-  ui.renderQuotaDiagnostics(data);
+  ui.renderQuotaDiagnostics(data, rows=>{issues=rows;});
   await new Promise(r=>setImmediate(r));
   const panel=flatten(table).find(n=>n.className==='quota-recovery-panel');
   assert(panel,'current protection must be reachable without a historical failure row');
+  panel.closest = () => table;
+  assert.equal(issues.length,1);
+  assert.equal(issues[0].reveal(),panel);
+  assert.match(issues[0].impact,/暂停/);
+  assert(!issues[0].automatic);
   assert.equal(calls.length,1);assert.equal(calls[0].options.method,undefined);
   assert.equal(new URL(calls[0].url,'http://fixture').searchParams.get('machine'),'held machine');
-  ui.renderQuotaDiagnostics(data);
+  ui.renderQuotaDiagnostics(data, rows=>{issues=rows;});
   assert.equal(flatten(table).find(n=>n.className==='quota-recovery-panel'),panel);
   assert.equal(calls.length,1,'snapshot refresh must not restart checks or discard the card');
+  state={...state,account:{account_id:"a",account_label:account.account_label},
+    transport_recheck:{grant:"enabled",state:"awaiting_cycle",due_at:1795100000}};
+  await panel.refresh();
+  assert.equal(issues[0].automatic,true);
+  failRead=true; await panel.refresh();failRead=false;
+  assert.equal(issues[0].automatic,false);
+  assert.match(issues[0].impact,/未核实/);
   ui.updateQuotaMachineState('held machine',null);
   const unknownCell=ui.quotaUpdatedCell({key:'codex'},account,false,ui.quotaRefreshNotice({key:'codex'},account));
   const diagnostic=flatten(unknownCell).find(n=>n.tag==='a' && n.textContent.includes('查看状态与诊断'));
@@ -69,6 +83,7 @@ const assert=require('node:assert/strict');
   assert.equal(query.get('quota-recovery'),'held machine');assert.equal(query.size,1);
   state={...state,pause:null};
   await panel.refresh();
+  assert.deepEqual(issues,[]);
   assert.equal(ui.quotaRefreshNotice({key:'codex'},account,true),null);
   const event='7'.repeat(32);
   state={...state, pause:{id:event,probe_attempt:{id:'used'}},account:{account_id:'a',account_label:'one@example.test'},

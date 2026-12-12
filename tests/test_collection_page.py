@@ -150,6 +150,83 @@ for(const modified of [true,false]) {
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_independent_collection_issues_and_cost_reload(self):
+        script = r'''
+const fs = require("node:fs"), assert = require("node:assert/strict");
+function node() {
+  return {
+    children:[], dataset:{}, contains:()=>false, setAttribute(){}, open:false,
+    addEventListener(event,fn){this[event]=fn;},
+    replaceChildren(...children){this.children=children;},
+    appendChild(child){this.children.push(child);},
+  };
+}
+const ids = fs.readFileSync("web/collection.html","utf8").matchAll(/\bid="([^"]+)"/g);
+const nodes = Object.fromEntries(Array.from(ids, ([,id])=>["#"+id,node()]));
+const platform = {
+  document:{createElement:node, addEventListener(){}},
+  window:{location:{origin:"http://example.test",pathname:"/collection",search:"",hash:"#cost-diagnostics"},
+    addEventListener(){}, AgentMonitor:{onPageCleanup(){}, renderQuotaDiagnostics(data,results){results([]);}}}
+};
+const machine = (name,statistics) => ({name,admitted:true,availability:"available",statistics,
+  generation_totals_basis:"project_independent_usage"});
+const sync = {machines:[
+  machine("m1",{scan_complete:false,source_error_count:1,source_error_counts:{other:1},blocked_source_count:1}),
+  machine("m2",{scan_complete:false,source_error_count:1,source_error_counts:{child_counter_baseline:1}}),
+  machine("m3",{}),
+]};
+let groups=[], reload;
+const page = require("./web/collection.js")({
+  platform,qs:id=>nodes[id],qsa:()=>[],getRange:()=>"30d",params:()=>new URLSearchParams(),
+  api:async path=>path==="/api/collection" ? {sync,rate_limits:{}} : {groups},
+  bindShell(fn){reload=fn;},pageScope:()=>()=>true,watchPageData(){},
+  renderQuotaMachineRecords(){},renderQuotaSignedOut(){},
+  integer:String,escapeHtml:String,agentLabel:String,formatDate:String,
+});
+const keys = ()=>nodes["#collection-impact"].children.map(row=>row.children[0].dataset.issue);
+(async()=>{
+  await page.initCollection();
+  assert(nodes["#cost-records"].open && !nodes["#machine-records"].open);
+  assert.match(nodes["#cost-diagnostics-status"].textContent,/0 条金额未知/);
+  assert.deepEqual(keys().sort(),["inspect","projects","rescan","unknown"]);
+  assert.equal(keys().at(-1),"rescan","only recognized source issues can wait for a rescan");
+  groups = [{machine:"m1",agent:"codex",model:"fixture",reason:"unknown_model",entries:2}];
+  await nodes["#reload-cost-diagnostics"].click();
+  assert(keys().includes("unpriced"));
+  sync.machines = [machine("m1",{scan_complete:true})];
+  await reload();
+  assert.deepEqual(keys(),["unpriced"]);
+  groups = [];
+  await nodes["#reload-cost-diagnostics"].click();
+  assert.deepEqual(keys(),[]);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_transport_summary_requires_authorization_and_matching_evidence(self):
+        script = r'''
+const assert = require("node:assert/strict");
+const {quotaRecheckSummary:summary} = require("./web/quota.js")({platform:{window:{},document:{}},formatDate:String});
+const policy = {grant:"enabled",state:"awaiting_cycle",due_at:1800000000};
+const account = {account_id:"a",account_label:"a@example.test"};
+const value = {observed_at:"2026-12-12T00:00:00Z",machine:"fixture",pause:{id:"p1"},active:null,account,transport_recheck:policy};
+assert(summary(value).automatic);
+assert(summary(value).next.includes(new Date(policy.due_at*1000).toISOString()));
+const follow = summary({...value,transport_recheck:{...policy,state:"follow_running"}});
+assert(follow.automatic && follow.next.includes("运行"));
+for (const change of [{grant:"disabled"},{grant:"unknown"},{state:"conditions_changed"},{state:"spent"},{due_at:null}]) {
+  assert(!summary({...value,transport_recheck:{...policy,...change}}).automatic);
+}
+for (const change of [{pause:{id:"unreadable"}},{active:{}},{observed_at:null},{pause_scope:"account"},
+  {account:{...account,resolution_reason:"conflict"}},{account:{...account,account_quota_pause:{id:"p2"}}},
+  {account:{...account,local_commit:{pause_id:"p1"}}},{account:{...account,replacement_credential_available:true}}]) {
+  assert(!summary({...value,...change}).automatic,JSON.stringify(change));
+}
+'''
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_collection_static_route_and_initializer(self):
         handler = object.__new__(server.Handler)
         handler.client_address = ("192.0.2.1", 12345)

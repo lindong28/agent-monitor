@@ -128,6 +128,22 @@ async function click(selector, expect) {
   await until('click result: '+selector,()=>read(expect));
   if(receiptError) console.log('Click receipt unavailable ('+(receiptError.killed?'timeout':receiptError.code || 'error')+'); verified its result on the pinned page without repeating the click.');
 }
+async function openAccount(id) {
+  const detail = `article[data-id="${id}"] > details`;
+  const expanded = `document.querySelector('${detail}')?.open`;
+  if (!(await read(expanded))) await click(detail+' > summary', expanded);
+}
+async function clearSelection() {
+  await click('#codex-select-none',"document.querySelector('#codex-select-none').hidden && !document.querySelector('.codex-account-card input:checked')");
+}
+async function inView(selector) {
+  return read(`(() => {
+    const e=document.querySelector(${JSON.stringify(selector)});
+    if (!e?.checkVisibility()) return false;
+    const r=e.getBoundingClientRect();
+    return r.top>=0 && r.bottom<=innerHeight && e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  })()`);
+}
 async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortSignal.timeout(3000)})).json(); }
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
@@ -190,15 +206,16 @@ try {
       const card = `article[data-id="${profiles[name]}"]`;
       const send = `[data-reader-state="codex-account:${profiles[name]}:send"]`;
       await until('selected fixture account',()=>read(`!!document.querySelector('${send}')`));
+      await openAccount(profiles[name]);
       await click(send,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
       assert(await read("document.querySelector('dialog[open]').innerText.includes('自动补读一次')"));
       await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
       const outcome = name === 'stable' ? '自动补读已取得配额' : '代理路径已变化';
-      const finished = `/最近发送：(已完成|发送成功 · 配额待确认|未完成)/.test(document.querySelector('${card} .account-last-result')?.textContent)`;
+      const finished = `document.querySelector('${card} .account-last-result')?.innerText.includes('已发送') && !document.querySelector('${card} [data-reader-state$=":send"]')?.closest('[aria-busy=true]')`;
       await until('original account result',()=>read(finished));
       await bt('reload');
       await until('saved result after reload',()=>read(finished));
-      await click(card+' details > summary',`document.querySelector('${card} details').open`);
+      await openAccount(profiles[name]);
       for (const group of ['history','diagnostics']) {
         const block = card + ' details[data-section="' + group + '"]';
         if (await read(`document.querySelector('${block}')?.open === false`)) {
@@ -207,7 +224,7 @@ try {
       }
       const details = await read(`document.querySelector('${card} details').innerText`);
       assert(details.includes(outcome), `${name}: expected '${outcome}' in the saved account result`);
-      assert(details.includes('消息结果：发送成功'));
+      assert.match(details, /上批发送 · 发送成功 · 开始于/);
       assert(details.includes('RPC -32603'), 'the original error is visible on the affected account');
       if (name === 'stable') {
         const resetTime = await read('window.AgentMonitor.formatDate(new Date(1900000003 * 1000).toISOString())');
@@ -421,7 +438,10 @@ try {
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
+    assert(!await read("document.querySelector('article[data-id=\"0\"] .account-quota-summary').checkVisibility()"));
+    await openAccount('2');
     await until('account card retains tied account denial',()=>read(`document.querySelector('[data-id="2"] .quota-assessment')?.innerText.includes('使用受限')`));
+    await openAccount('1');
     assert.equal(await read("document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]').textContent"),'刷新配额');
     await click('[data-reader-state="codex-account:1:refresh"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await checkRefreshTarget(1);
@@ -431,29 +451,31 @@ try {
     const payloads=(await stats()).preview_payloads;
     assert(payloads.every(p=>p.approval_action==='refresh' && p.approval_expected==='fixture-old'));
     assert.deepEqual(payloads.map(p=>p.profile_ids),[['0'],['0'],['1']]);
-    await click('#codex-batch-mode',"!document.querySelector('#codex-batch-panel').hidden");
+    assert(await read("document.querySelector('#codex-batch-panel').checkVisibility()"),'selection is available on entry');
     await click('#codex-select-all',"document.querySelector('#codex-selection-count').textContent.includes('已选 6 / 6')");
     assert(await read("document.querySelector('#codex-batch-next').checkVisibility()"), 'batch sending needs no second disclosure');
     assert(await read("document.querySelector('#codex-batch-next').textContent.includes('6')"));
     await bt('screenshot',path.join(root,'account-message-entry.png'));
-    await click('#codex-batch-mode',"document.querySelector('#codex-batch-panel').hidden");
-    assert(await read("[...document.querySelectorAll('[data-id=\"1\"] > .codex-account-footer button')].some(b=>b.textContent.includes('发送'))"));
+    await clearSelection();
+    await openAccount('0');
     assert(await read("document.querySelector('[data-id=\"0\"] .account-quota-summary').innerText.includes('5 小时 93%')"));
     assert.match(await read("document.querySelector('[data-id=\"0\"] .account-quota-summary').innerText"),/余量.*7 天 83%/);
-    assert.match(await read("document.querySelector('[data-id=\"0\"] .quota-assessment').innerText"),/整体待核/);
+    assert.equal(await read("document.querySelector('[data-id=\"0\"] .quota-assessment')?.innerText || ''"),'','both refreshed windows have future reset times');
+    await openAccount('1');
+    assert.match(await read("document.querySelector('[data-id=\"1\"] .quota-assessment').innerText"),/整体待核/,'primary reset time was omitted');
     await click('[data-reader-state="codex-account:1:send"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
     assert.deepEqual((await stats()).starts,[],'cancelling single send never submits');
     await bt('set','viewport','390','844');
     await bt('fill','#codex-account-search','no-such-account');
-    assert(await read("document.querySelector('#codex-account-empty').checkVisibility()"));
+    assert(await inView('#codex-account-empty'),'zero matches visible beside search');
     await bt('fill','#codex-account-search','fixture1');
-    await click('#codex-batch-mode',"!document.querySelector('#codex-batch-panel').hidden");
+    assert(await read("document.querySelector('#codex-batch-panel').checkVisibility()"),'selection is available on entry');
     await click('#codex-select-all',"document.querySelector('#codex-selection-count').textContent.includes('已选 1')");
     await bt('fill','#codex-account-search','fixture0');
     assert(await read("document.querySelector('#codex-selection-count').textContent.includes('筛选外 1')"));
     await bt('screenshot',path.join(root,'accounts-narrow.png'));
-    await click('#codex-batch-mode',"document.querySelector('#codex-batch-panel').hidden");
+    await clearSelection();
     await bt('fill','#codex-account-search','');
     assert(await read("![...document.querySelectorAll('.codex-select-account input')].some(x=>x.checked)"));
     assert(await read("document.documentElement.scrollWidth<=innerWidth"));
@@ -481,15 +503,18 @@ try {
     const panel='#codex-recovery-body .quota-recovery-panel';
     await until('account repair buttons',()=>read("document.querySelectorAll('[data-reader-state$=\":repair-login\"]').length===2"));
     assert.equal((await stats()).recoveries.length,0,'passive entry sends no recovery');
-    await click('#codex-batch-mode',"!document.querySelector('#codex-batch-panel').hidden");
+    assert(await read("document.querySelector('#codex-batch-panel').checkVisibility()"),'selection is available on entry');
     await click('[data-id="0"] input[type=checkbox]',"document.querySelector('[data-id=\"0\"] input[type=checkbox]').checked");
     assert.equal(await read("document.querySelector('#codex-batch-next').disabled"),true,'paused member cannot overwrite its recovery task through batch send');
     assert.match(await read("document.querySelector('#codex-batch-blocked').textContent"),/恢复此账号的额度查询/);
-    await click('#codex-batch-mode',"document.querySelector('#codex-batch-panel').hidden");
+    await clearSelection();
     const repair=id=>`[data-reader-state="codex-account:${id}:repair-login"]`;
+    await openAccount('0');
     await click(repair('0'),`document.querySelector('${panel} .recovery-target')?.textContent.includes('fixture0@example.test')`);
     assert.equal(await read(`document.querySelector('${panel} [data-recovery-action=probe]').textContent`),'刷新认证并检查配额','expired refusal offers explicit auth recovery');
+    await openAccount('1');
     await click(repair('1'),`document.querySelector('${panel} .recovery-target')?.textContent.includes('fixture1@example.test')`);
+    await openAccount('0');
     await click(repair('0'),`document.querySelector('${panel} .recovery-target')?.textContent.includes('fixture0@example.test')`);
     assert.deepEqual((await stats()).scoped_reads,['monitor-0','monitor-1','monitor-0']);
     const probe=panel+' [data-recovery-action=probe]';
@@ -514,6 +539,7 @@ try {
     await configure({paused:true});
     await bt('open',url);
     await until('remaining account with shared pause',()=>read(`!!document.querySelector('${repair('1')}')`));
+    await openAccount('1');
     await click(repair('1'),`document.querySelector('${panel} h3')?.textContent==='账号与共享通道均已暂停'`);
     assert.match(await read(`document.querySelector('${panel}').innerText`), /设备授权轮询中断。路由桥已记录认证连接使用的出口确认已失效/);
     assert.equal(await read(`document.querySelector('${panel} [data-recovery-action=reauthorize]').hidden`), true);
@@ -534,6 +560,7 @@ try {
     await configure({paused:false,saved_login:true});
     await bt('open',url);
     await until('saved login recovery target',()=>read(`!!document.querySelector('${repair('1')}')`));
+    await openAccount('1');
     await click(repair('1'),`document.querySelector('${panel} h3')?.textContent==='已检测到此账号的新凭据'`);
     assert.equal(await read(`document.querySelector('${panel} [data-recovery-action=reauthorize]').hidden`),true);
     await click(probe,"!!document.querySelector('dialog.account-egress-dialog[open]')");
@@ -703,6 +730,12 @@ try {
     assert.equal(await read("document.querySelector('#quota-diagnostic-table').getBoundingClientRect().left >= document.querySelector('main').getBoundingClientRect().left"),true,'diagnostic prose remains within content');
     await bt('screenshot',path.join(root,'automatic-egress.png'));
     await bt('set','viewport','390','844');
+    if (!await read("document.querySelector('#all-records').open")) {
+      await click('#all-records > summary',"document.querySelector('#all-records').open");
+    }
+    if (!await read("document.querySelector('#quota-records').open")) {
+      await click('#quota-records > summary',"document.querySelector('#quota-records').open");
+    }
     await click('#quota-event-link',"document.activeElement === document.querySelector('#quota-diagnostics h2')");
     await until('quota heading clear of sticky navigation',()=>read(`(() => {
       const title=document.querySelector('#quota-diagnostics h2'), rect=title.getBoundingClientRect();
@@ -728,6 +761,9 @@ try {
     const pausedRow = '#quota-accounts tr[data-account-label*="beta@example.test"]';
     await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow} details').open`);
     await click(pausedRow+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('已到配额窗口重置时间')");
+    const diagnostic = '#quota-source-details details.note-disclosure';
+    assert.match(await read(`document.querySelector('${diagnostic} > summary').innerText`),/beta · 查看采集诊断原文/);
+    await click(diagnostic+' > summary',`document.querySelector('${diagnostic}').open`);
     assert.match(await read("document.querySelector('#quota-source-details').innerText"),/fixture 暂停/);
     await until('quota settings entry',()=>read("!!document.querySelector('[data-quota-settings-machine]')"));
     await click('#quota-auto-settings > summary',"document.querySelector('#quota-auto-settings').open");
@@ -926,12 +962,13 @@ try {
     console.log('PASS: automatic entry, cache reuse, persisted result/cooldown, failure retention, recovery, zero process scans/popups, narrow layout (synthetic probes).');
   } else {
   assert.doesNotMatch(await read('document.body.innerText'),/前往 Hub|到 Hub/);
-  const primary='#codex-batch-next', dialog='dialog.account-egress-dialog';
-  const ready=`!document.hidden && !!document.querySelector('${primary}') && !document.querySelector('${primary}').disabled && document.querySelector('${primary}').textContent.includes('6')`;
+  const primary='#codex-batch-panel .btn-primary:not([hidden])', dialog='dialog.account-egress-dialog';
+  const selectedReady=count=>`!document.hidden && !!document.querySelector('${primary}') && !document.querySelector('${primary}').disabled && document.querySelector('${primary}').textContent.includes('（${count}）')`;
+  const ready=selectedReady(6);
   const preview=`!!document.querySelector('${dialog} .account-egress-address')`;
   const closed=`!document.querySelector('${dialog}')`;
   await until('account list',()=>read("!document.hidden && document.querySelectorAll('.codex-account-card').length===6"));
-  await click('#codex-batch-mode',"!document.querySelector('#codex-batch-panel').hidden");
+  assert(await read("document.querySelector('#codex-batch-panel').checkVisibility()"),'selection is available on entry');
   await click('#codex-select-all',ready);
   await until('selected accounts ready',()=>read(ready));
   assert.match(await read(`document.querySelector('${primary}').textContent`),/6/);
@@ -941,6 +978,8 @@ try {
   await until('disclosure scenario',()=>read("document.querySelector('#codex-send-receipt').textContent.includes('待续发 2')"));
   await bt('set','viewport','1440','1000');
   const card='#codex-account-list > :first-child', detail=card+' details';
+  assert.equal(await read(`document.querySelector('${card} .codex-workspace').innerText`),'workspace-0');
+  assert.doesNotMatch(await read(`document.querySelector('${card}').innerText`), /观测于|开始于|7 天|详情与维护/);
   const firstSummary=await read(`document.querySelector('${detail} > summary').getBoundingClientRect().toJSON()`);
   const firstActions=await read("(() => {const r=document.querySelector('#codex-account-list > :first-child .codex-account-footer').getBoundingClientRect();return {...r.toJSON(),y:r.y+scrollY}})()");
   await click(detail+' > summary',`document.querySelector('${detail}').open`);
@@ -967,7 +1006,7 @@ try {
     '历史记录':['发送成功','请描述今天的天气','历史批次消息','历史连接失败'],
     '配额重置时间与观测依据':['观测于','7 天'],
     '技术诊断':['turn/start','turn/completed','fixture-thread-0','fixture-turn-0','CLI 已确认'],
-    '账号维护':['workspace-0','清除本页登录态']
+    '账号维护':['清除本页登录态']
   })) for (const field of fields) assert(grouped[group]?.includes(field),'missing '+field+' in '+group);
   fs.writeFileSync(path.join(root,'account-detail-text.txt'),detailText);
   fs.writeFileSync(path.join(root,'account-detail-groups.json'),JSON.stringify(grouped,null,2));
@@ -976,7 +1015,7 @@ try {
   await bt('scrollintoview',detail+' .disclosure-body button');
   await bt('screenshot',path.join(root,'account-detail-end-1440.png'));
   const pausedCard='#codex-account-list > :nth-child(2)';
-  assert.match(await read(`document.querySelector('${pausedCard}').innerText`),/此前额度受限.*刷新配额/);
+  assert.match(await read(`document.querySelector('${pausedCard}').innerText`),/发送受限/);
   assert.match(await read("document.querySelector('#codex-batch-blocked').innerText"),/2.*发送受限/);
   assert.match(await read("document.querySelector('#codex-batch-continuation-blocked').innerText"),/2.*额度.*刷新配额/);
   assert.equal(await read("document.querySelector('#codex-batch-retry').disabled"),true,'restricted members prevent continuing this batch');
@@ -991,21 +1030,29 @@ try {
   await bt('set','viewport','390','844');
   await click(pausedCard+' details > summary',`document.querySelector('${pausedCard} details').open`);
   assert.equal(await read(`(() => {const e=document.querySelector('${pausedCard} .disclosure-body'); const r=e.getBoundingClientRect(); return e.checkVisibility() && r.width>0 && r.right<=innerWidth})()`),true,'narrow paused detail remains within viewport');
+  assert.match(await read(`document.querySelector('${pausedCard}').innerText`),/此前额度受限.*刷新配额/);
   await bt('screenshot',path.join(root,'disclosure-paused-390.png'));
   await bt('scrollintoview',pausedCard+' .disclosure-body button');
   await bt('screenshot',path.join(root,'disclosure-paused-end-390.png'));
   assert.deepEqual(await read(`Array.from(document.querySelectorAll('${pausedCard} .account-detail-section > h4'), e=>e.innerText)`),['当前状态与操作','配额重置时间与观测依据','账号维护']);
   assert.match(await readEvidence(pausedCard),/quota_exhausted.*HTTP 429/);
   assert.equal(await read(`[...document.querySelectorAll('${pausedCard} .account-detail-section')].every(s=>s.checkVisibility() && s.getBoundingClientRect().right<=innerWidth)`),true,'opened disclosure groups remain in view');
+  await click('#codex-operation-history > summary',"document.querySelector('#codex-operation-history').open");
+  await bt('scrollintoview','#codex-account-search');
+  await bt('fill','#codex-account-search','no-such-account');
+  assert(await inView('#codex-account-empty'),'an open receipt must not hide zero matches under the navigation or below the fold');
+  await bt('screenshot',path.join(root,'no-matches-with-history.png'));
+  await click('#codex-clear-filters',"!document.querySelector('#codex-account-search').value && document.querySelector('#codex-account-empty').hidden");
   await bt('set','viewport','1440','1000');
   await configure({disclosure:false,quota_failure:true,paused:true});
   await bt('open',url);
   await until('failed quota account',()=>read("document.querySelector('#codex-account-list > :first-child')?.innerText.includes('配额查询失败')"));
   const failedCard='#codex-account-list > :first-child';
+  await openAccount('0');
   const failureText=await read(`document.querySelector('${failedCard}').innerText`);
-  for (const field of ['配额查询失败','发送受限','工作区成员额度已耗尽','通道暂停与检查','本次未取得配额','上次余量','7 天 0%']) assert(failureText.includes(field),'quota failure explanation: '+field);
+  assert(await read("document.querySelector('#codex-pause-recovery').checkVisibility()"));
+  for (const field of ['配额查询失败','发送受限','工作区成员额度已耗尽','本次未取得配额','上次余量','7 天 0%']) assert(failureText.includes(field),'quota failure explanation: '+field);
   assert(!failureText.includes('可仅刷新配额'),'do not recommend disabled refresh');
-  await click(failedCard+' details > summary',`document.querySelector('${failedCard} details').open`);
   const quotaFailureDetails=await readEvidence(failedCard);
   for (const field of ['本次未取得新读数','上次重置时间已过','RPC -32603','上游 HTTP 401','token_revoked','session expired']) assert(quotaFailureDetails.includes(field),'quota failure evidence: '+field);
   assert.equal(await read(`document.querySelector('${failedCard} [data-reader-state="codex-account:0:refresh"]').disabled`),true);
@@ -1020,7 +1067,7 @@ try {
   await bt('open',url);
   await until('ordinary account list',()=>read(ready));
   await click('#codex-account-list > :first-child details > summary',"document.querySelector('#codex-account-list > :first-child details').open");
-  assert.deepEqual(await read("Array.from(document.querySelectorAll('#codex-account-list > :first-child .account-detail-section > h4'),e=>e.innerText)"),['账号维护'],'empty operation, quota, history and technical groups are omitted');
+  assert.deepEqual(await read("Array.from(document.querySelectorAll('#codex-account-list > :first-child .account-detail-section > h4'),e=>e.innerText)"),['配额重置时间与观测依据','账号维护'],'unobserved quota stays explicit, empty operation, history and technical groups are omitted');
   await click('#codex-account-list > :first-child details > summary',"!document.querySelector('#codex-account-list > :first-child details').open");
   console.log('PASS: account/help disclosures keep their body, action position, warning and retry guidance.');
 
@@ -1058,7 +1105,11 @@ try {
   const focused=`!!document.querySelector('${panel}') && document.querySelector('${panel}').textContent.includes('执行机器：fixture-hub')`;
   await configure({paused:true});
   await bt('open',url);
-  await until('pause explanation',()=>read(paused));
+  async function viewPause() {
+    await until('pause impact',()=>read(`document.querySelector('${primary}').disabled && document.querySelector('#codex-pause-recovery')?.checkVisibility()`));
+    if (!(await read(paused))) await click('#codex-pause-recovery',paused);
+  }
+  await viewPause();
   await until('visible recovery card',()=>read(focused));
   assert.equal((await stats()).recoveries.length,0,'reading status makes no recovery request');
   assert.equal((await stats()).starts.length,1,'reading status never sends a batch');
@@ -1066,26 +1117,26 @@ try {
   for(const pause_record of ['stale','incomplete','duplicate']) {
     await configure({pause_record});
     await bt('open',url);
-    await until('pause',()=>read(paused));
+    await viewPause();
     await until('visible recovery card',()=>read(focused));
     assert.equal(await read(`document.querySelector('${probe}').disabled`),false,'fresh source status replaces stale overview');
   }
   await configure({pause_record:'matched',probe_used:true});
   await bt('open',url);
-  await until('pause',()=>read(paused));
+  await viewPause();
   await until('visible recovery card',()=>read(focused));
   assert.equal(await read(`document.querySelector('${probe}').disabled`),true);
   assert.match(await read(`document.querySelector('${panel}').innerText`),/检查机会已使用/);
   for(const [recovery_state, explanation] of [['active','已有操作正在进行'],['identity','查询账号身份需要确认'],['unreadable','暂停记录无法读取'],['unavailable','暂时无法确认恢复状态']]) {
     await configure({recovery_state,probe_used:false});
     await bt('open',url);
-    await until('pause',()=>read(paused));
+    await viewPause();
     await until(explanation,()=>read(`document.querySelector('${panel}')?.innerText.includes('${explanation}')`));
     assert.equal(await read(`document.querySelector('${probe}').disabled`),true,explanation);
   }
   await configure({recovery_state:'ready'});
   await bt('open',url);
-  await until('pause',()=>read(paused));
+  await viewPause();
   await until('visible recovery card',()=>read(focused));
   assert.match(await read(`document.querySelector('${panel}').innerText`),/配额读取失败，需要一次受控检查[\s\S]*确认出口并检查配额/);
   assert.equal(await read(`document.querySelector('${panel} .recovery-technical').open`),false);
@@ -1115,7 +1166,8 @@ try {
   await bt('open',url);
   await until('restricted account',()=>read("[...document.querySelectorAll('#codex-account-list button')].some(b=>b.textContent==='核对后解除此账号限制')"));
   // Resume's confirmation describes scope, rather than echoing account identity.
-  const resume='#codex-account-list > :first-child .codex-account-footer > .codex-account-controls > button:last-child';
+  await openAccount('0');
+  const resume='[data-reader-state="codex-account:0:resume"]';
   assert.equal(await read(`document.querySelector('${resume}').textContent`),'核对后解除此账号限制');
   await bt('scrollintoview',resume); await bt('click',resume);
   assert.ok(JSON.stringify(await bt('dialog','status')).includes('暂停仍保留'));
@@ -1126,9 +1178,9 @@ try {
   for(const recovery_mode of ['failure','unknown','success']) {
     await configure({recovery_mode});
     await bt('open',url);
-    await until('recoverable pause',()=>read(paused));
+    await viewPause();
     await until('visible recovery card',()=>read(focused));
-    await click('#codex-account-list input[type="checkbox"]', "document.querySelector('#codex-selection-count').textContent.includes('已选 5 / 6')");
+    await click('article[data-id="0"] input[type="checkbox"]', "document.querySelector('#codex-selection-count').textContent.includes('已选 5 / 6')");
     const before=(await stats()).recoveries.length;
     const pauseId=(await stats()).pause_id;
     await confirmControl(probe,false);
@@ -1140,13 +1192,14 @@ try {
     assert.deepEqual(request,{machine:'fixture-hub',account_id:'workspace-0',account_label:'fixture0@example.test',pause_id:pauseId,profile:''});
     await until('selection preserved after recovery',()=>read("document.querySelector('#codex-selection-count').textContent.includes('已选 5 / 6')"));
     if(recovery_mode==='success') {
-      await until('unpaused readback',()=>read(`!document.hidden && !document.querySelector('${primary}').disabled && document.querySelector('${primary}').textContent.includes('所选 5')`));
+      await until('unpaused readback',()=>read(`!document.hidden && !document.querySelector('${primary}').disabled && document.querySelector('${primary}').textContent.includes('（5）')`));
       assert.equal(await read(`document.querySelector('${panel}').checkVisibility()`),true,'success stays visible after pause banner hides');
       assert.match(await read(`document.querySelector('${panel}').innerText`),/当前没有通道暂停[\s\S]*已有结果和选择保留/);
       await bt('click',panel+' [data-recovery-action="continue"]');
       await until('focus returns to send',()=>read(`document.activeElement === document.querySelector('${primary}')`));
       await bt('open',url);
-      await until('unpaused page reload',()=>read(ready));
+      await until('unpaused page reload keeps five',()=>read(selectedReady(5)));
+      await click('article[data-id="0"] input[type="checkbox"]', ready);
       await click('#codex-recovery-history > summary',focused);
       await bt('click',panel+' .recovery-technical > summary');
       assert.match(await read(`document.querySelector('${panel}').innerText`),/本次配额读取成功/);
@@ -1159,15 +1212,15 @@ try {
     else {
       await until('new pause readback',()=>read(`document.querySelector('${panel}').textContent.includes('pause-after-${before+1}')`));
       assert.equal(await read(paused),true);
-      await until('failed check guidance',()=>read(`document.querySelector('${panel} h3').innerText==='配额读取失败，需要一次受控检查'`));
+      await until('failed check guidance',()=>read(`document.querySelector('${panel} h3').innerText==='配额检查未成功，发送仍暂停'`));
       await click(panel+' [data-recovery-action="help"]',`!document.querySelector('${panel} .recovery-steps').hidden`);
-      assert.match(await read(`document.querySelector('${panel} .recovery-steps').innerText`),/fixture-hub[\s\S]*不要重复盲试/);
+      assert.match(await read(`document.querySelector('${panel} .recovery-steps').innerText`),/不要直接重复检查[\s\S]*fixture-hub[\s\S]*处理后再次检查配额/);
       if(recovery_mode==='failure') await bt('screenshot',path.join(root,'recovery-failed.png'));
       assert.match(await read(`document.querySelector('${panel}').textContent`),/-32603/,'automatic readback retains stored diagnostics even for a JSON unknown receipt');
       await bt('open',url);
-      await until('pause after reload',()=>read(paused));
+      await viewPause();
       await until('visible recovery card',()=>read(focused));
-      await bt('eval',`document.querySelector('${panel} details').open=true`);
+      await click(panel+' .recovery-technical > summary',`document.querySelector('${panel} .recovery-technical').open && document.querySelector('${panel}').innerText.includes('-32603')`);
       const text=await read(`document.querySelector('${panel}').innerText`);
       assert.match(text,/-32603/); assert.match(text,/上游 HTTP：未取得/);
       assert.match(text,/公网出口 IP／地区：未核实/); assert.match(text,/127.0.0.1:59527/);
@@ -1176,12 +1229,16 @@ try {
       await until('explicit state refresh',async()=>(await stats()).recovery_reads>reads);
       assert((await stats()).recovery_reads>reads);
       assert.equal((await stats()).recoveries.length,before+1,'readback never retries');
+      assert(await read("document.querySelector('#codex-selection-count').textContent.includes('已选 5 / 6')"));
+      await click('article[data-id="0"] input[type="checkbox"]', "document.querySelector('#codex-selection-count').textContent.includes('已选 6 / 6')");
     }
     assert.equal((await stats()).starts.length,1,'recovery never automatically sends');
   }
   console.log('PASS: account resume omits shared pause ID; cancel queries zero times; failed/unknown probes retain pause; success enables explicit sending without replay.');
   await configure({paused:true});
   await bt('open',url);
+  await viewPause();
+  await until('visible account recovery before external update',()=>read(focused));
   await until('quota diagnostics entry',()=>read("!!document.querySelector('#quota-accounts [data-codex-pause-id]')"));
   await bt('click','#quota-accounts .note-disclosure > summary');
   const quotaPanel='#quota-accounts [data-codex-pause-id]:nth-child(3) .quota-recovery-panel';
@@ -1200,7 +1257,10 @@ try {
   assert.equal((await stats()).recoveries.length,beforeQuota,'quota consumer reads without probing');
   assert.equal(await hiddenRecoveryControlsHaveNoLayout(`document.querySelector('${quotaPanel}')`),true,'paused quota card hides unavailable actions in actual layout');
   assert.equal((await stats()).starts.length,1);
-  await click(quotaPanel+' .recovery-technical > summary',`document.querySelector('${quotaPanel} .recovery-technical').open`);
+  const technicalSummary=quotaPanel+' .recovery-technical > summary';
+  await bt('focus',technicalSummary);
+  await bt('press','Enter');
+  await until('technical details expanded by keyboard',()=>read(`document.querySelector('${quotaPanel} .recovery-technical').open`));
   assert.equal(await read(`(() => {const d=document.querySelector('${quotaPanel} .recovery-technical');const b=d.querySelector('.disclosure-body');return b.checkVisibility() && b.firstElementChild.getBoundingClientRect().left>d.getBoundingClientRect().left && b.getBoundingClientRect().top>d.querySelector('summary').getBoundingClientRect().bottom})()`),true,'shared quota consumer has a visible owned technical body');
   await bt('scrollintoview',quotaPanel+' .recovery-technical');
   await bt('screenshot',path.join(root,'quota-recovery-guidance.png'));
@@ -1230,7 +1290,7 @@ try {
   failure=error;
   if (browserAttempted && fs.existsSync(pidFile)) {
     try {
-      const observed=await read(`({url:location.href,hidden:document.hidden,cards:document.querySelectorAll('.codex-account-card').length,selection:document.querySelector('#codex-selection-count')?.textContent,batchPanelHidden:document.querySelector('#codex-batch-panel')?.hidden,batchNext:{text:document.querySelector('#codex-batch-next')?.textContent,disabled:document.querySelector('#codex-batch-next')?.disabled},pause:document.querySelector('[data-codex-pause-id="fixture-pause"]')?.textContent,dialog:document.querySelector('dialog[open]')?.textContent,buttons:[...document.querySelectorAll('dialog button')].map(e=>({text:e.textContent,disabled:e.disabled,rect:e.getBoundingClientRect().toJSON()}))})`);
+      const observed=await read(`({url:location.href,hidden:document.hidden,recovery:document.querySelector('#codex-recovery-body .quota-recovery-panel')?.innerText,quota:document.querySelector('tr[data-account-id="workspace-0"]')?.innerText,cards:document.querySelectorAll('.codex-account-card').length,selection:document.querySelector('#codex-selection-count')?.textContent,batchPanelHidden:document.querySelector('#codex-batch-panel')?.hidden,batchNext:{text:document.querySelector('#codex-batch-next')?.textContent,disabled:document.querySelector('#codex-batch-next')?.disabled},pause:document.querySelector('[data-codex-pause-id="fixture-pause"]')?.textContent,dialog:document.querySelector('dialog[open]')?.textContent,buttons:[...document.querySelectorAll('dialog button')].map(e=>({text:e.textContent,disabled:e.disabled,rect:e.getBoundingClientRect().toJSON()}))})`);
       console.error('Fixture failure evidence: '+JSON.stringify({counts:((s)=>({pairs:s.pair_requests,status:s.status_requests,previews:s.previews,starts:s.starts?.length,recoveries:s.recoveries?.length,resumes:s.resumes?.length,writes:s.writes}))(await stats()),page:observed}));
     } catch { console.error('Fixture page failure evidence unavailable; original error retained.'); }
   }
