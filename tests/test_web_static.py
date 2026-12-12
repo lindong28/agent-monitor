@@ -618,16 +618,21 @@ assert.match(partial,/快照可读/);
 assert.doesNotMatch(partial,/刷新失败/);
 assert.match(partial,/340 条源错误/);
 assert.match(partial,/不是失败调用次数或缺失用量条数/);
-assert.match(partial,/统计可能不完整/);
+assert.match(nodes['#sync-summary'].textContent,/统计可能不完整/);
 assert(partial.includes(stamp));
 assert.match(partial,/agent-monitor rollup --check/);
-assert.match(nodes['#sync-summary'].textContent,/需要关注/);
+assert.match(nodes['#sync-summary'].textContent,/1 台源扫描不完整/);
+assert.match(partial,/340 条源诊断 · 原机核对/);
 assert.match(nodes['#refresh-status'].textContent,/部分机器需关注/);
 assert.match(partial,/尚未提供原因分类/);
+const missingBreakdown=render({...base,statistics:{...base.statistics,source_error_counts:{}}});
+assert.match(missingBreakdown,/原机核对/);
+assert.doesNotMatch(missingBreakdown,/来源变化后自动复查/);
 const classified=render({...base,statistics:{...base.statistics,source_error_count:7,
   blocked_source_count:2,source_error_counts:{
     child_counter_baseline:3,unresolved_ancestor:1,missing_fork_cutoff:2,conflicting_usage:1}}});
 assert.match(classified,/3 条<\/strong> · Codex 子会话的起始用量/);
+assert.match(classified,/7 条源诊断 · 来源变化后自动复查/);
 assert.match(classified,/1 条<\/strong> · Codex 会话引用的历史记录/);
 assert.match(classified,/2 条<\/strong> · 旧 Codex 会话/);
 assert.match(classified,/1 条<\/strong> · 同一请求/);
@@ -664,7 +669,7 @@ for(const statistics of [{observed_at:stamp,scan_complete:true,source_error_coun
         script = r'''
 const fs = require("fs"), assert = require("assert");
 const link = {href: "http://example.test/collection#cost-diagnostics"};
-const nodes = Object.fromEntries(["#sync-coverage", "#sync-summary", "#sync-machines"].map(id => [id, {textContent: "", innerHTML: ""}]));
+const nodes = Object.fromEntries(["#spend-coverage", "#sync-coverage", "#sync-summary", "#sync-machines"].map(id => [id, {textContent: "", innerHTML: ""}]));
 global.window = {location: {origin: "http://example.test", pathname: "/sessions", search: "?range=custom&start=2026-10-01&end=2026-10-12&model=fixture", hash: ""}};
 global.document = {readyState: "loading", addEventListener() {}, querySelector: key => nodes[key] || null, querySelectorAll: selector => selector.includes("data-collection-link") ? [link] : []};
 require("./web/app.js")();
@@ -685,6 +690,16 @@ assert.equal(nodes["#sync-coverage"].textContent, "机器快照可读：2/2 台"
 assert(nodes["#sync-summary"].textContent.includes("1 台需要关注：failed"));
 assert(nodes["#sync-machines"].innerHTML.includes("failed"));
 assert(nodes["#sync-machines"].innerHTML.includes("healthy"));
+for (const machine of ["excluded", "gone"]) {
+  window.location.search = "?range=7d&machine=" + machine;
+  window.AgentMonitor.renderSyncStatus({machines:[healthy, failed, {name:"excluded", admitted:false}]});
+  assert(nodes["#spend-coverage"].textContent.includes(machine + " 未计入合计"));
+  assert.doesNotMatch(nodes["#spend-coverage"].textContent, /failed/);
+}
+window.location.search = "?range=7d&machine=healthy";
+window.AgentMonitor.renderSyncStatus({machines:[healthy,failed]});
+assert(nodes["#spend-coverage"].hidden);
+window.location.search = "?range=7d";
 window.AgentMonitor.renderSyncStatus({machines: [healthy, {...failed, syncing: true}]});
 assert(nodes["#sync-machines"].innerHTML.includes("刷新中 · 显示上次快照"));
 assert(nodes["#sync-machines"].innerHTML.includes("采集详情"));
@@ -709,6 +724,7 @@ class Node {
 }
 const nodes = Object.fromEntries(["#codex-account-list", "#codex-account-notice", "#codex-batch-start", "#codex-batch-next", "#codex-batch-retry", "#codex-batch-status", "#codex-batch-help", "#codex-account-unavailable", "#codex-select-all", "#codex-select-none", "#codex-selection-count", "#codex-refresh-selected", "#codex-account-search", "#codex-account-filter", "#codex-batch-mode", "#codex-batch-panel", "#codex-account-count", "#codex-account-empty"].map(id => [id, new Node()]));
 const root = new Node(); root.querySelector = id => nodes[id];
+for (const key of ["selection-review","selection-list","receipt-summary","send-results","send-items","query-results","query-items","operation-history","common-window"]) nodes["#codex-"+key] = new Node();
 global.document = {hidden: false, querySelector: () => root, addEventListener() {}, createElement: tag => new Node(tag), createTextNode: text => {const n=new Node();n.textContent=text;return n;}};
 global.window = {AgentMonitor: {pageScope: () => () => true, onPageCleanup() {}, formatDate: x => x, latestCodexQuotaReading: () => null}};
 Object.assign(window.AgentMonitor, require("./web/quota.js")({platform:{window,document}, qs:()=>null, fmtAbs:String,formatDate:String}));
@@ -732,6 +748,13 @@ const text = n => n.textContent + n.children.map(text).join(" ");
 const visible = n => n.tag === "details" && !n.open ? text(n.children[0]) : n.textContent + n.children.map(visible).join(" ");
 renderAccounts(values);
 const list = nodes["#codex-account-list"]; let card = list.children[0];
+assert.equal(list.dataset.commonWindow,"true");
+assert(!nodes["#codex-common-window"].hidden);
+values[1].operation.after.five_hour_used_pct = 0;
+renderAccounts(values);
+assert(nodes["#codex-common-window"].hidden);
+assert(visible(list.children[0]).includes("5 小时 未知") && visible(list.children[1]).includes("5 小时 100%"));
+delete values[1].operation.after.five_hour_used_pct;
 values[0].last_quota={observed_at:"2026-11-10T00:00:00Z",seven_day_used_pct:19};
 renderAccounts(values);
 assert(visible(list.children[0]).includes("7 天 81%"), "a newer saved quota wins over an older operation reading");
@@ -837,6 +860,14 @@ nodes["#codex-account-search"].value = "a@example";
 nodes["#codex-account-search"].listeners.input();
 assert(nodes["#codex-selection-count"].textContent.includes("筛选外 1 个"));
 assert.deepEqual(list.children.map(n => n.hidden), [false, true]);
+assert(text(nodes["#codex-selection-list"]).includes("b@example.test 筛选外"));
+const preservedRemove = nodes["#codex-selection-list"].querySelector("button");
+nodes["#codex-account-search"].listeners.input();
+assert.strictEqual(nodes["#codex-selection-list"].querySelector("button"),preservedRemove);
+Node.prototype.focus = function() {};
+nodes["#codex-selection-list"].querySelector("button").listeners.click();
+assert(nodes["#codex-selection-review"].hidden);
+assert.deepEqual(selected(), [false, false]);
 nodes["#codex-select-all"].listeners.click();
 assert.deepEqual(selected(), [true, false], "only the current filter takes part in this replacement");
 nodes["#codex-account-search"].value = "none";
@@ -864,6 +895,12 @@ for (const stage of ["failed", "succeeded"]) {
   assert(!detailText.includes("保留的批次消息：你好！"), "current operation must not be repeated as retained");
 }
 values[0].batch_result = values[0].operation;
+controller.update({accounts:values, batch:{id:"new-batch",created_at:oldTime,items:[{profile_id:"a",operation:values[0].operation}]},
+  quota_batch:{id:"q",created_at:oldTime,items:[{profile_id:"b",operation:{stage:"failed"}}]}});
+assert.equal(nodes["#codex-receipt-summary"].textContent,"发送成功 1/1 · 配额查询完成 0/1 · 失败 1");
+assert.match(text(nodes["#codex-send-items"]),/a@example.test 发送成功/);
+assert.match(text(nodes["#codex-query-items"]),/b@example.test 失败/);
+assert(nodes["#codex-batch-panel"].hidden && !nodes["#codex-operation-history"].hidden);
 renderAccounts(values, {id: "new-batch", created_at: oldTime, items: [{profile_id: "a", operation: values[0].operation}]});
 assert(!text(list.children[0].querySelector("details")).includes("保留的批次消息"), "the same operation is shown only once");
 
@@ -1134,7 +1171,8 @@ checkCardReturn().catch(error => {console.error(error); process.exitCode = 1;});
         tree.feed((ROOT / "web/accounts.html").read_text())
         parents, attrs = tree.locations["codex-batch-status"]
         self.assertEqual(parents[-1][1]["id"], "codex-batch-continuation")
-        self.assertIn("codex-batch-panel", [attrs.get("id") for _, attrs in parents])
+        self.assertIn("codex-recent-tasks", [attrs.get("id") for _, attrs in parents])
+        self.assertNotIn("codex-batch-panel", [attrs.get("id") for _, attrs in parents])
         self.assertEqual(attrs["aria-live"], "polite")
         tree = Tree()
         tree.feed((ROOT / "web/index.html").read_text())

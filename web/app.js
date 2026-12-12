@@ -210,8 +210,7 @@
           accountDestination(url);
         } else url.searchParams.set("range", range === "custom" && !custom ? "30d" : range);
         if (custom) ["start", "end"].forEach((key) => { if (params().get(key)) url.searchParams.set(key, params().get(key)); });
-        if (url.pathname === "/collection" && window.location.pathname !== "/collection") url.searchParams.set("return", currentPageUrl());
-        link.href = url.pathname + url.search + url.hash;
+        link.href = url.pathname === "/collection" ? collectionUrl(url.hash) : url.pathname + url.search + url.hash;
         const label = document.createElement("strong");
         label.textContent = title;
         const detail = document.createElement("span");
@@ -415,6 +414,7 @@
   }
 
   function collectionUrl(hash = "", fromQuota = false) {
+    if (window.location.pathname === "/collection") return "/collection" + window.location.search + hash;
     const url = new URL("/collection", window.location.origin);
     for (const key of ["range", "start", "end", "machine", "agent", "model", "project"]) {
       for (const value of params().getAll(key)) url.searchParams.append(key, value);
@@ -432,7 +432,6 @@
       const batch = qs("#quota-batch-entry");
       if (batch) batch.hidden = quotaFilter.provider === "claude";
     }
-    if (window.location.pathname === "/collection") return;
     qsa('[data-collection-link], a[data-nav][href^="/collection"]').forEach(link => { link.href = collectionUrl(new URL(link.href, window.location.origin).hash); });
   }
 

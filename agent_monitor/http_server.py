@@ -705,11 +705,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not batch or (batch.get("network_device") or {}).get("id") != route.id:
                     raise codex_accounts.ActionError("请连接本轮原设备；旧版批次需重新查看出口并明确开始新一轮。", 409)
                 ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
-                current = manager.list(ids)
-                pending = {item["profile_id"] for item in (current.get("batch") or {}).get("items", [])
-                           if not item.get("operation") or item["operation"].get("message_status") == "not_sent"}
+                pending = manager.retry_targets(manager.list(ids))
+                if not pending:
+                    raise codex_accounts.ActionError("已没有可继续的未发送账号，请刷新后核对本轮结果。", 409)
                 route = route.consume(payload.get("confirmation"), pending, payload.get("batch_id"), "batch-retry")
-                manager.retry_batch(payload.get("batch_id"), ids, network_route=route)
+                # A device check can take time. Recheck membership before preparing any sends.
+                ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
+                manager.retry_batch(payload.get("batch_id"), ids, network_route=route, confirmed_ids=pending)
                 result = {**manager.list(ids), "unavailable_accounts": unavailable}
             elif path == "/api/codex-accounts/start":
                 manager.directory(payload.get("id"))
@@ -744,7 +746,12 @@ class Handler(BaseHTTPRequestHandler):
                 ids = set(requested)
                 route = client_network.hub.browser_route(payload.get("connection"))
                 route = route.consume(payload.get("confirmation"), ids, revision, action)
-                result = manager.start_refresh_batch(sorted(ids), network_route=route,
+                # Device approval can outlive the discovery snapshot, including
+                # a previously missing member of a partially completed batch.
+                current_ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
+                if not ids.issubset(current_ids):
+                    raise codex_accounts.ActionError("账号列表已变化，请重新查看出口并确认。", 409)
+                result = manager.start_refresh_batch(sorted(ids), network_route=route, eligible_ids=current_ids,
                     retry_revision=revision if action == "refresh-retry" else None, expected_revision=revision)
                 result["unavailable_accounts"] = unavailable
             elif path == "/api/codex-accounts/login":

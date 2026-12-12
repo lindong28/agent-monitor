@@ -194,11 +194,17 @@ try {
       assert(await read("document.querySelector('dialog[open]').innerText.includes('自动补读一次')"));
       await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
       const outcome = name === 'stable' ? '自动补读已取得配额' : '代理路径已变化';
-      const finished = `/最近发送：(已完成|配额待确认|未完成)/.test(document.querySelector('${card} .account-last-result')?.textContent)`;
+      const finished = `/最近发送：(已完成|发送成功 · 配额待确认|未完成)/.test(document.querySelector('${card} .account-last-result')?.textContent)`;
       await until('original account result',()=>read(finished));
       await bt('reload');
       await until('saved result after reload',()=>read(finished));
       await click(card+' details > summary',`document.querySelector('${card} details').open`);
+      for (const group of ['history','diagnostics']) {
+        const block = card + ' details[data-section="' + group + '"]';
+        if (await read(`document.querySelector('${block}')?.open === false`)) {
+          await click(block+' > summary', `document.querySelector('${block}').open`);
+        }
+      }
       const details = await read(`document.querySelector('${card} details').innerText`);
       assert(details.includes(outcome), `${name}: expected '${outcome}' in the saved account result`);
       assert(details.includes('消息结果：发送成功'));
@@ -256,7 +262,7 @@ try {
     await click(sourceLink(0),`document.querySelector('${panel} h3')?.innerText==='认证刷新未取得新凭据'`);
     assert.match(await read(`document.querySelector('${panel}').innerText`), /monitor-00000000-0000-4000-8000-000000000000.*fixture0@example.test/);
     const entry = '#quota-diagnostic-table [data-codex-pause-id="'+'1'.repeat(32)+'"]';
-    await click('#quota-diagnostic-table .quota-failure-details > summary',"document.querySelector('#quota-diagnostic-table .quota-failure-details').open");
+    assert(await read("document.querySelector('#quota-diagnostic-table .quota-failure-details').open"));
     await click(entry+' > button',`document.querySelector('${entry} .quota-recovery-panel h3')?.innerText==='认证刷新未取得新凭据'`);
     assert.match(await read(`document.querySelector('${entry} .quota-recovery-panel').innerText`), /monitor-00000000-0000-4000-8000-000000000000.*fixture0@example.test/);
     await bt('open',oldLink);
@@ -673,7 +679,7 @@ try {
     await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-diagnostic-table')");
     await until('automatic skip disclosure',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('出口地区保护')"));
     await bt('snapshot','-i');
-    await click('#quota-diagnostic-table .quota-failure-details > summary',"document.querySelector('#quota-diagnostic-table .quota-failure-details').open");
+    assert(await read("document.querySelector('#quota-diagnostic-table .quota-failure-details').open"));
     for (let index=0; index<2; index++) {
       const selector=`#quota-diagnostic-table .quota-failure-details > div:nth-of-type(${index+1}) .recovery-source > summary`;
       await click(selector,`document.querySelector('${selector}').parentElement.open`);

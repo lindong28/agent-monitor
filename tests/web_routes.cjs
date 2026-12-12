@@ -361,6 +361,9 @@ async function run() {
   const returnUrl = '/?range=7d&quota_provider=codex&quota_search=fixture';
   await enter('/collection?range=7d&return=' + encodeURIComponent(returnUrl));
   assert.equal(ui.qs('#collection-return').href, returnUrl);
+  for (const id of ['#collection-quota-return', '#collection-known-accounts']) {
+    assert.equal(ui.qs(id).href, returnUrl + '#quota-explorer', 'return from diagnostics keeps the active comparison');
+  }
   assert.match(ui.qs('#cost-diagnostics-status').textContent, /已留存明细中有 0 条金额未知记录/);
   assert.equal(env.intervals.size, 1);
   const beforeStaleTick = env.requests.length;
@@ -443,6 +446,9 @@ async function run() {
   const loadingOverview = ui.renderRoute(new URL('/?range=90d', env.window.location), {push: true});
   await lateOverview.requested;
   await enter('/collection?range=90d');
+  for (const id of ['#collection-quota-return', '#collection-known-accounts']) {
+    assert.equal(ui.qs(id).href, '/#quota-explorer', 'direct visits start a fresh quota comparison');
+  }
   lateOverview.restore();
   lateOverview.release({...env.overview, sync: {polling_error: 'departed overview', machines: []}});
   await loadingOverview;

@@ -57,7 +57,7 @@
           <div class="account-page-tools"><a id="accounts-return" href="/#quota-explorer">返回配额列表</a><button id="accounts-reload" class="btn" type="button">更新本地状态</button></div>
         </div>
             <section id="codex-account-actions" class="codex-account-actions">
-              <h2>Codex 账号</h2>
+              <div class="panel-head"><h2>Codex 账号</h2><span id="codex-account-count" class="quota-scope" role="status"></span><span id="codex-common-window" class="quota-scope" hidden>当前列表中，启用的账号都没有 5 小时余量读数。</span></div>
               <div id="codex-upstream-pause" class="quota-scope" hidden>
                   <p><strong id="codex-pause-summary"></strong></p>
                   <p id="codex-pause-detail"></p>
@@ -68,34 +68,49 @@
                 <label for="codex-account-filter" class="sr-only">账号状态</label><select id="codex-account-filter"><option value="all">全部状态</option><option value="login">需要登录</option><option value="restricted">有限制</option><option value="busy">操作中</option><option value="disabled">已停用</option></select>
                 <button id="codex-batch-mode" type="button" class="btn" aria-expanded="false" aria-controls="codex-batch-panel">批量操作</button>
                 <button id="codex-clear-filters" type="button" class="btn" hidden>清除筛选</button>
-                <span id="codex-account-count" class="quota-scope" role="status"></span>
               </div>
               <div id="codex-batch-panel" class="codex-batch-summary" hidden>
-              <div class="codex-account-controls"><button id="codex-select-all" type="button" class="btn">仅选当前结果</button><button id="codex-select-none" type="button" class="btn">清空全部选择</button><span id="codex-selection-count" role="status"></span></div>
-                  <div id="account-query" class="codex-account-controls">
-                  <button id="codex-refresh-selected" type="button" class="btn" disabled>刷新所选配额</button>
-                  <button id="codex-quota-retry" type="button" class="btn" hidden>继续未完成的配额查询</button>
-                </div>
-                <p id="codex-quota-progress" class="quota-scope" role="status" hidden></p>
-                <div class="codex-account-controls">
+                <div id="account-query" class="codex-account-controls">
+                  <button id="codex-select-all" type="button" class="btn">仅选当前结果</button>
+                  <button id="codex-select-none" type="button" class="btn">清空全部选择</button>
+                  <span id="codex-selection-count" role="status"></span>
                   <button id="codex-batch-start" type="button" class="btn btn-primary" disabled>正在读取账号…</button>
                   <button id="codex-batch-next" type="button" class="btn btn-primary" hidden>开始新一轮发送</button>
+                  <button id="codex-refresh-selected" type="button" class="btn" disabled>刷新所选配额</button>
                 </div>
-                <p class="quota-scope">每账号发送一条，会消耗额度；发送前需确认出口与账号。</p>
+                <details id="codex-selection-review" class="note-disclosure" hidden>
+                  <summary>核对已选账号</summary>
+                  <ul id="codex-selection-list" class="account-roster"></ul>
+                </details>
                 <p id="codex-batch-blocked" class="quota-scope" role="status" hidden></p>
-                <div id="codex-batch-continuation" hidden><div class="codex-account-controls"><strong>上次发送</strong><button id="codex-batch-retry" type="button" class="btn" hidden>继续未发送账号</button></div>
-                <p id="codex-batch-status" role="status" aria-live="polite"></p>
-                <p id="codex-batch-continuation-blocked" class="quota-scope" role="status" hidden></p></div>
+                <p class="quota-scope">每个账号发送一条，会消耗额度。提交前请核对账号和出口。</p>
+              </div>
+              <div id="codex-recent-tasks">
+                <div id="codex-batch-continuation" hidden>
+                  <p id="codex-batch-status" role="status" aria-live="polite"></p>
+                  <button id="codex-batch-retry" type="button" class="btn" hidden>继续未发送账号</button>
+                  <p id="codex-batch-continuation-blocked" class="quota-scope" role="status" hidden></p>
+                </div>
+                <p id="codex-quota-progress" class="quota-scope" role="status" hidden></p>
+                <button id="codex-quota-retry" type="button" class="btn" hidden>继续未完成的配额查询</button>
                 <details id="codex-operation-history" class="note-disclosure" hidden>
-                  <summary>最近操作记录</summary>
-                  <div class="disclosure-body supplementary-body">
-                <p id="codex-send-receipt" class="quota-scope" hidden></p>
-                <p id="codex-quota-batch-status" class="quota-scope" role="status" tabindex="-1" hidden></p>
-                <p id="codex-batch-observation" class="quota-scope" hidden></p>
+                  <summary>核对最近结果 <span id="codex-receipt-summary"></span></summary>
+                  <div class="disclosure-body supplementary-body account-receipts">
+                    <div id="codex-send-results" hidden>
+                      <h3>上次发送</h3>
+                      <p id="codex-send-receipt" class="quota-scope" hidden></p>
+                      <ul id="codex-send-items" class="account-roster"></ul>
+                      <p id="codex-batch-observation" class="quota-scope" hidden></p>
+                    </div>
+                    <div id="codex-query-results" hidden>
+                      <h3>上次批量查询</h3>
+                      <p id="codex-quota-batch-status" class="quota-scope" role="status" tabindex="-1" hidden></p>
+                      <ul id="codex-query-items" class="account-roster"></ul>
+                    </div>
                   </div>
                 </details>
                 <details id="codex-sending-help" class="note-disclosure">
-                  <summary>发送规则</summary>
+                  <summary>发送规则与额度消耗</summary>
                   <div id="codex-batch-help" class="quota-scope disclosure-body supplementary-body"></div>
                 </details>
               </div>
@@ -103,6 +118,7 @@
               <p id="codex-account-notice" role="status" aria-live="polite"></p>
               <p id="codex-account-draft-status" class="quota-scope" role="status" hidden></p>
               <div id="codex-account-list"></div>
+              <button type="button" class="btn" id="codex-return-selection" hidden></button>
               <details id="codex-quota-help" class="note-disclosure" hidden><summary>发送暂停如何解除</summary><p>额度暂停须由服务端明确允许使用后解除；0% 或重置时间经过不代表恢复。仅查询配额不会发送消息。</p></details>
               <p id="codex-account-empty" class="quota-scope" hidden>没有匹配的账号。</p>
               <div class="account-support"><details id="codex-recovery-history" class="note-disclosure">

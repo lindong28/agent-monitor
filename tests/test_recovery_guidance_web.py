@@ -108,6 +108,11 @@ async function render(changes={}, error=false) {
   const sent = await render({pause:{...base.pause, reason:"quotaReadFailed", source:{action:"send"}}});
   assert.match(visibleText(sent),/消息已完成，发送后的配额读取失败/);
   assert.match(visibleText(sent),/只补读该账号的配额/);
+  const sentWithPolicy = await render({pause:{...transportPause,reason:"quotaReadFailed",source:{action:"send"}},...policy("disabled","disabled")});
+  assert.match(visibleText(sentWithPolicy),/消息已完成，发送后的配额读取失败/);
+  assert.match(visibleText(sentWithPolicy),/只补读该账号的配额/);
+  assert.match(visibleText(sentWithPolicy),/未授权定时复查/);
+  assert.equal(all(sentWithPolicy).find(n=>n.className?.includes("btn-primary") && !n.hidden)?.attrs["data-recovery-action"],"read");
   p=await render({pause:{...base.pause, failure:{...base.pause.failure, quota_retry_blocked:"原配额查询已到截止时间"}}});
   assert.match(visibleText(p),/检查只查询一次配额/);
   assert.match(p.textContent,/不会.*发送|不.*重发/);
@@ -174,6 +179,15 @@ async function render(changes={}, error=false) {
   assert.match(alpha.entry.textContent,/profile-a/);
   assert.match(alpha.entry.textContent,/profile-b/);
   assert.equal(alpha.accounts.children.length,2,'native and managed observations of the same identity are one account');
+  assert(!alpha.accounts.parentNode.open);
+  assert.match(alpha.rosterSummary.textContent,/2 项/);
+  const beforeCodexCopy = calls.length;
+  await all(alpha.entry).find(n=>n.tag==="button" && n.textContent==="复制采集诊断").click();
+  const codexCopy = all(alpha.entry).find(n=>n.tag==="textarea").value;
+  assert.match(codexCopy,/alpha · Codex 采集诊断/);
+  assert.match(codexCopy,/a@example.test.*workspace-a.*profile-a.*\nb@example.test.*workspace-b.*profile-b/);
+  assert.match(codexCopy,/暂停标识：pause-a/);
+  assert.equal(calls.length,beforeCodexCopy);
   value={...base,machine:'alpha',pause:{id:'pause-a',failure:own.failure}};
   await all(alpha.entry).find(n=>n.tag==='button').click(); await new Promise(r=>setImmediate(r));
   const alphaPanel=alpha.panel, readCount=calls.length;
@@ -236,6 +250,16 @@ async function render(changes={}, error=false) {
       {host:'auth.openai.com',country_code:'SG',observed_at:1796630000}
     ]}}]);
   const skipEntry = skipped.quotaDiagnostics.entries[0];
+  assert.match(skipEntry.effect.textContent,/跳过或停止/);
+  const due = ui.quotaFailureDetails(provider,[
+    {machine:'same',account_label:'same@example.org',account_profile:'',query_state:'pending'},
+    {machine:'same',account_label:'same@example.org',account_profile:'work',query_state:'failed'},
+  ]).quotaDiagnostics.entries;
+  assert.equal(due[0].kind,'pending');
+  assert.match(due[0].effect.textContent,/默认来源.*后续采集自动继续/);
+  assert(!all(due[0].entry).some(n=>n.tag==='button' && n.textContent==='查看当前状态与恢复'));
+  assert.equal(due[1].kind,'error');
+  assert.match(due[1].effect.textContent,/托管账号 work.*先核对错误/);
   assert.match(skipEntry.sourceText.textContent,/chatgpt.com.*地区未知.*无法连接探测目标/);
   assert.match(skipEntry.sourceText.textContent,/auth.openai.com.*SG/);
   assert(!all(skipEntry.entry).some(n=>n.tag==='button' && n.textContent==='查看当前状态与恢复'));

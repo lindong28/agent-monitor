@@ -209,6 +209,19 @@ class DiscoveryTests(unittest.TestCase):
         retry = {"profile_ids": ids[2:], "connection": self.connection, "approval_expected": revision,
                  "confirmation": self.route.issue(ids[2:], revision, "refresh-retry")}
         self.assertEqual(self.request("/refresh-retry", {**retry, "profile_ids": ids})[0], 409)
+        # The account can disappear while the paired device is checking the route.
+        consume = self.route.consume
+        def remove_after_approval(*args, **kwargs):
+            route = consume(*args, **kwargs)
+            self.currents.clear()
+            return route
+
+        previous = self.currents[:]
+        with mock.patch.object(self.route, "consume", side_effect=remove_after_approval):
+            self.assertEqual(self.request("/refresh-retry", retry)[0], 409)
+        self.assertEqual(self.methods(rows[2]).count("account/rateLimits/read"), 0)
+        self.currents.extend(previous)
+        retry["confirmation"] = self.route.issue(ids[2:], revision, "refresh-retry")
         self.assertEqual(self.request("/refresh-retry", retry)[0], 200)
         self.wait()
         self.assertEqual(self.request("/refresh-retry", retry)[0], 409)
@@ -231,7 +244,8 @@ class DiscoveryTests(unittest.TestCase):
             status, result = self.request("/refresh-all", payload)
         self.assertEqual(status, 200)
         self.assertEqual(result, {**expected, "unavailable_accounts": []})
-        start.assert_called_once_with(sorted(ids), network_route=self.route, retry_revision=None, expected_revision=None)
+        start.assert_called_once_with(sorted(ids), network_route=self.route, eligible_ids=set(ids),
+                                      retry_revision=None, expected_revision=None)
 
     def test_refresh_all_uses_current_login_ready_scope_and_rejects_stale_selection(self):
         self.source("ready-workspace", "ready@example.com")
@@ -249,7 +263,9 @@ class DiscoveryTests(unittest.TestCase):
                    "confirmation": self.route.issue([ready["id"]], None, "refresh-all")}
         with mock.patch.object(self.manager, "start_refresh_batch", return_value={}) as start:
             self.assertEqual(self.request("/refresh-all", payload)[0], 200)
-            start.assert_called_once_with([ready["id"]], network_route=self.route, retry_revision=None, expected_revision=None)
+            start.assert_called_once_with([ready["id"]], network_route=self.route,
+                                          eligible_ids={a["id"] for a in accounts},
+                                          retry_revision=None, expected_revision=None)
         record.pop("login_required")
         self.manager.save(directory, record)
         payload["confirmation"] = self.route.issue([ready["id"]], None, "refresh-all")
@@ -257,6 +273,41 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(self.request("/refresh-all", payload)[0], 409)
             start.assert_not_called()
         self.assertTrue(all(not self.methods(account) for account in accounts))
+
+    def test_retry_confirmation_matches_only_still_eligible_unsent_members(self):
+        self.source("live", "live@example.com")
+        self.history([("past", "past@example.com")])
+        data = self.request()[1]
+        live = next(a for a in data["accounts"] if a["email"] == "live@example.com")
+        past = next(a for a in data["accounts"] if a["email"] == "past@example.com")
+        # A published manifest may outlive the source of a still-unsent member.
+        batch = {"id": "partial", "created_at": ca.now(), "profile_ids": [past["id"], live["id"]],
+                 "network_device": {"id": self.route.id, "label": self.route.label}}
+        ca.write_record(self.manager.root / "batch.json", batch)
+        self.history([])
+        seed_auth(self.manager, live)
+        payload = {"batch_id": batch["id"], "connection": self.connection}
+
+        def retry(ids):
+            ticket = self.route.issue(ids, batch["id"], "batch-retry")
+            return self.request("/batch-retry", {**payload, "confirmation": ticket})[0]
+
+        self.assertEqual(retry([past["id"], live["id"]]), 409)
+        self.assertEqual(self.calls(live), 0)
+        consume = self.route.consume
+        def restore_after_approval(*args, **kwargs):
+            route = consume(*args, **kwargs)
+            self.history([("past", "past@example.com")])
+            return route
+
+        with mock.patch.object(self.route, "consume", side_effect=restore_after_approval):
+            self.assertEqual(retry([live["id"]]), 409)
+        self.assertEqual(self.calls(live), 0)
+        self.history([])
+        self.assertEqual(retry([live["id"]]), 200)
+        self.wait()
+        self.assertEqual(self.calls(live), 1)
+        self.assertEqual(self.calls(past), 0)
 
     def test_removal_excludes_next_round_and_retry_but_keeps_results(self):
         self.source("live", "live@example.com")
@@ -277,7 +328,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(next(a for a in data["accounts"] if a["id"] == past["id"])["eligible"])
         self.assertEqual(len(data["batch"]["items"]), 2)
         self.assertEqual(self.request("/batch-retry", {"batch_id": batch["id"], "connection": self.connection,
-                                                         "confirmation": self.route.issue([past["id"]], batch["id"], "batch-retry")})[0], 200)
+                                                         "confirmation": self.route.issue([past["id"]], batch["id"], "batch-retry")})[0], 409)
         self.assertEqual(self.calls(past), 0)
         self.assertEqual(self.request("/start", {"id": past["id"]})[0], 409)
         next_batch = self.request("/batch-start", self.batch_payload(batch["id"]))[1]["batch"]

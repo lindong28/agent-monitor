@@ -1314,7 +1314,8 @@ class Manager:
                     raise ActionError(record["operation"]["detail"], 503) from None
                 return self.view(directory)
 
-    def start_refresh_batch(self, profile_ids, *, network_route=None, retry_revision=None, expected_revision=...):
+    def start_refresh_batch(self, profile_ids, *, network_route=None, retry_revision=None,
+                            expected_revision=..., eligible_ids=None):
         """Queue one quota-only operation for every current account serially."""
         if not isinstance(profile_ids, (list, tuple, set)):
             raise ActionError("账号选择无效。")
@@ -1335,6 +1336,10 @@ class Manager:
                     network_route.require()
                 if retry_revision is not None and network_route and previous.get("network_device", {}).get("id") != network_route.id:
                     raise ActionError("请连接此配额批次的原设备；未开始新的请求。", 409)
+                if retry_revision is not None:
+                    scope = eligible_ids if eligible_ids is not None else set(selected)
+                    if set(self.quota_pending(scope)) != set(selected):
+                        raise ActionError("待查询账号已变化，请重新确认。", 409)
                 quota_batch = copy.deepcopy(previous) if retry_revision else {
                     "id": str(uuid.uuid4()), "created_at": now(), "profile_ids": selected}
                 quota_batch["revision"] = str(uuid.uuid4())
@@ -1346,8 +1351,6 @@ class Manager:
                     account = self.view(directory)
                     if account["busy"]:
                         raise ActionError("还有账号正在操作，请等待完成后再刷新全部配额。", 409)
-                    if retry_revision and (profile_id not in self.quota_pending(set(selected))):
-                        raise ActionError("待查询账号已变化，请重新确认。", 409)
                     if account.get("account_quota_pause"):
                         continue  # Keep the original operation bound to its recovery pause.
                     accounts.append((directory, account))
@@ -1423,7 +1426,14 @@ class Manager:
                 self.launch_sequence(prepared)
                 return self.list()
 
-    def retry_batch(self, batch_id, eligible_ids=None, *, network_route=None):
+    @staticmethod
+    def retry_targets(view):
+        eligible = {a["id"] for a in view["accounts"] if a.get("eligible", True) and not a.get("disabled")}
+        return {item["profile_id"] for item in (view.get("batch") or {}).get("items", [])
+                if item["profile_id"] in eligible
+                and (not item.get("operation") or item["operation"].get("message_status") == "not_sent")}
+
+    def retry_batch(self, batch_id, eligible_ids=None, *, network_route=None, confirmed_ids=None):
         with self.guard:
             private_dir(self.root)
             with lock_file(self.root / ".catalog.lock"):
@@ -1435,16 +1445,18 @@ class Manager:
                     if not network_route:
                         raise ActionError("本轮设备连接已失效，请连接本机网络后明确开始新一轮；不会切换出口重发。", 409)
                     network_route.require()
-                if any(account["busy"] for account in self.list()["accounts"]):
+                current = self.list()
+                if any(account["busy"] for account in current["accounts"]):
                     raise ActionError("还有账号正在操作，请等待本轮结束再继续。", 409)
+                pending = self.retry_targets(current)
+                if eligible_ids is not None:
+                    pending.intersection_update(eligible_ids)
+                if confirmed_ids is not None and pending != confirmed_ids:
+                    raise ActionError("可继续的账号已变化，请刷新后重新确认。", 409)
                 prepared = []
                 try:
                     for pid in batch["profile_ids"]:
-                        if eligible_ids is not None and pid not in eligible_ids:
-                            continue
-                        account = self.view(self.directory(pid))
-                        operation = self.batch_operation(account, batch_id)
-                        if account["busy"] or (operation and operation["message_status"] != "not_sent"):
+                        if pid not in pending:
                             continue
                         prepared.append(self.prepare(pid, published_id=batch_id, batch_id=batch_id))
                         if network_route:

@@ -993,6 +993,7 @@
   }
 
   function quotaFailureKind(reason, queryState) {
+    if (queryState === "pending") return "pending";
     if (queryState === "paused") return "paused";
     if (queryState === "blocked" || queryState === "skipped") return "skipped";
     const text = String(reason || "");
@@ -1004,6 +1005,9 @@
   }
 
   function quotaFailureGuidance(failure) {
+    if (failure?.query_state === "pending") {
+      return {key:"pending", label:"尚未查询", summary:"本轮未查询", action:"后续采集自动继续，暂不需要处理。"};
+    }
     if (failure?.query_state === "skipped") {
       return {
         key: "egress_skipped", label: "自动查询已跳过", summary: "出口地区保护",
@@ -1178,7 +1182,7 @@
     return ["定时复查条件未核实", "请在原机器查看授权并更新状态，保留本次暂停。"];
   }
 
-  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, returnToQuotaList = false, sourceFailure = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
+  function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, returnToQuotaList = false, sourceFailure = null, ambiguousAccount = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
     const discoveredProfile = pauseScope === "profile";
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
     const scoped = discoveredProfile || pauseScope === "account";
@@ -1411,7 +1415,8 @@
         title.textContent = "此账号需要重新核对登录凭据";
         guidance.textContent = "本账号已保存的凭据未通过复验。可以从原设备重新授权，取得同身份的新凭据后恢复原配额查询。";
       }
-      if (mode === "read-error" && pause?.reason === "quotaReadFailed" && pause.source?.action === "send") {
+      const postSend = mode === "read-error" && pause?.reason === "quotaReadFailed" && pause.source?.action === "send";
+      if (postSend) {
         title.textContent = "消息已完成，发送后的配额读取失败";
         guidance.textContent = "确认原设备出口后，只补读该账号的配额。成功读数会保存到原发送记录；无需重新发送消息。";
       }
@@ -1472,7 +1477,7 @@
       }
       if (policy) {
         const copy = transportRecheckCopy(policy, scheduledResult && last?.ok === false && lastRequest.machine === value.machine && lastRequest.pause_id === pause.id, when);
-        if (policyPrimary) [title.textContent, guidance.textContent] = copy;
+        if (policyPrimary && !postSend) [title.textContent, guidance.textContent] = copy;
         else {
           policyStatus.hidden = false;
           policyStatus.textContent = copy.join("。");
@@ -1481,7 +1486,7 @@
       if (policyPrimary || !["local-commit","auth-unresolved","failed","unreadable","identity","source-mismatch","upstream-auth","read-error","used"].includes(mode)) {
         steps.hidden = true; help.textContent = "查看排查步骤";
       }
-      target.textContent = value && mode !== "ready" ? `检查对象：${value.machine} · ${a.account_label || "账号未识别"}` : "";
+      target.textContent = value && mode !== "ready" ? `检查对象：${value.machine} · ${a.account_label || "账号未识别"}${a.account_id && ambiguousAccount?.(a) ? " · 工作区 " + a.account_id : ""}` : "";
       const checkedTarget = lastRequest?.machine && lastRequest?.account_label
         ? `${lastRequest.machine} · ${lastRequest.account_label}` : "检查对象未记录";
       result.textContent = value ? (last
@@ -1949,7 +1954,7 @@
     }
     if (!table.children.length) table.textContent = '';
     const params = new URLSearchParams(window.location?.hash?.slice(1) || '');
-    renderQuotaSourceDetails(rateLimits, params.get("quota-source"));
+    const selected = renderQuotaSourceDetails(rateLimits, params.get("quota-source"));
     const requestedMachine = params.get('quota-recovery'), pauseId = params.get('pause');
     const machinePauseId = params.get('machine-pause');
     const sourceFailure = pauseId && (rateLimits?.codex?.refresh_errors || []).find(f =>
@@ -1968,17 +1973,6 @@
     const priorSubscriptions = Array.from(table.children).find(body => body.claudeSubscriptionHistory);
     priorSubscriptions?.remove();
     const historicalClaude = rateLimits?.claude?.historical_query_failures || [];
-    if (historicalClaude.length) {
-      const history = document.createElement("tbody");
-      history.claudeSubscriptionHistory = true;
-      for (const failure of historicalClaude) {
-        const row = document.createElement("tr"), cell = document.createElement("td");
-        cell.colSpan = 10;
-        cell.textContent = `${failure.machine} · Claude：用户已确认原账号无有效订阅。上次采集时自动查询仍暂停，历史 403 已留存，当前无需操作。订阅恢复后，再由维护者在原设备核验该账号的配额。`;
-        row.appendChild(cell); history.appendChild(row);
-      }
-      table.appendChild(history);
-    }
     if (knownMachine && (!pauseId || sourceFailure) && !Array.from(table.children).some(body =>
         body.quotaRecoveryMachine === requestedMachine && body.quotaRecoveryPause === pauseId && body.machinePauseId === machinePauseId)) {
       const body = document.createElement('tbody'), row = document.createElement('tr'), cell = document.createElement('td');
@@ -1995,11 +1989,57 @@
       cell.append(heading, panel); row.appendChild(cell); body.appendChild(row); table.appendChild(body);
       panel.scrollIntoView?.({block: 'center'});
     }
+    const eventCounts = {paused:0, error:0, skipped:0, pending:0, busy:0};
     QUOTA_PROVIDERS.forEach(provider => {
       const old = Array.from(table.children).find(body => body.quotaDiagnostics?.provider === provider.key);
       const failures = rateLimits?.[provider.key]?.refresh_errors || [];
-      if (failures.length || old) table.appendChild(quotaFailureDetails(provider, failures, old));
+      if (!failures.length && !old) return;
+      const body = quotaFailureDetails(provider, failures, old);
+      const {details, entries} = body.quotaDiagnostics;
+      if (!old) details.open = true;
+      table.appendChild(body);
+      for (const record of entries) if (record.identities) eventCounts[record.kind]++;
+      if (selected?.provider.key !== provider.key) return;
+      const identity = failureAccountKey(provider, selected.account);
+      if (!identity) return;
+      for (const record of entries) {
+        if (!record.identities?.has(identity)) continue;
+        const jump = document.createElement("button");
+        jump.type = "button";
+        jump.className = "btn";
+        jump.textContent = `查看 ${record.machine} 的${{paused:"暂停", skipped:"跳过", pending:"待查", busy:"占用", error:"异常"}[record.kind]}记录`;
+        jump.addEventListener("click", () => {
+          details.open = true;
+          record.entry.focus();
+          record.entry.scrollIntoView({block:"center"});
+        });
+        selected.actions.appendChild(jump);
+      }
     });
+    const shortcut = qs("#quota-event-link");
+    if (shortcut) {
+      const labels = {paused:"暂停", error:"查询异常", skipped:"跳过或未执行", pending:"待自动续查", busy:"通道占用"};
+      const stats = Object.entries(eventCounts).filter(([,count]) => count).map(([kind,count]) => `${labels[kind]} ${count} 条`);
+      shortcut.hidden = !stats.length;
+      shortcut.textContent = stats.length ? `上次配额更新 · ${stats.join(" · ")} ↓` : "";
+    }
+    if (historicalClaude.length) {
+      const history = document.createElement("tbody");
+      history.claudeSubscriptionHistory = true;
+      for (const failure of historicalClaude) {
+        const row = document.createElement("tr"), cell = document.createElement("td");
+        cell.colSpan = 10;
+        const details = document.createElement("details"), summary = document.createElement("summary");
+        summary.textContent = `${failure.machine} · Claude 用户已确认，当前无需操作`;
+        details.className = "note-disclosure";
+        const info = document.createElement("p");
+        info.textContent = "原账号无有效订阅。上次采集时自动查询仍暂停，历史 403 已留存。订阅恢复后，再由维护者在原设备核验该账号的配额。";
+        details.append(summary, info);
+        cell.appendChild(details);
+        row.appendChild(cell); history.appendChild(row);
+      }
+      table.appendChild(history);
+    }
     if (requestedMachine && ((pauseId && !sourceFailure) || (machinePauseId && !knownMachine)) &&
         !Array.from(table.children).some(body => body.quotaRecoveryMachine === requestedMachine &&
           body.quotaRecoveryPause === pauseId && (body.machinePauseId || null) === machinePauseId)) {
@@ -2028,10 +2068,10 @@
     }
     const saved = body.quotaDiagnostics;
     const groups = quotaFailureGroups(provider, failures);
-    const counts = {paused:new Set(), skipped:new Set(), busy:new Set(), error:new Set()};
+    const counts = {paused:new Set(), skipped:new Set(), pending:new Set(), busy:new Set(), error:new Set()};
     const accountPauses = groups.filter(group => group.kind === "paused" && group.scope !== "machine").length;
     groups.forEach(group => { if (group.machine && group.scope === "machine") counts[group.kind].add(group.machine); });
-    const labels = [["paused","暂停"],["skipped",failures.some(f => f.query_state === "skipped") ? "本轮跳过或停止" : "本轮未尝试"],["busy","通道占用未查询"],["error","查询异常"]];
+    const labels = [["paused","暂停"],["skipped",failures.some(f => f.query_state === "skipped") ? "本轮跳过或停止" : "本轮未尝试"],["pending","待自动续查"],["busy","通道占用未查询"],["error","查询异常"]];
     const statuses = labels.filter(([key]) => counts[key].size).map(([key,label]) => `${counts[key].size} 台${label}`);
     if (accountPauses) statuses.push(`${accountPauses} 条账号暂停`);
     const status = statuses.join("，");
@@ -2051,10 +2091,17 @@
       let record = index < 0 ? null : remaining.splice(index,1)[0];
       if (!record) {
         const entry = document.createElement("div"), note = document.createElement("p");
-        entry.appendChild(note);
-        record = {machine:failure.machine, scope:group.scope, entry, note, panel:null, pauseId:failure.pause?.id};
+        entry.className = "quota-event";
+        entry.tabIndex = -1;
+        const effect = document.createElement("strong");
+        effect.className = "quota-event-effect";
+        entry.appendChild(effect);
+        record = {effect, machine:failure.machine, scope:group.scope, entry, note, panel:null, pauseId:failure.pause?.id};
         record.accounts = document.createElement("ul");
-        entry.appendChild(record.accounts);
+        const roster = document.createElement("details");
+        record.rosterSummary = document.createElement("summary");
+        roster.append(record.rosterSummary, record.accounts);
+        entry.appendChild(roster);
         if (failure.machine && (provider.key === "codex" || failure.query_state === "skipped")) {
           const open = document.createElement("button");
           open.type = "button"; open.textContent = "查看当前状态与恢复";
@@ -2062,7 +2109,8 @@
             if (record.panel) return;
             open.disabled = true;
             const sourceFailure = record.failure;
-            const options = {sourceFailure};
+            const options = {sourceFailure, ambiguousAccount: a => record.members.some(item =>
+              item.account_label === a.account_label && item.account_id && item.account_id !== a.account_id)};
             if (sourceFailure.pause?.scope === "account") {
               if (!accountPauseProfile(sourceFailure)) return;
               Object.assign(options, {profile:accountPauseProfile(sourceFailure), pauseScope:"profile"});
@@ -2075,7 +2123,8 @@
           sourceDetails.className = "recovery-source";
           sourceSummary.textContent = "采集记录与错误详情";
           record.sourceText = document.createElement("p");
-          sourceDetails.append(sourceSummary, record.sourceText);
+          record.technical = sourceDetails;
+          sourceDetails.append(sourceSummary, note, record.sourceText);
           entry.appendChild(sourceDetails);
         }
         if (!record.sourceText) {
@@ -2083,6 +2132,8 @@
           summary.textContent = "采集记录与错误详情";
           record.rawText = document.createElement("p");
           details.appendChild(summary);
+          details.appendChild(note);
+          record.technical = details;
           details.appendChild(record.rawText);
           entry.appendChild(details);
         }
@@ -2094,7 +2145,7 @@
         copy.addEventListener("click", async () => {
           const text = [`${record.machine} · ${provider.label} 采集诊断`,
             "以下为上次采集记录，不是当前暂停状态；错误摘要可能已脱敏或截断。",
-            record.note.textContent, record.accounts.textContent,
+            record.note.textContent, Array.from(record.accounts.children, row => row.textContent).join("\n"),
             record.failure.pause?.id ? `暂停标识：${record.failure.pause.id}` : "未记录暂停标识",
             (record.sourceText || record.rawText).textContent].join("\n\n");
           report.value = text; report.hidden = true;
@@ -2107,11 +2158,12 @@
             copied.textContent = "浏览器未允许自动复制；已选中下方信息，请手动复制。";
           }
         });
-        entry.append(copy, copied, report);
+        record.technical.append(copy, copied, report);
       }
       record.key = group.key; record.kind = group.kind; record.failure = failure;
+      record.members = failures.filter(item => item.machine === failure.machine);
       if (record.open) {
-        if (failure.query_state === "skipped" || (failure.pause?.scope === "account" && !accountPauseProfile(failure))) record.open.remove();
+        if (["skipped", "pending"].includes(failure.query_state) || (failure.pause?.scope === "account" && !accountPauseProfile(failure))) record.open.remove();
         else if (!record.open.parentNode) record.entry.insertBefore(record.open, record.sourceText.parentElement);
       }
       record.accounts.textContent = "";
@@ -2121,19 +2173,37 @@
         if (!accountGroups.has(key)) accountGroups.set(key, []);
         accountGroups.get(key).push(item);
       });
+      record.identities = new Set(group.failures.map(item => failureAccountKey(provider, item)).filter(Boolean));
+      const sourceName = f => accountPauseProfile(f) ? `恢复来源 ${accountPauseProfile(f)}`
+        : f.account_profile ? `托管账号 ${f.account_profile}` : f.account_profile === "" ? "默认来源" : "来源未记录";
+      const ambiguous = accountGroups.size === 1 && failure.account_label && failures.some(other =>
+        other.machine === failure.machine && other.account_label === failure.account_label && !group.failures.includes(other));
+      const sourceHint = ambiguous ? " · " + [...new Set(group.failures.map(sourceName))].join("、") : "";
+      record.rosterSummary.textContent = accountGroups.size === 1 && failure.account_label
+        ? `${failure.account_label} · 账号与来源` : `账号与来源（${accountGroups.size} 项）`;
       for (const items of accountGroups.values()) {
         const item = items[0], row = document.createElement("li");
-        const sources = [...new Set(items.map(f => accountPauseProfile(f) ? `恢复来源 ${accountPauseProfile(f)}` : f.account_profile ? `托管账号 ${f.account_profile}`
-          : f.account_profile === "" ? "默认来源" : "来源未记录"))];
+        const sources = [...new Set(items.map(sourceName))];
         const label = typeof item.account_label === "string" && item.account_label.trim()
           ? item.account_label : failureAccountKey(provider, item) ? item.account_id : "账号身份未确认";
-        const states = [...new Set(items.map(f => ({paused:"受暂停影响", skipped:f.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"查询未完成"})[quotaFailureKind(f.reason, f.query_state)]))];
+        const states = [...new Set(items.map(f => ({paused:"受暂停影响", pending:"待自动续查", skipped:f.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"查询未完成"})[quotaFailureKind(f.reason, f.query_state)]))];
         row.textContent = `${label}${provider.key === "codex" && typeof item.account_id === "string" ? " · 工作区 " + item.account_id : ""} · ${sources.join("、")} · ${states.join("、")}`;
         record.accounts.appendChild(row);
       }
       record.panel?.updateSourceFailure(failure);
+      const impact = group.kind === "paused" ? (group.scope === "machine" ? "上次机器查询暂停" : "上次账号查询暂停")
+        : group.kind === "busy" ? "上次通道占用" : group.kind === "pending" ? "本轮尚未查询"
+        : group.kind === "skipped" ? (failure.query_state === "skipped" ? "本轮跳过或停止" : "上次未查询")
+        : "上次未取得新读数";
+      let nextStep = "核对当前状态";
+      if (group.kind === "pending") nextStep = "后续采集自动继续";
+      else if (failure.query_state === "skipped") nextStep = "下个采集周期自动复查出口";
+      else if (failure.pause?.scope === "account" && !accountPauseProfile(failure)) nextStep = "先核对账号来源";
+      else if (!record.sourceText) nextStep = "展开错误详情，交原机维护者核对";
+      else if (group.kind === "error") nextStep = "先核对错误详情，勿直接重试";
+      record.effect.textContent = `${group.machine || provider.label}${sourceHint} · ${impact}，${nextStep}`;
       if (record.sourceText) {
-        const statusText = {paused:"已暂停", skipped:failure.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"未完成"}[group.kind];
+        const statusText = {paused:"已暂停", pending:"待自动续查", skipped:failure.query_state === "skipped" ? "已跳过或停止" : "未执行", busy:"通道占用", error:"未完成"}[group.kind];
         record.sourceText.textContent = group.failures.length === 1 ? failure.reason || "未记录错误详情"
           : group.failures.map(f => `${f.account_label || "账号身份未确认"}${f.account_profile ? " · " + f.account_profile : ""}：${f.reason || "未记录错误详情"}`).join("\n\n");
         if (failure.refresh_skip?.checked_at) {
@@ -2149,7 +2219,7 @@
         const guidance = quotaFailureGuidance(failure);
         record.note.dataset.failureCategory = guidance.key;
         record.note.textContent = failure.machine + "：上次配额采集" + statusText + "；"
-          + (group.scope !== "machine" ? "下列凭据来源有账号级暂停记录。关联的采集记录：" : group.kind === "paused" ? "下列账号受该机器暂停影响，不代表每个账号均查询失败。暂停关联的采集记录：" : "") + guidance.summary + "。" + guidance.action;
+          + (group.scope !== "machine" ? "账号级暂停 · " : group.kind === "paused" ? "机器暂停 · " : "") + guidance.summary + "。" + guidance.action;
       } else {
         record.note.textContent = `${failure.machine}：上次配额采集记录；当前暂停状态需另行核对。`
           + (provider.key === "claude" && failure.machine
@@ -2167,6 +2237,8 @@
     }
     for (const record of remaining) {
       if (record.panel) {
+        record.identities = null;
+        record.effect.textContent = `${record.machine} · 最近恢复记录`;
         record.note.textContent = `${record.machine} · 最近恢复记录；当前状态见下方卡片。`;
         delete record.entry.dataset.codexPauseId;
         if (record.pauseId !== null) record.panel.refresh();
@@ -2232,7 +2304,7 @@
     if (sourceHealthy && fresh && hasValue) return null;
     const kinds = new Set(failures.map(({ reason, query_state }) => quotaFailureKind(reason, query_state)));
     const state = kinds.has("paused") ? "查询已暂停" : kinds.has("skipped") ? (failures.some(f => f.query_state === "skipped") ? "查询已跳过或停止" : "上次查询未执行")
-      : kinds.has("busy") ? "查询通道占用" : null;
+      : kinds.has("busy") ? "查询通道占用" : kinds.has("pending") && !kinds.has("error") ? "待自动续查" : null;
     if (state) {
       if (concise) return `主动${state}`;
       const reading = hasValue ? (fresh ? (account.quota_observation?.source === "codex_session" ? "当前读数来自会话日志" : "当前读数仍在更新时限内") : "读数已过期，保留上次读数") : "暂无读数";
@@ -3101,6 +3173,8 @@
     const matches = QUOTA_PROVIDERS.flatMap(provider => (rateLimits?.[provider.key]?.accounts || [])
       .filter(account => account.account_state === "known" && observationKey(provider, account) === key)
       .map(account => ({provider, account})));
+    const actions = document.createElement("div");
+    actions.className = "quota-source-actions";
     panel.textContent = "";
     if (matches.length !== 1) {
       panel.textContent = "未找到唯一匹配的账号采集记录。请返回总览重新选择。";
@@ -3114,10 +3188,12 @@
         scope.textContent = "这里只列机器采集记录。账号操作可能有更新的读数，请回总览核对。";
         panel.appendChild(scope);
       }
+      panel.appendChild(actions);
       appendQuotaSourceFacts(panel, provider, account);
     }
     if (panel.dataset.request !== key) panel.scrollIntoView?.({block:"start"});
     panel.dataset.request = key;
+    if (matches.length === 1) return {...matches[0], actions};
   }
 
   function appendQuotaSourceFacts(details, provider, account) {

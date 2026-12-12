@@ -1057,9 +1057,34 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
 }
 .main > .panel + .panel { margin-top: var(--sp-7); }
 .collection-main > .panel { margin-top: var(--sp-7); }
-.collection-main .diagnostic-links { display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-6); }
+.collection-main .diagnostic-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-3) var(--sp-6); }
+.collection-main #quota-event-link { color: var(--primary); font: inherit; background: none; border: 0; min-height: 0; padding: 0; text-align: left; white-space: normal; }
+.collection-main #quota-event-link[hidden] { display: none; }
+.collection-main #quota-event-link:hover { text-decoration: underline; }
 .collection-main .machine-quota-observations { border-top: 1px solid var(--line-soft); margin-top: var(--sp-5); padding-top: var(--sp-4); }
 .collection-main .machine-quota-observations h3 { margin: 0; font-size: 1em; }
+.collection-main .sync-machine { padding: var(--sp-3) 0; }
+.collection-main .sync-machine-title { flex-wrap: wrap; gap: var(--sp-3); overflow-wrap: anywhere; }
+.collection-main .sync-machine-time { margin: 0; }
+.collection-main .sync-chips { margin-left: 0; justify-content: start; }
+.collection-main .sync-machine details { margin: var(--sp-3) 0 0; }
+.collection-main .cost-scope, .collection-main #spend-coverage { margin: var(--sp-3) 0 0; font-size: 13px; }
+.collection-main #sync-summary { margin-bottom: 0; }
+.collection-main #quota-source-details > button { margin: 0 var(--sp-3) var(--sp-3) 0; }
+.collection-main .quota-event { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-5); margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px solid var(--line); color: var(--ink); white-space: normal; }
+.collection-main .quota-event:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.collection-main .quota-event > p, .collection-main .quota-event > details[open], .collection-main .quota-event > .quota-recovery-panel, .collection-main .quota-event > textarea { flex-basis: 100%; min-width: 0; margin: 0; }
+.collection-main .quota-event > p:empty { display: none; }
+.collection-main .quota-event > details { min-width: 0; margin: 0; }
+.collection-main .quota-event > details > summary { cursor: pointer; }
+.collection-main .quota-event > textarea { min-height: 120px; }
+@media (min-width: 980px) {
+  .collection-main .sync-machine { display: grid; grid-template-columns: minmax(0, 1fr) minmax(245px, 32%); column-gap: var(--sp-5); align-items: center; }
+  .collection-main .sync-machine-title > strong { width: 20%; }
+  .collection-main .sync-machine-time { flex: 1; }
+  .collection-main .sync-machine details:not([open]) { grid-column: 2; grid-row: 1; margin-top: 0; }
+  .collection-main .sync-machine-reason, .collection-main .sync-machine details[open] { grid-column: 1 / -1; }
+}
 
 
 .panel-head {
@@ -1799,6 +1824,7 @@ td.numeric {
 }
 
 /* Diagnostic prose has one cell, rather than the nine-column account grid. */
+.quota-source-actions { display: flex; gap: var(--sp-3); flex-wrap: wrap; }
 #quota-diagnostic-table { min-width: 0; table-layout: fixed; }
 #quota-diagnostic-table td { overflow-wrap: anywhere; }
 
@@ -2139,6 +2165,38 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 #codex-batch-panel { padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; }
 .account-support { border-top: 1px solid var(--line); padding-top: 16px; }
 .codex-account-card > .account-last-result { grid-column: 1; }
+.account-balance > p { margin: 0; }
+.account-balance .account-quota-summary { color: var(--ink); font-weight: 500; font-variant-numeric: tabular-nums; }
+.codex-account-card:has(.codex-account-heading input:checked) { background: var(--surface-sunken); }
+#account-query { margin: 0; }
+#codex-selection-count { margin-right: auto; }
+#codex-return-selection:not([hidden]) { position: sticky; bottom: 8px; z-index: 1; display: block; margin: 8px auto; box-shadow: 0 1px 4px var(--line); }
+#codex-account-list :focus { scroll-margin-bottom: 56px; }
+#codex-batch-panel > p:last-child { margin-bottom: 0; }
+.codex-account-actions .panel-head { flex-wrap: wrap; justify-content: start; gap: var(--sp-3); }
+.codex-account-actions .panel-head > h2 { margin: 0; }
+#codex-common-window { margin-left: auto; }
+#codex-account-list[data-common-window="true"] [data-five-hour-missing="true"] .account-five-hour { display: none; }
+#codex-recent-tasks { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-5); margin-bottom: var(--sp-4); }
+#codex-recent-tasks > details { margin: 0; min-width: 0; }
+#codex-recent-tasks > details[open], #codex-batch-continuation { flex-basis: 100%; }
+#codex-batch-continuation:not(:has(button:not([hidden]), p:not(:empty):not([hidden]))) { display: none; }
+#codex-operation-history:not([hidden]) + #codex-sending-help:not([open]) { margin-left: auto; }
+#codex-batch-status:empty, #codex-account-notice:empty { display: none; }
+#codex-receipt-summary { font-weight: 400; color: var(--ink-muted); margin-left: var(--sp-3); }
+.account-receipts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: var(--sp-7); }
+.account-receipts h3 { margin: 0; font-size: 14px; }
+.account-roster { list-style: none; padding: 0; margin: var(--sp-3) 0 0; font-size: 13px; }
+.account-roster li { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); padding-block: var(--sp-3); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.account-roster li > :first-child { margin-right: auto; min-width: 0; }
+.account-roster button.account-result-target { border: 0; padding: 0; background: transparent; min-height: 24px; font: inherit; color: var(--primary); overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.account-roster button.account-result-target:hover { text-decoration: underline; }
+.account-check { font-weight: 600; }
+@media (min-width: 1100px) {
+  .codex-account-card { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 238px; }
+  .codex-account-card > .account-balance { grid-column: 2; grid-row: 1 / 3; }
+  .codex-account-card > .codex-account-footer { grid-column: 3; justify-content: end; }
+}
 
 #session-list-panel:not([data-paginated="true"]) .pager { display: none; }
 #session-list-panel .panel-head { flex-wrap: wrap; align-items: center; }

@@ -29,6 +29,9 @@ class Element {
   append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } }
   prepend(child) { child.parent = this; this.children.unshift(child); }
   setAttribute(key, value) { this[key] = value; }
+  after(feedback) { this.nextFeedback = feedback; }
+  scrollIntoView() { this.scrolled = true; }
+  focus() { globalThis.document.activeElement = this; }
   replaceChildren(...children) { this.children = []; this.append(...children); }
   addEventListener(event, listener) { this.listeners.set(event, listener); }
   removeEventListener(event, listener) { if (this.listeners.get(event) === listener) this.listeners.delete(event); }
@@ -46,14 +49,14 @@ class Element {
   showModal() { this.open = true; }
   close(value = '') { this.open = false; this.returnValue = value; this.emit('close'); }
 }
-function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null} = {}) {
+function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null} = {}) {
   const nodes = new Map();
   function node(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); }
   const root = new Element('details'); root.querySelector = node;
   const body = new Element('body');
   const listeners = new Map(), timers = new Map(), intervals = new Map(), calls = [], popups = [], cleanups = [];
   let timerId = 0, resolveStatus, active = true;
-  const snapshot = {accounts, batch};
+  const snapshot = {accounts, batch, quota_batch};
   globalThis.location = {origin: 'http://hub.test'};
   globalThis.document = {hidden: false, body,
     querySelector: selector => selector === '#codex-account-actions' ? root : null,
@@ -240,6 +243,19 @@ test('standalone preview and retry also pair on their own user gesture', async (
     else {assert.equal(f.calls[1].action, 'egress-preview'); assert.equal(f.calls[2].action, 'batch-retry'); assert.equal(f.calls[2].payload.batch_id, 'original-batch');}
   }
 });
+test('continuation previews and submits exactly the current unsent members', async () => {
+  const accounts = [account('ready'), {...account('removed'), eligible:false},
+    {...account('off'), disabled:true}, account('uncertain'), account('sent'), account('failed')];
+  const states = ['not_sent', 'not_sent', 'not_sent', 'unknown', 'succeeded', 'failed'];
+  const items = accounts.map((a, i) => ({profile_id:a.id, operation:{message_status:states[i]}}));
+  const f = fixture({accounts, batch:{id:'original-batch', items}});
+  const pending = f.retry();
+  f.message();
+  await f.preview(true);
+  await pending;
+  for (const request of f.calls.slice(1, 3)) assert.deepEqual(request.payload.profile_ids, ['ready']);
+  assert.deepEqual(f.calls.slice(1, 3).map(op => op.action), ['egress-preview', 'batch-retry']);
+});
 test('a retry with no unsent targets opens no device or approval', async () => {
   const f = fixture({accounts: [account('a')], batch: {
     id: 'completed-batch', items: [{profile_id: 'a', operation: {message_status: 'succeeded'}}],
@@ -255,6 +271,7 @@ test('failed pairing and rejected exit confirmation never submit a batch', async
     const pending = f.batchStart(); f.message();
     if (cancelledPreview) await f.preview();
     await pending;
+    if (cancelledPreview) assert.match(f.node('#codex-batch-start').nextFeedback.textContent, /已取消，本次未发送/);
     assert.deepEqual(f.calls.map(call => call.action), cancelledPreview ? ['network-status', 'egress-preview'] : ['network-status']);
   }
 });
@@ -263,4 +280,21 @@ test('full-page navigation closes pending popup and detaches both window listene
   await pending;
   assert.equal(f.popups[0].closed, true); assert.equal(f.listeners.size, 0); assert.equal(f.timers.size, 0);
   assert.doesNotMatch(f.node('#codex-device-status').textContent, /已连接当前设备/);
+});
+
+test('historical failures survive disabling and unrelated single reads are not batch progress', () => {
+  const quota_batch = {id:'q1', items:[{profile_id:'a', operation:{stage:'failed', failure:{stage:'reading'}}}]};
+  for (const disabled of [false, true]) {
+    quota_batch.items[0].disabled = disabled;
+    const single = {...account('b'), busy:true, operation:{refresh_only:true, stage:'reading'}};
+    const f = fixture({accounts:[{...account('a'), disabled},single], quota_batch});
+    assert.match(f.node('#codex-receipt-summary').textContent, /失败 1/);
+    assert.doesNotMatch(f.node('#codex-quota-progress').textContent, /0\/1/);
+    f.cleanup();
+  }
+  const current = {...account('a'), busy:true, operation:{refresh_only:true, stage:'reading', quota_batch_id:'q1'}};
+  quota_batch.items[0] = {profile_id:'a', operation:current.operation};
+  const f = fixture({accounts:[current], quota_batch});
+  assert.match(f.node('#codex-quota-progress').textContent, /处理中 1/);
+  f.cleanup();
 });
