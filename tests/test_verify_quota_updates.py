@@ -1,0 +1,194 @@
+"""Read-only acceptance, including cases a count or a successful RPC would miss."""
+from datetime import datetime, timezone
+import json
+import time
+import unittest
+from unittest.mock import patch
+
+from scripts import verify_quota_updates as verify
+
+
+def stamp(ago):
+    return datetime.fromtimestamp(time.time() - ago, timezone.utc).isoformat()
+
+
+def account(member, age, used=None, state="succeeded"):
+    seen = stamp(age)
+    return dict(account_id="shared-workspace", account_label=member, presence="in_use",
+                operator_disabled=False, reading_from="laptop", seven_day_used_pct=45,
+                seven_day_resets_at=time.time() + 20000,
+                quota_observation=dict(source="active_query", observed_at=seen), quota_updates=[
+                    dict(machine="laptop", profile="profile", eligible=True, follow_used=True,
+                         disabled=False, query_state=state, attempted_at=stamp(5), running_tasks=0,
+                         last_used_at=stamp(used) if used else None, observed_at=seen)])
+
+
+def check(*rows, machines=None, baseline=None):
+    return verify.inspect({"rate_limits": {"codex": {"accounts": rows}}}, machines or {}, baseline)
+
+
+class QuotaResultsTests(unittest.TestCase):
+    def test_equal_totals_and_reordered_members_cannot_substitute_for_a_reading(self):
+        one = account("one@example.test", 4000, 3000)
+        two = account("two@example.test", 30, 3000)
+        before = check(one, two)
+        result = check(two, one, baseline=before)
+        self.assertEqual(result["outstanding"], [verify.key(one)])
+        self.assertNotIn("@", json.dumps(result))
+        self.assertNotIn("shared-workspace", json.dumps(result))
+        self.assertEqual(check(two, baseline=before)["missing"], [verify.key(one)])
+        one["operator_disabled"] = True
+        self.assertEqual(check(two, one, baseline=before)["missing"], [verify.key(one)])
+
+    def test_new_use_is_separate_from_original_obligation_and_source_pause(self):
+        original = account("member", 10000, 4000, "paused")
+        new = account("member", 20, 10, "paused")
+        new["reading_from"] = "desktop"
+        result = check(new, baseline=check(original))
+        self.assertEqual(result["outstanding"], [])
+        row = result["accounts"][verify.key(new)]
+        self.assertEqual(row["pending"], "after_use")
+        self.assertEqual(row["issues"], [["laptop", "paused"]])
+        new["quota_updates"][0]["last_used_at"] = stamp(4000)
+        self.assertIsNone(check(new)["accounts"][verify.key(new)]["pending"])
+
+    def test_reset_exit_untrusted_and_inactive(self):
+        inactive = account("idle", 7200)
+        row = account("exit", 5000, 8000)
+        self.assertIsNone(check(inactive)["accounts"][verify.key(inactive)]["pending"])
+        row.update(five_hour_used_pct=0, five_hour_resets_at=time.time() - 1)
+        self.assertEqual(check(row)["accounts"][verify.key(row)]["pending"], "window_reset")
+        row["quota_updates"][0]["coverage_required_after"] = stamp(40)
+        row["five_hour_resets_at"] = time.time() + 400
+        self.assertEqual(check(row)["accounts"][verify.key(row)]["pending"], "after_use")
+        fresh = account("exit", 5, 50)
+        for invalid in (dict(source="codex_session", observed_at=stamp(1)),
+                        dict(source="active_query", observed_at=stamp(-100))):
+            fresh["quota_observation"] = invalid
+            self.assertTrue(check(fresh, baseline=check(row))["outstanding"])
+        row["operator_disabled"] = True
+        self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
+
+    def test_device_settings_detect_missing_member_and_newer_usage(self):
+        row = account("member", 5000, 8000)
+        profile = dict(row["quota_updates"][0], account_label="member",
+                       account_id=row["account_id"], last_used_at=stamp(2))
+        machines = {"laptop": dict(follow_used=True, machine="laptop", accounts=[profile])}
+        result = check(row, machines=machines)
+        self.assertEqual(result["accounts"][verify.key(row)]["pending"], "after_use")
+        profile["account_label"] = "another"
+        self.assertEqual(check(row, machines=machines)["missing"], [verify.key(profile)])
+        with self.assertRaises(ValueError):
+            check(row, row)
+        with self.assertRaises(ValueError):
+            check(row, baseline=result)
+        with self.assertRaises(ValueError):
+            check()
+
+    def test_skipped_check_delays_dispatch_but_never_covers_spending(self):
+        row = account("member", 8000, 7000, "skipped")
+        update = row["quota_updates"][0]
+        update.update(interval_seconds=3600, attempted_at=stamp(8000), skip_checked_at=stamp(5))
+        identity = verify.key(row)
+        before = check(row)
+        self.assertEqual(before["accounts"][identity]["managed_interval"], "interval not elapsed")
+        update["skip_checked_at"] = stamp(5000)
+        after = check(row, baseline=before)
+        self.assertEqual(after["outstanding"], [identity])
+        self.assertEqual(after["accounts"][identity]["managed_interval"], "due")
+        update["native"] = True
+        self.assertEqual(check(row)["accounts"][identity]["managed_interval"], "unverified")
+
+    def test_later_reset_does_not_undo_a_completed_use(self):
+        for native in (True, False):
+            with self.subTest(native=native):
+                old = account("member", 13000, 12000)
+                now = account("member", 9000, 12000)
+                for row in (old, now):
+                    row["quota_updates"][0].update(native=native, profile=None if native else "profile")
+                now["quota_updates"][0].update(eligible=not native, usage_pending=not native,
+                                               update_reason="native_idle" if native else "window_reset")
+                now["seven_day_resets_at"] = time.time() - 100
+                report = check(now, baseline=check(old))
+                self.assertEqual(report["outstanding"], [])
+                self.assertEqual(report["accounts"][verify.key(old)]["pending"],
+                                 None if native else "window_reset")
+                now["seven_day_resets_at"] = time.time() - 9500
+                self.assertTrue(check(now, baseline=check(old))["outstanding"])
+
+    def test_fixed_running_and_follow_use_are_independent(self):
+        for policy in (dict(fixed=True), dict(follow_running=True, running_tasks=1), dict(follow_used=True)):
+            row = account("member", 8000, 4000)
+            update = row["quota_updates"][0]
+            update.update(follow_used=False, attempted_at=stamp(8000), interval_seconds=3600)
+            update.update(policy)
+            before = check(row)
+            self.assertEqual(before["accounts"][verify.key(row)]["managed_interval"], "due")
+            self.assertEqual(check(row, baseline=before)["outstanding"], [verify.key(row)])
+            update.update(fixed=False, follow_running=False, follow_used=False, eligible=False)
+            self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
+
+    def test_running_reset_is_independent_of_follow_used(self):
+        for follow_used in (True, False):
+            row = account("member", 8000)
+            row["quota_updates"][0].update(fixed=False, follow_running=True, follow_used=follow_used,
+                                           running_tasks=1, coding_tasks=0, interval_seconds=3600,
+                                           attempted_at=stamp(8000))
+            row["seven_day_resets_at"] = time.time() - 1000
+            result = check(row)["accounts"][verify.key(row)]
+            self.assertEqual(result["pending"], "window_reset")
+            self.assertEqual(result["managed_interval"], "due")
+            row["quota_updates"][0].update(running_tasks=0, eligible=False)
+            self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
+
+    def test_fixed_reset_without_use_and_disappearing_source(self):
+        row = account("member", 8000)
+        update = row["quota_updates"][0]
+        update.update(fixed=True, attempted_at=stamp(8000), interval_seconds=3600)
+        row["seven_day_resets_at"] = time.time() - 1000
+        before = check(row)
+        self.assertEqual(before["accounts"][verify.key(row)]["pending"], "window_reset")
+        self.assertEqual(before["accounts"][verify.key(row)]["managed_interval"], "due")
+        after = account("member", 10)
+        after["quota_updates"][0]["machine"] = "another"
+        report = check(after, baseline=before)
+        self.assertEqual(report["outstanding"], [])
+        self.assertTrue(report["accounts"][verify.key(row)]["unknown"])
+
+    def test_source_error_missing_source_and_inactive_skip(self):
+        row = account("member", 5, 10)
+        profile = dict(row["quota_updates"][0], account_label="member", account_id=row["account_id"],
+                       enabled=True, last_used_at=stamp(9))
+        machines = {"laptop": dict(follow_used=False, machine="laptop", accounts=[profile])}
+        problem = dict(account_label="member", account_id=row["account_id"], machine="laptop",
+                       account_profile="profile", reason="timeout", query_state="succeeded")
+        scope = dict(accounts=[row], refresh_errors=[problem])
+        with patch.object(verify, "read", return_value={"rate_limits": {"codex": scope}}), \
+                patch("sys.argv", ["verify_quota_updates.py"]), patch("builtins.print"):
+            self.assertEqual(verify.main(), 1)
+            scope["refresh_errors"] = [dict(machine="other", reason="incomplete")]
+            self.assertEqual(verify.main(), 1)
+            scope["refresh_errors"] = []
+            row["quota_updates"][0].update(eligible=False, query_state="skipped", update_reason="peer_covered")
+            self.assertEqual(verify.main(), 0)
+        before = check(row, machines=machines)
+        row["quota_updates"][0]["profile"] = "other"
+        self.assertTrue(check(row, machines=machines, baseline=before)["accounts"][verify.key(row)]["unknown"])
+
+    def test_original_reset_requires_new_window_and_both_windows_must_be_valid(self):
+        old = account("member", 10000, 15000)
+        old["seven_day_resets_at"] = time.time() - 2000
+        now = account("member", 3000, 15000)
+        before = check(old)
+        self.assertTrue(check(now, baseline=before)["outstanding"])
+        now = account("member", 1000, 15000)
+        self.assertFalse(check(now, baseline=before)["outstanding"])
+        now.update(five_hour_used_pct=0, five_hour_resets_at=time.time() - 1100)
+        self.assertTrue(check(now, baseline=before)["outstanding"])
+
+    def test_read_uses_only_local_non_syncing_overview_by_default(self):
+        row = account("member", 3000, 2000)
+        with patch.object(verify, "read", return_value={"rate_limits": {"codex": {"accounts": [row]}}}) as read, \
+                patch("sys.argv", ["verify_quota_updates.py"]), patch("builtins.print"):
+            self.assertEqual(verify.main(), 1)
+            read.assert_called_once_with(39001, "overview?sync=0")

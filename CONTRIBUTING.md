@@ -45,6 +45,7 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 | One affected Python test module | `.venv/bin/python -m unittest discover -s tests -p 'test_machine_config.py'` | Replace the pattern with the affected module from the map |
 | Shared models and import boundaries | `.venv/bin/python -m unittest discover -s tests -p 'test_shared_contracts.py'` | Model compatibility, metadata isolation and dependency-light generation imports |
 | Frontend factories and navigation | `node tests/web_modules.cjs && node tests/web_routes.cjs` | Node fixtures using normal module/route interfaces; real browser loading remains separate |
+| Read-only Codex incident check | [Compare quota by member](docs/operations/services.md#check-a-codex-quota-incident-by-member) | Check use after exit, known resets and original outstanding members separately from the next interval and source recovery |
 | Acceptance runner's failure/cleanup regression | `node --test scripts/accept_device_connection.test.mjs` | Separate Node test, not included by unittest discovery; uses synthetic browser-tool failures |
 | First-use browser check | [README sample](README.md#try-the-included-sample-without-your-accounts) | Real parser/dashboard with fabricated logs; inspect 1,800 tokens and two records |
 | Connector/device browser acceptance | [Explicit procedure below](#explicit-browser-and-connector-acceptance) | Optional browser tooling; `--launchd` changes an isolated macOS test job |

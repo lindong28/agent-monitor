@@ -808,6 +808,65 @@ for (const [change,expected] of [
   assert(source.includes(inactive.reason));
 }
 const selectedRead='2026-10-16T11:58:00Z', pastReset=(fixedNow-1000)/1000;
+// Due times belong to the machine and account; observations belong to the displayed member.
+ui.resetQuotaReadings();
+const originalRead='2026-10-16T10:30:00Z';
+const dueOwner={...usageOwner,disabled:false,native:false,observed_at:originalRead,
+  update_reason:'after_use',query_state:'succeeded',attempted_at:'2026-10-16T11:30:00Z'};
+function updateView(update={}, changes={}, siblings=[]) {
+  const sample={...account('cycle'),updated_at:originalRead,...changes,quota_updates:[{...dueOwner,...update},...siblings]};
+  sample.quota_observation={source:'active_query',observed_at:sample.updated_at};
+  ui.renderQuotaAccounts({codex:{accounts:[sample]}});
+  const rendered=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='cycle');
+  const cell=field(rendered,'配额更新');
+  return {inline:cell.children.slice(1).map(n=>n.textContent).join(' '),detail:cell.children[0].textContent,
+    source:sample.presence==='remembered' ? '' : sourceFacts(cell,[sample]),summary:cell.children[0].children[0].textContent};
+}
+const overdue=updateView();
+assert.match(overdue.inline,/已到期.*未更新/);
+assert.match(overdue.detail,/最近查询尝试/);
+assert(overdue.detail.includes(ui.formatDate(dueOwner.attempted_at)));
+assert.equal(overdue.summary,ui.quotaObservationAge(originalRead));
+const recent={attempted_at:'2026-10-16T11:50:00Z'};
+assert.match(updateView(recent).inline,/未到期/);
+assert.match(updateView({...recent,interval_seconds:300}).inline,/已到期.*未更新/);
+assert.match(updateView({}, {}, [{...dueOwner,...recent,profile:'other',eligible:false}]).inline,/未到期/);
+const mixed=updateView({}, {machines:['alpha','beta']}, [{...dueOwner,...recent,machine:'beta'}]);
+assert.match(mixed.inline,/alpha 已到期.*beta 查询未到期/);
+assert.doesNotMatch(updateView({usage_pending:false,update_reason:'running',coding_tasks:1},
+  {updated_at:selectedRead}).inline,/已到期|未到期/);
+assert.match(updateView({update_reason:'window_reset',last_used_at:'2026-10-16T10:00:00Z'},
+  {five_hour_resets_at:pastReset}).inline,/已到期.*未更新/);
+for (const change of [{attempted_at:null},{attempted_at:'bad'},{attempted_at:'2027-01-01T00:00:00Z'},
+  {interval_seconds:null},{native:true,profile:null},{disabled:true},{eligible:false}]) {
+  assert.doesNotMatch(updateView(change).inline,/已到期|未到期/);
+}
+assert.doesNotMatch(updateView({}, {operator_disabled:true}).inline,/已到期|未到期/);
+assert.doesNotMatch(updateView({}, {presence:'remembered'}).inline,/已到期|未到期/);
+const stopped=updateView({query_state:'skipped',skip_checked_at:selectedRead,reason:'fixture 出口变化'});
+assert.match(stopped.inline,/出口检查.*跳过/);
+assert.doesNotMatch(stopped.inline,/已到期|未到期/);
+assert.match(stopped.source,/fixture 出口变化/);
+assert(stopped.source.includes(ui.formatDate(selectedRead)));
+const sharedHold={machine:'alpha',active:null,observed_at:selectedRead,pause:{id:'shared',failure:{account_fingerprint:'bound'}},
+  account:{account_id:'different',account_label:'different@example.test'}};
+ui.updateQuotaMachineState('alpha',sharedHold);
+const blocked=updateView();
+assert.match(blocked.inline,/alpha.*暂停/);
+assert.match(blocked.detail,/暂停记录关联其他账号/);
+assert.doesNotMatch(blocked.inline,/查看恢复|未到期/);
+const peer={machines:['alpha','beta'],reading_from:'beta',updated_at:selectedRead};
+const fromPeer=updateView({query_state:'paused'},peer);
+assert.match(fromPeer.inline,/其他机器.*覆盖.*alpha.*暂停/);
+assert.doesNotMatch(fromPeer.inline,/未取得读数|查看恢复/);
+assert.match(updateView({eligible:false,update_reason:'peer_covered',peer_coverage:coverage},peer).inline,/其他机器.*覆盖.*alpha.*暂停/);
+for(const changes of [{five_hour_resets_at:pastReset},{seven_day_resets_at:null},{reading_from:'alpha'},
+  {updated_at:originalRead},{quota_status:'historical'}]) {
+  assert.doesNotMatch(updateView({query_state:'paused'},{...peer,...changes}).inline,/其他机器.*覆盖/);
+}
+ui.updateQuotaMachineState('alpha',{...sharedHold,pause:null});
+assert.doesNotMatch(updateView({query_state:'paused'}).inline,/仍暂停/);
+assert.doesNotMatch(updateView({query_state:'skipped',skip_checked_at:null},peer).inline,/跳过/);
 for (const [change, expected, absent] of [
   [{}, '', '均有余量'],
   [{quota_usage_denied:false},'', '允许'],
@@ -1044,8 +1103,29 @@ for (const [sort,hidden] of [['default',true],['remaining',false],['reset',false
  assert.equal(nodes['#quota-window-control'].hidden,hidden,sort);
 }
 
-// Two accounts share alpha. Sorting the displayed readings remains available while both local reads settle.
 (async () => {
+  // A successful attempt can leave the original observation unchanged.
+  Date.now=()=>fixedNow;
+  for (const [after,expected] of [
+    [null,/未确认新读数/],
+    [{observed_at:'2026-01-01T00:00:00Z',seven_day_used_pct:10},/未确认新读数/],
+    [{observed_at:selectedRead,seven_day_used_pct:10,seven_day_resets_at:pastReset},/未确认新读数/],
+    [{observed_at:selectedRead,seven_day_used_pct:10},/未确认新读数/],
+    [{observed_at:selectedRead,seven_day_used_pct:10,seven_day_resets_at:fixedNow/1000+120,
+      five_hour_used_pct:0,five_hour_resets_at:pastReset},/未确认新读数/],
+    [{observed_at:selectedRead,seven_day_used_pct:10,seven_day_resets_at:fixedNow/1000+120},/配额已更新/],
+  ]) {
+    ui.resetQuotaReadings();
+    const profile={id:'refresh',account_id:'refresh',email:'refresh@example.test',quota_query_allowed:true};
+    ui.updateCodexQuotaReadings([profile]);
+    ui.renderQuotaAccounts({codex:{accounts:[account('refresh')]}});
+    window.AgentMonitor.refreshCodexAccount=async()=>({submitted:true,snapshot:{accounts:[{...profile,
+      operation:{id:'next',refresh_only:true,stage:'succeeded',after}}]}});
+    await descendants(table).find(n=>n.tagName==='BUTTON' && n.textContent==='刷新配额').listeners.click();
+    assert.match(table.textContent,expected);
+  }
+  Date.now=realNow;
+  // Two accounts share alpha. Sorting the displayed readings remains available while both local reads settle.
   ui.resetQuotaReadings();
   const first = {...account('first'), machines:['alpha','beta'], seven_day_used_pct:80};
   const second = {...account('second'), machines:['alpha'], seven_day_used_pct:25};

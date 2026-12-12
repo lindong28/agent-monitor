@@ -217,8 +217,10 @@ def safe_failure(value):
             if isinstance(recovery.get(name), dict):
                 result["authentication_recovery"][name] = safe_failure({key: item for key, item in
                     recovery[name].items() if key not in {"quota_retry", "authentication_recovery"}})
-    if value.get("transport_client_version") in ("0.166.0", "0.167.0", "0.174.0"):
-        result["transport_client_version"] = value["transport_client_version"]
+    # Preserve a bounded version fact, not a second admission allowlist.
+    version = value.get("transport_client_version")
+    if isinstance(version, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
+        result["transport_client_version"] = version
     for key in ("official_quota_503", "official_quota_transport"):
         if value.get(key) is True:
             result[key] = True

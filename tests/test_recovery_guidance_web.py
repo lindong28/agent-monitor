@@ -69,6 +69,7 @@ async function render(changes={}, error=false) {
     ['enabled','awaiting_cycle',/等待.*正常采集周期/],
     ['disabled','disabled',/未授权定时复查/],
     ['enabled','insufficient_evidence',/原暂停.*证据不足/],
+    ['enabled','unsupported_client',/客户端.*未.*核验/],
     ['enabled','conditions_changed',/复查条件.*变化/],
     ['enabled','not_selected',/未参加自动查询/],
     ['enabled','used_recovery_not_authorized',/受暂停保护/],
@@ -76,8 +77,12 @@ async function render(changes={}, error=false) {
     ['enabled','spent',/复查机会已使用/],
     ['unknown','conditions_changed',/授权状态未核实/],
   ]) {
-    const panel = await render({pause:transportPause,...policy(grant,state,{due_at:1797000000})});
+    const panel = await render({pause:transportPause,...policy(grant,state,{due_at:1797000000,client_version:'0.178.0'})});
     assert.match(visibleText(panel), status);
+    if (state==='unsupported_client') {
+      assert.match(visibleText(panel),/0\.178\.0.*维护者.*无凭据.*新暂停/s);
+      assert.doesNotMatch(visibleText(panel),/等待.*正常采集周期/);
+    }
     if (state==="follow_running") assert.match(visibleText(panel),/最早复查时间.*运行任务/);
     assert.match(panel.textContent,/管理 fixture-host 的定时复查授权/);
     assert.doesNotMatch(visibleText(panel),/本机未授权定时复查/);

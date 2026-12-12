@@ -830,6 +830,22 @@ def refresh_check_time(block):
     return max(block.get("refresh_attempted_at") or "", (block.get("refresh_skip") or {}).get("checked_at") or "")
 
 
+def check_timestamp(block):
+    skip = block.get("refresh_skip")
+    return max(quota_applicability.timestamp(block.get("refresh_attempted_at")) or 0,
+               (quota_applicability.timestamp(skip.get("checked_at")) or 0) if isinstance(skip, dict) else 0)
+
+
+def copy_check_outcome(target, source, *, partial=False):
+    """A pause and its underlying state belong to the same published check."""
+    for field in ("refresh_attempted_at", "refresh_skip", "refresh_error", "refresh_failure",
+                  "refresh_pause", "query_state", "pre_pause_query"):
+        if field in source:
+            target[field] = source[field]
+        elif not partial:
+            target.pop(field, None)
+
+
 def _merge_managed_accounts(old_rows, new_rows, *, incoming_metadata=True):
     """Merge managed rows without losing nested reads or crossing identities."""
     if not isinstance(new_rows, list):
@@ -857,10 +873,11 @@ def _merge_managed_accounts(old_rows, new_rows, *, incoming_metadata=True):
             row if incoming_metadata and "credential_plan" in row else previous)
         # A failed attempt has no newer quota observation, but its outcome must
         # remain visible beside the retained reading.
-        attempt = max((row, previous), key=refresh_check_time)
-        for field in ("refresh_attempted_at", "refresh_skip", "refresh_error", "refresh_failure", "refresh_pause", "query_state", "pre_pause_query"):
-            if field in attempt:
-                newest[field] = attempt[field]
+        # Applying or lifting a shared hold does not advance the query clock.
+        candidate, current = check_timestamp(row), check_timestamp(previous)
+        attempt = row if candidate > current or (candidate == current and incoming_metadata) else previous
+        # Legacy or metadata-only records can omit fields of the prior outcome.
+        copy_check_outcome(newest, attempt, partial=not (candidate or current))
         old_update = previous.get('quota_update') or {}
         update = dict(row['quota_update'] if incoming_metadata and 'quota_update' in row else old_update)
         # Runs inside save_cache's lock too: a newer observation or a stale

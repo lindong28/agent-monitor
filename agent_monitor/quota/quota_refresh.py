@@ -855,6 +855,10 @@ def _codex(account, *, recovery=None, on_windows=None):
                      "-c", 'cli_auth_credentials_store="file"']
         if transport_probe:
             arguments += ["-c", "chatgpt_base_url=" + json.dumps(codex_quota.OFFICIAL_BACKEND)]
+            if codex_quota.TRANSPORT_CLIENTS.get(probe.get("transport_client_version"), {}).get("provider_pin"):
+                # 0.177.3 can route quota reads through a custom usage_url.
+                # This process consumes only the verified built-in account path.
+                arguments += ["-c", 'model_provider="openai"']
         if account.get("renew_auth"):
             if account.get("managed_auth"):
                 arguments += ["-c", 'forced_login_method="chatgpt"']
@@ -954,8 +958,10 @@ def _codex(account, *, recovery=None, on_windows=None):
                 # from the finite quota-RPC budget and its existing receipts.
                 try:
                     send({"id": -1, "method": "config/read", "params": {"includeLayers": bool(transport_probe)}})
-                    if codex_quota.transport_config_ready(receive(-1, "config/read"), pinned=bool(transport_probe)):
-                        if version == "0.174.0":
+                    capability = codex_quota.TRANSPORT_CLIENTS[version]
+                    if codex_quota.transport_config_ready(receive(-1, "config/read"), pinned=bool(transport_probe),
+                                                         provider_bound=capability["provider_pin"]):
+                        if capability["runtime_feature"]:
                             send({"id": -2, "method": "experimentalFeature/list", "params": {"limit": 500}})
                             config_ok = codex_quota.transport_feature_ready(receive(-2, "experimentalFeature/list"))
                         else:

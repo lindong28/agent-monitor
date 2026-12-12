@@ -115,8 +115,14 @@
     for (const profile of accounts) {
       const activity = accountRefreshes.get(profile.id), op = profile.operation;
       if (!activity?.submitted || !op?.refresh_only || op.id === activity.previousOperation) continue;
+      const after = op.after?.observed_at;
+      const now = Date.now(), known = QUOTA_COLUMNS.filter(spec => quotaUsage(op.after?.[spec.used]).known);
+      const advanced = Date.parse(after) <= now && known.length > 0
+        && known.every(spec => quotaResetState(op.after[spec.reset], now) === "future")
+        && (!activity.previousReading || compareQuotaTimes(after, activity.previousReading) > 0);
       const message = profile.busy ? '正在刷新配额…'
-        : op.stage === 'succeeded' ? '配额已更新。' : op.detail || '配额查询未完成，请在账号管理查看详情。';
+        : op.stage !== 'succeeded' ? op.detail || '配额查询未完成，请在账号管理查看详情。'
+        : advanced ? '配额已更新。' : '查询已完成，未确认新读数。';
       activityChanged ||= activity.message !== message;
       activity.message = message;
     }
@@ -900,7 +906,8 @@
           const waiting = status?.grant === "enabled" && status.state === "awaiting_cycle";
           const machine = matches.length === 1 ? matches[0].machine : "账号管理所在机器";
           channelNotice.querySelector("span").textContent = `${machine} 的 Codex 查询通道已暂停，托管账号暂不能手动刷新。`
-            + (waiting ? "可等待原账号在正常采集时复查。" : "");
+            + (waiting ? "可等待原账号在正常采集时复查。"
+              : status?.state === "unsupported_client" ? "客户端兼容性未核验，本次不会定时复查。" : "");
         }
       }
     };
@@ -1175,6 +1182,10 @@
     if (policy.state === "spent") return failed
       ? ["本次定时复查未完成", "暂停保留，本次机会已用完。" + handoff]
       : ["本次暂停的复查机会已使用", "请更新状态核对结果。若仍暂停，" + handoff];
+    if (policy.state === "unsupported_client") {
+      const version = policy.client_version ? " " + policy.client_version : "";
+      return [`客户端${version} 尚未核验兼容性`, "本次暂停不会定时复查，重启或升级也不会解除暂停。维护者完成无凭据兼容性核验并核准该版本后，只有符合条件的新暂停才可定时复查。" + handoff];
+    }
     if (policy.grant === "unknown") return ["定时复查授权状态未核实", "请在原机器查看授权记录，再更新状态。"];
     if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
     if (policy.state === "not_selected") return ["此账号未参加自动查询", "当前设置会保留暂停。要启用，请在“采集与诊断 → 自动刷新”展开原机器，选择此账号并保存。"];
@@ -2757,7 +2768,7 @@
       const activity = accountRefreshes.get(profile.id);
       refresh.disabled = permission !== true || Boolean(activity?.pending);
       refresh.setAttribute('aria-label', `刷新配额：${quotaAccountName(account)}（${account.account_id}）`);
-      refresh.addEventListener('click', () => refreshQuotaAccount(profile));
+      refresh.addEventListener('click', () => refreshQuotaAccount(profile, quotaDisplayReading(provider, account).updated_at));
       const held = permission === false && Boolean(profile.account_quota_pause);
       if (!profile.disabled && quotaAccountDisabled(provider, account) === false) {
         if (!codexSharedPause || !qs("#quota-channel-pause")) actions.appendChild(refresh);
@@ -2793,10 +2804,10 @@
     return cell;
   }
 
-  async function refreshQuotaAccount(profile) {
+  async function refreshQuotaAccount(profile, previousReading) {
     if (codexQueryPermission(profile) !== true || accountRefreshes.get(profile.id)?.pending) return;
     const signal = quotaStateController.signal;
-    const activity = {pending: true, message: '正在准备配额查询…', previousOperation: profile.operation?.id};
+    const activity = {pending: true, message: '正在准备配额查询…', previousOperation: profile.operation?.id, previousReading};
     accountRefreshes.set(profile.id, activity);
     const render = () => { if (!signal.aborted && renderedQuotaRateLimits) renderQuotaAccounts(renderedQuotaRateLimits); };
     render();
@@ -3181,6 +3192,62 @@
     return formatDate(new Date(row.peer_coverage.valid_until * 1000).toISOString());
   }
 
+  // The scheduler shares one attempt/check clock across profiles of the same
+  // member on one machine. Native quota uses a separate, unpublished clock.
+  function quotaUpdateCycles(account, observedAt) {
+    const updates = account.quota_updates || [], now = Date.now();
+    const checks = new Map();
+    for (const {machine, attempted_at, skip_checked_at} of updates) {
+      const times = [attempted_at, skip_checked_at].filter(stamp => stamp != null)
+        .map(stamp => typeof stamp === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(stamp) ? Date.parse(stamp) : NaN);
+      checks.set(machine, Math.max(checks.get(machine) ?? 0, ...times));
+    }
+    const windows = QUOTA_COLUMNS.filter(spec => quotaUsage(account[spec.used]).known);
+    const reset = windows.some(spec => windowRecency(account, spec, now) === "passed");
+    const current = observedAt && windows.length && windows.every(spec => windowRecency(account, spec, now) === "future");
+    const usesKnown = updates.every(item => !item.usage_error && [item.last_used_at, item.coverage_required_after]
+      .every(stamp => stamp == null || Date.parse(stamp) <= now));
+    const used = updates.some(item => usageAfterReading(item, observedAt));
+    return updates.map(update => {
+      const {machine, query_state:state, interval_seconds:interval} = update;
+      const owner = [machine, update.native ? "原生 Codex" : update.profile].filter(Boolean).join(" / ");
+      if (update.disabled !== false || update.eligibility_error) return {update, owner};
+      const pause = quotaMachineStates.get(machine)?.pause;
+      if (!update.eligible) {
+        const peer = update.update_reason === "peer_covered" && current && !used && usesKnown && currentPeerCoverage(update);
+        const notice = peer && pause ? `其他机器读数已覆盖，${machine} 仍暂停` : "";
+        return {update, owner, notice};
+      }
+      const lastCheck = checks.get(machine);
+      const span = Number.isSafeInteger(interval) && interval > 0 ? interval * 1000 : NaN;
+      const due = !update.native && update.profile && machine && lastCheck > 0 && lastCheck <= now
+        ? lastCheck + span : NaN;
+      const dated = Number.isFinite(new Date(due).getTime());
+      const passed = dated && due <= now;
+      const fresh = current && !used && usesKnown && Date.parse(observedAt) + span > now;
+      const peer = fresh && account.quota_source !== "account_action" && account.reading_from
+        && account.reading_from !== machine && account.machines?.includes(account.reading_from)
+        && (!update.observed_at || compareQuotaTimes(observedAt, update.observed_at) > 0);
+      const pending = !fresh && (used || reset || update.usage_pending || !observedAt || passed || update.coding_tasks > 0);
+      const schedule = dated ? `同机查询间隔${passed ? "已到期" : "未到期"}（${formatDate(due)}）`
+        : "本机下次查询时间未核实";
+      let notice = "";
+      if (pause) notice = "仍暂停";
+      else if (state === "paused") notice = "上次采集受暂停影响";
+      else if (state === "skipped" && (update.skip_checked_at || !fresh)
+          && !(compareQuotaTimes(observedAt, update.skip_checked_at) > 0)) {
+        notice = update.skip_checked_at ? "出口检查后已跳过" : "上次查询已跳过";
+      } else if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(state)
+          && !(compareQuotaTimes(observedAt, update.attempted_at) > 0)) notice = "上次查询未完成";
+      else if (state === "pending") notice = "本轮尚未查询";
+      else if (pending && dated) notice = passed ? "已到期，未更新" : "查询未到期";
+      else if (pending) notice = "更新时间待核实";
+      if (notice && machine && (pause || state === "paused" || checks.size > 1)) notice = machine + " " + notice;
+      if (notice && peer) notice = "其他机器读数已覆盖，" + notice;
+      return {update, owner, schedule, notice, peer};
+    });
+  }
+
   function quotaCycleStatus(update, accountObservedAt) {
     if (update.disabled === null || update.eligibility_error) return "采集资格未核实，跳过";
     if (update.disabled) return "已停用，跳过";
@@ -3292,24 +3359,27 @@
         item.className = "quota-history-note"; item.textContent = text;
         details.appendChild(item);
       };
-      for (const update of updates) {
-        const owner = [update.machine, update.native ? "原生 Codex" : update.profile].filter(Boolean).join(" / ");
+      for (const {update, owner, schedule, peer} of quotaUpdateCycles(account, observedAt)) {
         addDetail(owner + " · " + quotaCycleStatus(update, observedAt));
         const facts = [owner];
         if (pendingReason(update.update_reason)) facts.push(pendingReason(update.update_reason));
         if (update.last_used_at) facts.push("最近使用 " + formatDate(update.last_used_at));
+        if (update.coverage_required_after) facts.push("在此时间确认旧任务已退出 " + formatDate(update.coverage_required_after));
         if (update.observed_at) facts.push("该来源上次有效读数 " + formatDate(update.observed_at));
         else facts.push("该来源没有已核实的读数时间");
         if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
         if (update.skip_checked_at) facts.push("上次跳过的出口检查 " + formatDate(update.skip_checked_at));
-        if (update.interval_seconds > 0) facts.push(`正常采集间隔 ${Math.round(update.interval_seconds / 60)} 分钟`);
+        if (peer) facts.push(`${account.reading_from} 的同账号读数已覆盖，本来源的查询状态单独核对`);
+        if (schedule) facts.push(schedule);
+        if (update.interval_seconds > 0) facts.push("正常采集间隔 " + (update.interval_seconds % 60
+          ? update.interval_seconds + " 秒" : update.interval_seconds / 60 + " 分钟"));
         if (update.eligibility_error) facts.push(update.eligibility_error);
         if (update.usage_error) facts.push(update.usage_error);
         if (update.reason) facts.push("已记录的采集情况：" + update.reason);
         if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号停用状态后等候正常采集");
         else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
         else if (update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
-        else if (update.eligible) facts.push("下一个正常采集周期核对原账号和出口后再更新");
+        else if (update.eligible) facts.push("轮到本账号时还需核对账号和出口");
         else if (update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
         addDetail(facts.join("；") + "。");
       }
@@ -3410,15 +3480,28 @@
       node.textContent = text;
       cell.appendChild(node);
     };
-    if (provider.key === "codex" && quotaPresence(account) === "in_use") {
+    if (provider.key === "codex" && quotaPresence(account) === "in_use" && quotaAccountDisabled(provider, account) === false) {
       const observedAt = account.account_state === "known" && !historicalOnly ? accountQuotaObservedAt(provider, account) : null;
       const currentWindow = observedAt && QUOTA_COLUMNS.some(spec => quotaUsage(account[spec.used]).known
         && windowRecency(account, spec, Date.now()) === "future");
-      if ((!currentWindow && quotaAccountFailures(provider, account).length) || updates.some(update => update.eligible && ["skipped", "failed", "blocked", "local_unavailable", "paused"].includes(update.query_state)
-          && (!currentWindow || compareQuotaTimes(update.skip_checked_at || update.attempted_at, observedAt) >= 0))) {
+      const notices = new Set();
+      if (!historicalOnly && account.account_state === "known") {
+        const seen = new Set();
+        for (const {update, schedule, notice} of quotaUpdateCycles(account, observedAt)) {
+          if (notice) notices.add(notice);
+          if (!schedule) continue;
+          const facts = [update.machine];
+          if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
+          if (update.skip_checked_at) facts.push("出口检查 " + formatDate(update.skip_checked_at));
+          facts.push(schedule);
+          seen.add(facts.join(" · "));
+        }
+        seen.forEach(more);
+      }
+      if (notices.size || (!currentWindow && quotaAccountFailures(provider, account).length)) {
         const link = document.createElement("a");
         link.className = "quota-history-note";
-        link.textContent = "更新未取得读数 · 查看诊断";
+        link.textContent = (notices.size ? [...notices].join(" · ") : "更新未取得读数") + " · 查看诊断";
         const target = "#" + new URLSearchParams({"quota-source":details.dataset.observationKey});
         link.href = collectionUrl(target, true);
         link.addEventListener("click", () => { link.href = collectionUrl(target, true); });

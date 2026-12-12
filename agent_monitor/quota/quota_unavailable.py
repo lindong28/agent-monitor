@@ -3,6 +3,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import re
 import shlex
 import subprocess
 import time
@@ -137,7 +138,7 @@ def transport_failure(failure):
     return (failure.get("official_quota_transport") is True and not failure.get("official_quota_503")
             and failure.get("http_status") is None and failure.get("rpc_data") is None
             and not failure.get("upstream_code") and bool(failure.get("transport_credential_sha256"))
-            and bool(failure.get("transport_client_version")))
+            and failure.get("transport_client_version") in codex_quota.TRANSPORT_CLIENT_VERSIONS)
 
 
 def binding_matches(pause, account, profile, auth, root, transport):
@@ -178,10 +179,17 @@ def transport_status(root, pause, account, profile, auth):
     try:
         active_grant = transport_enabled(root)
         result = {"grant": "enabled" if active_grant else "disabled"}
+        agent = failure.get("client_version")
+        version = codex_quota.client_version({"userAgent": agent})
+        unsupported = (isinstance(agent, str) and agent.startswith("agent_monitor/")
+                       and isinstance(version, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version)
+                       and version not in codex_quota.TRANSPORT_CLIENT_VERSIONS)
         if pause.get("probe_attempt"):
             result["state"] = "spent"
         elif not active_grant:
             result["state"] = "disabled"
+        elif unsupported:
+            result.update(state="unsupported_client", client_version=version)
         elif not transport_failure(failure) or not failure.get("quota_egress_sha256"):
             result["state"] = "insufficient_evidence"
         elif not binding_matches(pause, account, profile, auth, root, True) or type(pause.get("at")) not in (float, int):

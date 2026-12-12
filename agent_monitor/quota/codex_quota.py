@@ -77,7 +77,14 @@ def quota_transport_failure(error, method):
             and error.get("message") == "failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)")
 
 
-TRANSPORT_CLIENT_VERSIONS = {"0.166.0", "0.167.0", "0.174.0"}
+# Exact audited capabilities; see the client upgrade procedure in services.md.
+TRANSPORT_CLIENTS = {
+    "0.166.0": {"runtime_feature": False, "provider_pin": False},
+    "0.167.0": {"runtime_feature": False, "provider_pin": False},
+    "0.174.0": {"runtime_feature": True, "provider_pin": False},
+    "0.177.3": {"runtime_feature": True, "provider_pin": True},
+}
+TRANSPORT_CLIENT_VERSIONS = frozenset(TRANSPORT_CLIENTS)
 OFFICIAL_BACKEND = "https://chatgpt.com/backend-api/"
 
 
@@ -96,10 +103,12 @@ def transport_client_ready(client_info, home):
     return isinstance(selected, str) and Path(selected).is_absolute() and Path(selected).resolve() == home.resolve()
 
 
-def transport_config_ready(response, *, pinned):
+def transport_config_ready(response, *, pinned, provider_bound=False):
     config = response.get("config") if isinstance(response, dict) else None
     official = (OFFICIAL_BACKEND, OFFICIAL_BACKEND.rstrip("/"))
     if not isinstance(config, dict) or config.get("chatgpt_base_url") not in official:
+        return False
+    if provider_bound and config.get("model_provider") not in (("openai",) if pinned else (None, "openai")):
         return False
     if not pinned:
         return True
@@ -123,6 +132,10 @@ def transport_config_ready(response, *, pinned):
         base = values.get("chatgpt_base_url")
         if (kind == "sessionFlags" or base is not None) and base not in official:
             return False
+        if provider_bound:
+            provider = values.get("model_provider")
+            if provider not in (None, "openai") or (kind == "sessionFlags" and provider != "openai"):
+                return False
         seen.add(kind)
     return {"sessionFlags", "user"} <= seen
 

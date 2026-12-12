@@ -35,6 +35,30 @@ def _time(value):
         return 0
 
 
+def _merge_query_result(base, incoming, provider, record_at, published_at):
+    """Keep a Codex check together even when both paths carry the same old reading."""
+    from agent_monitor.quota.quota_service import check_timestamp, copy_check_outcome
+    checked, candidate = check_timestamp(base), check_timestamp(incoming)
+    if provider == "codex" and checked and candidate:
+        # Publication time can break a tie (e.g. a released hold), never replace
+        # the actual attempt or a later decision to skip an automatic batch.
+        if (checked, published_at) > (candidate, record_at):
+            return base.get("refresh_error")
+        copy_check_outcome(base, incoming)
+        base["signed_out"] = incoming.get("signed_out", False)
+        return incoming.get("refresh_error")
+
+    # Older exporters lack comparable check clocks. Preserve explicit failures.
+    for field in ("refresh_failure", "refresh_pause", "refresh_skip", "query_state"):
+        if field in incoming:
+            base[field] = incoming[field]
+    base["signed_out"] = incoming.get("signed_out", False)
+    error = incoming.get("refresh_error")
+    if published_at > record_at and base.get("refresh_error") and not error:
+        return base["refresh_error"]
+    return error
+
+
 def _validate(payload):
     if (not isinstance(payload, dict)
             or set(payload) != {"schema_version", "source_host_identity", "exporter_commit", "rate_limits"}
@@ -467,6 +491,9 @@ class Manager:
         if payload is not None and payload["source_host_identity"] != current.meta["source_host_identity"]:
             payload = None
             error = "配额来源身份与已确认机器不符，请检查机器配置"
+        # A failed transport can retain an older payload. Its latest attempt
+        # does not establish when those cached account outcomes were published.
+        payload_at = 0 if error else _time(record["attempted_at"])
         skipped = bool(error and error.startswith("本轮前序机器查询异常；本机尚未尝试"))
         for provider in ("claude", "codex"):
             base = result.get(provider)
@@ -489,7 +516,7 @@ class Manager:
                             (profile, quota_identity("codex", row.get("account_id"), row.get("account_label"))) in identities):
                         admitted.append(row)
                 base["managed_accounts"] = _merge_managed_accounts(existing, admitted,
-                    incoming_metadata=_time(record["attempted_at"]) >= _time(current.meta.get("generated_at")))
+                    incoming_metadata=payload_at >= _time(current.meta.get("generated_at")))
                 result[provider] = base
             stronger_source = (provider == "codex" and isinstance(incoming, dict)
                                and quota_applicability.codex_observation_rank(incoming) > quota_applicability.codex_observation_rank(base)
@@ -520,7 +547,6 @@ class Manager:
                     provider_error = "登录账号已变化，等待统计同步确认"
                     published_state = None
                 else:
-                    provider_error = incoming.get("refresh_error")
                     from agent_monitor.quota.quota_service import quota_time
                     if quota_time(incoming, provider) >= quota_time(base, provider):
                         # Reading plan belongs to the selected observation; identity
@@ -531,23 +557,15 @@ class Manager:
                             base["reading_plan"] = incoming["reading_plan"]
                     if provider == "codex":
                         from agent_monitor.quota.quota_service import _with_credential_plan
-                        metadata = incoming if _time(record["attempted_at"]) >= _time(current.meta.get("generated_at")) else base
+                        metadata = incoming if payload_at >= _time(current.meta.get("generated_at")) else base
                         base = _with_credential_plan(base, metadata)
                         result[provider] = base
                     incoming_note = quota_applicability.confirmation(incoming.get("subscription_confirmation"))
                     base_note = quota_applicability.confirmation(base.get("subscription_confirmation"))
                     if incoming_note and (not base_note or quota_applicability.confirmation_time(incoming_note) > quota_applicability.confirmation_time(base_note)):
                         base["subscription_confirmation"] = incoming_note
-                    for field in ("refresh_failure", "refresh_pause", "refresh_skip", "query_state"):
-                        if field in incoming:
-                            base[field] = incoming[field]
-                    # Login state is the latest query outcome, not the age of
-                    # the quota reading returned as its fallback.
-                    base["signed_out"] = incoming.get("signed_out", False)
-                    # A subsequent admitted query failure remains visible too.
-                    if (_time(current.meta.get("generated_at")) > _time(record["attempted_at"])
-                            and base.get("refresh_error") and not provider_error):
-                        provider_error = base["refresh_error"]
+                    provider_error = _merge_query_result(
+                        base, incoming, provider, payload_at if provider == "codex" else _time(record["attempted_at"]), _time(current.meta.get("generated_at")))
                     base["refresh_error"] = provider_error
                 if provider_error:
                     base["refresh_error"] = provider_error

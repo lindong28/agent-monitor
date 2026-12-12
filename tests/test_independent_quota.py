@@ -61,6 +61,60 @@ class IndependentQuotaTests(unittest.TestCase):
         self.run_query(manager, incoming)
         self.assertEqual(manager.merge(self.current, self.machine)["codex"]["seven_day_pct"], 80)
 
+    def test_codex_latest_check_owns_entire_outcome_independent_of_reading(self):
+        # A previous manual query and the next scheduled failure can legitimately
+        # share a reading. A newer log reading may also arrive between attempts.
+        early, late = "2026-10-11T01:00:01Z", "2026-10-11T02:00:00Z"
+        success = dict(query_state="succeeded", refresh_error=None, refresh_attempted_at=early)
+        pause = dict(query_state="paused", refresh_error="held", refresh_pause={"id": "hold"},
+                     pre_pause_query={"query_state": "failed"}, refresh_attempted_at=late)
+        skipped = dict(query_state="skipped", refresh_error="route changed",
+                       refresh_attempted_at=early, refresh_skip={"checked_at": late})
+        recovery = dict(success, refresh_attempted_at="2026-10-11T03:00:00Z")
+        for before, after in ((success, pause), (success, skipped), (pause, recovery)):
+            for scheduled_wins in (True, False):
+                with self.subTest(state=after["query_state"], scheduled=scheduled_wins):
+                    manager = quota_sync.Manager(self.path)
+                    current = copy.deepcopy(self.current)
+                    base = current.meta["rate_limits"]["codex"]
+                    base.update(after if scheduled_wins else before)
+                    current.meta["generated_at"] = "2026-10-11T05:00:00Z"
+                    payload = self.payload(**(before if scheduled_wins else after))
+                    self.run_query(manager, payload)
+                    manager.records["mini"]["attempted_at"] = "2026-10-11T04:00:00Z"
+                    result = manager.merge(current, self.machine)["codex"]
+                    for field in ("refresh_error", "refresh_pause", "pre_pause_query", "refresh_skip",
+                                  "query_state", "refresh_attempted_at"):
+                        self.assertEqual(result.get(field), after.get(field), field)
+                    self.assertEqual(result["seven_day_pct"], 80)
+
+    def test_equal_checks_follow_latest_publication_across_profiles_even_after_sync_failure(self):
+        stamp = "2026-10-11T02:00:00Z"
+        pause = dict(refresh_attempted_at=stamp, refresh_error="hold", refresh_pause={"scope": "provider"},
+                     pre_pause_query={"query_state": "succeeded"}, query_state="paused")
+        released = dict(refresh_attempted_at=stamp, refresh_error=None, query_state="succeeded")
+        for earlier, later in ((pause, released), (released, pause)):
+            for newer in ("statistics", "query", "failed_sync"):
+                with self.subTest(newer=newer, state=later["query_state"]):
+                    manager = quota_sync.Manager(self.path)
+                    current = copy.deepcopy(self.current)
+                    base = current.meta["rate_limits"]["codex"]
+                    base.update(earlier if newer == "query" else later)
+                    base["managed_accounts"] = [dict(base, account_profile="work")]
+                    current.meta["generated_at"] = "2026-10-11T04:00:00Z"
+                    remote = later if newer == "query" else earlier
+                    payload = self.payload(**remote, managed_accounts=[dict(self.block, **remote, account_profile="work")])
+                    self.run_query(manager, payload)
+                    record = manager.records["mini"]
+                    record["attempted_at"] = "2026-10-11T03:00:00Z" if newer == "statistics" else "2026-10-11T05:00:00Z"
+                    if newer == "failed_sync":
+                        record["error"] = "transport"
+                    result = manager.merge(current, self.machine)["codex"]
+                    for owner in (result, result["managed_accounts"][0]):
+                        for field in ("query_state", "refresh_pause", "pre_pause_query"):
+                            self.assertEqual(owner.get(field), later.get(field), field)
+                    self.assertEqual(result["refresh_error"], record["error"] or later["refresh_error"])
+
     def test_signed_out_outcome_does_not_depend_on_fallback_reading_age(self):
         for observed_at in ("2026-10-11T00:00:00Z", "2026-10-10T23:00:00Z"):
             with self.subTest(observed_at=observed_at):

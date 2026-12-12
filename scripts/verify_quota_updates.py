@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Read Codex update evidence from the local dashboard. Never request a refresh."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+from http.client import HTTPConnection, HTTPException
+import json
+import math
+from pathlib import Path
+import sys
+from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_monitor.quota import quota_applicability as evidence, quota_settings
+from parsers.accounts import quota_identity
+
+
+def read(port, path):
+    conn = HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request("GET", "/api/" + path, headers={
+            "Origin": f"http://127.0.0.1:{port}", "X-Agent-Monitor": "action"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError()
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def key(row):
+    account, label = row.get("account_id"), row.get("account_label")
+    if not all(isinstance(value, str) and value.strip() for value in (account, label)):
+        raise ValueError()
+    return hashlib.sha256(quota_identity("codex", account, label).encode()).hexdigest()
+
+
+def required_at(rows):
+    times = []
+    for row in rows:
+        for field in ("last_used_at", "coverage_required_after"):
+            if row.get(field):
+                value = evidence.timestamp(row[field])
+                if value is None:
+                    raise ValueError()
+                times.append(value)
+    return max(times, default=None)
+
+
+def elapsed_reset(row, now):
+    deadlines = []
+    for prefix in ("five_hour", "seven_day"):
+        used = row.get(prefix + "_used_pct", row.get(prefix + "_pct"))
+        reset = row.get(prefix + "_resets_at")
+        if (type(used) in (int, float) and 0 <= used <= 100 and type(reset) in (int, float)
+                and math.isfinite(reset) and reset <= now):
+            deadlines.append(reset)
+    return max(deadlines, default=None)
+
+
+def source_id(item):
+    binding = [item["machine"], item.get("profile") or ""]
+    return hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+
+def settled_use(row, observed, required):
+    # A later reset may trigger another managed check, but it cannot
+    # invalidate a reading that was current when it settled this use.
+    return (observed is not None and required is not None and observed >= required
+            and evidence.current_window(row, now=observed) and elapsed_reset(row, observed) is None)
+
+
+def periodic(item):
+    # Enrolments are additive. Tracking use cannot switch off a fixed selection
+    # or a followed running task when there is no last-use timestamp yet.
+    return (item.get("fixed") or item.get("enabled") or item.get("effective_enabled")
+            or (item.get("follow_running") and (item.get("running_tasks") or 0) > 0)
+            or (item.get("eligible") and not item.get("follow_used")))
+
+
+def inspect_account(row, settings, now):
+    updates = row.get("quota_updates", [])
+    live = row.get("presence") == "in_use" and row.get("operator_disabled") is False
+    unknown = row.get("operator_disabled") is None or row.get("presence") not in ("in_use", "remembered")
+    issues = []
+    observed = evidence.timestamp((row.get("quota_observation") or {}).get("observed_at"))
+    if observed is not None and (observed > now or evidence.codex_observation_rank(row) != 1):
+        observed = None
+    tracked = [item for item in updates if item.get("disabled") is False and (
+        item.get("follow_used") or periodic(item))]
+    for machine, enrolled, item in settings:
+        if item.get("disabled") is False and enrolled:
+            tracked.append(item)
+            if not live or not any(u["machine"] == machine and u.get("profile") == item["profile"]
+                                   for u in updates):
+                unknown = True
+    if live:
+        unknown |= not updates or any(u.get("eligibility_error") or u.get("usage_error")
+                                      or u.get("disabled") is None for u in updates)
+        unknown |= any(item.get("usage_error") or item.get("eligibility_error")
+                       for _, _, item in settings)
+    after = required_at(tracked) if live else None
+    reason = quota_settings.pending_reason([row], after) if after else None
+    reset = elapsed_reset(row, now) if live else None
+    if live and after is None and any(periodic(item) for item in tracked):
+        if reset is not None:
+            reason = "window_reset"
+        elif observed is None or not evidence.current_window(row, now=now):
+            unknown = True
+    if (reason and all(item.get("native") and item.get("follow_used") for item in tracked)
+            and settled_use(row, observed, after)):
+        # Native follow-use is woken only by new activity, not a reset.
+        reason = None
+    if reason == "window_reset":
+        after = max(after or 0, reset or 0)
+    if live and after is None and any(u.get("usage_pending") for u in tracked):
+        unknown = True
+    for update in updates if live else []:
+        state = update.get("query_state")
+        if state in ("failed", "paused", "blocked", "local_unavailable", "unknown", "skipped"):
+            if state != "skipped" or update.get("eligible"):
+                issues.append([update["machine"], state])
+    clocks = {}
+    for item in updates:
+        last = max(evidence.timestamp(item.get(field)) or 0 for field in ("attempted_at", "skip_checked_at"))
+        machine = item["machine"]
+        clocks[machine] = max(clocks.get(machine, 0), last)
+    next_checks = []
+    if reason:
+        for item in updates:
+            if not item.get("eligible") or item.get("native") or not item.get("profile"):
+                continue
+            interval = item.get("interval_seconds")
+            checked = clocks[item["machine"]]
+            if type(interval) is int and interval > 0 and 0 < checked <= now:
+                next_checks.append(checked + interval)
+    cycle = None
+    if reason:
+        cycle = ("unverified" if not next_checks else
+                 "due" if min(next_checks) <= now else "interval not elapsed")
+    return dict(active=live, managed_interval=cycle, unknown=unknown, required_at=after, pending=reason,
+                observed_at=observed, source=row.get("reading_from") if observed else None,
+                issues=issues, sources=sorted(source_id(item) for item in updates))
+
+
+def inspect(overview, machines, baseline=None):
+    now = datetime.now(timezone.utc).timestamp()
+    roster = {}
+    for machine, data in machines.items():
+        if data["machine"] != machine or type(data["follow_used"]) is not bool:
+            raise ValueError()
+        for item in data["accounts"]:
+            profile = dict(item, follow_running=data.get("follow_running"))
+            enrolled = data["follow_used"] or periodic(profile)
+            roster.setdefault(key(item), []).append((machine, enrolled, profile))
+    rows, results = {}, {}
+    codex = overview["rate_limits"]["codex"]
+    for row in codex["accounts"]:
+        identity = key(row)
+        if identity in rows:
+            raise ValueError()
+        rows[identity] = row
+        results[identity] = inspect_account(row, roster.pop(identity, []), now)
+    # Collection reports independent transport errors even when the last
+    # provider query succeeded. The server already excludes inactive skips.
+    unassigned = set()
+    for failure in codex.get("refresh_errors", []):
+        machine = failure["machine"]
+        member = key(failure) if failure.get("account_id") and failure.get("account_label") else None
+        if member not in results:
+            unassigned.add(machine)
+            continue
+        item = results[member]
+        if not any(source == machine and state == failure.get("query_state")
+                   for source, state in item["issues"]):
+            item["issues"].append([machine, "refresh_error"])
+    missing = set(roster)
+    outstanding = []
+    if baseline is not None:
+        if sorted(machines) != baseline["machines"] or not baseline["accounts"] or baseline["time"] > now:
+            raise ValueError()
+        for identity, previous in baseline["accounts"].items():
+            if not previous["active"]:
+                continue
+            current = results.get(identity)
+            if not current or not current["active"]:
+                missing.add(identity)
+                continue
+            if set(previous.get("sources", [])) - set(current["sources"]):
+                current["unknown"] = True
+            if previous["pending"]:
+                seen = current["observed_at"]
+                if (seen is None or seen <= (previous["observed_at"] or 0)
+                        or not settled_use(rows[identity], seen, previous["required_at"])):
+                    outstanding.append(identity)
+        for identity in baseline["missing"]:
+            if identity not in results or not results[identity]["active"]:
+                missing.add(identity)
+    if not results:
+        raise ValueError()
+    return dict(time=now, machines=sorted(machines), accounts=results, missing=sorted(missing),
+                outstanding=sorted(outstanding), unassigned=sorted(unassigned))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=39001)
+    parser.add_argument("--machine", action="append", default=[], help="Also check this device's discovered profiles")
+    parser.add_argument("--baseline", type=Path, help="Earlier --json output with the same devices")
+    parser.add_argument("--json", action="store_true", help="Emit pseudonymous evidence for a later comparison")
+    args = parser.parse_args()
+    try:
+        previous = json.loads(args.baseline.read_text()) if args.baseline else None
+        machines = {m: read(args.port, "quota-settings?" + urlencode({"machine": m})) for m in set(args.machine)}
+        report = inspect(read(args.port, "overview?sync=0"), machines, previous)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, OSError, HTTPException):
+        print("Cannot verify quota. Check the local dashboard, device selection and baseline.", file=sys.stderr)
+        return 2
+    accounts = report["accounts"]
+    pending = sum(bool(item["pending"]) for item in accounts.values())
+    uncertain = len(report["missing"]) + len(report["unassigned"]) + sum(item["unknown"] for item in accounts.values())
+    affected = sum(bool(item["issues"]) for item in accounts.values())
+    if args.json:
+        print(json.dumps(report, allow_nan=False, sort_keys=True))
+    else:
+        print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use or reset, "
+              f"{uncertain} unverified, {affected} with source issues.")
+        if previous:
+            print(f"Original updates still outstanding: {len(report['outstanding'])}. Missing or inactive: {len(report['missing'])}.")
+        for source in report["unassigned"]:
+            print(source, "unattributed refresh error")
+        for account in report["missing"]:
+            print(account[:12], "missing or inactive")
+        for account, item in accounts.items():
+            status = item["pending"] or ("no outstanding use" if item["active"] else "inactive")
+            if item["managed_interval"]:
+                status += " (managed check: " + item["managed_interval"] + ")"
+            if account in report["outstanding"]:
+                status += " (original use outstanding)"
+            if item["unknown"]:
+                status += " (unverified)"
+            failures = ", ".join(f"{machine} {state}" for machine, state in item["issues"])
+            print(account[:12], status, failures)
+        if pending or uncertain or affected or report["outstanding"]:
+            print("Check reading times and sources in Overview and Collection. Pending can include the normal wait.")
+    return int(bool(pending or uncertain or affected or report["outstanding"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
