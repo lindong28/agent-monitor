@@ -85,6 +85,49 @@ class QuotaResultsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check()
 
+    def test_other_device_use_affects_the_member_without_enrolling_that_device(self):
+        member = account("selected-at-home", 2000)
+        other = account("another-member", 3200)
+        home = member["quota_updates"][0]
+        home.update(fixed=True, follow_used=False, interval_seconds=3600)
+        office = dict(home, machine="office", fixed=False, eligible=False, last_used_at=stamp(300),
+                      attempted_at=stamp(8000), usage_pending=True, running_tasks=0)
+        member["quota_updates"].append(office)
+        identity = verify.key(member)
+        before = check(member, other)
+        result = before["accounts"][identity]
+        self.assertEqual(result["pending"], "after_use")
+        self.assertEqual(result["managed_interval"], "interval not elapsed")
+        self.assertIsNone(before["accounts"][verify.key(other)]["pending"])
+        profile = dict(office, account_id=member["account_id"], account_label=member["account_label"])
+        machines = {"office": dict(machine="office", follow_used=False, accounts=[profile])}
+        office["last_used_at"] = None
+        self.assertEqual(check(member, machines=machines)["accounts"][identity]["pending"], "after_use")
+        home["fixed"] = home["eligible"] = False
+        pending = check(member, machines=machines)["accounts"][identity]
+        self.assertIsNone(pending["pending"])
+        self.assertTrue(pending["unknown"])
+        self.assertEqual(pending["managed_interval"], "no selected source")
+        profile["disabled"] = True
+        self.assertIsNone(check(member, machines=machines)["accounts"][identity]["pending"])
+        self.assertFalse(check(account("selected-at-home", 10), other, baseline=before)["outstanding"])
+
+    def test_unselected_profile_can_require_a_reading_after_legacy_task_exit(self):
+        row = account("selected-at-home", 2000)
+        home = row["quota_updates"][0]
+        home.update(follow_used=False, fixed=True, interval_seconds=3600)
+        profile = dict(home, machine="office", fixed=False, eligible=False, last_used_at=stamp(4500),
+                       coverage_required_after=stamp(300), account_id=row["account_id"],
+                       account_label=row["account_label"])
+        machines = {"office": dict(machine="office", follow_used=False, accounts=[profile])}
+        result = check(row, machines=machines)["accounts"][verify.key(row)]
+        self.assertEqual(result["pending"], "after_use")
+        self.assertEqual(result["managed_interval"], "interval not elapsed")
+        row["quota_updates"].append(profile)
+        self.assertEqual(check(row)["accounts"][verify.key(row)]["pending"], "after_use")
+        profile["coverage_required_after"] = stamp(3000)
+        self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
+
     def test_skipped_check_delays_dispatch_but_never_covers_spending(self):
         row = account("member", 8000, 7000, "skipped")
         update = row["quota_updates"][0]
@@ -166,6 +209,23 @@ class QuotaResultsTests(unittest.TestCase):
             result = check(row, baseline=before)
             self.assertFalse(result["outstanding"])
             self.assertIsNone(result["accounts"][verify.key(row)]["pending"])
+
+    def test_running_profile_without_a_query_clock_needs_verification(self):
+        active = account("running", 7500, 9500)
+        idle = account("idle", 7500, 9500)
+        for row in (active, idle):
+            row["quota_updates"][0].update(attempted_at=None, interval_seconds=3600,
+                                           eligible=row is active, coding_tasks=int(row is active))
+        status = check(active, idle)["accounts"]
+        self.assertTrue(status[verify.key(active)]["unknown"])
+        self.assertEqual(status[verify.key(active)]["managed_interval"], "unverified")
+        self.assertFalse(status[verify.key(idle)]["unknown"])
+        self.assertIsNone(status[verify.key(idle)]["pending"])
+        active["quota_observation"]["observed_at"] = stamp(50)
+        self.assertFalse(check(active)["accounts"][verify.key(active)]["unknown"])
+        active["quota_observation"]["observed_at"] = stamp(7500)
+        active["quota_updates"][0]["attempted_at"] = stamp(5)
+        self.assertFalse(check(active)["accounts"][verify.key(active)]["unknown"])
 
     def test_disconnected_machine_with_cached_success_needs_verification(self):
         row = account("member", 300, 400)

@@ -99,7 +99,12 @@ def inspect_account(row, settings, now):
                                       or u.get("disabled") is None for u in updates)
         unknown |= any(item.get("usage_error") or item.get("eligibility_error")
                        for _, _, item in settings)
-    after = required_at(tracked) if live else None
+    # Use belongs to the member. A profile need not be selected on the
+    # spending device for its activity to invalidate a reading elsewhere.
+    # Keep enrolment separate for reset policy and scheduling.
+    sources = [*updates, *(item for _, _, item in settings)]
+    activity = [item for item in sources if item.get("disabled") is False]
+    after = required_at(activity) if live else None
     reason = quota_settings.pending_reason([row], after) if after else None
     reset = elapsed_reset(row, now) if live else None
     if live and after is None and any(periodic(item) for item in tracked):
@@ -114,7 +119,7 @@ def inspect_account(row, settings, now):
     required_use = after
     if reason == "window_reset":
         after = max(after or 0, reset or 0)
-    if live and after is None and any(u.get("usage_pending") for u in tracked):
+    if live and after is None and any(u.get("usage_pending") for u in activity):
         unknown = True
     for update in updates if live else []:
         state = update.get("query_state")
@@ -126,6 +131,7 @@ def inspect_account(row, settings, now):
         last = max(evidence.timestamp(item.get(field)) or 0 for field in ("attempted_at", "skip_checked_at"))
         machine = item["machine"]
         clocks[machine] = max(clocks.get(machine, 0), last)
+    cycle = None
     next_checks = []
     due = []
     for item in updates if live else []:
@@ -133,22 +139,31 @@ def inspect_account(row, settings, now):
             continue
         interval = item.get("interval_seconds")
         checked = clocks[item["machine"]]
-        if type(interval) is int and interval > 0 and 0 < checked <= now:
+        valid_interval = type(interval) is int and interval > 0
+        dated = valid_interval and 0 < checked <= now
+        if dated:
             next_checks.append(checked + interval)
-            # A fixed selection or a still running task stays enrolled when
-            # the last recorded activity is already covered. A fresh reading
-            # from a peer can cover this interval as well.
-            if (not reason and checked + interval <= now and (periodic(item)
-                    or (item.get("follow_used") and (item.get("coding_tasks") or 0) > 0))
-                    and (observed is None or observed + interval <= now)):
+        # A still-running or fixed profile can have a bound session reading
+        # without a recorded first check. Its age alone cannot date the cycle.
+        recurring = periodic(item) or (item.get("follow_used") and (item.get("coding_tasks") or 0) > 0)
+        if not reason and recurring and (not valid_interval or observed is None or observed + interval <= now):
+            if not dated:
+                unknown = True
+                cycle = "unverified"
+            elif checked + interval <= now:
                 due.append(now - interval)
     if due:
         reason = "periodic"
         after = max(due)
-    cycle = None
     if reason:
         cycle = ("unverified" if not next_checks else
                  "due" if min(next_checks) <= now else "interval not elapsed")
+    if reason and not tracked:
+        # A stale reading still matters for selection, but there is no
+        # scheduled update to expect on an entirely unenrolled member.
+        reason = None
+        unknown = True
+        cycle = "no selected source"
     return dict(active=live, managed_interval=cycle, unknown=unknown, required_at=required_use,
                 coverage_after=after, pending=reason,
                 observed_at=observed, source=row.get("reading_from") if observed else None,
@@ -269,7 +284,7 @@ def main():
     if args.json:
         print(json.dumps(report, allow_nan=False, sort_keys=True))
     else:
-        print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use, reset or scheduled interval, "
+        print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use, task exit, reset or scheduled interval, "
               f"{uncertain} unverified, {affected} with source issues.")
         if previous and any("sources" not in item for item in previous["accounts"].values()):
             print("Earlier snapshot lacks source lists. Only member coverage can be compared.")
@@ -281,6 +296,10 @@ def main():
             print(account[:12], "missing or inactive")
         for account, item in accounts.items():
             status = item["pending"] or ("no outstanding use" if item["active"] else "inactive")
+            if status == "after_use":
+                status = "reading needed after use or recorded task exit"
+            if item["managed_interval"] == "no selected source":
+                status = "reading after use or recorded task exit not verified"
             if item["managed_interval"]:
                 status += " (managed check: " + item["managed_interval"] + ")"
             if account in report["outstanding"]:
