@@ -1,0 +1,7 @@
+# Compare quota readings from the overview
+
+Accepted 2026-12-12. Refines [account selection](20261108-a79c-quota-account-selection.md) and the [overview action](20261106-task-centered-quota-ui.md). At 2201b42 a reader could compare plan, machines and reset credits without opening anything. At 27e4141 two equal weekly balances required separate observation details to identify different plans. A use after the reading exposed refresh but an elapsed reset hid it. Descending order also silently ranked some restrictions below historical readings.
+
+The user chose direct comparison over an optional extra step. Keep the selected plan record, associated machines, applicable reset credits, used numbers and bars, remaining percentages and reset times in compact rows. A shared missing window can be explained once. Keep source and scheduling diagnostics on demand. Preserve identity and permissions for every inline refresh, including missing readings and elapsed resets. A shared hold still has a single recovery route.
+
+Sort the visible accounts together by the requested metric within its validity groups, including pending operator decisions with explicit labels and restricted actions. Retain separate history. A denial changes interpretation but does not change a percentage. A recommendation score would answer a different question. This change concerns the dashboard only. Neither login success nor human reading speed follows from presentation tests.

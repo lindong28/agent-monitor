@@ -53,7 +53,8 @@ def main():
         first_read = (now - timedelta(minutes=10)).isoformat()
         new_use = (now - timedelta(minutes=4)).isoformat()
         tied_quota = dict(observed_at='2026-11-01T00:00:00.000001Z', five_hour_used_pct=12, seven_day_used_pct=23,
-                         five_hour_resets_at=1893456000, seven_day_resets_at=1893456000)
+                         five_hour_resets_at=(now + timedelta(hours=3)).timestamp(),
+                         seven_day_resets_at=(now + timedelta(days=6)).timestamp())
         accounts[2]['last_quota'] = dict(tied_quota, ordinary_usage_allowed=False)
         for account in accounts:
             account['quota_query_allowed'] = account['id'] != '5'
@@ -195,6 +196,9 @@ def main():
                         for row in rows[:2]:
                             row.update(machines=['fixture-hub'], quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}])
                     rows[1].update(seven_day_used_pct=5, reset_credits={'available_count': 0, 'credits': []})
+                    rows[3].update(seven_day_resets_at=(now - timedelta(minutes=5)).timestamp(),
+                                   account_plan='promax', reading_plan='promax', machines=['desk', 'secondary'])
+                    rows[4].update(seven_day_used_pct=None, account_plan='pro', reading_plan='pro', machines=['desk'])
                     rows[4]['reset_credits'] = {'available_count': 1, 'credits': [
                         {'expires_at': (now - timedelta(minutes=2)).timestamp()}]}
                     rows[2].update({key: value for key, value in tied_quota.items() if key != 'observed_at'},
@@ -361,7 +365,7 @@ def main():
                 account = next(a for a in accounts if a['id'] == payload['id'])
                 response = {'accountId': account['account_id'], 'rateLimits': {
                     'primary': {'windowDurationMins': 300, 'usedPercent': 7},
-                    'secondary': {'windowDurationMins': 10080, 'usedPercent': 17, 'resetsAt': 1893456000}}}
+                    'secondary': {'windowDurationMins': 10080, 'usedPercent': 17, 'resetsAt': int((now + timedelta(days=7)).timestamp())}}}
                 if account['id'] == '0':
                     response['rateLimitResetCredits'] = {'availableCount': 3, 'credits': None}
                 account['operation'] = dict(id='refresh-' + str(len(state['refreshes'])), refresh_only=True, stage='succeeded',

@@ -31,7 +31,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   status.setAttribute("role", "status");
   const results = node("div", undefined, "account-egress-results");
   const controls = node("div", undefined, "codex-account-controls");
-  const cancel = node("button", sending ? "取消" : "关闭", "btn");
+  const refreshTarget = payload.approval_action === "refresh" && targets?.length === 1 ? targets[0] : null;
+  const cancel = node("button", sending || refreshTarget ? "取消" : "关闭", "btn");
   cancel.type = "button";
   controls.append(cancel);
   const confirm = node("button", needsApproval ? `确认${actionLabel}` : "确认发送", "btn btn-primary");
@@ -42,7 +43,11 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   repreview.type = "button";
   repreview.hidden = true;
   controls.append(repreview);
-  dialog.append(title, status, results,
+  dialog.append(title);
+  if (refreshTarget) {
+    dialog.append(node("p", `本次刷新：${refreshTarget.email}（${refreshTarget.account_id}）`, "account-egress-identities"));
+  }
+  dialog.append(status, results,
     node("p", "分别探测 ChatGPT 业务与认证域名，不携带账号凭据。以下是探测时的出口；后续连接、其他目标或代理切换仍可能改变出口。", "quota-scope"));
   if (["refresh", "refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {
     dialog.append(node("p", "普通配额读取仅在身份、认证有效期和原出口条件已核实时，允许同次操作内最多一次诊断复读；总时限不延长，已有暂停不会自动解除。", "quota-scope"));

@@ -169,7 +169,7 @@ const timer=setTimeout(()=>{
 },acceptanceBudgetMs);
 let failure;
 try {
-  if (args['quota-comparison-only']) console.log('Comparing nine accounts on the dashboard at two viewport widths.');
+  if (args['quota-comparison-only']) console.log('Comparing nine accounts on the dashboard at three viewport widths.');
   else if (args['peer-coverage-only']) console.log('Checking current and expired peer coverage on the overview and settings pages.');
   else if (args['post-send-only']) console.log('Checking completed sends and bounded quota reads in the isolated account UI.');
   else console.log(args['automatic-egress-only'] ? 'Checking automatic-region skips on the full dashboard; provider execution is disabled.' : args['quota-settings-only'] ? 'Checking full dashboard quota settings with isolated accounts and provider execution disabled.' : args['dashboard-only'] ? 'Checking the full dashboard with isolated persisted account records; provider calls are disabled.' : args['network-only'] ? 'Checking synthetic system diagnostics in an isolated browser; provider calls are disabled by the fixture.' : 'Checking six synthetic accounts in an isolated browser; provider calls are disabled by the fixture.');
@@ -299,6 +299,11 @@ try {
     assert(!await read(`document.querySelector('${hold}').checkVisibility()`));
     const balance=selector=>read(`document.querySelector('${selector} [data-label="7 天余量"] .quota-window-value')?.innerText`);
     const peer='tr[data-account-id="workspace-1"]';
+    async function checkRefreshTarget(id) {
+      const target=await read("document.querySelector('dialog[open] .account-egress-identities')?.innerText");
+      assert.equal(target,`本次刷新：fixture${id}@example.test（workspace-${id}）`);
+      assert.equal(await read("document.querySelector('dialog[open] button:not(.btn-primary)').innerText"),'取消');
+    }
     await until('verified quota before new use',async()=>await balance(row)==='77%' && await balance(peer)==='95%');
     const toggleCredits=async()=>{
       await read("document.querySelector('#quota-compare-credits').scrollIntoView({block:'center'})");
@@ -320,8 +325,7 @@ try {
       account.updated_at = new Date().toISOString();
       account.quota_observation.observed_at = account.updated_at;
       ui.renderQuotaAccounts(fresh);
-      const details = document.querySelector('${row} .quota-observation-details');
-      const keptRow = !details.open && details.contains(button()) && document.activeElement === details.querySelector('summary');
+      const keptRow = button().checkVisibility() && document.activeElement === button();
 
       const search = document.querySelector('#quota-search');
       search.focus();
@@ -329,31 +333,64 @@ try {
       return [keptAction, keptRow, document.activeElement === search];
     })()`);
     assert.deepEqual(focusAcrossSnapshots,[true,true,true],'redraw retains the visible action, its row when covered, and external focus');
-    for (const width of [1440,390]) {
+    for (const width of [1440,1280,390]) {
       await bt('set','viewport',String(width),'900');
       assert.match(await read(`document.querySelector('${row}').innerText`),/使用后的余量待更新/);
       const visible=await read(`[...document.querySelector('${row}').querySelectorAll('button')].filter(b=>b.checkVisibility() && b.innerText.trim()==='刷新配额').length`);
       assert.equal(visible,1,'the row needing a new reading names one available action with its details closed');
       assert(!await read(`document.querySelector('${row} .quota-observation-details').open`));
       assert(await read(`document.querySelector('${row} [data-label="7 天余量"]').innerText.includes('已用')`),'used bar is locally identified at 77% remaining');
-      assert(!await read(`document.querySelector('${row} [data-label="额外重置次数"]')?.checkVisibility()`));
-      await toggleCredits();
+      const compare = await read(`['workspace-3','workspace-4'].map(id=>{
+        const item = document.querySelector('tr[data-account-id="'+id+'"]');
+        const value = name => item.querySelector('[data-label="'+name+'"]').innerText;
+        const button = item.querySelector('.quota-account-links button');
+        return [value('套餐'),value('机器'),value('7 天余量'),button.checkVisibility() && !button.disabled];
+      })`);
+      assert.deepEqual(compare.map(x=>[x[0],x[1],x[3]]),[['Pro (Max)','desk · secondary',true],['Pro (More)','desk',true]]);
+      assert.match(compare[0][2],/重置后待更新/);
+      assert.match(compare[1][2],/未知/);
+      assert(await read(`document.querySelector('${row} [data-label="额外重置次数"]').checkVisibility()`));
       assert.deepEqual(await creditValues(),['2 次','0 次','未知','上次 1 次 · 到期后待更新']);
       assert(await read(`document.querySelector('${row} [data-label="额外重置次数"]').getBoundingClientRect().right<=document.documentElement.clientWidth`));
       assert(!await read(`document.querySelector('${row} .quota-observation-details').open`));
+      if (width >= 1280) {
+        const layout=await read(`(() => {
+          const table = document.querySelector('#quota-accounts');
+          const heading = table.querySelector('#quota-credits-heading');
+          const text = document.createRange();
+          text.selectNodeContents(heading);
+          return [table.offsetWidth <= table.parentElement.clientWidth, text.getClientRects().length];
+        })()`);
+        assert.deepEqual(layout,[true,1],'compare all columns with an unbroken credits heading');
+        const summary=row+' .quota-observation-details > summary';
+        await click(summary,`document.querySelector('${row} details').open`);
+        await until('opened details readable beside the account',()=>read(`(() => {
+          const info=document.querySelector('${row} .quota-observation-details');
+          const region=info.closest('.quota-table-wrap');
+          return info.getBoundingClientRect().right <= region.getBoundingClientRect().right + 1;
+        })()`));
+        const detailText=await read(`document.querySelector('${row} .quota-observation-details').innerText`);
+        assert.match(detailText,/最近使用尚未被读数覆盖/);
+        assert.doesNotMatch(detailText,/读数已覆盖最近使用/);
+        await click(summary,`!document.querySelector('${row} details').open`);
+      }
       await bt('scrollintoview',row);
       await bt('screenshot',path.join(root,'quota-action-credits-'+width+'.png'));
+      await toggleCredits();
+      assert(!await read(`document.querySelector('${row} [data-label="额外重置次数"]')?.checkVisibility()`));
       await toggleCredits();
     }
     assert.deepEqual((await stats()).refreshes,decisions.refreshes,'comparison does not refresh any account');
     assert.equal((await stats()).previews,decisions.previews,'comparison requires no provider preview');
     await click(refresh,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+    await checkRefreshTarget('0');
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
     assert.deepEqual((await stats()).refreshes,[],'cancel never submits');
     assert.equal(await balance(row),'77%');
     assert.equal(await balance(peer),'95%');
     await click(refresh,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+    await checkRefreshTarget('0');
     await click('dialog[open] .btn-primary',`document.querySelector('${row}').innerText.includes('配额已更新')`);
     assert.deepEqual((await stats()).refreshes,['0']);
     await until('same row consumed its new reading',async()=>await balance(row)==='83%');
@@ -371,8 +408,7 @@ try {
         reset: field('7 天重置').querySelector('button').checkVisibility(),
       };
     })()`);
-    assert.deepEqual(visibleQuota, {provider:'Codex', columns:7, remaining:'83%', reset:true});
-    await toggleCredits();
+    assert.deepEqual(visibleQuota, {provider:'Codex', columns:10, remaining:'83%', reset:true});
     assert.deepEqual(await creditValues(),['3 次','0 次','未知','上次 1 次 · 到期后待更新'],'compare the fresh response on the same account');
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
@@ -380,6 +416,7 @@ try {
     await until('account card retains tied account denial',()=>read(`document.querySelector('[data-id="2"] .quota-assessment')?.innerText.includes('报告使用受限')`));
     assert.equal(await read("document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]').textContent"),'刷新配额');
     await click('[data-reader-state="codex-account:1:refresh"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+    await checkRefreshTarget(1);
     await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
     await until('account refresh receipt',async()=> (await stats()).refreshes.length===2);
     assert.deepEqual((await stats()).refreshes,['0','1']);
@@ -415,8 +452,19 @@ try {
     assert.deepEqual((await stats()).starts,[],'message entry inspected without sending');
     await bt('open',url);
     await until('account readings after both refreshes',async()=>await balance(row)==='83%' && await balance(peer)==='83%');
-    await toggleCredits();
     assert.deepEqual(await creditValues(),['3 次','未知','未知','上次 1 次 · 到期后待更新'],'missing credit summary on a newer response does not borrow a previous zero');
+    for (const id of ['3','4']) {
+      const target = 'tr[data-account-id="workspace-' + id + '"]';
+      const action = target + ' .quota-account-links button';
+      await click(action,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+      await checkRefreshTarget(id);
+      await click('dialog[open] .btn-primary', "document.querySelector('" + target + "').innerText.includes('配额已更新')");
+      await until('new weekly balance for ' + id,async()=>await balance(target)==='83%');
+      assert.equal((await stats()).refreshes.at(-1),id);
+      assert(!await read("document.querySelector('" + target + " [data-label=\"7 天余量\"]').innerText.includes('重置后待更新')"));
+    }
+    assert.deepEqual((await stats()).refreshes,['0','1','3','4']);
+    assert.deepEqual((await stats()).starts,[]);
     console.log('Quota actions: 77% → 83% on the selected account, neighbour unchanged at 95%; comparing reads 3 / 0 / unknown after refresh, then 3 / unknown after the second account returned no count.');
   } else if (args['account-scopes-only']) {
     await configure({account_scopes:true});
@@ -499,7 +547,7 @@ try {
     const table='#quota-accounts', rows=table+' tr[data-account-label]';
     const rowFor=name=>rows+'[data-account-label*="'+name+'@"]';
     const labels=()=>read(`[...document.querySelectorAll('${rows}')].map(row=>JSON.parse(row.dataset.accountLabel))`);
-    for (const width of [1440,390]) {
+    for (const width of [1440,1280,390]) {
       await bt('set','viewport',String(width),'900');
       await bt('open',url);
       await until('nine comparable accounts',async()=>(await labels()).length===9);
@@ -511,15 +559,18 @@ try {
       assert(await read(`document.querySelector('${near} [data-label="5 小时重置"]').checkVisibility()`));
       assert.equal(await read(`document.querySelector('${near} [data-window="seven_day"] .quota-meter-fill').style.getPropertyValue('--quota-fill')`),'0.1025');
       assert.match(await read(`document.querySelector('${restricted}').innerText`), /受限/);
-      assert.doesNotMatch(await read(`document.querySelector('${near}').innerText`), /fixture-machine|任务运行/);
+      assert.doesNotMatch(await read(`document.querySelector('${near}').innerText`), /任务运行/);
       await bt('scrollintoview','#quota-window-guide');
       await bt('screenshot',path.join(root,'quota-comparison-'+width+'.png'));
       await bt('click','#quota-most-weekly');
-      assert.equal((await labels())[0],'candidate@example.test', 'shortcut chooses most available weekly headroom');
+      assert.deepEqual((await labels()).slice(0,3),['restricted@example.test','candidate@example.test','near@example.test'],
+        'ties keep input order, including restricted records');
+      assert.match(await read(`document.querySelector('${restricted}').innerText`), /使用受限/);
+      assert.match(await read(`document.querySelector('${near}').innerText`), /已用 10\.25%/);
       assert.match(await read(`document.querySelector('${candidate}').innerText`), /100%/);
       assert.match(await read(`document.querySelector('${candidate}').innerText`), /Codex/);
       assert(!await read(`document.querySelector('${candidate} details').open`));
-      if (width===1440) {
+      if (width>=1280) {
         await bt('click','button[data-quota-window="seven_day"][data-quota-sort="reset"]');
         assert.equal((await labels())[0], 'near@example.test');
         await bt('click','button[data-quota-window="five_hour"][data-quota-sort="reset"]');
@@ -588,7 +639,8 @@ try {
     assert.match(await visible('beta'), /上次 88%/);
     const alpha=await visible('alpha');
     assert.match(alpha, /65%/);
-    assert.doesNotMatch(alpha, /读数来自|fixture-machine|允许普通使用/);
+    assert.match(alpha, /fixture-machine/);
+    assert.doesNotMatch(alpha, /读数来自|fixture-machine \/ alpha|允许普通使用/);
     assert.match(await visible('beta'), /重置后待更新/);
     assert.match(await visible('exhausted'), /0%/);
     assert.doesNotMatch(await visible('exhausted'), /配额已用尽/);
@@ -602,7 +654,7 @@ try {
     assert.match(source,/fixture-machine.*跳过/);
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
-    await click('a[data-collection-link]',"!!document.querySelector('#quota-diagnostic-table')");
+    await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-diagnostic-table')");
     await until('automatic skip disclosure',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('出口地区保护')"));
     await bt('snapshot','-i');
     await click('#quota-diagnostic-table .quota-failure-details > summary',"document.querySelector('#quota-diagnostic-table .quota-failure-details').open");
@@ -631,7 +683,7 @@ try {
     const pausedRow = '#quota-accounts tr[data-account-label*="beta@example.test"]';
     await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow}').innerText.includes('已到配额窗口重置时间')`);
     assert.match(await read(`document.querySelector('${pausedRow}').innerText`),/fixture 暂停/);
-    await click('a[data-collection-link]',"!!document.querySelector('#quota-auto-settings')");
+    await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-auto-settings')");
     await until('quota settings entry',()=>read("!!document.querySelector('[data-quota-settings-machine]')"));
     await click('#quota-auto-settings > summary',"document.querySelector('#quota-auto-settings').open");
     const group='[data-quota-settings-machine="fixture-machine"]';

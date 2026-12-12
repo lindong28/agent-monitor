@@ -173,6 +173,17 @@ folded=table.tBodies.find(b=>b.id==='quota-past-accounts');
 assert(!folded.hidden,'status changes preserve the disclosure');
 assert.equal(folded.children.length,1);
 assert(!table.textContent.includes('已停用'));
+const pastProfile={id:'past-profile',account_id:'past',email:'past@example.test',disabled:false};
+for (const held of [false,true]) {
+  ui.updateCodexQuotaReadings([{...pastProfile,quota_query_allowed:!held,account_quota_pause:held}]);
+  const history=table.tBodies.find(b=>b.id==='quota-past-accounts');
+  assert(!history.hidden);
+  const identity=history.children[0].cells[0];
+  const buttons=descendants(identity).filter(n=>n.tagName==='BUTTON');
+  assert(buttons.some(n=>n.textContent==='刷新配额' && n.disabled===held),'history keeps the scoped refresh in the account cell');
+  assert.equal(buttons.some(n=>n.textContent==='恢复此账号的额度查询'),held);
+  assert(buttons.some(n=>n.textContent==='移除'));
+}
 ui.updateCodexQuotaReadings([]);
 }
 
@@ -236,6 +247,46 @@ for (const profilesFirst of [false,true]) {
   assert.equal(table.tBodies.find(b=>b.id==='quota-past-accounts').hidden,true);
 }
 ui.resetQuotaReadings();
+table.children=[head];
+}
+
+// Compare the whole visible group, not just the winner. Eligibility is
+// independent of a metric, as is the reason for needing a new reading.
+{
+const group=[
+  {...account('regular'),seven_day_used_pct:10},
+  {...account('pending'),seven_day_used_pct:0,quota_updates:[{last_used_at:'2026-01-02T00:00:00Z'}]},
+  {...account('checking'),operator_disabled:null,quota_usage_denied:true,seven_day_used_pct:1},
+  {...account('denied'),quota_usage_denied:true,seven_day_used_pct:2},
+  {...account('short-full'),five_hour_used_pct:100,seven_day_used_pct:3},
+  {...account('expired'),seven_day_resets_at:1,seven_day_used_pct:80},
+  {...account('missing'),seven_day_used_pct:null},
+];
+const order=['pending','checking','denied','short-full','regular'];
+ui.updateCodexQuotaReadings(group.filter(a=>a.account_id!=='checking').map(a=>({
+  id:'p-'+a.account_id,account_id:a.account_id,email:a.account_label,disabled:false,quota_query_allowed:true})));
+for(const sort of ['default','remaining_desc','remaining']){
+  ui.quotaFilter.sort=sort;
+  ui.renderQuotaAccounts({codex:{accounts:group}});
+  const visible=table.tBodies[0].children;
+  assert.deepEqual(visible.map(r=>r.dataset.accountId),sort==='default'?group.map(r=>r.account_id):
+      [...(sort==='remaining_desc'?order:[...order].reverse()),'expired','missing']);
+  for(const row of visible){
+    const identity=field(row,'账号');
+    const refresh=descendants(identity).filter(n=>n.tagName==='BUTTON'&&n.textContent==='刷新配额');
+    if(row.dataset.accountId==='checking'){
+      assert.match(identity.textContent,/停用状态待核实/);
+      assert.match(identity.textContent,/使用受限/);
+      assert.equal(refresh.length,0);
+    }else{
+      assert.equal(refresh.length,1,row.dataset.accountId);
+      assert.equal(refresh[0].disabled,false);
+    }
+    if(row.dataset.accountId==='denied')assert.match(identity.textContent,/使用受限/);
+  }
+}
+ui.resetQuotaReadings();
+ui.quotaFilter.sort='reset';
 table.children=[head];
 }
 
@@ -578,6 +629,18 @@ assert(field(staleRow,'配额更新').textContent.includes('读数来源：账�
 assert(!field(staleRow,'配额更新').textContent.includes('读数过期'));
 assert(field(staleRow,'配额更新').textContent.includes('上次读数距今已超过 6 小时'));
 assert(!field(staleRow,'配额更新').textContent.includes('读数可能过期'));
+// A last-use timestamp alone is not proof of a covering observation.
+for (const [change, expected] of [
+  [{last_used_at:'2026-01-01T00:00:00.000001Z'}, '最近使用尚未被读数覆盖'],
+  [{last_used_at:'2025-12-31T23:59:59Z'}, '账号读数已覆盖最近使用'],
+  [{last_used_at:'2025-12-31T23:59:59Z', coverage_required_after:'2026-01-02T00:00:00Z'}, '最近使用尚未被读数覆盖'],
+  [{last_used_at:'unreadable'}, '使用记录未核实'],
+]) {
+  const row={...account('partial'),quota_updates:[{machine:'alpha',...change}]};
+  ui.renderQuotaAccounts({codex:{accounts:[row]}});
+  assert(table.textContent.includes('alpha · '+expected), expected);
+  assert.equal(table.textContent.includes('使用后的余量待更新'),expected==='最近使用尚未被读数覆盖');
+}
 const usageOwner={machine:'alpha',profile:'work',eligible:true,follow_used:true,usage_pending:true,
   last_used_at:'2026-10-16T11:57:00Z',observed_at:'2026-10-15T10:05:00Z',interval_seconds:1800};
 const otherOwner={...usageOwner,machine:'beta',usage_pending:false,eligible:false,observed_at:'2026-10-16T11:58:00Z'};

@@ -105,7 +105,7 @@ require("./web/app.js")();
 const ui=window.AgentMonitor,provider=ui.QUOTA_PROVIDERS.find(p=>p.key==="codex");
 const text=n=>n.textContent+n.children.map(text).join(" ");
 const known=text(ui.quotaWindowCell(provider,ui.QUOTA_WINDOW_5H,{five_hour_used_pct:73,five_hour_resets_at:Date.now()/1000+3600}));
-assert(known.includes("27%"));assert(!known.includes("73%"));assert(!known.includes("不适用"));
+assert(known.includes("27%"));assert(known.includes("已用 73%"));assert(!known.includes("不适用"));
 const absent=text(ui.quotaWindowCell(provider,ui.QUOTA_WINDOW_5H,{}));
 assert(absent.includes("未知"));assert(!absent.includes("—"));assert(!absent.includes("没有"));
 '''

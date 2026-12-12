@@ -74,7 +74,7 @@ function node(tag) {
   let ownText = '';
   const item = {tagName: tag.toUpperCase(), children: [], dataset: {}, className: '',
     appendChild(child) { this.children.push(child); return child; },
-    setAttribute() {}};
+    setAttribute() {}, addEventListener() {}};
   Object.defineProperty(item, 'textContent', {
     get() { return ownText + this.children.map(child => child.textContent).join(''); },
     set(value) { ownText = String(value); this.children = []; }
@@ -1465,7 +1465,7 @@ process.stdout.write(JSON.stringify({
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>\s*</thead>", prose).group(1)
         self.assertEqual(
             [re.sub(r"<[^>]+>", "", cell).replace("↕", "").replace("↑", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
-            ["账号", "服务商", "5 小时余量", "5 小时重置", "7 天余量", "7 天重置", "额外重置次数", "配额更新"],
+            ["账号", "服务商", "5 小时余量", "5 小时重置", "7 天余量", "7 天重置", "额外重置次数", "套餐", "关联机器", "配额更新"],
         )
         # Two files decide one thing. The header row is static markup; the cells
         # under it are emitted in QUOTA_COLUMNS order. Reorder one and every
@@ -1886,7 +1886,7 @@ process.stdout.write(JSON.stringify({
             },
         )
 
-        self.assertEqual(future["cellCount"], 7)
+        self.assertEqual(future["cellCount"], 10)
         self.assertEqual(future["providerText"], "Claude")
         self.assertIn("agent-claude-code", future["providerPillClass"])
         self.assertEqual(future["planText"], "Max 20×历史记录")
@@ -2260,7 +2260,7 @@ process.stdout.write(JSON.stringify({
         ):
             with self.subTest("every rendered row spans the comparison columns"):
                 self.assertTrue(state)
-                self.assertEqual({row["columnTotal"] for row in state}, {7})
+                self.assertEqual({row["columnTotal"] for row in state}, {10})
 
     def test_only_remembered_rows_offer_confirmed_removal(self):
         script = r'''
