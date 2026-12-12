@@ -1102,7 +1102,7 @@ async function checkCardReturn() {
   failRead = true;
   await returnToWork();
   assert.equal(focused, null, "a failed read must not navigate using stale account data");
-  assert(nodes["#codex-account-notice"].textContent.includes("更新本地状态"));
+  assert(nodes["#codex-account-notice"].textContent.includes("更新账号状态"));
 
   failRead = false;
   const at = "2026-12-03T09:42:05Z";

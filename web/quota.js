@@ -1182,7 +1182,7 @@
     if (policy.state === "used_recovery_not_authorized") return ["新使用的配额查询受暂停保护", "按使用更新配额的设置只允许正常查询。本次暂停需另行处理，请核对原机器、账号和出口，再从恢复卡继续。"];
     if (policy.state === "follow_running") return ["复查随账号的运行状态安排", due + "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
     if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
-    if (policy.grant === "disabled") return ["本机未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
+    if (policy.grant === "disabled") return ["未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
     if (policy.grant === "enabled" && policy.state === "awaiting_cycle") {
       return ["定时复查已授权，等待下一次正常采集周期", due + "轮到原账号时，系统会核对原凭据和出口，符合条件才查一次。配额保存后恢复，复查失败则继续暂停。"];
     }
@@ -1213,7 +1213,8 @@
     const policyHelp = make("details");
     policyHelp.hidden = policyStatus.hidden = true;
     const policyCommand = make("p");
-    policyHelp.append(make("summary", "管理本机定时复查授权"), policyCommand);
+    const policySummary = make("summary");
+    policyHelp.append(policySummary, policyCommand);
     const actions = make("div", "", "codex-account-controls");
     const loginControls = make("div", "", "recovery-login-controls");
     loginControls.hidden = true;
@@ -1411,7 +1412,7 @@
         "interrupted-login": ["设备授权轮询中断",
           loginEvidence + "原设备码已结束。在原卡确认设备出口并完成官方浏览器授权后，可继续这次配额查询。"],
         "local-commit": ["配额已有候选结果，本地结清未完成", "暂停保留。先查看已有结果和本地发布状态；不要重新授权或再次查询配额。"],
-        paused: ["Codex 请求已暂停", "此前请求异常触发本机通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
+        paused: ["Codex 请求已暂停", "此前请求异常触发了该机器的通道保护，不表示所有账号不可用。已确认仅某账号异常时，可在账号卡片停用该账号并核对暂停归属；其他情况先检查下面的目标与诊断。"],
       };
       [title.textContent, guidance.textContent] = copyText[mode];
       if (mode === "interrupted-login" && a.limited_browser_recovery) {
@@ -1438,11 +1439,11 @@
         const resolved = resolutionCopy[a.resolution_reason];
         if (resolved) {
           title.textContent = resolved[0];
-          guidance.textContent = resolved[1] + " 仍可查看已有用量与历史配额；本机共享查询暂停保留，其他机器分别核对。原账号不再使用时，请维护者核对本次通道故障和暂停处置。";
+          guidance.textContent = resolved[1] + " 仍可查看已有用量与历史配额；该机器的共享查询暂停保留，其他机器分别核对。原账号不再使用时，请维护者核对本次通道故障和暂停处置。";
         }
       }
       if (mode === "account-blocked" && layeredPause) {
-        title.textContent = "账号与本机通道均已暂停";
+        title.textContent = "账号与共享通道均已暂停";
         guidance.textContent = "先由维护者核对并处理通道故障，再明确解除通道暂停；此账号的暂停继续保留。查看下方排查步骤。";
       }
       if (value?.pause_scope === "account") {
@@ -1453,7 +1454,7 @@
           title.textContent = "此账号的配额查询已暂停";
           guidance.textContent = "本次失败已隔离，其他独立账号可继续刷新。处理此账号后才恢复它的查询。";
         } else if (mode === "account-blocked" && value.shared_pause) {
-          title.textContent = "账号与本机通道均已暂停";
+          title.textContent = "账号与共享通道均已暂停";
           guidance.textContent = loginEvidence
             ? `设备授权轮询中断。${loginEvidence}请维护者核对原出站设备和当前路由，再决定是否解除这笔共享暂停。`
             : "先由维护者核对并处理通道故障，再明确解除通道暂停；此账号的暂停继续保留。查看下方排查步骤。";
@@ -1477,7 +1478,8 @@
       policyCommand.textContent = "";
       if (!policyHelp.hidden) {
         const grant = ({enabled:"已授权", disabled:"未授权", unknown:"状态未核实"})[policy?.grant];
-        policyCommand.textContent = (grant ? `本机定时复查授权：${grant}。` : "")
+        policySummary.textContent = `管理 ${value.machine} 的定时复查授权`;
+        policyCommand.textContent = (grant ? `定时复查${grant}。` : "")
           + `在 ${value.machine} 运行 agent-monitor quota-transport-policy status 查看当前授权。`
           + (policy?.grant === "disabled" ? "在已配置的成员机上，可运行 agent-monitor quota-transport-policy enable，允许以后每次符合条件的暂停复查一次。若此机仅导出数据，请交给管理它的 Hub 维护者办理。" : "")
           + "要撤销后续定时复查，运行 agent-monitor quota-transport-policy revoke。";
@@ -1525,7 +1527,7 @@
         result.textContent = `本次复验（${when(settled.observed_at)}）：${window("5 小时", settled.five_hour_used_pct)}，${window("7 天", settled.seven_day_used_pct)}。`;
         if (["managed_accounts", "single_account"].includes(value.settled_auto_scope)) {
           const scope = value.settled_auto_scope === "managed_accounts" ? "此管理端当前及今后的全部受管账号" : "此账号";
-          effect.textContent = `已允许为${scope}自动解除此类暂停。${value.machine} 的下一次采集会核实本笔复验结果与通道风险，符合条件时在本机恢复自动查询。撤销请运行 agent-monitor upstream-holds revoke-auto-settled-resume codex。`;
+          effect.textContent = `已允许为${scope}自动解除此类暂停。${value.machine} 的下一次采集会核实本笔复验结果与通道风险，符合条件时恢复该机器的自动查询。撤销请运行 agent-monitor upstream-holds revoke-auto-settled-resume codex。`;
         } else effect.textContent = value.settled_resume_permitted
           ? `已获准由维护者在 ${value.machine} 运行 agent-monitor upstream-holds resume-settled codex --profile-id ${a.quota_profile.slice(8)} --pause-id ${pause.id}。命令会重新核验这笔暂停和账号复验结果，通过后恢复机器自动查询。可用 agent-monitor upstream-holds revoke-settled-resume codex --profile-id ${a.quota_profile.slice(8)} 撤销这项许可。`
           : `若需恢复机器自动查询，请维护者核对原设备出口和同通道故障记录。确认可以恢复后，在 ${value.machine} 运行 ${sharedResumeCommand}。该命令只解除这笔共享暂停。`;
@@ -1563,8 +1565,8 @@
       steps.hidden = reviewingPause ? false : steps.hidden;
       const instructions = !reviewPause.hidden ? [
         `原账号 ${a.account_label}；失败操作 ${reviewBinding.operation_id}；账号暂停 ${reviewBinding.pause_id}；共享暂停 ${reviewBinding.shared_pause_id}。`,
-        "请先核对原设备的出口，以及其他账号在同一通道的失败记录。如有服务端限流、多个账号同类失败或出口无法确认，保留暂停。确认解除代表你已核查并接受恢复本机其他请求的风险。",
-        "确认后，本机共享通道恢复原先的准入规则，已启用的其他查询可按原设置执行。此账号仍暂停，原查询须从此卡另行确认出口。"
+        `请先核对原设备的出口，以及其他账号在同一通道的失败记录。如有服务端限流、多个账号同类失败或出口无法确认，保留暂停。确认解除代表你已核查并接受恢复 ${host} 上其他请求的风险。`,
+        `确认后，${host} 的共享通道恢复原先的准入规则，已启用的其他查询可按原设置执行。此账号仍暂停，原查询须从此卡另行确认出口。`
       ] : mode === "account-blocked" && layeredPause ? [
         loginEvidence
           ? `在原出站设备核对认证和配额两个目标的当前出口，与 ${host} 原操作的设备及出口记录逐项比较。`

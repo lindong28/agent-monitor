@@ -559,7 +559,9 @@ class Handler(BaseHTTPRequestHandler):
             manager = codex_accounts.manager
             if not post and path == "/api/codex-accounts":
                 ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
-                self._send_json({**manager.list(ids), "unavailable_accounts": unavailable}, send_body=send_body)
+                # In a client facade, only the action owner knows which machine "self" denotes.
+                self._send_json({**manager.list(ids), "unavailable_accounts": unavailable,
+                                 "management_machine": hub.local_machine()}, send_body=send_body)
                 return
             if not post:
                 raise codex_accounts.ActionError("未找到此接口。", 404)

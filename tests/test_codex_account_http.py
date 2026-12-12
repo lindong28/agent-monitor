@@ -61,6 +61,14 @@ class AccountHttpTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_account_list_identifies_the_installed_management_machine(self):
+        for owner in ("mon-hub", None):
+            with self.subTest(owner=owner), mock.patch.object(server.hub, "local_machine", return_value=owner), \
+                    mock.patch.object(server.hub_reads, "origin", return_value=None):
+                status, data = self.request()
+                self.assertEqual(status, 200)
+                self.assertEqual(data["management_machine"], owner)
+
     def test_add_list_and_forget_use_private_store(self):
         status, account = self.request("/add", {"email": "one@example.com", "account_id": "workspace-one"})
         self.assertEqual(status, 200)

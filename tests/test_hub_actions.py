@@ -48,6 +48,10 @@ class HubActionsTests(unittest.TestCase):
                       mock.patch.object(hub_actions.network_policy, 'session', side_effect=session)):
             patch.start(); self.addCleanup(patch.stop)
 
+    def test_account_list_retains_the_owner_name_through_a_client(self):
+        self.value = {"accounts": [], "management_machine": "mon-hub"}
+        self.assertEqual(self.request("/api/codex-accounts", "GET"), (200, self.value))
+
     def close(self):
         for http in (self.facade, self.owner): http.shutdown(); http.server_close()
         for t in self.threads: t.join(3)

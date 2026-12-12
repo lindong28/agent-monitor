@@ -49,14 +49,14 @@ class Element {
   showModal() { this.open = true; }
   close(value = '') { this.open = false; this.returnValue = value; this.emit('close'); }
 }
-function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null, upstream_pause = null} = {}) {
+function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null, upstream_pause = null, management_machine} = {}) {
   const nodes = new Map();
   function node(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); }
   const root = new Element('details'); root.querySelector = node;
   const body = new Element('body');
   const listeners = new Map(), timers = new Map(), intervals = new Map(), calls = [], popups = [], cleanups = [];
   let timerId = 0, resolveStatus, active = true;
-  const snapshot = {accounts, batch, quota_batch, upstream_pause};
+  const snapshot = {accounts, batch, quota_batch, upstream_pause, management_machine};
   globalThis.location = {origin: 'http://hub.test'};
   globalThis.document = {hidden: false, body,
     querySelector: selector => selector === '#codex-account-actions' ? root : null,
@@ -130,11 +130,21 @@ function fixture({blocked = false, statusError = false, holdStatus = false, acco
 }
 const account = id => ({id, email: id + '@example.test', account_id: 'workspace-' + id, has_credentials: true});
 
+test('account management identifies the server handling actions, independent of the browser host', () => {
+  for (const management_machine of [undefined, null, 'mon-hub']) {
+    const f = fixture({accounts:[account('a')], management_machine});
+    assert.equal(f.node('#codex-accounts-heading').textContent,
+      management_machine ? 'Codex 账号 · 由 mon-hub 管理' : 'Codex 账号');
+    f.cleanup();
+  }
+});
+
 test('a channel pause appears once until there is a selection or a pending continuation', () => {
   for (const status of [null, 'succeeded', 'not_sent']) {
     const batch = status && {id:'prior', items:[{profile_id:'a', operation:{message_status:status}}]};
     const f = fixture({accounts:[account('a')], batch, upstream_pause:{id:'pause'}});
-    assert.match(f.node('#codex-pause-summary').textContent, /本机.*查询.*发送.*暂停/);
+    assert.match(f.node('#codex-pause-summary').textContent, /查询.*发送.*暂停/);
+    assert.doesNotMatch(f.node('#codex-pause-summary').textContent, /本机/);
     if (status === 'not_sent') {
       assert.match(f.node('#codex-batch-status').textContent, /续发.*暂停/);
       assert(f.node('#codex-batch-retry').disabled);

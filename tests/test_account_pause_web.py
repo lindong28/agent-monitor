@@ -140,7 +140,7 @@ assert.equal(controls.pausePanel.hidden, true);
 const assert = require("assert");
 const {accountQuotaPauseGuidance, accountToggleNotice} = require("./web/codex-accounts.js");
 const tokenRevoked = {account_quota_pause: {failure: {stage: "quota_read", kind: "rpc_error", http_status: 401, upstream_code: "token_revoked"}}};
-assert.match(accountQuotaPauseGuidance({...tokenRevoked, disabled: false}), /本机账号已启用/);
+assert.match(accountQuotaPauseGuidance({...tokenRevoked, disabled: false}), /此账号已启用/);
 assert.match(accountQuotaPauseGuidance({...tokenRevoked, disabled: false}), /按面板当前提示/);
 assert.match(accountQuotaPauseGuidance({...tokenRevoked, disabled: true}), /先重新启用/);
 assert.match(accountQuotaPauseGuidance({account_quota_pause: {failure: {stage: "quota_read", kind: "rpc_error", http_status: 500}}}), /按面板当前提示/);

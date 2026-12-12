@@ -79,6 +79,8 @@ async function render(changes={}, error=false) {
     const panel = await render({pause:transportPause,...policy(grant,state,{due_at:1797000000})});
     assert.match(visibleText(panel), status);
     if (state==="follow_running") assert.match(visibleText(panel),/最早复查时间.*运行任务/);
+    assert.match(panel.textContent,/管理 fixture-host 的定时复查授权/);
+    assert.doesNotMatch(visibleText(panel),/本机未授权定时复查/);
     assert.match(panel.textContent,/fixture-host.*agent-monitor quota-transport-policy status/);
     assert.match(panel.textContent,/agent-monitor quota-transport-policy revoke/);
     assert.doesNotMatch(panel.textContent,/private-credential-digest|private-egress-digest/);

@@ -120,7 +120,7 @@ export function quotaFailureExplanation(account, sharedPause, accounts = []) {
 export function accountQuotaPauseGuidance(account) {
   return account.disabled
     ? "恢复此账号前，请先重新启用；启用后仍需处理配额暂停。"
-    : "本机账号已启用，配额暂停仍保留。恢复此账号的额度查询后，按面板当前提示完成恢复；仅打开面板不会发起上游请求。";
+    : "此账号已启用，配额暂停仍保留。恢复此账号的额度查询后，按面板当前提示完成恢复；仅打开面板不会发起上游请求。";
 }
 
 export function recoveryStatusKey(upstreamPause, account) {
@@ -230,6 +230,7 @@ export function init({ autoLoad = true } = {}) {
   let loading = null;
   let reloadPending = false;
   let accounts = [];
+  let managementMachine = "";
   let overviewQuotaRows = null;
   let overviewReadFailed = false;
   let overviewPending = null;
@@ -348,6 +349,9 @@ export function init({ autoLoad = true } = {}) {
 
   function update(data) {
       accounts = data.accounts;
+      managementMachine = typeof data.management_machine === "string" ? data.management_machine.trim() : "";
+      const heading = root.querySelector("#codex-accounts-heading");
+      if (heading) heading.textContent = managementMachine ? `Codex 账号 · 由 ${managementMachine} 管理` : "Codex 账号";
       if (draft) {
         if (searchInput) searchInput.value = draft.search;
         if (stateFilter) stateFilter.value = draft.filter;
@@ -534,10 +538,10 @@ export function init({ autoLoad = true } = {}) {
         recoveryBody?.querySelector(".quota-recovery-panel")?.setRecoveryAccount?.(null);
         const count = root.querySelector("#codex-account-count");
         if (count) count.textContent = hasSnapshot ? "更新失败，显示上次记录" : "账号读取失败";
-        notice.textContent = error.message + " 可点击“更新本地状态”重试。";
+        notice.textContent = error.message + " 可点击“更新账号状态”重试。";
         batchStatus.textContent = hasSnapshot
-          ? (lastBatchStatus ? lastBatchStatus + " · " : "") + "刷新失败，当前展示为上次记录；点击“更新本地状态”可重试。"
-          : "账号读取失败；点击“更新本地状态”可重试。";
+          ? (lastBatchStatus ? lastBatchStatus + " · " : "") + "刷新失败，当前展示为上次记录；点击“更新账号状态”可重试。"
+          : "账号读取失败；点击“更新账号状态”可重试。";
       }
       return false;
     }
@@ -579,10 +583,10 @@ export function init({ autoLoad = true } = {}) {
     const account = accounts.find(value => value.id === id);
     if (action === "repair-login") { openRecovery(true, account); return; }
     if (action === "set-disabled" && !window.confirm(account?.disabled
-      ? `重新启用 ${account.email}？仅改变本机 Monitor 的停用状态；其他限制保留，不会自动查询、登录或发送。`
-      : `停用 ${account.email}？此账号将从本机 Monitor 的查询、登录和发送中排除，已有身份、登录态与配额记录保留。`)) return;
+      ? `重新启用 ${account.email}？仅改变此账号在 ${managementMachine || "账号管理服务"} 的停用状态；其他限制保留，不会自动查询、登录或发送。`
+      : `停用 ${account.email}？此账号将从 ${managementMachine || "账号管理服务"} 的查询、登录和发送中排除，已有身份、登录态与配额记录保留。`)) return;
     if (action === "attribute-account-pause" && !window.confirm(`我已确认本次暂停仅属于 ${account.email} 的账号问题。\n暂停：${upstreamPause?.id}\n失败操作：${account?.operation?.id}\n\n将本次共享暂停归属到此账号，保留此账号的保护及其他限制，允许其他账号另行查询。这不证明认证、网络或服务已恢复，不发起任何请求。`)) return;
-    if (action === "resume" && !window.confirm("我已核对此账号已记录的失败信息、账号状态及服务端要求，确认解除此账号的本地限制。\n\n这不证明上游已恢复；不会自动登录、查询或发送。额度限制和本机 Codex 通道暂停仍保留。")) return;
+    if (action === "resume" && !window.confirm("我已核对此账号已记录的失败信息、账号状态及服务端要求，确认解除此账号的本地限制。\n\n这不证明上游已恢复；不会自动登录、查询或发送。额度限制和账号管理通道暂停仍保留。")) return;
     if (action === "release-rate-limit" && !window.confirm("仅解除此账号在本页的限流暂停，不会发送消息或查询配额。\n\n这不证明服务端限流已解除；请按服务端指引等待后再尝试。认证和额度限制仍会保留。")) return;
     const upstream = ["refresh", "login"].includes(action);
     let approval = null;
@@ -622,7 +626,7 @@ export function init({ autoLoad = true } = {}) {
       if (!current()) return;
       notice.textContent = action === "cancel" ? "正在取消；已发出的消息无法撤回。" : "";
       await load();
-      if (current() && action === "resume") notice.textContent = "此账号的本地限制已解除，未发出上游请求。本机通道暂停和已记录的失败信息保留；后续操作需重新点击。";
+      if (current() && action === "resume") notice.textContent = "此账号的本地限制已解除，未发出上游请求。账号管理通道暂停和已记录的失败信息保留；后续操作需重新点击。";
       if (current() && action === "set-disabled") {
         const updated = accounts.find(value => value.id === id);
         if (updated) notice.textContent = accountToggleNotice(updated);
@@ -683,7 +687,7 @@ export function init({ autoLoad = true } = {}) {
       link.rel = "noopener noreferrer";
       box.append(link, element("span", "设备码（不是邮箱验证码）："), element("code", op.user_code));
       container.append(box, element("p", op.recovery
-        ? `请确认官方页面登录的是 ${account.email} 及原工作区。官方授权成功且新凭据身份核验通过后，将复验一次配额；有效读数保存并发布后才结清原任务和暂停。不发送消息。设备确认最多等待 10 分钟，另有有界的身份、配额与保存阶段；期间占用本机 Codex 通道。`
+        ? `请确认官方页面登录的是 ${account.email} 及原工作区。官方授权成功且新凭据身份核验通过后，将复验一次配额；有效读数保存并发布后才结清原任务和暂停。不发送消息。设备确认最多等待 10 分钟，另有有界的身份、配额与保存阶段；期间占用账号管理通道。`
         : `请确认官方页面登录的是 ${account.email}。授权成功后仅保存登录态，不自动发送或查询；最多等待 10 分钟。`, "quota-scope"));
       if (op.recovery) container.append(element("p", "后台认证与配额检查使用本次确认的出站设备；官方授权网页使用浏览器自己的网络。需要网页同出口时，请先核实浏览器路由。", "quota-scope"));
     }
@@ -752,7 +756,7 @@ export function init({ autoLoad = true } = {}) {
         const batchId = recoveryBatchId;
         const refreshed = await load();
         if (!current() || origin !== recoveryOrigin) return;
-        if (!refreshed) return notice.textContent || "请先更新本地状态，再返回账号操作。";
+        if (!refreshed) return notice.textContent || "请先更新账号状态，再返回账号操作。";
         if (origin?.account) {
           const original = accounts.find(item => completeIdentity(item) && identity(item) === identity(origin.account));
           if (original && original.eligible !== false && openAccount(original.id, true)) return;
@@ -958,7 +962,7 @@ export function init({ autoLoad = true } = {}) {
       const display = window.AgentMonitor.accountCardQuota(account, overviewQuotaRows);
       if (overviewReadFailed) display.note = overviewQuotaRows
         ? [display.note, "本次未能更新总览记录"].filter(Boolean).join(" · ")
-        : "总览读取失败，可更新本地状态重试";
+        : "总览读取失败，可更新账号状态重试";
       const latestReading = display.reading;
       const resetLabel = window.AgentMonitor.formatQuotaReset?.(latestReading?.seven_day_resets_at);
       const fiveHourReset = window.AgentMonitor.formatQuotaReset?.(latestReading?.five_hour_resets_at);
@@ -1342,7 +1346,7 @@ export function renderAccountPause(pause, target, controls) {
   if (!pausePanel) return;
   pausePanel.hidden = !pause;
   if (!pause) return;
-  pauseSummary.textContent = "本机 Codex 查询与发送已暂停，请核对原因后继续。";
+  pauseSummary.textContent = "Codex 查询与发送已暂停，请核对原因后继续。";
   const time = pause.at ? timestamp(pause.at, true) : "未记录";
   pauseDetail.textContent = `暂停记录：${time} · 已有结果保留`;
   pauseRecovery.disabled = false;
@@ -1393,7 +1397,7 @@ export function renderAccountBatch(state, controls) {
         element("p", "账号来自当前及历史登录记录，无需手动添加。"),
         element("p", "发送时为每个账号从 100 条预设消息中随机抽取一条；发送前会检查登录与账号限制。"),
         element("p", "按邮箱顺序逐个完成账号操作，前一个结束并清理后才处理下一个。登录态不可用的账号会明确要求单独登录，完成后再发起操作。"),
-        element("p", upstreamPause ? "本机 Codex 请求已暂停；请从按钮旁的恢复入口查看原因、当前可做的操作与检查后的接续。检查配额需要单独确认。" : "仅刷新配额不会发送消息；已确认的单账号凭据撤销会隔离该账号，其他独立账号继续。共享或原因未明的故障仍会停止后续查询。发送会实际使用额度，不保证固定或重置窗口。")
+        element("p", upstreamPause ? "账号管理通道已暂停；请从按钮旁的恢复入口查看原因、当前可做的操作与检查后的接续。检查配额需要单独确认。" : "仅刷新配额不会发送消息；已确认的单账号凭据撤销会隔离该账号，其他独立账号继续。共享或原因未明的故障仍会停止后续查询。发送会实际使用额度，不保证固定或重置窗口。")
       );
       return;
     }
@@ -1472,7 +1476,7 @@ export function renderAccountBatch(state, controls) {
         : "继续发送：本轮没有可以继续发送的账号。",
       "刷新：刷新页面或仅查询配额不会重发消息。发送前查询失败或服务端明确拒绝额度使用时，本次不发送。",
       ...(statuses.unknown || statuses.failed ? ["结果未知或发送失败的账号可能已消耗额度，系统不会自动重试。"] : []),
-      ...(upstreamPause ? ["本机 Codex 请求已暂停，机器配额读取也受此保护。请从按钮旁的恢复入口查看当前可做的操作；检查配额需要单独确认，恢复不会自动发送消息。"] : []),
+      ...(upstreamPause ? ["账号管理通道已暂停，机器配额读取也受此保护。请从按钮旁的恢复入口查看当前可做的操作；检查配额需要单独确认，恢复不会自动发送消息。"] : []),
       `再次发送：选择账号后，点击「${batchNext.textContent}」。这会实际使用额度，不保证固定或重置窗口；暂停中的账号仍不会发送。`,
     ];
     batchHelp.replaceChildren(...help.map(text => element("p", text)));
