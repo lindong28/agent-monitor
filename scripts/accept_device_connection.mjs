@@ -693,6 +693,13 @@ try {
     assert.deepEqual(await read("[...document.querySelectorAll('#quota-diagnostic-table button')].filter(b=>b.checkVisibility()).map(b=>b.innerText)"),['复制采集诊断','复制采集诊断'],'automatic skips allow copying diagnostics without a recovery action');
     assert.equal(await read("document.querySelector('#quota-diagnostic-table').getBoundingClientRect().left >= document.querySelector('main').getBoundingClientRect().left"),true,'diagnostic prose remains within content');
     await bt('screenshot',path.join(root,'automatic-egress.png'));
+    await bt('set','viewport','390','844');
+    await click('#quota-event-link',"document.activeElement === document.querySelector('#quota-diagnostics h2')");
+    await until('quota heading clear of sticky navigation',()=>read(`(() => {
+      const title=document.querySelector('#quota-diagnostics h2'), rect=title.getBoundingClientRect();
+      return title.contains(document.elementFromPoint(rect.left+8,rect.top+2)) && rect.bottom<=innerHeight;
+    })()`));
+    await bt('set','viewport','1440','1000');
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);
     console.log('PASS: CN and unknown automatic skips, retained quota and local statistics, next-cycle guidance and independent check time; no provider execution.');
   } else if (args['quota-settings-only']) {

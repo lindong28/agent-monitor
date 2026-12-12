@@ -1342,9 +1342,9 @@ export function renderAccountPause(pause, target, controls) {
   if (!pausePanel) return;
   pausePanel.hidden = !pause;
   if (!pause) return;
-  pauseSummary.textContent = "Codex 请求已暂停，请核对原因后继续。";
+  pauseSummary.textContent = "本机 Codex 查询与发送已暂停，请核对原因后继续。";
   const time = pause.at ? timestamp(pause.at, true) : "未记录";
-  pauseDetail.textContent = `暂停记录：${time}。已有结果保留；账号自身异常可在停用后单独处理，其他原因请查看通道检查。`;
+  pauseDetail.textContent = `暂停记录：${time} · 已有结果保留`;
   pauseRecovery.disabled = false;
   pauseRecovery.textContent = "查看恢复操作";
 }
@@ -1373,7 +1373,7 @@ export function renderAccountBatch(state, controls) {
     batchNext.textContent = `给所选 ${count} 个账号发送`;
     batchNext.disabled = submittingBatch || busy || !count || selectedBlocked > 0 || Boolean(upstreamPause);
     if (blockedReason) {
-      blockedReason.textContent = upstreamPause ? ""
+      blockedReason.textContent = upstreamPause ? (count ? "已保留选择，请先查看通道恢复操作。" : "")
         : submittingBatch ? "正在连接、确认或提交本次操作，请等待完成。"
         : busy ? "有账号操作正在进行；完成或取消后才能开始新一轮。"
         : selectedPaused ? `所选账号中有 ${selectedPaused} 个配额查询已暂停，请先「恢复此账号的额度查询」，或取消选择这些账号后发送。`
@@ -1388,8 +1388,7 @@ export function renderAccountBatch(state, controls) {
     if (!batch) {
       const continuation = root.querySelector("#codex-batch-continuation-blocked");
       if (continuation) { continuation.hidden = true; continuation.textContent = ""; }
-      batchStatus.textContent = upstreamPause ? "本机 Codex 通道已暂停，暂不能查询或发送"
-        : busy ? "账号操作进行中" : eligible.length ? "" : "尚未发现可操作的 Codex 账号。";
+      batchStatus.textContent = busy ? "账号操作进行中" : eligible.length ? "" : "尚未发现可操作的 Codex 账号。";
       batchHelp.replaceChildren(
         element("p", "账号来自当前及历史登录记录，无需手动添加。"),
         element("p", "发送时为每个账号从 100 条预设消息中随机抽取一条；发送前会检查登录与账号限制。"),
@@ -1423,7 +1422,7 @@ export function renderAccountBatch(state, controls) {
     }
     if (receipt) receipt.textContent = `${parts.join(" · ")} · 开始于 ${timestamp(batch.created_at)}`;
     const currentParts = [];
-    if (upstreamPause) currentParts.push("本机 Codex 通道已暂停，暂不能查询或发送");
+    if (upstreamPause && statuses.unsent) currentParts.push("续发前请先处理通道暂停");
     if (submittingBatch) currentParts.push("正在连接、确认或提交发送");
     else if (busy) currentParts.push("账号操作进行中");
     for (const [key, label] of Object.entries({ waiting: "等待授权", queued: "授权排队", running: "处理中", excluded: "未发且不可续", unknown: "结果未知", failed: "发送失败" })) {

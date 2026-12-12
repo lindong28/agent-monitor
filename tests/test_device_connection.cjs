@@ -49,14 +49,14 @@ class Element {
   showModal() { this.open = true; }
   close(value = '') { this.open = false; this.returnValue = value; this.emit('close'); }
 }
-function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null} = {}) {
+function fixture({blocked = false, statusError = false, holdStatus = false, accounts = [], batch = null, quota_batch = null, upstream_pause = null} = {}) {
   const nodes = new Map();
   function node(id) { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id); }
   const root = new Element('details'); root.querySelector = node;
   const body = new Element('body');
   const listeners = new Map(), timers = new Map(), intervals = new Map(), calls = [], popups = [], cleanups = [];
   let timerId = 0, resolveStatus, active = true;
-  const snapshot = {accounts, batch, quota_batch};
+  const snapshot = {accounts, batch, quota_batch, upstream_pause};
   globalThis.location = {origin: 'http://hub.test'};
   globalThis.document = {hidden: false, body,
     querySelector: selector => selector === '#codex-account-actions' ? root : null,
@@ -129,6 +129,26 @@ function fixture({blocked = false, statusError = false, holdStatus = false, acco
   };
 }
 const account = id => ({id, email: id + '@example.test', account_id: 'workspace-' + id, has_credentials: true});
+
+test('a channel pause appears once until there is a selection or a pending continuation', () => {
+  for (const status of [null, 'succeeded', 'not_sent']) {
+    const batch = status && {id:'prior', items:[{profile_id:'a', operation:{message_status:status}}]};
+    const f = fixture({accounts:[account('a')], batch, upstream_pause:{id:'pause'}});
+    assert.match(f.node('#codex-pause-summary').textContent, /本机.*查询.*发送.*暂停/);
+    if (status === 'not_sent') {
+      assert.match(f.node('#codex-batch-status').textContent, /续发.*暂停/);
+      assert(f.node('#codex-batch-retry').disabled);
+    } else {
+      assert.equal(f.node('#codex-batch-status').textContent, '');
+    }
+    assert(f.node('#codex-batch-blocked').hidden);
+    f.select(['a']);
+    assert.match(f.node('#codex-batch-blocked').textContent, /选择.*恢复/);
+    assert(f.node(batch ? '#codex-batch-next' : '#codex-batch-start').disabled);
+    assert.equal(f.calls.length, 0);
+    f.cleanup();
+  }
+});
 
 test('selected quota queries preview and submits only login-ready accounts through the paired route', async () => {
   const f = fixture({accounts: [account('ready'), {...account('expired'), login_required: true}]});

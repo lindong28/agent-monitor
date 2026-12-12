@@ -57,8 +57,9 @@ const state = {accounts: [{id: "a", eligible: true, busy: false, has_credentials
 const render = () => renderAccountBatch(state, controls);
 render();
 assert.equal(controls.batchNext.disabled, true);
-assert.equal(controls.blockedReason.hidden, true, "recovery card owns the pause explanation");
-assert.match(controls.batchStatus.textContent, /暂停/);
+assert.equal(controls.blockedReason.hidden, false);
+assert.match(controls.blockedReason.textContent, /已保留选择.*恢复/);
+assert.doesNotMatch(controls.batchStatus.textContent, /暂停/, "a completed batch must not echo the channel warning");
 assert.doesNotMatch(controls.batchStatus.textContent, /发送成功/);
 assert.match(receipt.textContent, /发送成功 1\/1/);
 assert.match(receipt.textContent, /2026-10-26/);
@@ -95,7 +96,8 @@ assert.equal(controls.batchRetry.disabled, false, "cleared restrictions allow ex
 assert.doesNotMatch(controls.blockedReason.textContent, /额度/);
 state.batch = null; state.busy = false; state.upstreamPause = {id: "pause-b"}; render();
 assert.equal(controls.batchStart.disabled, true);
-assert.match(controls.batchStatus.textContent, /暂停/);
+assert.equal(controls.blockedReason.hidden, true);
+assert.equal(controls.batchStatus.textContent, "", "the recovery card owns the idle pause explanation");
 state.upstreamPause = null; state.accounts[0].login_required = true; render();
 state.selectedIds.add("a"); render();
 assert.equal(controls.batchStart.disabled, true);
