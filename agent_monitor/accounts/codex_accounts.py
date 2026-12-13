@@ -4,6 +4,7 @@ import atexit
 import copy
 from contextlib import ExitStack, nullcontext
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -705,12 +706,17 @@ class Manager:
             raise ActionError("未找到这个账号。", 404)
         return directory
 
-    def read(self, directory, *, profile_locked=False):
+    @staticmethod
+    def _stored_record(directory):
         try:
             record = json.loads((directory / "profile.json").read_text())
         except (OSError, ValueError):
             raise ActionError("账号记录无法读取，请检查服务主机的状态目录。", 500)
 
+        return record
+
+    def read(self, directory, *, profile_locked=False):
+        record = self._stored_record(directory)
         # The controls receipt commits publication. If the process stopped before
         # the profile rename, reconstruct that projection from its saved candidate.
         op = record.get("operation") or {}
@@ -974,6 +980,80 @@ class Manager:
         return [item["profile_id"] for item in (batch or {}).get("items", [])
                 if item["profile_id"] in eligible_ids and item["query_allowed"]
                 and (item.get("operation") or {}).get("stage") != "succeeded"]
+
+    def stored_receipts(self, management_machine=None):
+        """A passive audit must not discover accounts, finalize jobs or settle a pause."""
+        from parsers.accounts import quota_identity
+
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest() if value else None
+
+        with self.guard:
+            state = self.controls.read("codex")
+            pause = state.get("pause") or {}
+            source = pause.get("source") or {}
+            batch = self.read_batch() or {}
+            profiles = batch.get("profile_ids", [])
+            if len(set(profiles)) != len(profiles) or (batch and not (batch.get("id") and profiles)):
+                raise ActionError("发送批次无法核实。", 409)
+            last = state.get("last_recovery") or {}
+            request = last.get("request") or {}
+            records = {}
+            for pid in dict.fromkeys([*profiles, source.get("profile_id")]):
+                if pid is None:
+                    continue
+                directory = self.directory(pid)
+                if (directory / "profile.json").is_symlink():
+                    raise ActionError("无法核对原账号。", 409)
+                record = self._stored_record(directory)
+                if record.get("id") != pid:
+                    raise ActionError("原账号已变化。", 409)
+                records[pid] = record
+
+            def result(rec, op):
+                member = (quota_identity("codex", rec["account_id"], rec["email"])
+                          if rec.get("account_id") and rec.get("email") else None)
+                op = op or {}
+                reading = op.get("after") or {}
+                return dict(member=digest(member), operation=digest(op.get("id")),
+                            message=op.get("message_status"), quota=op.get("quota_status"),
+                            stage=op.get("stage"), recovered=digest(op.get("recovery_pause_id")),
+                            observed_at=reading.get("observed_at"),
+                            quota_limited=("quota" in (rec.get("restrictions") or {}) and not expired_quota_hold(rec)))
+
+            items = [result(records[pid], self.batch_operation(records[pid], batch["id"])) for pid in profiles]
+            origin = None
+            pid = source.get("profile_id")
+            if pid and source.get("operation_id"):
+                operation = records[pid].get("operation") or {}
+                if operation.get("id") == source["operation_id"]:
+                    origin = result(records[pid], operation)
+            # An older recovery is not evidence that the current pause has cleared.
+            recovery = None
+            if (last.get("ok") is True and request.get("pause_id")
+                    and (last.get("original_pause") or {}).get("id") == request["pause_id"]):
+                machine = request.get("machine")
+                if (last.get("automatic") is True and "machine" not in request and not request.get("operation_id")
+                        and request.get("mode") in {"temporary_quota_transport", "temporary_quota_503"}):
+                    machine = management_machine
+                recovery = dict(pause=digest(request["pause_id"]), operation=digest(request.get("operation_id")),
+                                machine=machine, observed_at=last.get("observed_at"))
+                pid = (request.get("profile") or "").removeprefix("monitor-")
+                if request.get("operation_id") and pid:
+                    try:
+                        directory = self.directory(pid)
+                        if not (directory / "profile.json").is_symlink():
+                            rec = records.get(pid) or self._stored_record(directory)
+                            op = rec.get("operation") or {}
+                            if rec.get("id") == pid and op.get("id") == request["operation_id"]:
+                                recovery["result"] = result(rec, op)
+                    except ActionError:
+                        pass  # A forgotten profile cannot substantiate the recovery.
+            if self.read_batch() != (batch or None) or self.controls.read("codex") != state:
+                raise ActionError("核对期间状态发生变化，请重新读取。", 409)
+            return dict(pause=digest(pause.get("id")), action=source.get("action"), origin=origin,
+                        operation=digest(source.get("operation_id")), active=bool(state.get("active")),
+                        batch=digest(batch.get("id")), items=items, recovery=recovery)
 
     def read_batch(self):
         path = self.root / "batch.json"
@@ -2142,6 +2222,16 @@ class Manager:
                     rpc.diagnostics["rpc_failure"] = diagnostic_evidence.safe_failure(exc.failure)
                 rpc.diagnostics.setdefault("rpc_failure", {})["network"] = diagnostic_evidence.safe_network(
                     network_policy.observations(rpc.network_route))
+                # Inspect only the existing child tunnel, before its scope is released.
+                # This diagnostic must never spend a new quota request or extend the read deadline.
+                selected = job.get("network_route")
+                if (isinstance(selected, client_network.ConfirmedRoute) and isinstance(rpc.network_route, str)
+                        and not job["cancelled"].is_set() and time.monotonic() < quota_deadline):
+                    try:
+                        rpc.diagnostics["network_at_failure"] = selected.failure_observations(
+                            rpc.network_route, deadline=min(quota_deadline, time.monotonic() + 2))
+                    except (client_network.NetworkError, OSError, ValueError, KeyError, TypeError):
+                        rpc.diagnostics["network_at_failure"] = {"coverage": "unavailable", "events": []}
                 failure = {"category": getattr(exc, "category", "unknown"), "stage": "reading"}
                 self.restrict(directory, record, failure)
                 if lease:

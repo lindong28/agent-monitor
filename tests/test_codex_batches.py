@@ -279,6 +279,31 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([self.calls(pid) for pid in ids], [1, 1])
         self.assertEqual([self.calls(pid, "account/rateLimits/read") for pid in ids], [3, 3])
 
+    def test_continue_one_unsent_member_after_explicit_quota_permission(self):
+        ids = [self.add(i, "quota_denied" if i == 4 else "quota_allowed") for i in range(9)]
+        limited = ids[4]
+        batch = self.manager.start_batch(None, ids)["batch"]["id"]
+        self.wait()
+        first = self.manager.stored_receipts()
+        self.assertEqual(first["items"][4]["message"], "not_sent")
+        self.assertTrue(first["items"][4]["quota_limited"])
+        for condition in ("quota_denied", "success", "quota_allowed"):
+            self.scenarios[limited] = condition
+            self.manager.start(limited, refresh_only=True)
+            view = self.wait()
+            self.assertEqual(view["batch"]["id"], batch)
+            self.assertEqual([self.calls(pid) for pid in ids], [1, 1, 1, 1, 0, 1, 1, 1, 1])
+            self.assertEqual(self.manager.retry_targets(view), {limited})
+            self.assertEqual(self.manager.stored_receipts()["items"][4]["quota_limited"],
+                             condition != "quota_allowed")
+        self.manager.retry_batch(batch, confirmed_ids={limited})
+        self.wait()
+        final = self.manager.stored_receipts()
+        self.assertEqual(final["batch"], first["batch"])
+        self.assertEqual([i for i, (x, y) in enumerate(zip(first["items"], final["items"])) if x != y], [4])
+        self.assertEqual([self.calls(pid) for pid in ids], [1] * 9)
+        self.assertEqual([r["stage"] for r in final["items"]], ["succeeded"] * 9)
+
     def test_disabled_account_blocks_all_manager_modes_but_not_peer(self):
         disabled, good = self.add(1), self.add(2)
         self.manager.set_disabled(disabled, True, None)

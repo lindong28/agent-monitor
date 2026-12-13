@@ -19,7 +19,7 @@ def read(port, path):
     conn = HTTPConnection("127.0.0.1", port, timeout=15)
     try:
         conn.request("GET", "/api/" + path, headers={
-            "Origin": f"http://127.0.0.1:{port}", "X-Agent-Monitor": "action"})
+            "Origin": f"http://127.0.0.1:{port}", "X-Agent-Monitor": "codex-accounts" if path == "codex-accounts/receipts" else "action"})
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError()
@@ -260,6 +260,80 @@ def inspect(overview, machines, baseline=None, checkpoints=()):
                 outstanding=sorted(outstanding), unassigned=sorted(unassigned))
 
 
+def incident_findings(current, report, previous=None):
+    """Compare the action owner's saved receipts separately from quota freshness."""
+    owner, items = current["management_machine"], current["items"]
+    if not owner or not isinstance(items, list) or bool(items) != bool(current["batch"]):
+        raise ValueError()
+    findings = []
+
+    def flag(reason, item=None):
+        member = (item or {}).get("member")
+        findings.append({"reason": reason, "member": member})
+
+    if current["active"]:
+        flag("request_in_progress")
+    origin = current["origin"]
+    if current["pause"]:
+        flag("owner_paused", origin)
+        if current["action"] and (not origin or not origin["member"] or
+                                  origin["operation"] != current["operation"]):
+            flag("trigger_unverified")
+        elif origin:
+            if origin["member"] not in report["accounts"]:
+                flag("trigger_outside_overview", origin)
+            if current["action"] == "send" and origin["message"] == "succeeded" and origin["quota"] == "failed":
+                flag("post_send_read_pending", origin)
+
+    by_member = {row["member"]: row for row in items}
+    if None in by_member or len(by_member) != len(items):
+        flag("batch_members_unverified")
+    for item in items:
+        if not item["operation"]:
+            flag("operation_unverified", item)
+        elif item["message"] == "not_sent":
+            flag("not_sent_quota_hold" if item["quota_limited"] else "not_sent", item)
+        elif item["message"] != "succeeded":
+            flag("send_not_confirmed", item)
+        elif item["quota"] != "observed" or not item["observed_at"]:
+            flag("send_receipt_incomplete", item)
+        elif item["stage"] != "succeeded":
+            flag("partial_result", item)
+
+    if previous:
+        if previous["management_machine"] != owner:
+            flag("owner_changed")
+        if previous["batch"]:
+            if previous["batch"] != current["batch"]:
+                flag("original_batch_missing")
+            elif sorted(str(r["member"]) for r in previous["items"]) != sorted(str(k) for k in by_member):
+                flag("batch_members_changed")
+            else:
+                for old in previous["items"]:
+                    if old["message"] != "not_sent" and by_member[old["member"]]["operation"] != old["operation"]:
+                        flag("original_operation_changed", old)
+        if previous["pause"]:
+            old = previous["origin"] or {}
+            recovery = current["recovery"] or {}
+            matched = (recovery.get("pause") == previous["pause"] and recovery.get("machine") == owner
+                       and recovery.get("observed_at") and recovery.get("operation") == previous["operation"])
+            if previous["action"] or previous["operation"]:
+                sent = previous["action"] == "send"
+                item = recovery.get("result") or {}
+                if sent and any(row["operation"] == previous["operation"] for row in previous["items"]):
+                    item = by_member.get(old.get("member")) or {}
+                matched = (matched and old.get("operation") and old["operation"] == previous["operation"]
+                           and old.get("member") and old["member"] == item.get("member")
+                           and item["operation"] == old["operation"] and item["quota"] == "observed"
+                           and item["recovered"] == previous["pause"] and item["observed_at"]
+                           and item["stage"] == "succeeded" and item["message"] == old["message"]
+                           and ((sent and old["message"] == "succeeded" and old["quota"] == "failed")
+                                or (previous["action"] == "quota" and old["message"] == "not_sent")))
+            if not matched:
+                flag("original_recovery_unverified", old)
+    return findings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=39001)
@@ -267,6 +341,8 @@ def main():
     parser.add_argument("--baseline", type=Path, help="Earlier --json output with the same devices")
     parser.add_argument("--checkpoint", action="append", default=[], type=Path,
                         help="Intermediate --json observation with the same devices. Requires --baseline. Repeatable.")
+    parser.add_argument("--incident", action="store_true",
+                        help="Also verify the Hub's saved pause, triggering operation and last send batch (no sync or provider request)")
     parser.add_argument("--json", action="store_true", help="Emit pseudonymous evidence for a later comparison")
     args = parser.parse_args()
     try:
@@ -274,6 +350,11 @@ def main():
         checkpoints = [json.loads(path.read_text()) for path in args.checkpoint]
         machines = {m: read(args.port, "quota-settings?" + urlencode({"machine": m})) for m in set(args.machine)}
         report = inspect(read(args.port, "overview?sync=0"), machines, previous, checkpoints)
+        findings = []
+        if args.incident or previous and "incident" in previous:
+            incident = read(args.port, "codex-accounts/receipts")
+            findings = incident_findings(incident, report, (previous or {}).get("incident"))
+            report.update(incident=incident, incident_findings=findings)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, OSError, HTTPException):
         print("Cannot verify quota. Check the local dashboard, device selection, baseline and any intermediate snapshots.", file=sys.stderr)
         return 2
@@ -308,9 +389,18 @@ def main():
                 status += " (unverified)"
             failures = ", ".join(f"{machine} {state}" for machine, state in item["issues"])
             print(account[:12], status, failures)
+        if "incident" in report:
+            items = incident["items"]
+            sent = sum(r["message"] == "succeeded" for r in items)
+            print(incident["management_machine"], f"latest batch: {sent}/{len(items)} sent." if items else "No saved send batch.")
+            for finding in findings:
+                print((finding["member"] or "Hub")[:12], finding["reason"])
+            print("Check original receipts in Accounts and the next automatic run in Collection separately.")
+        else:
+            print("Member coverage only. Use --incident to check the originating action and last send batch.")
         if pending or uncertain or affected or report["outstanding"]:
             print("Check reading times and sources in Overview and Collection. Pending can include the normal wait.")
-    return int(bool(pending or uncertain or affected or report["outstanding"]))
+    return int(bool(pending or uncertain or affected or findings or report["outstanding"]))
 
 
 if __name__ == "__main__":

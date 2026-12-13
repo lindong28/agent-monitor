@@ -28,6 +28,57 @@ def check(*rows, machines=None, baseline=None):
 
 
 class QuotaResultsTests(unittest.TestCase):
+    def test_post_send_incident_survives_good_peer_reading_and_missing_source_error(self):
+        row = account("original@example.test", 30, 360)
+        member = verify.key(row)
+        report = check(row)
+        self.assertFalse(report["accounts"][member]["issues"])
+        original = dict(member=member, operation="sent", message="succeeded", quota="failed",
+                        stage="partial", observed_at=None, recovered=None, quota_limited=False)
+        next_row = dict(original, member="other", operation="unattempted", message="not_sent",
+                        stage="failed", quota="not_read", quota_limited=True)
+        before = dict(pause="event", origin=original, action="send", operation="sent",
+                      management_machine="owner", active=False, batch="batch", items=[original, next_row])
+        def reasons(snapshot, previous=None):
+            return {f["reason"] for f in verify.incident_findings(snapshot, report, previous)}
+        self.assertIn("post_send_read_pending", reasons(before))
+        self.assertIn("trigger_unverified", reasons(dict(before, origin=None)))
+        self.assertIn("not_sent_quota_hold", reasons(before))
+        restored = dict(original, quota="observed", stage="succeeded", observed_at=stamp(10), recovered="event")
+        after = dict(before, pause=None, action=None, origin=None, operation=None,
+                     items=[restored, dict(restored, member="other", operation="second", recovered=None)],
+                     recovery=dict(pause="event", operation="sent", machine="owner", observed_at=stamp(10)))
+        self.assertFalse(reasons(after, before))
+        automatic = dict(before, origin=None, action=None, operation=None, items=[], batch=None)
+        proof = dict(after["recovery"], operation=None)
+        collected = dict(after, items=[], batch=None, recovery=proof)
+        self.assertFalse(reasons(collected, automatic))
+        self.assertIn("original_recovery_unverified",
+                      reasons(dict(collected, recovery=dict(proof, machine=None)), automatic))
+        for action, message in (("send", "succeeded"), ("quota", "not_sent")):
+            one = dict(before, batch=None, items=[], action=action, origin=dict(original, message=message))
+            result = dict(restored, message=message)
+            receipt = dict(after["recovery"], result=result)
+            cleared = dict(after, batch=None, items=[], recovery=receipt)
+            self.assertFalse(reasons(cleared, one))
+            for wrong in (None, dict(receipt, machine="peer"), dict(receipt, result=None),
+                          dict(receipt, result=dict(result, member="other")),
+                          dict(receipt, result=dict(result, recovered="older"))):
+                self.assertIn("original_recovery_unverified", reasons(dict(cleared, recovery=wrong), one))
+        for wrong in [dict(after, batch="new"), dict(after, items=[restored]),
+                      dict(after, items=[dict(restored, operation="new"), after["items"][1]]),
+                      dict(after, recovery={"pause":"old", "operation":"sent"}),
+                      dict(after, items=[original, next_row]), dict(after, active=True),
+                      dict(after, pause="new"), dict(after, items=[dict(restored, stage="partial"), next_row])]:
+            self.assertTrue(reasons(wrong, before))
+        overview = {"rate_limits":{"codex":{"accounts":[row]}}}
+        for current, expected in [(before, 1), (after, 0)]:
+            with patch.object(verify, "read", side_effect=[overview, current]) as read, \
+                    patch("sys.argv", ["verify_quota_updates.py", "--incident"]), patch("builtins.print"):
+                self.assertEqual(verify.main(), expected)
+                self.assertEqual([c.args[1] for c in read.call_args_list],
+                                 ["overview?sync=0", "codex-accounts/receipts"])
+
     def test_equal_totals_and_reordered_members_cannot_substitute_for_a_reading(self):
         one = account("one@example.test", 4000, 3000)
         two = account("two@example.test", 30, 3000)

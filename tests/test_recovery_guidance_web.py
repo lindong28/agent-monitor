@@ -151,8 +151,19 @@ async function render(changes={}, error=false) {
   const sentWithPolicy = await render({pause:{...transportPause,reason:"quotaReadFailed",source:{action:"send"}},...policy("disabled","disabled")});
   assert.match(visibleText(sentWithPolicy),/消息已完成，发送后的配额读取失败/);
   assert.match(visibleText(sentWithPolicy),/只补读该账号的配额/);
-  assert.match(visibleText(sentWithPolicy),/未授权定时复查/);
-  assert.equal(all(sentWithPolicy).find(n=>n.className?.includes("btn-primary") && !n.hidden)?.attrs["data-recovery-action"],"read");
+  assert.doesNotMatch(visibleText(sentWithPolicy),/未授权定时复查|原暂停的复查证据不足|管理.*定时复查授权/);
+  for (const reason of ["quotaReadFailed","quotaRefreshFailed"]) {
+    for (const operation_id of ["match","stale"]) {
+      const trigger = await render({pause:{...transportPause,reason,source:{action:"send",operation_id:"match"}},
+        network_context:{operation_id,device:{label:"travel-mac"}}, ...policy("enabled","insufficient_evidence")});
+      const text=visibleText(trigger);
+      assert.match(text,/定时复查不接续这笔发送.*只补读.*无需重新发送.*下一次正常采集/);
+      assert.doesNotMatch(text,/复查证据不足|管理.*定时复查授权/);
+      assert.equal(text.includes("原出站设备为 travel-mac"),operation_id==="match");
+      assert.equal(all(trigger).find(n=>n.className?.includes("btn-primary") && !n.hidden)?.attrs["data-recovery-action"],"probe");
+    }
+  }
+  assert.equal(all(sentWithPolicy).find(n=>n.className?.includes("btn-primary") && !n.hidden)?.attrs["data-recovery-action"],"probe");
   p=await render({pause:{...base.pause, failure:{...base.pause.failure, quota_retry_blocked:"原配额查询已到截止时间"}}});
   assert.match(visibleText(p),/检查只查询一次配额/);
   assert.match(p.textContent,/不会.*发送|不.*重发/);

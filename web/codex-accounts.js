@@ -168,7 +168,7 @@ function element(tag, text, className) {
 
 function quotaRouteNote(diag) {
   if (diag?.last_request !== "account/rateLimits/read" || diag.rpc_failure?.stage !== "quota_read") return "";
-  const network = diag.network;
+  const network = diag.network_at_failure ?? diag.network;
   const events = network?.events;
   if (network?.coverage !== "recent_connections_only" || network.scope === "automatic_batch" || !Array.isArray(events)) return "";
   const scope = events[0]?.scope;
@@ -456,6 +456,12 @@ export function init({ autoLoad = true } = {}) {
         let outcome = kind === "query" ? ({
           succeeded:"已完成", skipped:"已跳过", unattempted:"未查询", failed:"失败", active:"处理中"
         })[status] : running && status !== "succeeded" ? STAGES[op?.stage] || "处理中" : MESSAGE_STATUS[status] || "结果未知";
+        if (kind === "send" && !running && status === "succeeded" && op.quota_status === "failed") {
+          outcome += "，发送后配额待补读";
+        }
+        if (kind === "send" && status === "not_sent" && account?.restrictions?.quota && !expiredQuotaHold(account)) {
+          outcome = "额度受限，未发送";
+        }
         if (kind === "send" && status === "not_sent" && !running && !pendingSend(item, account)) {
           outcome = account?.disabled ? "已停用，未发送" : "已移出登录记录，未发送";
         }
@@ -797,12 +803,16 @@ export function init({ autoLoad = true } = {}) {
   let recoveryPauseId, recoveryAccountId = null;
   let recoveryOrigin = null;
   let recoveryBatchId = null;
+  let recoverySend = null;
   function openRecovery(scroll = true, account = null, origin = null) {
     if (!recoveryBody) return;
     const listLink = origin?.listLink;
     const destinationChanged = recoveryOrigin?.listLink !== listLink;
     recoveryOrigin = origin;
     recoveryBatchId = quotaBatch?.id ?? null;
+    const source = upstreamPause?.source;
+    recoverySend = !account && source?.action === "send"
+      ? {batchId: batch?.id, profile: source.profile_id, operation: source.operation_id} : null;
     let panel = recoveryBody.querySelector(".quota-recovery-panel");
     const selectedId = account?.id || null;
     if (panel && (selectedId !== recoveryAccountId || destinationChanged)) {
@@ -831,6 +841,7 @@ export function init({ autoLoad = true } = {}) {
         }
         const origin = recoveryOrigin;
         const batchId = recoveryBatchId;
+        const send = recoverySend;
         const refreshed = await load();
         if (!current() || origin !== recoveryOrigin) return;
         if (!refreshed) return notice.textContent || "请先更新账号状态，再返回账号操作。";
@@ -838,6 +849,23 @@ export function init({ autoLoad = true } = {}) {
           const original = accounts.find(item => completeIdentity(item) && identity(item) === identity(origin.account));
           if (original && original.eligible !== false && openAccount(original.id, true)) return;
           return "原账号已移除或身份已变化，请在账号列表核对当前账号。";
+        }
+        if (send) {
+          const item = batch?.items.find(row => row.profile_id === send.profile);
+          if (!send.batchId || batch?.id !== send.batchId || !send.operation || item?.operation?.id !== send.operation) {
+            return "请在账号详情核对原发送结果，当前批次不能确认这次操作。";
+          }
+          if (item.operation.message_status !== "succeeded" || item.operation.quota_status !== "observed") {
+            return "原发送记录尚未核实完成，请查看批次记录，勿重发。";
+          }
+          if (!batchRetry.hidden && !batchRetry.disabled) {
+            batchRetry.scrollIntoView({block:"center"});
+            batchRetry.focus({preventScroll:true});
+          } else {
+            operationHistory.open = true;
+            root.querySelector("#codex-send-receipt")?.scrollIntoView({block:"center"});
+          }
+          return;
         }
         if ((quotaBatch?.id ?? null) !== batchId) return "配额查询批次已变化，请在「批次记录」中查看当前批次。";
         if (quotaBatch && (quotaRetry.hidden || quotaRetry.disabled)) {
@@ -1546,6 +1574,9 @@ export function renderAccountBatch(state, controls) {
     if (statuses.unknown || statuses.failed) parts.push("结果未知或发送失败的请求可能已消耗额度，不会自动重试");
     if (receipt) receipt.textContent = `${parts.join(" · ")} · 开始于 ${timestamp(batch.created_at)}`;
     const currentParts = [];
+    const missingReads = batch.items.filter(({operation}) =>
+      operation?.message_status === "succeeded" && operation.quota_status === "failed").length;
+    if (missingReads) currentParts.push(`已发送中有 ${missingReads} 个待补读配额，无需重发`);
     for (const [key, label] of Object.entries({ waiting: "等待授权", queued: "授权排队", running: "处理中", unknown: "结果未知", failed: "发送失败" })) {
       if (statuses[key]) currentParts.push(`${label} ${statuses[key]}`);
     }

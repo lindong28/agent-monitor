@@ -69,6 +69,61 @@ class AccountHttpTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(data["management_machine"], owner)
 
+    def test_stored_receipts_skip_discovery_and_reconciliation(self):
+        manager = self.manager
+        account = manager.add("original@example.test", "private-workspace")
+        pid = account["id"]
+        directory = manager.directory(pid)
+        operation = dict(id="private-operation", batch_id="private-batch", stage="partial",
+                         message_status="succeeded", quota_status="failed",
+                         diagnostics={"detail": "SECRET_RECEIPT"})
+        record = manager.read(directory)
+        record.update(operation=operation)
+        manager.save(directory, record)
+        (manager.root / "batch.json").write_text(json.dumps({"id": operation["batch_id"], "profile_ids": [pid]}))
+        controls = manager.controls
+        pause = dict(id="private-event", reason="quotaReadFailed",
+                     source=dict(action="send", operation_id=operation["id"], profile_id=pid))
+        controls.root.mkdir(exist_ok=True)
+        controls._save("codex", {"version": 1, "pause": pause})
+        def snapshot():
+            return {p: p.read_bytes() for p in manager.root.parent.rglob("*") if p.is_file()}
+        before = snapshot()
+        with mock.patch.object(manager, "discover", side_effect=AssertionError), \
+                mock.patch.object(manager, "read", side_effect=AssertionError), \
+                mock.patch.object(controls, "current", side_effect=AssertionError), \
+                mock.patch.object(server.hub, "local_machine", return_value="owner"), \
+                mock.patch.object(server.hub_reads, "origin", return_value=None):
+            self.assertEqual(self.request("/receipts", headers={"X-Agent-Monitor": "action"})[0], 403)
+            code, receipt = self.request("/receipts")
+            self.assertEqual(code, 200)
+            self.assertEqual(receipt["management_machine"], "owner")
+            self.assertEqual(receipt["origin"], receipt["items"][0])
+            self.assertEqual(receipt["origin"]["operation"], receipt["operation"])
+            self.assertEqual(receipt["origin"]["quota"], "failed")
+            self.assertEqual(snapshot(), before)
+            for secret in ("SECRET_RECEIPT", "private-", "original@", pid):
+                self.assertNotIn(secret, json.dumps(receipt))
+            record.update(operation=dict(operation, id="other", batch_id=None), batch_result=operation)
+            manager.save(directory, record)
+            _, changed = self.request("/receipts")
+            self.assertIsNone(changed["origin"])
+            self.assertEqual(changed["items"], receipt["items"])
+            record.update(restrictions={"quota": {"category": "usageLimitExceeded"}},
+                          last_quota={"observed_at": "2025-01-01T00:00:00Z", "seven_day_resets_at": 4102444800})
+            manager.save(directory, record)
+            self.assertTrue(self.request("/receipts")[1]["items"][0]["quota_limited"])
+            record["last_quota"]["seven_day_resets_at"] = 1735776000
+            manager.save(directory, record)
+            self.assertFalse(self.request("/receipts")[1]["items"][0]["quota_limited"])
+            for automatic, mode, supplied, owner in [
+                    (True, "temporary_quota_transport", {}, "owner"), (True, "temporary_quota_503", {}, "owner"),
+                    (False, "temporary_quota_transport", {}, None), (True, "other", {}, None),
+                    (True, "temporary_quota_503", {"machine": "peer"}, "peer")]:
+                controls._save("codex", {"version": 1, "last_recovery": {"ok": True, "automatic": automatic,
+                    "original_pause": pause, "request": dict(supplied, mode=mode, pause_id=pause["id"])}})
+                self.assertEqual(self.request("/receipts")[1]["recovery"]["machine"], owner)
+
     def test_add_list_and_forget_use_private_store(self):
         status, account = self.request("/add", {"email": "one@example.com", "account_id": "workspace-one"})
         self.assertEqual(status, 200)

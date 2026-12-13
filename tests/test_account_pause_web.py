@@ -63,6 +63,11 @@ assert.doesNotMatch(controls.batchStatus.textContent, /暂停/, "a completed bat
 assert.doesNotMatch(controls.batchStatus.textContent, /发送成功/);
 assert.match(receipt.textContent, /发送成功 1\/1/);
 assert.match(receipt.textContent, /2026-10-26/);
+state.batch.items[0].operation.quota_status = "failed"; render();
+assert.match(controls.batchStatus.textContent, /1 个待补读配额，无需重发/);
+assert.ok(controls.batchRetry.hidden);
+state.batch.items[0].operation.quota_status = "observed"; render();
+assert.doesNotMatch(controls.batchStatus.textContent, /待补读/);
 state.upstreamPause = null; render();
 assert.equal(controls.batchNext.disabled, false);
 assert.equal(controls.blockedReason.textContent, "");

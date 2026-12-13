@@ -557,6 +557,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             manager = codex_accounts.manager
+            if not post and path == "/api/codex-accounts/receipts":
+                owner = hub.local_machine() or "self"
+                self._send_json({**manager.stored_receipts(owner), "management_machine": owner},
+                                send_body=send_body)
+                return
             if not post and path == "/api/codex-accounts":
                 ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
                 # In a client facade, only the action owner knows which machine "self" denotes.
@@ -1121,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
                 diagnostics.monitor.record_failure("admission", exc)
                 self._send_json({"error": f"未取得 {machine.name} 可核验的当前状态。请维护者检查该设备的连接和采集身份，再更新状态。此次读取未发出上游请求。"}, status=503, send_body=send_body)
             return
-        if parsed.path == "/api/codex-accounts":
+        if parsed.path in ("/api/codex-accounts", "/api/codex-accounts/receipts"):
             self._handle_codex_accounts(parsed.path, send_body=send_body)
             return
         query = parse_qs(parsed.query)

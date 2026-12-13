@@ -224,7 +224,11 @@ class ManagedTransportTests(unittest.TestCase):
                     call_log = self.manager.directory(account["id"]) / "calls.jsonl"
                     sent = call_log.exists() and any(call["method"] == "turn/start" for call in self.calls(account))
                     observed_after_send.append(sent)
-                    return {"generation": int(changed and sent), "routes": routes}
+                    if args and changed and sent:
+                        return {"generation": 1, "routes": routes, "events": [
+                            dict(target="https://chatgpt.com/path?token=SECRET", route="DIRECT",
+                                 result="confirmed_generation_changed", generation=1)]}
+                    return {"generation": int(changed and sent), "routes": routes, "events": []}
                 bridge.observe.side_effect = observe
                 route = ca.client_network.ConfirmedRoute(bridge, {"generation": 0, "routes": routes,
                     "post_send_reread": approved})
@@ -248,6 +252,10 @@ class ManagedTransportTests(unittest.TestCase):
                     self.assertEqual(op["message_status"], "succeeded")
                     self.assertIn(detail, op["detail"])
                     self.assertEqual(bool(state.get("upstream_pause")), index != 0)
+                    if changed:
+                        evidence = op["diagnostics"]["network_at_failure"]
+                        self.assertEqual(evidence["events"][0]["result"], "confirmed_generation_changed")
+                        self.assertNotIn("SECRET", str(evidence))
                     if reads == 2:
                         self.assertEqual(op["diagnostics"]["quota_retry"]["first_failure"]["rpc_code"], -32603)
                     if index == 0:

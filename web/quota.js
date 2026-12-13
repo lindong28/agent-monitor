@@ -915,7 +915,8 @@
           const waiting = status?.grant === "enabled" && status.state === "awaiting_cycle";
           const machine = matches.length === 1 ? matches[0].machine : "账号管理所在机器";
           channelNotice.querySelector("span").textContent = `${machine} 的 Codex 查询通道已暂停，托管账号暂不能手动刷新。`
-            + (waiting ? "可等待原账号在正常采集时复查。"
+            + (isPostSendPause(codexSharedPause) ? "原消息已发送，请从恢复卡补读配额。"
+              : waiting ? "可等待原账号在正常采集时复查。"
               : status?.state === "unsupported_client" ? "客户端兼容性未核验，本次不会定时复查。" : "");
         }
       }
@@ -1479,10 +1480,15 @@
         title.textContent = "此账号需要重新核对登录凭据";
         guidance.textContent = "本账号已保存的凭据未通过复验。可以从原设备重新授权，取得同身份的新凭据后恢复原配额查询。";
       }
-      const postSend = mode === "read-error" && pause?.reason === "quotaReadFailed" && pause.source?.action === "send";
-      if (postSend) {
-        title.textContent = "消息已完成，发送后的配额读取失败";
-        guidance.textContent = "确认原设备出口后，只补读该账号的配额。成功读数会保存到原发送记录；无需重新发送消息。";
+      const postSend = isPostSendPause(pause);
+      if (postSend && ["read-error", "failed", "paused"].includes(mode)) {
+        const context = value.network_context;
+        const device = context?.operation_id && context.operation_id === pause.source.operation_id
+          && context.device?.label;
+        title.textContent = mode === "failed" ? "消息已完成，补读配额未成功" : "消息已完成，发送后的配额读取失败";
+        guidance.textContent = (device ? `原出站设备为 ${device}。` : "请先核对原发送使用的设备。")
+          + "定时复查不接续这笔发送。确认原设备出口后，只补读该账号的配额，成功后保存到原发送记录。"
+          + "无需重新发送消息。到「账号管理」核对上批未发的账号，自动查询另看下一次正常采集。";
       }
       if (mode === "identity" && value?.pause_scope !== "account" && a.resolution_reason) {
         const resolutionCopy = {
@@ -1526,9 +1532,9 @@
           guidance.textContent = "此账号的暂停记录无法读取。先修复状态记录，再更新状态；不能直接清除暂停。";
         }
       }
-      const policy = pause && !scoped && value?.pause_scope !== "account" ? value?.transport_recheck : null;
+      const policy = pause && !postSend && !scoped && value?.pause_scope !== "account" ? value?.transport_recheck : null;
       const policyPrimary = policy && ["used", "failed", "read-error", "paused"].includes(mode);
-      policyHelp.hidden = !policy && !scheduledResult;
+      policyHelp.hidden = postSend || (!policy && !scheduledResult);
       policyStatus.hidden = true;
       policyStatus.textContent = "";
       policyCommand.textContent = "";
@@ -2016,6 +2022,10 @@
   }
 
   // Callers match the machine and pause ID before using the owner's policy.
+  function isPostSendPause(pause) {
+    return pause?.source?.action === "send" && ["quotaReadFailed", "quotaRefreshFailed"].includes(pause.reason);
+  }
+
   function quotaRecheckSummary(value) {
     const manual = next => ({automatic:false, next});
     const account = value?.account, policy = value?.transport_recheck;
@@ -2032,6 +2042,7 @@
     }
     if (account.replacement_credential_available || account.credential_recovery) return manual("请核对原账号的新凭据和恢复选项");
     if (value.pause.probe_attempt) return manual("本次复查机会已使用，请核对结果");
+    if (isPostSendPause(value.pause)) return manual("消息已发送，请确认原设备出口后补读配额，定时复查不接续这笔发送");
     if (!policy) return manual("请核对当前状态和复查条件");
     if (!["enabled", "disabled"].includes(policy.grant)) return manual("定时复查授权未核实，请在原机核对");
     if (policy.grant === "enabled" && ["awaiting_cycle", "follow_running"].includes(policy.state)) {
@@ -2532,6 +2543,7 @@
         const row = failureAccountKey(provider, account);
         if (source && row && source === row) {
           notes.push({machine, pauseId:state.pause.id, text: settled ? `此账号配额已复验；${machine} 自动查询仍暂停`
+            : isPostSendPause(state.pause) ? `${machine} 自动查询已暂停，本账号消息已发送，配额待补读`
             : `${machine} 自动查询已暂停，触发账号与此行一致`});
         } else if (!concise) {
           notes.push({text: `${machine} 自动查询已暂停，${source && row ? "暂停记录关联其他账号" : "触发账号未核实"}；通过这台机器自动查询此账号会受限`});
