@@ -176,9 +176,12 @@ def transport_status(root, pause, account, profile, auth):
             "code": failure.get("rpc_code"), "message": failure.get("rpc_message"),
             "data": failure.get("rpc_data")}, "account/rateLimits/read"):
         return None
+    original = (None if failure.get("official_quota_transport") else
+                diagnostics.safe_transport_block(failure.get("transport_recheck_block")))
+    result = {"original_block": original} if original else {}
     try:
         active_grant = transport_enabled(root)
-        result = {"grant": "enabled" if active_grant else "disabled"}
+        result["grant"] = "enabled" if active_grant else "disabled"
         agent = failure.get("client_version")
         version = codex_quota.client_version({"userAgent": agent})
         unsupported = (isinstance(agent, str) and agent.startswith("agent_monitor/")
@@ -210,7 +213,7 @@ def transport_status(root, pause, account, profile, auth):
                 result["due_at"] = pause["at"] + hub_config.quota_interval()
         return result
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return {"grant": "unknown", "state": "conditions_changed"}
+        return {**result, "grant": "unknown", "state": "conditions_changed"}
 
 
 @contextmanager

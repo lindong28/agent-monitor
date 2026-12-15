@@ -202,6 +202,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
     bridge_explainable = False
     account_rejection = None
     transport_binding = None
+    transport_block = None
+    transport_rpc_failure = False
     transport_proof = None
     transport_version = None
     transport_probe = temporary_503 and temporary_503.get("policy") == "transport"
@@ -252,15 +254,24 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             # Keep ordinary collection possible if this optional binding is missing.
             from agent_monitor.quota import codex_quota, quota_unavailable
             try:
+                transport_block = "grant_unverified"
                 if quota_unavailable.transport_enabled(root):
+                    transport_block = "identity_unverified"
                     digest = codex_quota.identity_credential_digest(auth_path, account.account_id, account.label)
+                    transport_block = "file_unverified"
                     file_hash = _file_digest(auth_path)
-                    if file_hash and not codex_quota.file_token_block_reason(auth_path, digest, time.monotonic() + TIMEOUT):
+                    if file_hash:
+                        transport_block = codex_quota.file_token_block_code(auth_path, digest, time.monotonic() + TIMEOUT)
+                    if not transport_block:
+                        transport_block = "reader_scope"
                         scoped = automatic_batch.transport_environment(env)
                         if scoped:
                             transport_binding = {"source_digest": source_at_start, "transport_credential_sha256": digest,
                                                  "file_sha256": file_hash.hex()}
                             env = scoped
+                            transport_block = None
+                else:
+                    transport_block = "grant_inactive"
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 diagnostics.monitor.record_failure("quota_transport_evidence", exc)
         if transport_probe:
@@ -327,6 +338,10 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 admitted_probe["authentication_recovery"] = safe_auth_recovery(payload.get("authentication_recovery"))
             if child.returncode or payload.get("error"):
                 detail = diagnostics.safe_failure(payload.get("failure"))
+                transport_rpc_failure = payload.get("quota_transport_failure") is True
+                reader_block = detail.pop("transport_recheck_block", None)
+                if transport_binding and reader_block:
+                    transport_block = reader_block
                 transport_proof = payload.get("transport_credential_sha256")
                 transport_version = payload.get("transport_client_version")
                 if provider == "codex" and (pause_scope == "account" or (automatic_profile
@@ -436,18 +451,14 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 diagnostics.monitor.record_failure("quota_503_evidence", error)
         if (transport_binding and child is not None and transport_proof == transport_binding["transport_credential_sha256"]
                 and transport_version in codex_quota.TRANSPORT_CLIENT_VERSIONS and not facts.get("authentication_recovery")):
-            try:
-                binding = quota_unavailable.grant_installation(root, True)
-                egress = automatic_batch.quota_egress
-                if (binding and egress and quota_unavailable.transport_enabled(root)
-                        and _transport_auth_matches(auth_path, account, transport_binding, deadline)
-                        and _transport_route_connected(env, started_at, egress[0], automatic_batch.quota_generation)):
-                    facts.update(official_quota_transport=True, transport_client_version=transport_version,
-                                 quota_egress_sha256=egress[1],
-                                 quota_installation_sha256=binding, source_digest=source_at_start,
-                                 transport_credential_sha256=transport_proof)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                diagnostics.monitor.record_failure("quota_transport_evidence", error)
+            transport_block = _bind_original_transport(facts, root, automatic_batch, env, started_at, account,
+                                                       auth_path, transport_binding, deadline, transport_version)
+        if (transport_rpc_failure and (transport_binding or transport_block) and not facts.get("official_quota_transport")
+                and facts.get("stage") == "quota_read" and facts.get("kind") == "rpc_error"):
+            if transport_block:
+                facts["transport_recheck_block"] = transport_block
+            elif facts.get("authentication_recovery"):
+                facts["transport_recheck_block"] = "authentication_recovery"
         try:
             facts["reader_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         except OSError:
@@ -688,17 +699,55 @@ def _transport_route_connected(env, started_at, route, generation):
                and event.get("generation") == generation and event.get("route") == route for event in events)
 
 
-def _transport_auth_matches(auth_path, identity, binding, deadline):
+def _transport_auth_block(auth_path, identity, binding, deadline):
     """Recheck the file the ordinary quota reader actually uses."""
     from agent_monitor.quota import codex_quota
     try:
         digest = codex_quota.identity_credential_digest(auth_path, identity.account_id, identity.label)
-        return bool(binding.get("source_digest") == codex_quota.recovery_source_digest(auth_path)
-                    and digest == binding.get("transport_credential_sha256")
-                    and (not binding.get("file_sha256") or bytes.fromhex(binding["file_sha256"]) == _file_digest(auth_path))
-                    and not codex_quota.file_token_block_reason(auth_path, digest, deadline))
+        if binding.get("source_digest") != codex_quota.recovery_source_digest(auth_path):
+            return "source_mismatch"
+        if digest != binding.get("transport_credential_sha256"):
+            return "credential_mismatch"
+        if binding.get("file_sha256") and bytes.fromhex(binding["file_sha256"]) != _file_digest(auth_path):
+            return "file_unverified"
+        return codex_quota.file_token_block_code(auth_path, digest, deadline)
     except (OSError, ValueError, TypeError):
-        return False
+        return "identity_unverified"
+
+
+def _transport_auth_matches(auth_path, identity, binding, deadline):
+    return _transport_auth_block(auth_path, identity, binding, deadline) is None
+
+
+def _bind_original_transport(facts, root, batch, env, started_at, account, auth_path, binding, deadline, version):
+    """Publish the complete binding or the first check that could not establish it."""
+    from agent_monitor.quota import quota_unavailable
+    check = "installation"
+    try:
+        installation = quota_unavailable.grant_installation(root, True)
+        if not installation:
+            return check
+        check = "egress_binding"
+        egress = batch.quota_egress
+        if not egress:
+            return check
+        check = "grant_unverified"
+        if not quota_unavailable.transport_enabled(root):
+            return "grant_inactive"
+        check = "identity_unverified"
+        auth_block = _transport_auth_block(auth_path, account, binding, deadline)
+        if auth_block:
+            return auth_block
+        check = "reader_connection"
+        if not _transport_route_connected(env, started_at, egress[0], batch.quota_generation):
+            return check
+        facts.update(official_quota_transport=True, transport_client_version=version, quota_egress_sha256=egress[1],
+                     quota_installation_sha256=installation, source_digest=binding["source_digest"],
+                     transport_credential_sha256=binding["transport_credential_sha256"])
+        return None
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        diagnostics.monitor.record_failure("quota_transport_evidence", error)
+        return check
 
 
 def _read_discovered(request, auth_path, account, retry, env, recovery, original_file, on_windows=None):
@@ -799,13 +848,16 @@ def _codex(account, *, recovery=None, on_windows=None):
     probe = account.get("temporary_503") or {}
     transport_probe = probe.get("policy") == "transport"
     binding = probe if transport_probe else account.get("transport_binding")
+    transport_block = None
     identity = Account(account["account_id"], account.get("label"))
     transport_deadline = time.monotonic() + TIMEOUT
     if binding:
         file_hash = _file_digest(auth_path)
         if transport_probe and file_hash:
             binding = {**binding, "file_sha256": file_hash.hex()}
-        if not file_hash or not _transport_auth_matches(auth_path, identity, binding, transport_deadline):
+        transport_block = (_transport_auth_block(auth_path, identity, binding, transport_deadline)
+                           if file_hash else "file_unverified")
+        if transport_block:
             if transport_probe:
                 raise LocalUnavailable("原配额文件、凭据或有效期已变化，未启动复查客户端。")
             binding = None
@@ -952,16 +1004,20 @@ def _codex(account, *, recovery=None, on_windows=None):
             sequence = 1
             config_ok = False
             version = codex_quota.client_version(client_info)
+            if binding:
+                transport_block = "client_binding"
             if (binding and codex_quota.transport_client_ready(client_info, home)
                     and (not transport_probe or version == probe.get("transport_client_version"))):
                 # Configuration introspection is local. Keep these IDs separate
                 # from the finite quota-RPC budget and its existing receipts.
                 try:
+                    transport_block = "client_config"
                     send({"id": -1, "method": "config/read", "params": {"includeLayers": bool(transport_probe)}})
                     capability = codex_quota.TRANSPORT_CLIENTS[version]
                     if codex_quota.transport_config_ready(receive(-1, "config/read"), pinned=bool(transport_probe),
                                                          provider_bound=capability["provider_pin"]):
                         if capability["runtime_feature"]:
+                            transport_block = "runtime_config"
                             send({"id": -2, "method": "experimentalFeature/list", "params": {"limit": 500}})
                             config_ok = codex_quota.transport_feature_ready(receive(-2, "experimentalFeature/list"))
                         else:
@@ -970,17 +1026,20 @@ def _codex(account, *, recovery=None, on_windows=None):
                             config_ok = True
                 except RefreshError:
                     pass
+                if config_ok:
+                    transport_block = None
             if transport_probe and not config_ok:
                 raise LocalUnavailable("当前 Codex 版本、文件来源、配额地址或认证配置未核实，未发出复查请求。")
             exact_failures = 0
             def request(method, params, *, admission=None):
-                nonlocal redactions, sequence, exact_failures, config_ok
+                nonlocal redactions, sequence, exact_failures, config_ok, transport_block
                 if time.monotonic() >= deadline:
                     raise RefreshError("本次检查已达到总时限，未发出下一阶段请求。", failure={"kind": "timeout", "timeout_seconds": CODEX_RPC_SECONDS})
                 redactions += codex_quota.credential_secrets(auth_path)
                 sequence += 1
-                if config_ok and not transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
-                    config_ok = False  # Continue the ordinary read without a later permission.
+                if config_ok and not transport_probe:
+                    transport_block = _transport_auth_block(auth_path, identity, binding, deadline)
+                    config_ok = not transport_block
                 if account.get("temporary_503"):
                     from agent_monitor.quota import quota_unavailable
                     context = account["temporary_503"]
@@ -1018,10 +1077,14 @@ def _codex(account, *, recovery=None, on_windows=None):
                 except RefreshError as exc:
                     if getattr(exc, "strict_transport", False):
                         exact_failures += 1
-                        if (config_ok and not transport_probe and exact_failures == sequence - 1
-                                and _transport_auth_matches(auth_path, identity, binding, deadline)):
-                            exc.transport_credential_sha256 = binding["transport_credential_sha256"]
-                            exc.transport_client_version = version
+                        if config_ok and not transport_probe and exact_failures == sequence - 1:
+                            transport_block = _transport_auth_block(auth_path, identity, binding, deadline)
+                            if not transport_block:
+                                exc.transport_credential_sha256 = binding["transport_credential_sha256"]
+                                exc.transport_client_version = version
+                    if (account.get("transport_binding") and getattr(exc, "quota_transport_failure", False)
+                            and not getattr(exc, "transport_credential_sha256", None)):
+                        exc.failure["transport_recheck_block"] = transport_block or "rpc_evidence"
                     raise
             try:
                 retry = {"original_digest": original_digest, "deadline": deadline, "client_info": client_info}

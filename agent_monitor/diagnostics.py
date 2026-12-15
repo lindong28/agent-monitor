@@ -27,6 +27,12 @@ _STAGES = {"unknown", "account_api", "admission", "child_start", "child_result",
            "snapshot_sync", "local_export", "snapshot_admission"}
 _KINDS = {"collector_busy", "exception", "rpc_error", "http_error", "timeout", "process_exit",
           "invalid_result", "account_missing", "account_mismatch", "missing_windows"}
+_TRANSPORT_BLOCKS = frozenset({
+    "grant_unverified", "grant_inactive", "identity_unverified", "file_unverified", "source_mismatch",
+    "credential_mismatch", "deadline", "expiry_unknown", "expiry_window", "file_auth_unknown",
+    "reader_scope", "client_binding", "client_config", "runtime_config", "rpc_evidence",
+    "installation", "egress_binding", "reader_connection", "authentication_recovery",
+})
 _ERROR_TYPES = {"Exception", "RuntimeError", "GenerationError", "RefreshError", "NotSignedIn", "LocalUnavailable",
                 "OSError", "PermissionError", "FileNotFoundError", "TimeoutError", "TimeoutExpired",
                 "CalledProcessError", "HTTPError", "URLError", "JSONDecodeError", "ValueError",
@@ -169,6 +175,10 @@ def safe_network(value):
     return result
 
 
+def safe_transport_block(value):
+    return value if isinstance(value, str) and value in _TRANSPORT_BLOCKS else None
+
+
 def safe_failure(value):
     if not isinstance(value, dict):
         return {}
@@ -217,6 +227,9 @@ def safe_failure(value):
             if isinstance(recovery.get(name), dict):
                 result["authentication_recovery"][name] = safe_failure({key: item for key, item in
                     recovery[name].items() if key not in {"quota_retry", "authentication_recovery"}})
+    block = safe_transport_block(value.get("transport_recheck_block"))
+    if block:
+        result["transport_recheck_block"] = block
     # Preserve a bounded version fact, not a second admission allowlist.
     version = value.get("transport_client_version")
     if isinstance(version, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):

@@ -576,6 +576,7 @@ class TransportRecheckTests(ScheduledReaderFixture):
     def test_transport_without_original_permission_cannot_be_retroactively_admitted(self):
         self.assertFalse(policy.change_transport(self.root, "status"))
         state = self.pause_after_first_read()
+        self.assertEqual(state["pause"]["failure"].get("transport_recheck_block"), "grant_inactive")
         self.due(state)
         self.successful_response()
         self.assert_still_paused(state)
@@ -634,6 +635,7 @@ class TransportRecheckTests(ScheduledReaderFixture):
         policy.change_transport(self.root, "enable")
         self.set_connected_scopes("ab")
         state = self.pause_after_first_read()
+        self.assertEqual(state["pause"]["failure"].get("transport_recheck_block"), "reader_connection")
         self.due(state)
         self.set_connected_scopes("abc")
         self.successful_response()

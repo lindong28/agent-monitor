@@ -1187,6 +1187,28 @@
       && !state.account?.account_quota_pause ? result : null;
   }
 
+  const originalRecheckBlocks = new Map(Object.entries({
+    grant_unverified: "未能读取原机的定时复查授权",
+    grant_inactive: "当时的定时复查授权未生效",
+    identity_unverified: "未能核实原账号身份和文件凭据",
+    file_unverified: "未能确认本次查询使用同一份凭据文件",
+    source_mismatch: "凭据来源与查询开始时不同",
+    credential_mismatch: "未能确认仍在使用查询开始时的凭据",
+    deadline: "核对凭据时原查询已到截止时间",
+    expiry_unknown: "无法核实原凭据的有效期",
+    expiry_window: "凭据可能在原查询期间进入刷新窗口",
+    file_auth_unknown: "无法核实文件凭据来源或有效期",
+    reader_scope: "未能为发出查询的进程单独记录连接",
+    client_binding: "未能核实客户端版本或它实际使用的账号目录",
+    client_config: "未能确认客户端配置使用官方配额服务",
+    runtime_config: "未能确认客户端已关闭运行时代理实例功能",
+    rpc_evidence: "原查询的响应未满足传输故障复查所需的格式或顺序",
+    installation: "未能核实原机的 Monitor 安装身份",
+    egress_binding: "未能核实原查询已获准的出口",
+    reader_connection: "未能把原出口的连接核实到发出查询的进程",
+    authentication_recovery: "原查询包含认证恢复操作",
+  }));
+
   function transportRecheckCopy(policy, failed, when) {
     const handoff = "请展开“技术详情与复制诊断”，将“复制诊断信息”的内容交给原机器的维护者核对账号、客户端和既定出口。";
     if (policy.state === "spent") return failed
@@ -1548,6 +1570,8 @@
       }
       if (policy) {
         const copy = transportRecheckCopy(policy, scheduledResult && last?.ok === false && lastRequest.machine === value.machine && lastRequest.pause_id === pause.id, when);
+        const originalBlock = originalRecheckBlocks.get(policy.original_block);
+        if (originalBlock) copy[1] = "原查询记录显示，" + originalBlock + "。" + copy[1];
         if (policyPrimary && !postSend) [title.textContent, guidance.textContent] = copy;
         else {
           policyStatus.hidden = false;

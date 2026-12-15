@@ -65,6 +65,19 @@ async function render(changes={}, error=false) {
   assert.doesNotMatch(visibleText(await render({pause:transportPause})),/定时复查已授权|等待.*正常采集周期/);
   const callsBeforePolicy = calls.length;
   const approvalsBeforePolicy = confirmationRequests;
+  for (const [original_block, expected] of [
+    ['reader_connection', /原查询记录显示，未能把原出口的连接核实到发出查询的进程/],
+    ['runtime_config', /原查询记录显示，未能确认客户端已关闭运行时代理实例功能/],
+  ]) {
+    const panel = await render({pause:transportPause,...policy('enabled','insufficient_evidence',{original_block})});
+    assert.match(visibleText(panel), expected);
+    assert.match(visibleText(panel), /保持暂停/);
+  }
+  for (const original_block of [undefined, 'private-value', '__proto__']) {
+    const panel = await render({pause:transportPause,...policy('enabled','insufficient_evidence',{original_block})});
+    assert.match(visibleText(panel), /原暂停的复查证据不足/);
+    assert.doesNotMatch(visibleText(panel), /原查询记录显示|private-value|__proto__/);
+  }
   for (const [grant,state,status] of [
     ['enabled','awaiting_cycle',/等待.*正常采集周期/],
     ['disabled','disabled',/未授权定时复查/],

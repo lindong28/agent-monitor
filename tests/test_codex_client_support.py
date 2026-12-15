@@ -34,6 +34,7 @@ class Codex01773ScheduledTests(fixture.TransportRecheckTests):
         self.assertEqual(facts.get("transport_client_version"), "0.177.3")
         self.assertEqual(facts.get("transport_credential_sha256"), codex_quota.credential_digest(self.auth))
         self.assertEqual(facts.get("quota_egress_sha256"), self.batch.quota_egress[1])
+        self.assertNotIn("transport_recheck_block", facts)
         return state
 
     def test_changed_provider_below_pin_blocks_delayed_rpc(self):
@@ -52,6 +53,8 @@ class Codex01773ScheduledTests(fixture.TransportRecheckTests):
         policy.change_transport(self.root, "enable")
         state = self.pause_after_first_read()
         self.assertNotIn("transport_client_version", state["pause"]["failure"])
+        status = policy.transport_status(self.root, state["pause"], self.account, None, self.auth)
+        self.assertEqual(status, {"state": "insufficient_evidence", "grant": "enabled", "original_block": "client_config"})
         self.due(state)
         self.successful_response()
         self.assert_still_paused(state)
@@ -73,6 +76,65 @@ class Codex01773ScheduledTests(fixture.TransportRecheckTests):
                 missing = {**pause, "failure": {k: v for k, v in pause["failure"].items() if k != key}}
                 status = policy.transport_status(self.root, missing, self.account, None, self.auth)
                 self.assertEqual(status["state"], "insufficient_evidence")
+                self.assertNotIn("original_block", status)
+
+    def test_discovered_profile_keeps_earliest_block_after_other_conditions_change(self):
+        folder = self.root / ".local/share/codex-accounts/portable"
+        home = folder / "codex"
+        home.mkdir(parents=True)
+        identity = {"account_id": "workspace", "email": self.account.label, "subject": "fixture"}
+        profile = fixture.codex_profiles.Profile(home, {**identity, "name": "portable"})
+        (folder / "profile.json").write_text(json.dumps({"schema_version": 1, "name": "portable", "identity": identity}))
+        client = json.loads(self.client.read_text())
+        client["initialize"]["codexHome"] = str(home)
+        client["experimentalFeature/list"]["data"][0]["enabled"] = True
+        client["fixtureConnectedScopes"] = []  # A later check also lacks evidence.
+        self.auth.rename(home / "auth.json")
+        self.response.rename(home / "response.json")
+        self.auth, self.client = home / "auth.json", home / "client.json"
+        self.client.write_text(json.dumps(client))
+        with mock.patch.object(fixture.codex_profiles, "discover", return_value=[profile]):
+            policy.change_transport(self.root, "enable")
+            key = policy.quota_settings.read(self.root, include_activity=False)["accounts"][0]["key"]
+            (self.root / "state/quota-settings.json").write_text(json.dumps({"version": 1, "revision": "fixture", "selected": [key]}))
+            self.tick()
+            state = self.controls.read("codex")
+            failure = state["pause"]["failure"]
+            self.assertEqual((failure["account_profile"], failure["transport_recheck_block"]), ("portable", "runtime_config"))
+            self.assertNotIn("official_quota_transport", failure)
+            client["experimentalFeature/list"]["data"][0]["enabled"] = False
+            self.client.write_text(json.dumps(client))
+            self.set_connected_scopes("abc")
+            self.due(state)
+            self.assert_still_paused(state)
+            status = policy.transport_status(self.root, self.controls.read("codex")["pause"], self.account, "portable", self.auth)
+            self.assertEqual(status, {"state": "insufficient_evidence", "grant": "enabled", "original_block": "runtime_config"})
+
+    def test_expiry_check_records_its_actual_condition(self):
+        policy.change_transport(self.root, "enable")
+        auth = json.loads(self.auth.read_text())
+        auth["tokens"]["access_token"] = "fixture-opaque"
+        self.auth.write_text(json.dumps(auth))
+        pause = self.pause_after_first_read()["pause"]
+        self.assertEqual(pause["failure"].get("transport_recheck_block"), "expiry_unknown")
+        self.assertNotIn("official_quota_transport", pause["failure"])
+
+    def test_unknown_reason_cannot_enter_saved_or_projected_diagnostic(self):
+        policy.change_transport(self.root, "enable")
+        for unsafe in ({"value": "private-value"}, ["reader_scope"], "private-value"):
+            failure = {"rpc_code": -32603, "rpc_message": fixture.WIRE_TRANSPORT, "transport_recheck_block": unsafe}
+            self.assertNotIn("transport_recheck_block", diagnostics.safe_failure(failure))
+            self.assertNotIn("original_block", policy.transport_status(self.root, {"failure": failure}, self.account, None, self.auth))
+
+    def test_connected_shared_scope_cannot_supply_the_reader_connection(self):
+        policy.change_transport(self.root, "enable")
+        self.batch.transport_environment.side_effect = lambda env: env
+        state = self.pause_after_first_read()
+        failure = state["pause"]["failure"]
+        self.assertEqual(failure.get("transport_recheck_block"), "reader_connection")
+        self.assertNotIn("official_quota_transport", failure)
+        self.due(state)
+        self.assert_still_paused(state)
 
     def test_unaudited_versions_have_explicit_status_and_no_permission(self):
         policy.change_transport(self.root, "enable")

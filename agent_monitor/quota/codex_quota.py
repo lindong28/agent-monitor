@@ -164,21 +164,34 @@ def client_version(client_info):
 
 
 def file_token_block_reason(auth_path, original_digest, deadline):
+    code = file_token_block_code(auth_path, original_digest, deadline)
+    if code is None:
+        return None
+    return {
+        "deadline": "原配额查询已到截止时间",
+        "credential_mismatch": "无法确认仍使用操作开始时的凭据",
+        "expiry_unknown": "无法核实凭据有效期",
+        "expiry_window": "凭据可能在本次查询期间进入刷新窗口",
+        "file_auth_unknown": "无法核实文件凭据来源或有效期",
+    }.get(code, "无法核实文件凭据来源或有效期")
+
+
+def file_token_block_code(auth_path, original_digest, deadline):
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return "原配额查询已到截止时间"
+            return "deadline"
         if not original_digest or original_digest != credential_digest(auth_path):
-            return "无法确认仍使用操作开始时的凭据"
+            return "credential_mismatch"
         file_auth_recovery_preflight(auth_path)
         token = json.loads(Path(auth_path).read_text())["tokens"]["access_token"]
         parts = token.split(".")
         if len(parts) != 3 or not all(parts) or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[1]):
-            return "无法核实凭据有效期"
+            return "expiry_unknown"
         part = parts[1]
         payload = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
         if base64.urlsafe_b64encode(payload).decode().rstrip("=") != part:
-            return "无法核实凭据有效期"
+            return "expiry_unknown"
         def unique(pairs):
             result = {}
             for key, item in pairs:
@@ -192,15 +205,15 @@ def file_token_block_reason(auth_path, original_digest, deadline):
         json.dumps(claims, ensure_ascii=False).encode("utf-8")
         expires = claims["exp"]
         if type(expires) is not int:
-            return "无法核实凭据有效期"
+            return "expiry_unknown"
         datetime.fromtimestamp(expires, timezone.utc)
         # The audited Codex file-auth clients proactively refresh in the
         # five-minute expiry window. Reserve the remaining operation deadline.
         if expires <= time.time() + 300 + remaining:
-            return "凭据可能在本次查询期间进入刷新窗口"
+            return "expiry_window"
         return None
     except (OSError, ValueError, OverflowError, RecursionError, KeyError, IndexError, TypeError, AttributeError):
-        return "无法核实文件凭据来源或有效期"
+        return "file_auth_unknown"
 
 
 class ReadingError(ValueError):
