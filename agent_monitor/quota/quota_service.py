@@ -531,8 +531,20 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
     queried = {}
     native = read_cache(root / "state/quota_snapshot.json").get("codex") or {}
     storage_homes = []
-    profiles = sorted(codex_profiles.discover(storage_homes=storage_homes), key=lambda p: (
-        refresh_check_time(cached.get((p.account or {}).get("name")) or {}), str(p.home)))
+    profiles = codex_profiles.discover(storage_homes=storage_homes)
+    if scheduled and refresh:
+        from agent_monitor import hub_config
+        # Profiles can share a member. Their observations and check clock belong
+        # to that member, just as they do in the dispatch check below.
+        priorities = managed_collection_priorities([native, *cached.values()], hub_config.quota_interval(), time.time())
+        def priority(profile):
+            member = profile.account or {}
+            identity = accounts.quota_identity("codex", member.get("account_id"), member.get("email"))
+            return priorities.get(identity, (0, 0)), str(profile.home)
+        profiles = sorted(profiles, key=priority)
+    else:
+        profiles = sorted(profiles, key=lambda p: (
+            refresh_check_time(cached.get((p.account or {}).get("name")) or {}), str(p.home)))
     private_roots = codex_profiles.exclusive_quota_roots(storage_homes)
     for profile in profiles:
         if profile.account is None:
@@ -823,6 +835,21 @@ def _with_credential_plan(reading, metadata):
         result["credential_plan"] = _text(metadata["credential_plan"])
         result["account_plan"] = _text(result.get("reading_plan")) or result["credential_plan"]
     return result
+
+
+def managed_collection_priorities(readings, interval, now):
+    clocks = {}
+    for row in readings:
+        identity = accounts.quota_identity("codex", row.get("account_id"), row.get("account_label"))
+        seen, checked = clocks.get(identity, (0, 0))
+        if quota_applicability.codex_observation_rank(row) == 1:
+            stamp = quota_applicability.timestamp(row["quota_observation"].get("observed_at"))
+            if stamp and stamp <= now and quota_applicability.current_window(row, now=stamp):
+                seen = max(seen, stamp)
+        clocks[identity] = seen, max(checked, check_timestamp(row))
+    # Bound the priority gain from an old reading to one missed check cycle,
+    # so repeated failures still yield to members waiting longer for a turn.
+    return {member: (max(seen, checked - interval), checked) for member, (seen, checked) in clocks.items()}
 
 
 def refresh_check_time(block):

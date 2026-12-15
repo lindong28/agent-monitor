@@ -112,8 +112,17 @@ def main():
             return {**rows[0], 'account_label': name+'@example.test', 'machines': ['reader'], 'updated_at': stamp,
                     'quota_observation': dict(source='active_query', observed_at=stamp),
                     'quota_updates': [dict(skipped, machine='reader', profile=name, observed_at=stamp, query_state='succeeded')], **fields}
-        rows.extend([sample('exhausted', seven_day_used_pct=100), sample('restricted', quota_usage_denied=True), sample('idle', old),
+        rows.extend([sample('exhausted', seven_day_used_pct=100), sample('restricted', quota_usage_denied=True),
+                     sample('idle', old, quota_updates=[dict(skipped, profile='idle', eligible=False,
+                                                              follow_used=True, coding_tasks=0, query_state='passive')]),
                      sample('later', quota_updates=[dict(skipped, machine='reader', last_used_at=now.isoformat())])])
+        stale = (now - timedelta(minutes=118)).isoformat()
+        waiting = dict(skipped, profile='waiting', coding_tasks=1, follow_used=True, observed_at=stale,
+                       attempted_at=stale, skip_checked_at=fresh, reason='本轮出口检查已失效')
+        rows.append(sample('waiting', stale, machines=[machine.name], reading_from=machine.name,
+                           quota_updates=[waiting]))
+        for row in rows:
+            row['operator_disabled'] = False
         overview['rate_limits']['codex']['refresh_errors'] = [
             dict(machine=machine.name, account_id='workspace', account_label=name+'@example.test',
                  account_profile=name, query_state='skipped', reason=str(Skipped(reason)),

@@ -424,6 +424,47 @@ import runpy;""")
             self.assertFalse(hub.quota_due(root=self.root, now=checked + 299))
             self.assertTrue(hub.quota_due(root=self.root, now=checked + 301))
 
+    def test_next_permitted_round_prioritizes_the_member_with_an_older_reading(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        def stamp(minutes):
+            return (now - timedelta(minutes=minutes)).isoformat()
+        cached = []
+        for name, seen, checked in (("alpha", 65, 65), ("beta", 122, 61), ("waiting", 150, 5)):
+            self.profile(name)
+            block = dict(account_profile=name, account_id="shared-workspace", account_label=name + "@example.test",
+                         quota_observation={"source": "active_query", "observed_at": stamp(seen)},
+                         seven_day_pct=42, seven_day_resets_at=(now + timedelta(days=1)).timestamp(),
+                         refresh_attempted_at=stamp(seen))
+            if seen != checked:
+                block["refresh_skip"] = {"checked_at": stamp(checked), "reason": "route_changed"}
+            cached.append(block)
+        quota_service.save_cache(self.root / "state/quota_snapshot.json", {"codex": {"managed_accounts": cached}})
+        reading = RateLimits(12, 4102444800, 23, 4102444800, updated_at=now.isoformat(),
+                             quota_observation={"source":"active_query", "observed_at":now.isoformat()})
+        with mock.patch("agent_monitor.hub_config.quota_interval", return_value=3600), \
+             mock.patch("agent_monitor.quota.quota_refresh.load_rate_limits", return_value=reading) as query:
+            quota_service.managed_codex_rate_limits(refresh=True, scheduled=True, root=self.root)
+            self.assertEqual([call.args[1].label for call in query.call_args_list],
+                             ["beta@example.test", "alpha@example.test"])
+
+    def test_order_uses_sibling_readings_and_tolerates_legacy_evidence(self):
+        from datetime import datetime, timezone
+        from parsers import accounts
+        now = 54000
+        def at(seconds):
+            return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+        original = dict(account_id="workspace", account_label="member@example.test",
+                        refresh_attempted_at=at(now-4200), seven_day_pct=17, seven_day_resets_at=now+86400,
+                        quota_observation={"source":"active_query", "observed_at":at(now-9000)})
+        peer_profile = dict(original, refresh_attempted_at=None,
+                            quota_observation={"source":"active_query", "observed_at":at(now-300)})
+        unreadable = dict(original, account_label="older@example.test", quota_observation="legacy")
+        key = lambda r: accounts.quota_identity("codex", r["account_id"], r["account_label"])
+        result = quota_service.managed_collection_priorities([peer_profile, unreadable, original], 3600, now)
+        self.assertLess(result[key(unreadable)], result[key(original)])
+        self.assertEqual(result[key(original)], (now-300, now-4200))
+
     def test_credential_plan_survives_newer_cached_reading_and_native_home(self):
         home = self.profile("alpha")
         cached = dict(account_profile="alpha", account_id="shared-workspace",

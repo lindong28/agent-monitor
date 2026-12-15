@@ -879,6 +879,14 @@ const stopped=updateView({query_state:'skipped',skip_checked_at:selectedRead,rea
 assert.match(stopped.inline,/出口检查.*跳过/);
 assert.doesNotMatch(stopped.inline,/已到期|未到期/);
 assert.match(stopped.source,/fixture 出口变化/);
+const staleSkip={coding_tasks:1, query_state:'skipped', last_used_at:'2026-10-16T09:00:00Z',
+  usage_pending:false, skip_checked_at:selectedRead, reason:'fixture 出口变化'};
+const periodicSkip=updateView(staleSkip);
+assert.match(periodicSkip.inline,/读数已超过采集周期/);
+assert.match(periodicSkip.inline,/跳过/);
+assert.match(periodicSkip.source,/读数已超过采集周期/);
+assert.match(periodicSkip.source,/同机查询间隔未到期/);
+assert.doesNotMatch(updateView(staleSkip,{updated_at:selectedRead}).inline,/读数已超过采集周期/);
 assert(stopped.source.includes(ui.formatDate(selectedRead)));
 const sharedHold={machine:'alpha',active:null,observed_at:selectedRead,pause:{id:'shared',failure:{account_fingerprint:'bound'}},
   account:{account_id:'different',account_label:'different@example.test'}};

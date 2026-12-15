@@ -23,7 +23,7 @@ PROTECTED = [(REAL_HOME / p).resolve() for p in ('.codex', '.claude', '.local/sh
 
 
 def source_guard(event, args):
-    if event in ('open', 'os.listdir', 'os.scandir', 'sqlite3.connect') and args and isinstance(args[0], (str, bytes, os.PathLike)):
+    if event in ('open', 'os.mkdir', 'os.listdir', 'os.scandir', 'sqlite3.connect') and args and isinstance(args[0], (str, bytes, os.PathLike)):
         target = Path(os.fsdecode(args[0])).resolve()
         if any(target == root or root in target.parents for root in PROTECTED):
             raise RuntimeError('SOURCE_GUARD: real provider root rejected')

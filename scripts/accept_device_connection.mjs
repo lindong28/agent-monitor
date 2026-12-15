@@ -693,6 +693,16 @@ try {
     assert.match(await visible('restricted'), /使用受限/);
     assert.match(await visible('idle'), /65%/);
     assert.match(await visible('later'), /使用后的余量待更新/);
+    const waiting=await visible('waiting');
+    assert.match(waiting,/读数已超过采集周期/);
+    assert.match(waiting,/出口检查后已跳过/);
+    assert.doesNotMatch(alpha,/读数已超过采集周期/);
+    await click(row('waiting')+' td > a.quota-history-note[href*="quota-source"]', "document.querySelector('#quota-source-details')?.innerText.includes('本轮出口检查已失效')");
+    const waitingDetails=await read("document.querySelector('#quota-source-details').innerText");
+    assert.match(waitingDetails,/有效读数已超过采集周期/);
+    assert.match(waitingDetails,/同机查询间隔未到期/);
+    await bt('open',url);
+    await until('original overview row',()=>read("document.body.innerText.includes('alpha@example.test')"));
     const sourceDetails=row('alpha')+' .quota-observation-details';
     await click(sourceDetails+' > summary',`document.querySelector('${sourceDetails}').open`);
     const source=await visible('alpha');

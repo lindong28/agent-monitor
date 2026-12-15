@@ -3461,7 +3461,11 @@
       const peer = fresh && account.quota_source !== "account_action" && account.reading_from
         && account.reading_from !== machine && account.machines?.includes(account.reading_from)
         && (!update.observed_at || compareQuotaTimes(observedAt, update.observed_at) > 0);
-      const pending = !fresh && (used || reset || update.usage_pending || !observedAt || passed || update.coding_tasks > 0);
+      const recurring = update.fixed || (update.follow_running && update.running_tasks > 0)
+        || (update.follow_used && update.coding_tasks > 0) || !update.follow_used;
+      const overdueReading = !update.native && update.profile && recurring && observedAt
+        && Number.isFinite(span) && Date.parse(observedAt) + span <= now;
+      const pending = !fresh && (overdueReading || used || reset || update.usage_pending || !observedAt || passed || update.coding_tasks > 0);
       const schedule = dated ? `同机查询间隔${passed ? "已到期" : "未到期"}（${formatDate(due)}）`
         : "本机下次查询时间未核实";
       let notice = "";
@@ -3477,7 +3481,7 @@
       else if (pending) notice = "更新时间待核实";
       if (notice && machine && (pause || state === "paused" || checks.size > 1)) notice = machine + " " + notice;
       if (notice && peer) notice = "其他机器读数已覆盖，" + notice;
-      return {update, owner, schedule, notice, peer};
+      return {update, owner, schedule, notice, peer, overdueReading};
     });
   }
 
@@ -3592,9 +3596,10 @@
         item.className = "quota-history-note"; item.textContent = text;
         details.appendChild(item);
       };
-      for (const {update, owner, schedule, peer} of quotaUpdateCycles(account, observedAt)) {
+      for (const {update, owner, schedule, peer, overdueReading} of quotaUpdateCycles(account, observedAt)) {
         addDetail(owner + " · " + quotaCycleStatus(update, observedAt));
         const facts = [owner];
+        if (overdueReading) facts.push("账号有效读数已超过采集周期");
         if (pendingReason(update.update_reason)) facts.push(pendingReason(update.update_reason));
         if (update.last_used_at) facts.push("最近使用 " + formatDate(update.last_used_at));
         if (update.coverage_required_after) facts.push("在此时间确认旧任务已退出 " + formatDate(update.coverage_required_after));
@@ -3748,7 +3753,8 @@
       if (delayed.size) notices.add([...delayed].join("、") + " 同步待核实，余量可能已变");
       if (!historicalOnly && account.account_state === "known") {
         const seen = new Set();
-        for (const {update, schedule, notice} of quotaUpdateCycles(account, observedAt)) {
+        for (const {update, schedule, notice, overdueReading} of quotaUpdateCycles(account, observedAt)) {
+          if (overdueReading) notices.add("读数已超过采集周期");
           if (notice) notices.add(notice);
           if (!schedule) continue;
           const facts = [update.machine];

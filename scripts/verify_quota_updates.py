@@ -150,7 +150,8 @@ def inspect_account(row, settings, now):
             if not dated:
                 unknown = True
                 cycle = "unverified"
-            elif checked + interval <= now:
+            # A skip or failed attempt can delay dispatch without providing a reading.
+            if valid_interval and (dated or observed is not None):
                 due.append(now - interval)
     if due:
         reason = "periodic"
@@ -370,6 +371,11 @@ def main():
         if previous and any("sources" not in item for item in previous["accounts"].values()):
             print("Earlier snapshot lacks source lists. Only member coverage can be compared.")
         if previous:
+            earlier = previous["accounts"].values()
+            periodic_count = sum(item.get("pending") == "periodic" for item in earlier)
+            source_count = sum(bool(item.get("issues")) for item in earlier)
+            print(f"Baseline recorded {periodic_count} members awaiting a periodic reading; "
+                  f"{source_count} had source issues.")
             print(f"Original updates not verified by these snapshots: {len(report['outstanding'])}. Missing or inactive: {len(report['missing'])}.")
         for source in report["unassigned"]:
             print(source, "unverified source")
@@ -379,6 +385,10 @@ def main():
             status = item["pending"] or ("no outstanding use" if item["active"] else "inactive")
             if status == "after_use":
                 status = "reading needed after use or recorded task exit"
+            if status == "periodic":
+                seen = item["observed_at"]
+                age = f"last valid reading {int((report['time'] - seen) // 60)} min ago" if seen else "no verified reading"
+                status = f"periodic reading overdue ({age})"
             if item["managed_interval"] == "no selected source":
                 status = "reading after use or recorded task exit not verified"
             if item["managed_interval"]:

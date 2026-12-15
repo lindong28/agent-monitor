@@ -248,8 +248,10 @@ class QuotaResultsTests(unittest.TestCase):
                 self.assertEqual((item["pending"], item["managed_interval"]), ("periodic", "due"))
                 self.assertGreater(item["observed_at"], item["required_at"])
                 self.assertGreater(item["coverage_after"], item["observed_at"])
-            for change in (dict(eligible=False), dict(native=True, profile=None),
-                           dict(skip_checked_at=stamp(60))):
+            row["quota_updates"] = [dict(update, query_state="skipped", skip_checked_at=stamp(60))]
+            waiting = check(row)["accounts"][verify.key(row)]
+            self.assertEqual((waiting["pending"], waiting["managed_interval"]), ("periodic", "interval not elapsed"))
+            for change in (dict(eligible=False), dict(native=True, profile=None)):
                 row["quota_updates"] = [dict(update, **change)]
                 self.assertIsNone(check(row)["accounts"][verify.key(row)]["pending"])
             row["quota_updates"] = [update]
