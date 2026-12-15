@@ -525,30 +525,30 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             if isinstance(block, dict) and isinstance(block.get("account_profile"), str):
                 cached[block["account_profile"]] = block
     deadline = deadline if deadline is not None else time.monotonic() + 100
-    result = []
     from agent_monitor.quota import quota_settings
     settings = settings if settings is not None else quota_settings.read(root, activity_records=True)
     queried = {}
     native = read_cache(root / "state/quota_snapshot.json").get("codex") or {}
     storage_homes = []
-    profiles = codex_profiles.discover(storage_homes=storage_homes)
+    discovered = codex_profiles.discover(storage_homes=storage_homes)
+    profiles = sorted((p for p in discovered if p.account is not None), key=lambda p: (
+        refresh_check_time(cached.get(p.account.get("name")) or {}), str(p.home)))
+    # Keep the published order independent of the order in which work gets a turn.
+    result = [None] * len(profiles)
+    scheduled_profiles = enumerate(profiles)
     if scheduled and refresh:
         from agent_monitor import hub_config
         # Profiles can share a member. Their observations and check clock belong
         # to that member, just as they do in the dispatch check below.
         priorities = managed_collection_priorities([native, *cached.values()], hub_config.quota_interval(), time.time())
-        def priority(profile):
-            member = profile.account or {}
+        def priority(item):
+            _, profile = item
+            member = profile.account
             identity = accounts.quota_identity("codex", member.get("account_id"), member.get("email"))
             return priorities.get(identity, (0, 0)), str(profile.home)
-        profiles = sorted(profiles, key=priority)
-    else:
-        profiles = sorted(profiles, key=lambda p: (
-            refresh_check_time(cached.get((p.account or {}).get("name")) or {}), str(p.home)))
+        scheduled_profiles = sorted(scheduled_profiles, key=priority)
     private_roots = codex_profiles.exclusive_quota_roots(storage_homes)
-    for profile in profiles:
-        if profile.account is None:
-            continue
+    for index, profile in scheduled_profiles:
         account = accounts.Account(profile.account["account_id"], profile.account["email"], None)
         credential = accounts.codex_account(profile.home / "auth.json")
         same_credential = credential and accounts.quota_identity("codex", credential.account_id, credential.label) == accounts.quota_identity("codex", account.account_id, account.label)
@@ -734,7 +734,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         # the outer collection stops early. This metadata never grants recovery.
         if selection.get('legacy_coverage') and (identity_key in queried or selection['legacy_coverage'] != ((cached_block or {}).get('quota_update') or {}).get('legacy_coverage')):
             save_cache(root / 'state/quota_snapshot.json', {'codex': {'managed_accounts': [block]}}, session_links=links)
-        result.append(block)
+        result[index] = block
     return result
 
 

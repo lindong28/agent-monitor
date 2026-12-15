@@ -444,7 +444,8 @@ import runpy;""")
                              quota_observation={"source":"active_query", "observed_at":now.isoformat()})
         with mock.patch("agent_monitor.hub_config.quota_interval", return_value=3600), \
              mock.patch("agent_monitor.quota.quota_refresh.load_rate_limits", return_value=reading) as query:
-            quota_service.managed_codex_rate_limits(refresh=True, scheduled=True, root=self.root)
+            rows = quota_service.managed_codex_rate_limits(refresh=True, scheduled=True, root=self.root)
+            self.assertEqual([row["account_profile"] for row in rows], ["alpha", "beta", "waiting"])
             self.assertEqual([call.args[1].label for call in query.call_args_list],
                              ["beta@example.test", "alpha@example.test"])
 
