@@ -279,6 +279,41 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([self.calls(pid) for pid in ids], [1, 1])
         self.assertEqual([self.calls(pid, "account/rateLimits/read") for pid in ids], [3, 3])
 
+    def test_preflight_route_change_keeps_batch_for_same_device_after_two_reconnections(self):
+        ids = [self.add(i, "quota_allowed") for i in range(2)]
+        routes = {host: "DIRECT" for host in ca.client_network.PREVIEW_ORIGINS}
+        preview = {"generation": 1, "routes": routes}
+        def device(pairing, fingerprint, changes):
+            bridge = mock.Mock(id=pairing, label="same label", secret="fixture-secret",
+                               recovery_device_fingerprint=fingerprint)
+            bridge.server.server_port = 9
+            bridge.observe.side_effect = lambda *args, **kwargs: {
+                "routes": routes, "generation": 2 if changes and bridge.observe.call_count > 1 else 1}
+            return ca.client_network.ConfirmedRoute(bridge, preview)
+        original = device("first", "a" * 64, True)
+        batch_id = self.manager.start_batch(None, ids, network_route=original)["batch"]["id"]
+        result = self.wait()
+        self.assertFalse(result["upstream_pause"])
+        self.assertEqual([self.calls(pid, "account/rateLimits/read") for pid in ids], [0, 0])
+        self.assertEqual([self.calls(pid) for pid in ids], [0, 0])
+        self.assertTrue(all(item["operation"]["message_status"] == "not_sent" for item in result["batch"]["items"]))
+        # A legacy manifest retains the old ephemeral ID but the original operations attest its stable identity.
+        batch = self.manager.read_batch()
+        del batch["network_device"]["recovery_device_fingerprint"]
+        ca.write_record(self.manager.root / "batch.json", batch)
+        with self.assertRaises(ca.ActionError):
+            self.manager.retry_batch(batch_id, network_route=device("other", "b" * 64, False), confirmed_ids=set(ids))
+        self.manager.retry_batch(batch_id, network_route=device("second", "a" * 64, True), confirmed_ids=set(ids))
+        result = self.wait()
+        self.assertFalse(result["upstream_pause"])
+        self.assertEqual(self.manager.read_batch()["network_device"]["recovery_device_fingerprint"], "a" * 64)
+        self.assertEqual([self.calls(pid, "account/rateLimits/read") for pid in ids], [0, 0])
+        self.manager.retry_batch(batch_id, network_route=device("third", "a" * 64, False), confirmed_ids=set(ids))
+        result = self.wait()
+        self.assertEqual([self.calls(pid) for pid in ids], [1, 1])
+        self.assertEqual(result["batch"]["id"], batch_id)
+        self.assertEqual([item["profile_id"] for item in result["batch"]["items"]], ids)
+
     def test_continue_one_unsent_member_after_explicit_quota_permission(self):
         ids = [self.add(i, "quota_denied" if i == 4 else "quota_allowed") for i in range(9)]
         limited = ids[4]

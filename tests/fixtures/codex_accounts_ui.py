@@ -24,6 +24,8 @@ sys.path.insert(0, str(ROOT))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--post-send", action="store_true")
+    parser.add_argument("--send-recovery", action="store_true",
+                        help="Start with an interrupted send batch, its original device disconnected, and a separate quota hold.")
     args = parser.parse_args()
     from recovery_network_ui import account_page, loopback_only  # also installs the provider-root guard
     sys.addaudithook(loopback_only)
@@ -34,14 +36,14 @@ def main():
         from agent_monitor import http_server as server
         from agent_monitor.network import client_network, account_egress
         from agent_monitor.snapshots import exporter, generation
-        from agent_monitor.quota import quota_refresh, quota_service
+        from agent_monitor.quota import quota_refresh, quota_service, quota_sync
         real_popen = subprocess.Popen
         starts = []
         scenarios = {}
 
         def factory(directory, cancelled):
             record = manager.read(directory)
-            if args.post_send and not ca.network_policy._selected_route.get():
+            if (args.post_send or args.send_recovery) and not ca.network_policy._selected_route.get():
                 raise AssertionError("fixture expected the confirmed device bridge")
             def spawn(_command, **kwargs):
                 kwargs["env"].update(FAKE_EMAIL=record["email"], FAKE_ACCOUNT=record["account_id"],
@@ -90,14 +92,33 @@ def main():
                 seed_fresh(manager.directory(row["id"]) / "codex/auth.json")
                 scenarios[row["email"]] = "post_bounded_once"
 
-        route = client_network.hub.register("fixture-device")
+        device_key = "a" * 64 if args.send_recovery else None
+        route = client_network.hub.register("fixture-device", recovery_device_key=device_key)
+        fixture_network = {"stable": True, "generation": 1}
+        recovery_reads = []
+        if args.send_recovery:
+            from tests.test_codex_accounts import seed_auth
+            manager.start_interval = 0
+            for index in range(8):
+                member = manager.add(f"member{index}@example.test", f"member-{index}")
+                profiles[f"member{index}"] = member["id"]
+                seed_auth(manager, member)
+            directory = next(path.parent for path in manager.root.glob("*/profile.json")
+                             if manager.read(path.parent)["email"] == "quota@example.test")
+            held = manager.read(directory)
+            held["last_quota"] = {"observed_at": ca.now(), "codex_quota_available": True,
+                "ordinary_usage_allowed": False, "rate_limit_reached_type": "workspace_member_credits_depleted",
+                "seven_day_used_pct": 100, "seven_day_resets_at": int(time.time()) + 172800}
+            manager.save(directory, held)
         def observe(**kwargs):
             # The connector changes its business-domain route only after the
             # second account's pre-send and initial post-send quota RPCs.
             routes = dict.fromkeys(client_network.PREVIEW_ORIGINS, "DIRECT")
             if "changed" in profiles and methods(profiles["changed"]).count("account/rateLimits/read") >= 2:
                 routes["https://chatgpt.com"] = "PROXY changed.example.test:8080"
-            return {"generation": 1, "routes": routes}
+            if not fixture_network["stable"]:
+                fixture_network["generation"] += 1
+            return {"generation": fixture_network["generation"], "routes": routes}
 
         route.observe = observe
         account_egress.preview = lambda selected: {**selected.observe(), "checked_host": selected.label,
@@ -114,6 +135,45 @@ def main():
         hub.enabled = lambda: False
         hub.is_hub = hub_config.is_hub = lambda: True
 
+        if args.send_recovery:
+            server.QUOTA_REFRESH = quota_sync.Manager(root / "state/machine_quota.json")
+            server.QUOTA_REFRESH.merge = lambda *a, **kw: {"claude": {}, "codex": {}}
+            from parsers import codex_profiles
+            codex_profiles.discover = lambda *a, **kw: []
+            codex_profiles.session_links = lambda *a, **kw: codex_profiles.SessionLinks()
+            # Substitute the external quota child only. Recovery still uses the
+            # normal protected lease, identity checks, saving and original batch.
+            import dataclasses
+            from agent_monitor.contracts.usage import RateLimits
+            original_command = quota_refresh.module_command
+            def command(module, *argv):
+                if module != "agent_monitor.quota.quota_refresh":
+                    return original_command(module, *argv)
+                recovery_reads.append(argv[0])
+                reading = RateLimits(12, int(time.time()) + 1000, 15, int(time.time()) + 2000,
+                    updated_at=ca.now(), codex_quota_available=True, ordinary_usage_allowed=True)
+                reply = json.dumps({"reading": dataclasses.asdict(reading)})
+                return [sys.executable, "-c", "import sys; sys.stdin.read(); print(" + repr(reply) + ")"]
+            quota_refresh.module_command = command
+            scenarios["member0@example.test"] = "prequota_transport"
+            prior = client_network.ConfirmedRoute(route, account_egress.preview(route), action="batch-start")
+            manager.start_batch(None, set(profiles.values()), network_route=prior)
+            deadline = time.monotonic() + 20
+            while any(row["busy"] for row in manager.list()["accounts"]):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("initial synthetic send did not stop")
+                time.sleep(.05)
+            assert manager.controls.read("codex")["pause"]["source"]["action"] == "send"
+            # Upgrade shape: pairing only in the manifest, stable device proof
+            # retained on its members. Reconnect through the same device key.
+            saved = manager.read_batch()
+            saved["network_device"].pop("recovery_device_fingerprint", None)
+            ca.write_record(manager.root / "batch.json", saved)
+            route.close()
+            route = client_network.hub.register("fixture-device", recovery_device_key=device_key)
+            route.observe = observe
+            fixture_network["stable"] = False
+            scenarios["member0@example.test"] = "quota_allowed"
         ca.manager = manager
         server.QUOTA_VIEW.action_catalog = lambda: [{"account_state": "known", "account_label": a["email"],
             "account_id": a["account_id"]} for a in manager.list()["accounts"]]
@@ -121,7 +181,8 @@ def main():
 
         class Handler(server.Handler):
             def do_GET(self):
-                if self.path in ("/", "/accounts"):
+                route.last_seen = time.monotonic()
+                if self.path.split("?")[0] in ("/", "/accounts"):
                     body, content_type = html.encode(), "text/html; charset=utf-8"
                 elif self.path == "/fixture/connection":
                     return self._send_json({"id": route.id, "capability": route.browser, "label": route.label})
@@ -138,7 +199,8 @@ def main():
                         calls = [json.loads(line).get("method") for line in path.read_text().splitlines()] if path.exists() else []
                         counts[account["email"]] = {method: calls.count(method) for method in
                             ("turn/start", "account/read", "account/login/start", "account/rateLimits/read")}
-                    self._send_json({"counts": counts, "starts": starts})
+                    self._send_json({"counts": counts, "starts": starts, "profiles": profiles,
+                                     "stable": fixture_network["stable"], "recovery_reads": len(recovery_reads)})
                     return
                 elif self.path.startswith(("/api/codex-accounts", "/api/quota-recovery?")):
                     return super().do_GET()
@@ -152,10 +214,13 @@ def main():
                 self.wfile.write(body)
 
             def do_POST(self):
+                if self.path == "/fixture/stabilize" and args.send_recovery:
+                    fixture_network["stable"] = True
+                    return self._send_json({"stable": True})
                 if self.path == "/fixture/stop":
                     self._send_json({"stopping": True})
                     threading.Thread(target=http.shutdown, daemon=True).start()
-                elif self.path.startswith("/api/codex-accounts/"):
+                elif self.path.startswith("/api/codex-accounts/") or (args.send_recovery and self.path.startswith("/api/quota-recovery")):
                     super().do_POST()
                 else:
                     self.send_error(404)

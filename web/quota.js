@@ -1502,7 +1502,15 @@
         title.textContent = "此账号需要重新核对登录凭据";
         guidance.textContent = "本账号已保存的凭据未通过复验。可以从原设备重新授权，取得同身份的新凭据后恢复原配额查询。";
       }
-      const postSend = isPostSendPause(pause);
+      const preSend = value?.send_preflight_pending === true;
+      const postSend = isPostSendPause(pause) && !preSend;
+      if (preSend && ["read-error", "failed", "paused"].includes(mode)) {
+        const device = value.network_context?.device?.label;
+        title.textContent = "原批次未发送，发送前配额检查失败";
+        guidance.textContent = (device ? `请在原出站设备 ${device} 上重新确认出口。` : "请核对原设备出口。")
+          + (quotaPauseRouteNote?.(pause) || "")
+          + "检查只读取这个账号的配额。完成后返回原批次，另行确认发送。";
+      }
       if (postSend && ["read-error", "failed", "paused"].includes(mode)) {
         const context = value.network_context;
         const device = context?.operation_id && context.operation_id === pause.source.operation_id
@@ -1554,9 +1562,9 @@
           guidance.textContent = "此账号的暂停记录无法读取。先修复状态记录，再更新状态；不能直接清除暂停。";
         }
       }
-      const policy = pause && !postSend && !scoped && value?.pause_scope !== "account" ? value?.transport_recheck : null;
+      const policy = pause && !preSend && !postSend && !scoped && value?.pause_scope !== "account" ? value?.transport_recheck : null;
       const policyPrimary = policy && ["used", "failed", "read-error", "paused"].includes(mode);
-      policyHelp.hidden = postSend || (!policy && !scheduledResult);
+      policyHelp.hidden = preSend || postSend || (!policy && !scheduledResult);
       policyStatus.hidden = true;
       policyStatus.textContent = "";
       policyCommand.textContent = "";
@@ -2066,6 +2074,7 @@
     }
     if (account.replacement_credential_available || account.credential_recovery) return manual("请核对原账号的新凭据和恢复选项");
     if (value.pause.probe_attempt) return manual("本次复查机会已使用，请核对结果");
+    if (value.send_preflight_pending) return manual("发送前配额检查失败，请在原设备确认出口后检查，再返回原批次续发");
     if (isPostSendPause(value.pause)) return manual("消息已发送，请确认原设备出口后补读配额，定时复查不接续这笔发送");
     if (!policy) return manual("请核对当前状态和复查条件");
     if (!["enabled", "disabled"].includes(policy.grant)) return manual("定时复查授权未核实，请在原机核对");

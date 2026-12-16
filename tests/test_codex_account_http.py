@@ -216,6 +216,29 @@ class AccountHttpTests(unittest.TestCase):
         self.assertEqual(self.request(headers={"X-Agent-Monitor": None})[0], 403)
         self.assertEqual(self.manager.list()["accounts"], [])
 
+    def test_local_quota_clear_rejects_stale_actions_and_preserves_a_shared_pause(self):
+        account = self.manager.add("local@example.com", "workspace-local")
+        directory = self.manager.directory(account["id"])
+        record = self.manager.read(directory)
+        record["restrictions"] = {"quota": {"category": "usageLimitExceeded", "created_at": codex_accounts.now()}}
+        self.manager.save(directory, record)
+        lease = self.manager.controls.acquire("codex")
+        lease.pause("operationFailed")
+        lease.close()
+        pause = self.manager.list()["upstream_pause"]
+        revision = self.request()[1]["accounts"][0]["quota_hold_revision"]
+        payload = {"id": account["id"], "revision": revision}
+        with mock.patch.object(self.manager, "rpc_factory", side_effect=AssertionError("must not launch")) as factory:
+            self.assertEqual(self.request("/clear-quota-hold", payload, {"Origin": "https://other.example"})[0], 403)
+            self.assertEqual(self.request("/clear-quota-hold", {**payload, "revision": "stale"})[0], 409)
+            status, result = self.request("/clear-quota-hold", payload)
+            self.assertEqual(status, 200)
+            self.assertNotIn("quota", result.get("restrictions", {}))
+            self.assertTrue(result["quota_clearance"]["needs_recheck"])
+            self.assertEqual(self.request("/clear-quota-hold", payload)[0], 409)
+            self.assertEqual(self.manager.list()["upstream_pause"], pause)
+            factory.assert_not_called()
+
     def test_reviewed_resume_checks_origin_and_revision_without_launch(self):
         account = self.manager.add("local@example.com", "workspace-local")
         directory = self.manager.directory(account["id"])

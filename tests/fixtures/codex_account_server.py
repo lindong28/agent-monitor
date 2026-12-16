@@ -127,6 +127,10 @@ for line in sys.stdin:
                 'failed to fetch codex rate limits: body=' + json.dumps({"status": 401,
                     "error": {"code": "token_revoked", "message": "session expired access_token=SECRET_FIXTURE_TOKEN"}})}})
             continue
+        if scenario == "prequota_transport":
+            emit({"id": message["id"], "error": {"code": -32603, "message":
+                "failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)"}})
+            continue
         if scenario == "prequota_failure" or (scenario == "quota_failure" and quota_reads == 2) or (recovery and scenario == "recovery_failure"):
             emit({"id": message["id"], "error": {"message": "access_token=SECRET_FIXTURE_TOKEN"}})
             continue

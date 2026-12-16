@@ -286,6 +286,7 @@ class DiscoveryTests(unittest.TestCase):
         ca.write_record(self.manager.root / "batch.json", batch)
         self.history([])
         seed_auth(self.manager, live)
+        self.scenarios[live["email"]] = "quota_allowed"
         payload = {"batch_id": batch["id"], "connection": self.connection}
 
         def retry(ids):

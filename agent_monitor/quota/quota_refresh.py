@@ -115,19 +115,20 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
             raise LocalUnavailable("该账号已有操作，未开始查询。") from None
         post_send = options.get("post_send_operation_id")
         if post_send:
-            from agent_monitor.accounts.codex_accounts import Manager, post_send_quota_pending
+            from agent_monitor.accounts.codex_accounts import Manager, send_quota_pending, pre_send_quota_pending
             manager = Manager(Path(options["root"]) / "state/codex-accounts")
             record = manager.read(Path(codex_home).parent)
             pause = manager.controls.read("codex").get("pause") or {}
-            if ((record.get("operation") or {}).get("id") != post_send or not post_send_quota_pending(record, pause)
+            if ((record.get("operation") or {}).get("id") != post_send or not send_quota_pending(record, pause)
                     or pause.get("id") != options.get("probe_pause_id")):
                 raise LocalUnavailable("原发送任务或暂停已变化，未发出配额请求。")
+            options["pre_send_quota"] = pre_send_quota_pending(record, pause)
         return _load_rate_limits(provider, account, codex_home=codex_home, **options)
 
 
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
-                     post_send_operation_id=None, scheduled_records=None, replacement=None, network_route=None, temporary_503=None):
+                     post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -487,7 +488,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 elif post_send_operation_id:
                     # The replacement pause still protects the same missing
                     # read. A later check requires its own explicit approval.
-                    pause("quotaRefreshFailed", failure=facts, source=lease.state["pause"]["source"])
+                    pause("sendPreflightQuotaFailed" if pre_send_quota else "quotaRefreshFailed", failure=facts, source=lease.state["pause"]["source"])
                 else:
                     try:
                         pause("quotaRefreshFailed", failure=facts)

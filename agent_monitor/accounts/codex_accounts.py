@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import selectors
 import secrets
 import shutil
@@ -150,6 +151,26 @@ def expired_quota_hold(record):
                    and observed < reset <= time.time() for reset in resets)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return False
+
+
+def quota_hold_revision(record):
+    hold = (record.get("restrictions") or {}).get("quota")
+    if not hold:
+        return None
+    evidence = [record["id"], record["email"], record.get("account_id"), hold,
+                (record.get("operation") or {}).get("id"), record.get("last_quota")]
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+
+
+def same_send_device(device, route):
+    if not device or not route:
+        return False
+    if device.get("id") == route.id:
+        return True
+    fingerprint = device.get("recovery_device_fingerprint")
+    current = getattr(getattr(route, "_route", route), "recovery_device_fingerprint", None)
+    return bool(isinstance(fingerprint, str) and re.fullmatch("[a-f0-9]{64}", fingerprint)
+                and fingerprint == current)
 
 
 def safe_protocol_id(value):
@@ -550,11 +571,30 @@ def post_send_quota_pending(record, pause):
                 and op.get("message_status") == "succeeded" and op.get("quota_status") == "failed")
 
 
+def pre_send_quota_pending(record, pause):
+    """Bind a definitely unsent message to its original failed quota RPC."""
+    op = record.get("operation") or {}
+    source = (pause or {}).get("source") or {}
+    diag = op.get("diagnostics") or {}
+    return bool(op.get("id") and op.get("batch_id") and op.get("refresh_only") is False
+                and not op.get("login_only") and op.get("stage") == "failed"
+                and op.get("message_status") == "not_sent" and op.get("quota_status") == "not_read"
+                and (op.get("failure") or {}).get("stage") == "checking"
+                and diag.get("last_request") == "account/rateLimits/read"
+                and (diag.get("rpc_failure") or {}).get("stage") == "quota_read"
+                and pause and pause.get("reason") in {"operationFailed", "sendPreflightQuotaFailed"}
+                and source == {"action": "send", "profile_id": record.get("id"), "operation_id": op["id"]})
+
+
+def send_quota_pending(record, pause):
+    return pre_send_quota_pending(record, pause) or post_send_quota_pending(record, pause)
+
+
 def recoverable_quota_operation(record, pause, *, allow_post_send):
     op = record.get("operation") or {}
     return ((op.get("refresh_only") and not op.get("login_only")
              and op.get("stage") in {"failed", "interrupted"} and op.get("message_status") == "not_sent")
-            or (allow_post_send and post_send_quota_pending(record, pause)))
+            or (allow_post_send and send_quota_pending(record, pause)))
 
 
 def quota_admission(record):
@@ -674,10 +714,13 @@ class Manager:
     @staticmethod
     def apply_quota_permission(record, reading, *, explicit=False, observed_at=None):
         if quota_denied(reading):
-            record.setdefault("restrictions", {}).setdefault("quota", {
+            hold = record.setdefault("restrictions", {}).setdefault("quota", {
                 "category": "usageLimitExceeded", "created_at": observed_at or now()})
+            hold.setdefault("reading", copy.deepcopy(reading))
         elif explicit and reading.get("codex_quota_available") and reading.get("ordinary_usage_allowed") is True:
             record.get("restrictions", {}).pop("quota", None)
+            if record.get("quota_clearance"):
+                record["quota_clearance"]["needs_recheck"] = False
         else:
             return False
         return True
@@ -811,6 +854,7 @@ class Manager:
         result["restriction_messages"] = {key: text for key, text in RESTRICTION_DETAILS.items()
                                           if key in record.get("restrictions", {})}
         result["restriction_details"] = list(result["restriction_messages"].values())
+        result["quota_hold_revision"] = quota_hold_revision(record)
         result["has_credentials"] = (directory / "codex/auth.json").is_file()
         local = account_holds.controls(self.root.parent, record.get("account_id"), record["email"]).read("codex")
         result["account_quota_pause"] = local.get("pause")
@@ -966,7 +1010,9 @@ class Manager:
                         or (state.get("pause") or {}).get("probe_attempt")):
                     raise ActionError("原配额任务、暂停或网络选择已变化，请更新状态后重新确认。", 409)
                 route.require()
-                if operation.get("login_only") or post_send_quota_pending(record, state.get("pause")):
+                if pre_send_quota_pending(record, state.get("pause")) and not same_send_device(current.get("device"), route):
+                    raise ActionError("请连接原批次的出站设备并重新确认出口。", 409)
+                if operation.get("login_only") or send_quota_pending(record, state.get("pause")):
                     # Retain the completed send or interrupted login and its route
                     # evidence. The new operation owns the fresh confirmation.
                     return self.selected_network(route, operation)
@@ -1476,7 +1522,7 @@ class Manager:
                 batch = {"id": str(uuid.uuid4()), "created_at": now(), "profile_ids": [a["id"] for a in accounts]}
                 if network_route:
                     network_route.require()
-                    batch["network_device"] = {"id": network_route.id, "label": network_route.label}
+                    batch["network_device"] = self.selected_network(network_route, {})["device"]
                 prepared = []
                 try:
                     # A subset round can leave a former member outside the new
@@ -1513,6 +1559,23 @@ class Manager:
                 if item["profile_id"] in eligible
                 and (not item.get("operation") or item["operation"].get("message_status") == "not_sent")}
 
+    def send_batch_device(self, batch):
+        device = (batch or {}).get("network_device") or {}
+        if device.get("recovery_device_fingerprint") or not device.get("id"):
+            return device
+        # Older manifests have only the pairing ID. Use only evidence from
+        # members of that exact batch and pairing, never a matching label.
+        fingerprints = set()
+        for pid in batch["profile_ids"]:
+            op = self.batch_operation(self._stored_record(self.directory(pid)), batch["id"]) or {}
+            context = op.get("network_context") or {}
+            original = context.get("device") or {}
+            fingerprint = original.get("recovery_device_fingerprint")
+            if (context.get("operation_id") == op.get("id") and original.get("id") == device["id"]
+                    and isinstance(fingerprint, str) and re.fullmatch("[a-f0-9]{64}", fingerprint)):
+                fingerprints.add(fingerprint)
+        return {**device, "recovery_device_fingerprint": fingerprints.pop()} if len(fingerprints) == 1 else device
+
     def retry_batch(self, batch_id, eligible_ids=None, *, network_route=None, confirmed_ids=None):
         with self.guard:
             private_dir(self.root)
@@ -1521,9 +1584,10 @@ class Manager:
                 if not batch or batch["id"] != batch_id:
                     raise ActionError("批次已变化，请刷新后查看。", 409)
                 network_route = network_route or self.batch_routes.get(batch_id)
+                original_device = self.send_batch_device(batch)
                 if batch.get("network_device"):
-                    if not network_route:
-                        raise ActionError("本轮设备连接已失效，请连接本机网络后明确开始新一轮；不会切换出口重发。", 409)
+                    if not same_send_device(original_device, network_route):
+                        raise ActionError("请在原批次的设备重新连接并确认当前出口。", 409)
                     network_route.require()
                 current = self.list()
                 if any(account["busy"] for account in current["accounts"]):
@@ -1539,11 +1603,17 @@ class Manager:
                         if pid not in pending:
                             continue
                         prepared.append(self.prepare(pid, published_id=batch_id, batch_id=batch_id))
+                        if confirmed_ids is not None:
+                            prepared[-1][2]["require_explicit_quota"] = True
                         if network_route:
                             prepared[-1][2]["network_route"] = network_route
                             directory, record = prepared[-1][:2]
                             record["operation"]["network_context"] = self.selected_network(network_route, record["operation"])
                             self.save(directory, record)
+                    # Retried operations replace the old pairing's member evidence.
+                    # Preserve its stable binding for the next reconnection.
+                    if batch.get("network_device") and original_device != batch["network_device"]:
+                        write_record(self.root / "batch.json", {**batch, "network_device": original_device})
                 except Exception:
                     self.rollback_prepared(prepared)
                     raise
@@ -1624,6 +1694,23 @@ class Manager:
             except Busy as exc:
                 raise ActionError(str(exc), 409) from None
         return {"reviewed": True}
+
+    def clear_quota_hold(self, profile_id, revision):
+        with self.guard:
+            directory = self.directory(profile_id)
+            with lock_file(directory / ".lock"):
+                record = self.read(directory)
+                if not revision or quota_hold_revision(record) != revision:
+                    raise ActionError("额度限制或账号已变化，请更新账号状态后重新核对。", 409)
+                hold = record["restrictions"].pop("quota")
+                reading = hold.get("reading") or record.get("last_quota") or {}
+                record["quota_clearance"] = {
+                    "hold": hold, "at": now(), "needs_recheck": True,
+                    "operation_id": (record.get("operation") or {}).get("id"),
+                    "reading": copy.deepcopy(reading) if quota_denied(reading) else None,
+                }
+                self.save(directory, record)
+                return self.view(directory)
 
     def release_rate_limit(self, profile_id):
         """Explicit local acknowledgement only; no provider call or send."""
@@ -1738,7 +1825,9 @@ class Manager:
                     if not post_send or (record.get("last_failure") or {}).get("id") != operation_id:
                         record["last_failure"] = copy.deepcopy(operation)
                     stage, detail = "succeeded", "恢复检查已取得配额，本次未发送消息。"
-                    if post_send:
+                    if pre_send_quota_pending(record, state["pause"]):
+                        stage, detail = "interrupted", "已补查发送前配额；原消息未发送，可从原批次重新确认后续发。"
+                    elif post_send:
                         stage = "succeeded" if reading.get("seven_day_resets_at") is not None else "partial"
                         detail = ("消息已完成，恢复检查已补齐发送后的配额和七天重置时间。" if stage == "succeeded"
                                   else "消息已完成，已补读配额，但服务端未返回七天窗口重置时间。")
@@ -1856,7 +1945,8 @@ class Manager:
                         migration.pause("previousAccountFailure")
                     finally:
                         migration.close()
-            recheck_quota = expired_quota_hold(record)
+            recheck_quota = (expired_quota_hold(record) or bool(record.get("quota_clearance"))
+                             or job.get("require_explicit_quota"))
             self.check_restrictions(record)
             recovery = job.get("login_recovery") or {}
             def check_account_hold():
@@ -2139,6 +2229,15 @@ class Manager:
                 self.update(directory, record, stage="succeeded", detail="已完成登录，本次未发送消息或查询配额。请重新选择后续操作。")
                 return
             deadline = time.monotonic() + SEND_SECONDS
+            if isinstance(selected, client_network.ConfirmedRoute):
+                try:
+                    selected.check_before_start()
+                except client_network.ConfirmationChanged as exc:
+                    # Identity was checked, but the quota RPC and send have not
+                    # started. Keep this batch pending for a fresh confirmation.
+                    if job.get("batch_stopped") is not None:
+                        job["batch_stopped"].set()
+                    raise ActionError("原出口确认已失效，未查询配额或发送消息。网络稳定后请从原批次重新确认。", 409, "locallyPaused") from exc
             before = quota_reading(rpc.request("account/rateLimits/read", {}, min(deadline, time.monotonic() + 15)),
                                    record["account_id"], on_windows=record_windows)
             self.update(directory, record, before=before)
@@ -2148,7 +2247,7 @@ class Manager:
             if quota_denied(before):
                 raise ActionError("发送前服务端明确限制了额度使用；本次未发送消息，可仅刷新配额查看。", 409, "usageLimitExceeded")
             if recheck_quota and before.get("ordinary_usage_allowed") is not True:
-                raise ActionError("本次配额查询未明确允许使用，未发送消息；已有额度限制保留。", 502, "quotaPermissionUnknown")
+                raise ActionError("本次配额查询未明确允许使用，未发送消息。请在取得明确许可后继续。", 502, "quotaPermissionUnknown")
             if any(before.get(key) is not None and before[key] >= 100 for key in ("five_hour_used_pct", "seven_day_used_pct")):
                 raise ActionError("发送前目标窗口已显示 100%，本次保守跳过发送；这不是服务端明确拒绝。可稍后仅刷新配额。", 409, "quotaAtCapacity")
             configuration = rpc.request("config/read", {"includeLayers": True, "cwd": str(directory / "work")},
@@ -2315,7 +2414,7 @@ class Manager:
             self.restrict(directory, record, failure)
             if record["operation"]["message_status"] == "unknown":
                 record.setdefault("restrictions", {})["unknown"] = {"category": failure["category"], "created_at": now()}
-            benign = recovery_scope or scoped_rejection or failure["category"] in ("needsLogin", "accountDisabled", "unauthorized", "missingCli", "networkPolicyUnavailable", "usageLimitExceeded", "quotaAtCapacity", "locallyPaused")
+            benign = recovery_scope or scoped_rejection or failure["category"] in ("needsLogin", "accountDisabled", "unauthorized", "missingCli", "networkPolicyUnavailable", "usageLimitExceeded", "quotaAtCapacity", "quotaPermissionUnknown", "locallyPaused")
             if record["operation"]["message_status"] == "unknown":
                 benign = False
             if failure["category"] == "clientNetworkDisconnected" and rpc is None:

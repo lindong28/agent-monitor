@@ -1121,14 +1121,15 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
         options["temporary_503"] = temporary_503
     recovery_operation = None
     source = pause.get("source") or {}
-    if source.get("action") == "send" and pause.get("reason") in {"quotaReadFailed", "quotaRefreshFailed"}:
-        from agent_monitor.accounts.codex_accounts import Manager, post_send_quota_pending
+    if source.get("action") == "send" and (pause.get("reason") in {"quotaReadFailed", "quotaRefreshFailed", "sendPreflightQuotaFailed"}
+            or (pause.get("reason") == "operationFailed" and failure.get("stage") == "quota_read")):
+        from agent_monitor.accounts.codex_accounts import Manager, send_quota_pending
         if (not confirmed_operation_id or confirmed_operation_id != source.get("operation_id") or renew_auth
                 or pause_scope or profile != "monitor-" + str(source.get("profile_id"))):
             raise quota_refresh.LocalUnavailable("请从原发送任务的恢复卡确认设备并补读配额。")
         manager = Manager(root / "state/codex-accounts")
         record = manager.read(manager.directory(source["profile_id"]))
-        if not post_send_quota_pending(record, pause):
+        if not send_quota_pending(record, pause):
             raise quota_refresh.LocalUnavailable("原发送任务已变化，未开始配额检查。")
         options["post_send_operation_id"] = confirmed_operation_id
         recovery_operation = confirmed_operation_id

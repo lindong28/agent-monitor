@@ -652,6 +652,7 @@ export function init({ autoLoad = true } = {}) {
     if (action === "attribute-account-pause" && !window.confirm(`我已确认本次暂停仅属于 ${account.email} 的账号问题。\n暂停：${upstreamPause?.id}\n失败操作：${account?.operation?.id}\n\n将本次共享暂停归属到此账号，保留此账号的保护及其他限制，允许其他账号另行查询。这不证明认证、网络或服务已恢复，不发起任何请求。`)) return;
     if (action === "resume" && !window.confirm("我已核对此账号已记录的失败信息、账号状态及服务端要求，确认解除此账号的本地限制。\n\n这不证明上游已恢复；不会自动登录、查询或发送。额度限制和账号管理通道暂停仍保留。")) return;
     if (action === "release-rate-limit" && !window.confirm("仅解除此账号在本页的限流暂停，不会发送消息或查询配额。\n\n这不证明服务端限流已解除；请按服务端指引等待后再尝试。认证和额度限制仍会保留。")) return;
+    if (action === "clear-quota-hold" && !window.confirm(`清除 ${rosterName(account)} 的本地额度限制标记？原拒绝记录会保留，当前额度仍未知。此操作不会查询配额或发送消息。`)) return;
     const upstream = ["refresh", "login"].includes(action);
     let approval = null;
     if (upstream) {
@@ -686,6 +687,7 @@ export function init({ autoLoad = true } = {}) {
     try {
       const receipt = await request(action, { id, ...(["resume", "set-disabled", "attribute-account-pause"].includes(action) ? {operation_id: account?.operation?.id} : {}),
         ...(action === "set-disabled" ? {disabled: !account?.disabled} : {}),
+        ...(action === "clear-quota-hold" ? {revision: account.quota_hold_revision} : {}),
         ...(action === "attribute-account-pause" ? {pause_id: upstreamPause?.id} : {}) });
       if (!current()) return;
       notice.textContent = action === "cancel" ? "正在取消；已发出的消息无法撤回。" : "";
@@ -708,6 +710,7 @@ export function init({ autoLoad = true } = {}) {
         }
         return;
       }
+      if (action === "clear-quota-hold") notice.textContent = "已清除本地额度标记。原拒绝记录已保留，当前额度未知。需要时请另行刷新配额或确认发送。";
       if (action === "resume") notice.textContent = "此账号的本地限制已解除，未发出上游请求。账号管理通道暂停和已记录的失败信息保留；后续操作需重新点击。";
       if (action === "set-disabled") {
         const updated = accounts.find(value => identity(value) === identity(account));
@@ -855,7 +858,7 @@ export function init({ autoLoad = true } = {}) {
           if (!send.batchId || batch?.id !== send.batchId || !send.operation || item?.operation?.id !== send.operation) {
             return "请在账号详情核对原发送结果，当前批次不能确认这次操作。";
           }
-          if (item.operation.message_status !== "succeeded" || item.operation.quota_status !== "observed") {
+          if (!["succeeded", "not_sent"].includes(item.operation.message_status) || item.operation.quota_status !== "observed") {
             return "原发送记录尚未核实完成，请查看批次记录，勿重发。";
           }
           if (!batchRetry.hidden && !batchRetry.disabled) {
@@ -896,7 +899,11 @@ export function init({ autoLoad = true } = {}) {
     // without changing the target the server resolves for the shared pause.
     const open = Array.from(list.children).filter(card => !card.hidden && card.querySelector("details")?.open);
     const account = open.length === 1 && accounts.find(a => a.id === open[0].dataset.id);
-    openRecovery(true, null, account ? {account} : null);
+    const source = upstreamPause?.source;
+    const unsentBatch = source?.action === "send" && batch?.items.some(item =>
+      item.profile_id === source.profile_id && item.operation?.id === source.operation_id
+      && item.operation.message_status === "not_sent");
+    openRecovery(true, null, account && !unsentBatch ? {account} : null);
   });
   recoveryHistory?.addEventListener("toggle", () => {
     if (recoveryHistory.open && recoveryBody && !recoveryBody.querySelector(".quota-recovery-panel")) openRecovery();
@@ -1172,6 +1179,17 @@ export function init({ autoLoad = true } = {}) {
           ? "上次配额窗口已过，可发起发送。发送前将查询当前配额，确认可用后发送。"
           : `${expired.length && !currentWindow ? "上次配额窗口已过，当前额度待复查。" : "此前额度受限，发送已暂停。"}${next}`, "quota-scope account-send-guidance"));
       }
+      const clearance = account.quota_clearance;
+      const permissionUnknown = clearance?.needs_recheck && !account.restrictions?.quota;
+      if (clearance) {
+        const evidence = clearance.reading;
+        const reason = evidence && window.AgentMonitor.quotaLimitReason(evidence);
+        historyDetail.append(element("p", `已于 ${timestamp(clearance.at)} 清除本地额度标记。原限制：${reason || clearance.hold?.category || "额度受限"} · ${timestamp(clearance.hold?.created_at)}。`, "quota-scope"));
+      }
+      if (permissionUnknown) {
+        flags.append(element("span", "当前额度未知", "status-pill warn"));
+        currentDetail.append(element("p", "本地标记已清除。可单独刷新配额；如选择发送，将先检查当前额度，得到明确许可后才发送。", "quota-scope"));
+      }
       if (flags.children.length) name.append(flags);
       if (op?.failure?.category === "locallyPaused" && op.failure.stage === "queued" && !op.refresh_only && !op.login_only && op.message_status === "not_sent") {
         currentDetail.append(element("p", "本次未发送，被已有的本地限制拦截，未查询新配额。", "quota-scope"));
@@ -1237,12 +1255,12 @@ export function init({ autoLoad = true } = {}) {
       const summary = element("p", undefined, "quota-scope account-quota-summary");
       const balance = used => window.AgentMonitor.quotaUsage(used).known ? window.AgentMonitor.quotaHeadroom(used).label : "未知";
       if (latestReading) {
-        summary.append(element("span", expired.length && !currentWindow ? "上次余量" : "余量"),
+        summary.append(element("span", permissionUnknown || (expired.length && !currentWindow) ? "上次余量" : "余量"),
           element("span", " · 5 小时 " + balance(latestReading.five_hour_used_pct), "account-five-hour"),
           element("span", " · 7 天 " + balance(latestReading.seven_day_used_pct)));
       } else summary.textContent = "配额未知：尚无观测";
       quota.append(summary);
-      if (!account.disabled && display.assessment && latestReading) quota.append(element("p", display.assessment, "quota-scope quota-assessment"));
+      if (!account.disabled && !permissionUnknown && display.assessment && latestReading) quota.append(element("p", display.assessment, "quota-scope quota-assessment"));
       if (latestReading) {
         quota.append(element("p", [`观测于 ${timestamp(latestReading.observed_at)}`, display.source, display.machine, display.note,
           expired.length ? expired.join("、") + "窗口已过期，读数待更新" : ""].filter(Boolean).join(" · "), "quota-scope"));
@@ -1279,6 +1297,9 @@ export function init({ autoLoad = true } = {}) {
       const restrictions = account.restrictions || {};
       refresh.disabled ||= accountRefreshBlocked(account) || Boolean(upstreamPause) || Boolean(account.account_quota_pause);
       controls.append(refresh);
+      if (restrictions.quota && account.quota_hold_revision) {
+        controls.append(button("清除本地额度标记", "clear-quota-hold", account));
+      }
       if (loginRequired && !account.disabled) {
         const login = button("单独登录", "login", account);
         login.disabled ||= Boolean(upstreamPause || account.account_quota_pause || restrictions.authentication || restrictions.unknown || restrictions.rate_limit || restrictions.login_rate_limit);
@@ -1535,8 +1556,8 @@ export function renderAccountBatch(state, controls) {
     }
     if (egressPreview) egressPreview.disabled = submittingBatch;
     if (deviceConnect) deviceConnect.disabled = submittingBatch;
-    batchRetry.hidden = true;
     if (!batch) {
+      batchRetry.hidden = true;
       const continuation = root.querySelector("#codex-batch-continuation-blocked");
       if (continuation) { continuation.hidden = true; continuation.textContent = ""; }
       batchStatus.textContent = busy ? "账号操作进行中" : eligible.length ? "" : "尚未发现可操作的 Codex 账号。";

@@ -13,9 +13,10 @@ const {values:args} = parseArgs({options:{
   'quota-comparison-only':{type:'boolean'}, 'quota-settings-only':{type:'boolean'}, 'dashboard-only':{type:'boolean'}, vendor:{type:'string'}, facade:{type:'boolean'}, 'disclosures-only':{type:'boolean'}, 'network-only':{type:'boolean'}, launchd:{type:'boolean'}, help:{type:'boolean'},
   'account-scopes-only':{type:'boolean'}, 'automatic-egress-only':{type:'boolean'},
   'quota-actions-only':{type:'boolean'}, 'profile-recovery-only':{type:'boolean'},
-  'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
+  'send-recovery-only':{type:'boolean'}, 'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
 }});
 if (args.help) {
+  console.log('--send-recovery-only exercises a held account and continuation of its independent original send batch.');
   console.log('--post-send-only exercises completed sends with a stable or changed device route and a synthetic Codex peer.');
   console.log('Usage: npm ci && node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome [--python /path/to/python] [--launchd] [--disclosures-only] [--network-only] [--facade] [--dashboard-only] [--quota-settings-only] [--quota-comparison-only] [--peer-coverage-only] [--automatic-egress-only] [--quota-actions-only] [--vendor /path/to/web/vendor]\nRuns six synthetic accounts using the pinned public agent-browser CLI and an isolated headless Chrome. --network-only checks automatic system diagnostics, cache reuse, restart restoration and failure recovery using synthetic probes. --facade runs account actions through the local facade. --dashboard-only checks full overview removal and refresh with persisted synthetic state. --automatic-egress-only checks automatic-region skips and retained readings without provider requests. --quota-settings-only checks account enrollment, cancellation, persistence and disabling on the full dashboard. --agent-browser can select an alternate CLI executable. --launchd additionally creates and removes an isolated macOS test job. No provider account requests.');
   process.exit(0);
@@ -147,7 +148,8 @@ async function inView(selector) {
 async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortSignal.timeout(3000)})).json(); }
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
-  const command = args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
+  const command = args['send-recovery-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--send-recovery'] :
+    args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
     args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-comparison-only'] || args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['quota-comparison-only'] ? ['--comparison'] : args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
   if (args['profile-recovery-only']) command.push('--profile-recovery');
   if (args['quota-actions-only'] || args['profile-recovery-only']) command.push('--overview','--vendor',args.vendor || path.join(repo,'web/vendor'));
@@ -200,7 +202,68 @@ try {
   await browserCommand(['get','url'],false,false);
   assert.equal((await bt('get','url')).data.url,new URL(url).href,'pinned fixture origin');
   console.log('Isolated browser opened the local fixture.');
-  if (args['post-send-only']) {
+  if (args['send-recovery-only']) {
+    await bt('open', url + '/accounts?return='+encodeURIComponent('/?quota_provider=all&quota_search=&quota_window=seven_day&quota_sort=reset&quota_credits=1&quota_history=false&account_actions=false#quota-explorer'));
+    const currentBatch = async () => (await (await fetch(url+'/api/codex-accounts',
+      {headers:{'X-Agent-Monitor':'codex-accounts'}})).json()).batch;
+    const original = await currentBatch();
+    const accounts = (await (await fetch(url+'/api/codex-accounts',
+      {headers:{'X-Agent-Monitor':'codex-accounts'}})).json()).accounts;
+    const held = accounts.find(a=>a.email==='quota@example.test');
+    assert.equal(original.items.length,8);
+    assert(original.items.every(i=>i.operation.message_status==='not_sent' && i.profile_id!==held.id));
+    const card = `article[data-id="${held.id}"]`;
+    await openAccount(held.id);
+    const clear = `[data-reader-state="codex-account:${held.id}:clear-quota-hold"]`;
+    const before = (await stats()).counts;
+    await read('window.confirm = message => {window.fixturePrompt = message; return false}; true');
+    await click(clear,"!!window.fixturePrompt");
+    assert(await read(`!!document.querySelector('${clear}')`));
+    assert.deepEqual((await stats()).counts,before);
+    await read('window.confirm = message => {window.fixturePrompt = message; return true}; true');
+    await click(clear,`document.querySelector('${card}').innerText.includes('当前额度未知')`);
+    assert(await read("window.fixturePrompt.includes('quota@example.test')"));
+    assert.deepEqual((await stats()).counts,before);
+    await bt('reload');
+    await until('cleared account persisted',()=>read(`document.querySelector('${card}')?.innerText.includes('当前额度未知')`));
+    await openAccount(held.id);
+    const history = card+' details[data-section="history"]';
+    if (!(await read(`document.querySelector('${history}').open`))) {
+      await click(history+' > summary', `document.querySelector('${history}').open`);
+    }
+    assert(await read(`document.querySelector('${history}').innerText.includes('工作区成员额度已耗尽')`));
+    const probe = '#codex-recovery-body [data-recovery-action="probe"]';
+    await click('#codex-pause-recovery',"document.querySelector('#codex-recovery-body h3')?.textContent.includes('发送前配额检查失败')");
+    const dialogReady = "!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')";
+    await click(probe,dialogReady);
+    await click('dialog[open] .btn-primary',"document.querySelector('#codex-recovery-body [role=status]:last-of-type')?.textContent.includes('失效') || [...document.querySelectorAll('#codex-recovery-body [role=status]')].some(e=>e.textContent.includes('失效'))");
+    assert.equal((await stats()).recovery_reads,0);
+    assert.deepEqual((await currentBatch()).items, original.items);
+    assert.equal((await fetch(url+'/fixture/stabilize',{method:'POST'})).status,200);
+    await click(probe,dialogReady);
+    await click('dialog[open] .btn-primary',"document.querySelector('#codex-recovery-body h3')?.textContent==='当前没有通道暂停'");
+    assert.equal((await stats()).recovery_reads,1);
+    const checked = await currentBatch();
+    assert.equal(checked.id,original.id);
+    assert.equal(checked.items[0].operation.id, original.items[0].operation.id);
+    assert(checked.items.every(i=>i.operation.message_status==='not_sent'));
+    await click('#codex-recovery-body [data-recovery-action="continue"]',"document.activeElement?.id==='codex-batch-retry'");
+    await click('#codex-batch-retry',dialogReady);
+    assert.equal(await read("document.querySelectorAll('dialog[open] .account-egress-identities li').length"),8);
+    await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
+    assert.deepEqual((await stats()).counts,before);
+    await click('#codex-batch-retry',dialogReady);
+    await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
+    await until('original eight members completed',async()=>(await currentBatch()).items.every(i=>i.operation.message_status==='succeeded'));
+    await bt('reload');
+    await until('completed receipt after reload',()=>read("document.querySelector('#codex-send-receipt')?.textContent.includes('8/8')"));
+    const finished=await currentBatch();
+    assert.equal(finished.id,original.id);
+    assert.deepEqual(finished.items.map(i=>i.profile_id),original.items.map(i=>i.profile_id));
+    const counts=(await stats()).counts;
+    for (const [email,calls] of Object.entries(counts)) assert.equal(calls['turn/start'],email.startsWith('member')?1:0,email);
+    console.log('Retained quota refusal and original eight members checked through pause, reconnection, recovery and separate send confirmation.');
+  } else if (args['post-send-only']) {
     const {profiles} = await stats();
     for (const name of ['stable','changed']) {
       const card = `article[data-id="${profiles[name]}"]`;

@@ -709,8 +709,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/codex-accounts/batch-retry":
                 batch = manager.read_batch()
                 route = client_network.hub.browser_route(payload.get("connection"))
-                if not batch or (batch.get("network_device") or {}).get("id") != route.id:
-                    raise codex_accounts.ActionError("请连接本轮原设备；旧版批次需重新查看出口并明确开始新一轮。", 409)
+                if not batch or not codex_accounts.same_send_device(manager.send_batch_device(batch), route):
+                    raise codex_accounts.ActionError("请在原批次的设备上重新连接并确认当前出口。", 409)
                 ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
                 pending = manager.retry_targets(manager.list(ids))
                 if not pending:
@@ -807,6 +807,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = manager.cancel(payload.get("id"))
             elif path == "/api/codex-accounts/forget-login":
                 result = manager.forget_login(payload.get("id"))
+            elif path == "/api/codex-accounts/clear-quota-hold":
+                result = manager.clear_quota_hold(payload.get("id"), payload.get("revision"))
             elif path == "/api/codex-accounts/release-rate-limit":
                 result = manager.release_rate_limit(payload.get("id"))
             elif path == "/api/codex-accounts/set-disabled":

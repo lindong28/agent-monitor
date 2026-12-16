@@ -64,6 +64,44 @@ class AccountActionsTests(unittest.TestCase):
         pause = self.manager.list().get("upstream_pause")
         return self.manager.resume(account["id"], account["operation"]["id"], pause["id"] if pause else None)
 
+    def test_clearing_only_the_displayed_quota_hold_requires_a_new_permission(self):
+        for index, (scenario, sends) in enumerate((("quota_allowed", 1), ("quota_denied", 0), ("success", 0))):
+            with self.subTest(scenario=scenario):
+                self.manager = ca.Manager(self.root / f"clear-{index}" / "profiles")
+                self.addCleanup(self.manager.close)
+                self.spawned = []
+                account = self.account()
+                directory = self.manager.directory(account["id"])
+                record = self.manager.read(directory)
+                denial = {"codex_quota_available": True, "ordinary_usage_allowed": False,
+                          "observed_at": ca.now(), "rate_limit_reached_type": "workspace_member_credits_depleted"}
+                self.manager.apply_quota_permission(record, denial)
+                self.manager.save(directory, record)
+                outdated = self.manager.view(directory)["quota_hold_revision"]
+                # A later inconclusive read must neither clear the hold nor replace its original refusal.
+                record["last_quota"] = {"codex_quota_available": False, "observed_at": ca.now()}
+                record["restrictions"]["rate_limit"] = {"category": "rateLimitExceeded", "created_at": ca.now()}
+                self.manager.save(directory, record)
+                with self.assertRaises(ca.ActionError):
+                    self.manager.clear_quota_hold(account["id"], outdated)
+                revision = self.manager.view(directory)["quota_hold_revision"]
+                result = self.manager.clear_quota_hold(account["id"], revision)
+                self.assertEqual(result["quota_clearance"]["reading"], denial)
+                self.assertEqual(set(result["restrictions"]), {"rate_limit"})
+                self.assertTrue(result["quota_clearance"]["needs_recheck"])
+                with self.assertRaises(ca.ActionError):
+                    self.manager.clear_quota_hold(account["id"], revision)
+                self.assertEqual(self.spawned, [])
+                self.manager.release_rate_limit(account["id"])
+                self.scenario = scenario
+                self.manager.start(account["id"])
+                result = self.wait(account["id"])
+                calls = [item["method"] for item in self.calls(account)]
+                self.assertIn("account/rateLimits/read", calls)
+                self.assertEqual(calls.count("turn/start"), sends)
+                self.assertEqual("quota" in result.get("restrictions", {}), scenario == "quota_denied")
+                self.assertEqual(result["operation"]["message_status"], "succeeded" if sends else "not_sent")
+
     def test_expired_quota_hold_rechecks_before_sending(self):
         for index, scenario in enumerate(("quota_allowed", "quota_denied", "prequota_failure", "success")):
             with self.subTest(scenario=scenario):
