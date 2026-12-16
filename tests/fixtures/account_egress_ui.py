@@ -373,7 +373,7 @@ def main():
                     response['rateLimitResetCredits'] = {'availableCount': 3, 'credits': None}
                 account['operation'] = dict(id='refresh-' + str(len(state['refreshes'])), refresh_only=True, stage='succeeded',
                     detail='配额已更新', after=decode(response, account['account_id']))
-                self.send({})
+                self.send(account)
             elif self.path == '/api/codex-accounts/set-disabled':
                 account = next(a for a in accounts if a['id'] == payload['id'])
                 account['disabled'] = payload['disabled']

@@ -37,7 +37,7 @@ const assert=require('node:assert/strict');
       }}});
   ui.updateQuotaMachineState('held machine',{machine:'held machine',observed_at:account.updated_at,pause:{id:'current'},active:null});
   ui.updateQuotaMachineState('clear',{machine:'clear',observed_at:account.updated_at,pause:null,active:null});
-  const cell=ui.quotaUpdatedCell({key:'codex'},account,false,ui.quotaRefreshNotice({key:'codex'},account));
+  const cell=ui.quotaUpdatedCell({key:'codex'},account,ui.quotaRefreshNotice({key:'codex'},account));
   const links=flatten(cell).filter(n=>n.tag==='a');
   assert.equal(links.filter(n=>n.href.includes('quota-recovery')).length,0,'unknown machine incident must not offer recovery on an account row');
   assert.equal(links.filter(n=>n.href.includes('quota-source')).length,1);
@@ -76,7 +76,7 @@ const assert=require('node:assert/strict');
   assert.equal(issues[0].automatic,false);
   assert.match(issues[0].impact,/未核实/);
   ui.updateQuotaMachineState('held machine',null);
-  const unknownCell=ui.quotaUpdatedCell({key:'codex'},account,false,ui.quotaRefreshNotice({key:'codex'},account));
+  const unknownCell=ui.quotaUpdatedCell({key:'codex'},account,ui.quotaRefreshNotice({key:'codex'},account));
   const diagnostic=flatten(unknownCell).find(n=>n.tag==='a' && n.textContent.includes('查看状态与诊断'));
   assert(diagnostic,'failed machine read must leave an actionable link on the affected row');
   const query=new URLSearchParams(new URL(diagnostic.href,'http://fixture').hash.slice(1));
@@ -94,7 +94,7 @@ const assert=require('node:assert/strict');
   assert.match(visible(panel),/5 小时未提供，7 天已用 68%/);
   assert(visible(panel).includes('agent-monitor upstream-holds resume codex --pause-id '+event));
   function accountCell(row){
-    return ui.quotaUpdatedCell({key:'codex'},row,false,ui.quotaRefreshNotice({key:'codex'},row));
+    return ui.quotaUpdatedCell({key:'codex'},row,ui.quotaRefreshNotice({key:'codex'},row));
   }
   const matched=accountCell(account), other=accountCell({...account,account_id:'other'});
   assert.match(matched.textContent,/此账号配额已复验/);

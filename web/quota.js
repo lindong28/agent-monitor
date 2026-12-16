@@ -99,6 +99,8 @@
     return {...latest, ...fields};
   }
 
+  const UNCONFIRMED_REFRESH = '已提交配额查询，未能核实本次结果。请在账号管理查看。';
+
   function updateCodexQuotaReadings(accounts, sharedPause = null, operatorCheckedAt = null) {
     const known = Array.isArray(accounts);
     // A newer read of the same profiles only changes the table if it resolves
@@ -115,7 +117,13 @@
     let activityChanged = false;
     for (const profile of accounts) {
       const activity = accountRefreshes.get(profile.id), op = profile.operation;
-      if (!activity?.submitted || !op?.refresh_only || op.id === activity.previousOperation) continue;
+      if (!activity?.operationId) continue;
+      if (!op?.refresh_only || op.id !== activity.operationId) {
+        // A newer operation can replace our receipt between submission and the next snapshot.
+        activityChanged ||= activity.message !== UNCONFIRMED_REFRESH;
+        activity.message = UNCONFIRMED_REFRESH;
+        continue;
+      }
       const after = op.after?.observed_at;
       const now = Date.now(), known = QUOTA_COLUMNS.filter(spec => quotaUsage(op.after?.[spec.used]).known);
       const advanced = Date.parse(after) <= now && known.length > 0
@@ -126,6 +134,7 @@
         : advanced ? '配额已更新。' : '查询已完成，未确认新读数。';
       activityChanged ||= activity.message !== message;
       activity.message = message;
+      if (!profile.busy) activity.operationId = null;
     }
     const signature = (profiles) => JSON.stringify(profiles.map((account) => [
       account.id, account.account_id, account.email.toLowerCase(), Boolean(account.disabled), account.quota_query_allowed, account.account_quota_pause?.id, typeof account.quota_query_allowed === "boolean" ? Boolean(account.busy) : null, account.restrictions, latestCodexQuotaReading(account),
@@ -325,7 +334,8 @@
   const AFTER_USE_NOTE = "有新使用，余量可能已变";
   function usageSinceObservation(updates, observedAt) {
     if (!observedAt) return "";
-    if (updates.some(update => usageAfterReading(update, observedAt))) return AFTER_USE_NOTE;
+    const pending = updates.find(update => usageAfterReading(update, observedAt));
+    if (pending) return pendingActivity(pending, observedAt);
     if (updates.some(update => update.coding_tasks > 0)) return "任务仍在运行，余量可能变化";
     return "";
   }
@@ -347,14 +357,15 @@
     return quotaAssessment(row, accountQuotaObservedAt(provider, row), row.quota_updates || []);
   }
 
+  function pendingActivity(update, observedAt) {
+    const exit = update.coverage_required_after;
+    return Date.parse(exit) <= Date.now() && compareQuotaTimes(exit, observedAt) > 0
+      ? pendingReason("legacy_task_exit") : AFTER_USE_NOTE;
+  }
+
   function usageAfterReading(update, observedAt) {
     return [update.last_used_at, update.coverage_required_after].some(stamp =>
       Date.parse(stamp) <= Date.now() && (!observedAt || compareQuotaTimes(stamp, observedAt) > 0));
-  }
-
-  function hasUseAfterQuotaReading(provider, row) {
-    const observedAt = accountQuotaObservedAt(provider, row);
-    return (row.quota_updates || []).some(update => usageAfterReading(update, observedAt));
   }
 
   function reportRestriction(row) {
@@ -366,15 +377,14 @@
     return !QUOTA_COLUMNS.some(spec => row[spec.used] === 100 && windowRecency(row, spec, Date.now()) === "future");
   }
 
-  function comparisonException(provider, row, usedAfterReading) {
+  function comparisonException(provider, row) {
     const disabled = quotaAccountDisabled(provider, row);
     const notes = disabled === null ? ["停用状态待核实"] : [];
     if (!disabled && quotaPresence(row) !== "remembered" && (!row.quota_status || row.quota_status === "current")) {
       if (!accountQuotaObservedAt(provider, row)) notes.push("当前配额待核实");
       else {
         if (reportRestriction(row)) notes.push("使用受限");
-        if (usedAfterReading) notes.push("使用后的余量待更新");
-        else if (row.quota_updates?.some(update => update.usage_error && update.disabled !== true)) notes.push("使用记录未核实");
+        if (row.quota_updates?.some(update => update.usage_error && update.disabled !== true)) notes.push("使用记录未核实");
       }
     }
     return notes.join(" · ");
@@ -2783,10 +2793,9 @@
       row.classList.add("stale");
     }
 
-    const updated = quotaUpdatedCell(provider, display, stale, quotaRefreshNotice(provider, account));
+    const updated = quotaUpdatedCell(provider, display, quotaRefreshNotice(provider, account));
     const details = updated.children[0];
-    const usedAfterReading = hasUseAfterQuotaReading(provider, display);
-    row.appendChild(quotaAccountCell(provider, account, comparisonException(provider, display, usedAfterReading)));
+    row.appendChild(quotaAccountCell(provider, account, comparisonException(provider, display)));
     row.appendChild(quotaProviderCell(provider));
     QUOTA_COLUMNS.forEach(spec => {
       row.appendChild(quotaWindowCell(provider, spec, display));
@@ -3059,14 +3068,15 @@
   async function refreshQuotaAccount(profile, previousReading) {
     if (codexQueryPermission(profile) !== true || accountRefreshes.get(profile.id)?.pending) return;
     const signal = quotaStateController.signal;
-    const activity = {pending: true, message: '正在准备配额查询…', previousOperation: profile.operation?.id, previousReading};
+    const activity = {pending: true, message: '正在准备配额查询…', previousReading};
     accountRefreshes.set(profile.id, activity);
     const render = () => { if (!signal.aborted && renderedQuotaRateLimits) renderQuotaAccounts(renderedQuotaRateLimits); };
     render();
     try {
-      const {submitted, snapshot} = await window.AgentMonitor.refreshCodexAccount(profile, signal);
-      activity.message = submitted ? '已提交配额查询，等待读数更新。' : '';
-      activity.submitted = submitted;
+      const {submitted, operationId, snapshot} = await window.AgentMonitor.refreshCodexAccount(profile, signal);
+      activity.operationId = submitted && operationId;
+      activity.message = !submitted ? '' : operationId ? '已提交配额查询，等待读数更新。'
+        : UNCONFIRMED_REFRESH;
       if (!signal.aborted) updateCodexQuotaReadings(snapshot.accounts, snapshot.upstream_pause || null);
     } catch (error) {
       if (error.name !== 'AbortError') activity.message = error.message;
@@ -3480,7 +3490,9 @@
         ? lastCheck + span : NaN;
       const dated = Number.isFinite(new Date(due).getTime());
       const passed = dated && due <= now;
-      const fresh = current && !used && usesKnown && Date.parse(observedAt) + span > now;
+      // New activity neither dates an undated skip nor reopens an old pause.
+      const recentReading = current && Date.parse(observedAt) + span > now;
+      const fresh = recentReading && !used && usesKnown;
       const peer = fresh && account.quota_source !== "account_action" && account.reading_from
         && account.reading_from !== machine && account.machines?.includes(account.reading_from)
         && (!update.observed_at || compareQuotaTimes(observedAt, update.observed_at) > 0);
@@ -3501,14 +3513,15 @@
         : nativeTimeKnown ? "" : "本机下次查询时间未核实";
       let notice = "";
       if (pause) notice = "仍暂停";
-      else if (state === "paused") notice = "上次采集受暂停影响";
-      else if (state === "skipped" && (update.skip_checked_at || !fresh)
-          && !(compareQuotaTimes(observedAt, update.skip_checked_at) > 0)) {
-        notice = update.skip_checked_at ? "出口检查后已跳过" : "上次查询已跳过";
+      else if (state === "paused" && quotaMachineStates.get(machine)?.pause !== null) notice = "上次采集受暂停影响";
+      // Once covered by a newer reading, the skip no longer decides whether an update is due.
+      else if (state === "skipped" && !update.skip_checked_at) {
+        if (!recentReading) notice = "上次查询已跳过";
+      } else if (state === "skipped" && !(compareQuotaTimes(observedAt, update.skip_checked_at) > 0)) {
+        notice = "出口检查后已跳过";
       } else if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(state)
           && !(compareQuotaTimes(observedAt, update.attempted_at) > 0)) notice = "上次查询未完成";
-      // A routine wait belongs in the time disclosure. A use, reset or
-      // overdue balance is shown separately, even during the local interval.
+      // Ordinary scheduling belongs in the disclosure. Report actual delays separately.
       else if (state === "pending" && !fresh) notice = "本轮尚未查询";
       else if (pending && passed) notice = "已到期，未更新";
       else if (pending && !dated && !nativeTimeKnown) notice = "更新时间待核实";
@@ -3556,7 +3569,7 @@
       const sourceTime = Date.parse(update.observed_at) <= Date.now() ? update.observed_at : null;
       if (sourceTime && !usageAfterReading(update, sourceTime)) return "读数已覆盖最近使用";
       if (accountObservedAt && !usageAfterReading(update, accountObservedAt)) return COVERED_USE_STATUS;
-      return AFTER_USE_NOTE;
+      return pendingActivity(update, accountObservedAt || sourceTime);
     }
     return update.follow_used ? "未记录需要更新的新使用" : "未纳入本轮更新";
   }
@@ -3654,8 +3667,11 @@
         if (update.reason && !diagnostic && !update.eligible) facts.push("已记录的采集情况：" + update.reason);
         if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号停用状态后等候正常采集");
         else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
-        else if (update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
-        else if (update.eligible) facts.push("轮到本账号时还需核对账号和出口");
+        else if (update.query_state === "paused") {
+          const reason = pendingReason(update.update_reason);
+          if (reason && !cycle.coversUse) facts.push("当时的查询原因：" + reason);
+          if (quotaMachineStates.get(update.machine)?.pause !== null) facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
+        } else if (update.eligible) facts.push("轮到本账号时还需核对账号和出口");
         else if (!cycle.coversUse && update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
         addDetail(facts.join("；") + "。");
         if (diagnostic) {
@@ -3675,7 +3691,7 @@
     }
   }
 
-  function quotaUpdatedCell(provider, account, stale, refreshNotice) {
+  function quotaUpdatedCell(provider, account, refreshNotice) {
     const cell = document.createElement("td");
     cell.className = "quota-updated-cell";
     const details = document.createElement("details");
@@ -3737,13 +3753,6 @@
       if (reportRestriction(account) && quotaLimitReason(account)) {
         more(quotaLimitReason(account));
       }
-      const pending = usageSinceObservation(updates, observation);
-      if (pending) more(pending);
-      else if (!delayed.size && updates.some(item => Number.isFinite(Date.parse(item.last_used_at)))
-          && updates.every(item => !item.usage_error && !item.usage_pending
-            && [item.last_used_at, item.coverage_required_after].every(time => !time || compareQuotaTimes(time, observation) <= 0))) {
-        more("读数已覆盖最近记录的使用");
-      }
     }
     if (account.last_observation) {
       const history = account.last_observation;
@@ -3776,6 +3785,7 @@
       details.appendChild(membership);
     }
     cell.appendChild(details);
+    let sourceNotice = "";
     const note = (text) => {
       const node = document.createElement("span");
       node.className = "quota-history-note";
@@ -3794,29 +3804,23 @@
           if (overdueReading) notices.add("读数已超过采集周期");
           if (notice) notices.add(notice);
           if (schedule == null) continue;
-          const facts = [update.machine];
-          if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
-          if (update.skip_checked_at) facts.push("出口检查 " + formatDate(update.skip_checked_at));
-          if (schedule) facts.push(schedule);
-          seen.add(facts.join(" · "));
+          const facts = [];
+          const add = (name, stamp, label) => {
+            if (!stamp) return;
+            const key = JSON.stringify([update.machine, name, stamp]);
+            if (seen.has(key)) return;
+            seen.add(key);
+            facts.push(label ? label + formatDate(stamp) : stamp);
+          };
+          add("attempt", update.attempted_at, "最近查询尝试 ");
+          add("skip", update.skip_checked_at, "出口检查 ");
+          add("schedule", schedule);
+          if (facts.length) more([update.machine, ...facts].join(" · "));
         }
-        seen.forEach(more);
       }
       if (notices.size || (!currentWindow && quotaAccountFailures(provider, account).length)) {
-        const link = document.createElement("a");
-        link.className = "quota-history-note";
-        link.textContent = (notices.size ? [...notices].join(" · ") : "更新未取得读数") + " · 查看诊断";
-        const target = "#" + new URLSearchParams({"quota-source":details.dataset.observationKey});
-        link.href = collectionUrl(target, true);
-        link.addEventListener("click", () => { link.href = collectionUrl(target, true); });
-        cell.appendChild(link);
+        sourceNotice = (notices.size ? [...notices].join(" · ") : "更新未取得读数") + " · 查看诊断";
       }
-    }
-    if (stale && (quotaPresence(account) !== "remembered" || account.quota_source === "account_action")) {
-      const age = document.createElement("span");
-      age.className = "quota-history-note";
-      age.textContent = "上次读数距今已超过 6 小时。";
-      details.appendChild(age);
     }
     const sourceUnavailable = (renderedQuotaRateLimits?.[provider.key]?.signed_out_machines || [])
       .includes(account.reading_from);
@@ -3891,12 +3895,12 @@
       if (account.account_state === "known") {
         const link = document.createElement("a");
         link.className = "quota-history-note quota-source-link";
-        link.textContent = "查看机器采集详情";
+        link.textContent = sourceNotice || "查看机器采集详情";
         const target = "#" + new URLSearchParams({"quota-source":details.dataset.observationKey});
         const updateLink = () => { link.href = collectionUrl(target, true); };
         updateLink();
         for (const event of ["focus", "pointerdown", "click", "contextmenu"]) link.addEventListener(event, updateLink);
-        details.appendChild(link);
+        (sourceNotice ? cell : details).appendChild(link);
       }
     }
 

@@ -838,7 +838,7 @@
     if (signal.aborted) return false;
     const submitted = await module.refreshAccountQuota({account, request, signal, expected: snapshot.batch?.id ?? null,
       requireDevice: () => Promise.resolve(connection)});
-    return {submitted, snapshot: submitted ? await request('') : snapshot};
+    return {submitted: Boolean(submitted), operationId: submitted?.operationId, snapshot: submitted ? await request('') : snapshot};
   }
   const CLIENT_ROUTES = new Map([
     ["/", () => initOverview()],

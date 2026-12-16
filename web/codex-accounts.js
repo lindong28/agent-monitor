@@ -14,8 +14,8 @@ export async function refreshAccountQuota({account, request, requireDevice, sign
   });
   if (!approval || signal.aborted) return false;
   onApproved();
-  await request("refresh", {id: account.id, connection, confirmation: approval, approval_expected: expected});
-  return true;
+  const receipt = await request("refresh", {id: account.id, connection, confirmation: approval, approval_expected: expected});
+  return {operationId: receipt?.id === account.id && receipt.operation?.refresh_only ? receipt.operation.id : null};
 }
 
 const STAGES = {

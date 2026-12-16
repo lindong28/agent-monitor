@@ -408,7 +408,7 @@ try {
     await bt('open',url+'/?quota_provider=codex&quota_search=fixture&quota_sort=remaining_desc');
     await until('managed quota channel hold',()=>read(`document.querySelector('${hold}')?.innerText.includes('可等待')`));
     assert.match(await read(`document.querySelector('${hold}').innerText`),/fixture-hub.*通道已暂停.*暂不能手动刷新/);
-    assert.equal(await read(`[...document.querySelectorAll('.quota-row')].filter(r=>r.innerText.includes('使用后的余量待更新')).length`),2);
+    assert.equal(await read(`[...document.querySelectorAll('.quota-row')].filter(r=>r.innerText.includes('使用后的余量待更新')).length`),0);
     assert.equal(await read(`[...document.querySelectorAll('.quota-row button')].filter(b=>b.checkVisibility() && b.textContent==='刷新配额').length`),0);
     const previous = await stats();
     await click(hold+' a', "document.querySelector('#codex-recovery-history[open]')?.innerText.includes('等待下一次正常采集周期')");
@@ -463,7 +463,7 @@ try {
     assert.deepEqual(focusAcrossSnapshots,[true,true,true],'redraw retains the visible action, its row when covered, and external focus');
     for (const width of [1440,1280,390]) {
       await bt('set','viewport',String(width),'900');
-      assert.match(await read(`document.querySelector('${row}').innerText`),/使用后的余量待更新/);
+      assert.doesNotMatch(await read(`document.querySelector('${row}').innerText`),/使用后的余量待更新/);
       const visible=await read(`[...document.querySelector('${row}').querySelectorAll('button')].filter(b=>b.checkVisibility() && b.innerText.trim()==='刷新配额').length`);
       assert.equal(visible,1,'the row needing a new reading names one available action with its details closed');
       assert(!await read(`document.querySelector('${row} .quota-observation-details').open`));
@@ -499,7 +499,8 @@ try {
           return info.getBoundingClientRect().right <= region.getBoundingClientRect().right + 1;
         })()`));
         const detailText=await read(`document.querySelector('${row} .quota-observation-details').innerText`);
-        assert.match(detailText,/有新使用，余量可能已变/);
+        assert.match(detailText,/观测时间/);
+        assert.doesNotMatch(detailText,/有新使用，余量可能已变/);
         assert.doesNotMatch(detailText,/读数已覆盖最近使用/);
         await click(summary,`!document.querySelector('${row} details').open`);
       }
@@ -796,18 +797,22 @@ try {
     assert.doesNotMatch(await visible('exhausted'), /配额已用尽/);
     assert.match(await visible('restricted'), /使用受限/);
     assert.match(await visible('idle'), /65%/);
-    assert.match(await visible('later'), /使用后的余量待更新/);
+    assert.doesNotMatch(await visible('later'), /使用后的余量待更新|上次查询已跳过/);
     for (const name of ['used','shared']) {
       const balance=await visible(name);
-      assert.match(balance,/使用后的余量待更新/);
+      assert.match(balance,/65%/);
+      assert.match(balance,/分钟(之)?前/);
+      assert.doesNotMatch(balance,/使用后的余量待更新|有新使用/);
       assert.doesNotMatch(balance,/未到期|查看诊断/);
     }
     const mixed=await visible('mixed');
     assert.match(mixed,/fixture-machine 出口检查后已跳过.*查看诊断/);
     assert.doesNotMatch(mixed,/未到期/);
+    assert.equal(await read(`document.querySelectorAll('${row("mixed")} a[href*="quota-source"]').length`),1);
     const time=row('shared')+' .quota-observation-details';
     await click(time+' > summary',`document.querySelector('${time}').open`);
     assert.match(await visible('shared'),/同机查询间隔未到期/);
+    assert.equal((await visible('shared')).split('最近查询尝试').length,2);
     await click(time+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('shared@example.test')");
     assert.match(await read("document.querySelector('#quota-source-details').innerText"),/同机查询间隔未到期/);
     await bt('open',url);
@@ -897,7 +902,8 @@ try {
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);
     console.log('PASS: CN and unknown automatic skips, retained quota and local statistics, next-cycle guidance and independent check time; no provider execution.');
   } else if (args['quota-settings-only']) {
-    const alphaDetails='#quota-accounts tr[data-account-label*="alpha@example.test"] .quota-observation-details';
+    const alphaRow='#quota-accounts tr[data-account-label*="alpha@example.test"]';
+    const alphaDetails=alphaRow+' .quota-observation-details';
     await until('affected account',()=>read(`!!document.querySelector('${alphaDetails}')`));
     await click(alphaDetails+' > summary',`document.querySelector('${alphaDetails}').open`);
     assert.doesNotMatch(await read(`document.querySelector('${alphaDetails}').innerText`),/legacy-machine \/ alpha|正常采集间隔/);
@@ -905,7 +911,7 @@ try {
     for (const machine of ['fixture-machine','other-machine','legacy-machine']) {
       assert(targets.some(([label,target])=>target===machine && label.includes(machine)),machine);
     }
-    await click(alphaDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('fixture-machine / alpha · 有新使用，余量可能已变')");
+    await click(alphaRow+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('fixture-machine / alpha · 有新使用，余量可能已变')");
     const facts=await read("document.querySelector('#quota-source-details').innerText");
     assert.match(facts,/other-machine \/ alpha · 读数已覆盖最近使用/);
     assert.match(facts,/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);

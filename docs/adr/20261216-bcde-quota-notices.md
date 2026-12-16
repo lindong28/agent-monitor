@@ -2,7 +2,7 @@
 
 Accepted 2026-12-16. Refines [quota update coverage](20261212-3892-quota-update-coverage.md).
 
-A new use after a successful observation can make a balance provisional before the machine may check again. The row already marks that limitation and its time disclosure links to the member's collection record. Turning a normal scheduling interval into a second diagnostic link suggests a fault. Adding a machine name to that link does not change the decision.
+Revised 2026-12-16 after checking the comparison task. The original row called out activity after a reading. Overview compares the last recorded balances, their ages and reset order. Activity neither changes those answers nor establishes actual consumption. Keep the evidence in the member’s collection record. An undated skip does not become a new failure when activity changes. Turning a normal scheduling interval into a second diagnostic link suggests a fault. Adding a machine name to that link does not change the decision.
 
 Decide whether to call attention to a condition before formatting machine names. Show limitations on the balance and actual delays or holds in Overview. Keep the next eligible time, attempt history and per-source status available on demand. Rewording every wait would still duplicate the detail. Removing every diagnostic link would hide exceptions on other machines.
 
