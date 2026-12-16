@@ -321,6 +321,7 @@
     return "";
   }
 
+  const COVERED_USE_STATUS = "账号读数已覆盖最近使用";
   const AFTER_USE_NOTE = "有新使用，余量可能已变";
   function usageSinceObservation(updates, observedAt) {
     if (!observedAt) return "";
@@ -651,9 +652,13 @@
         });
       }
       const status = group.querySelector("[data-native-quota-status]");
-      const native = accounts.flatMap(row => (row.quota_updates || [])
-        .filter(update => update.machine === machine && update.native)
-        .map(update => quotaCycleStatus(update, accountQuotaObservedAt({key: "codex"}, row))));
+      const native = accounts.flatMap(row => {
+        const observedAt = !row.quota_status || row.quota_status === "current"
+          ? accountQuotaObservedAt({key: "codex"}, row) : null;
+        return quotaUpdateCycles(row, observedAt)
+          .filter(({update}) => update.machine === machine && update.native)
+          .map(cycle => quotaCycleStatus(cycle, observedAt));
+      });
       status.hidden = !native.length;
       status.textContent = native.length ? "原生 Codex 最近一次调度 · " + native.join("；") : "";
     }
@@ -3453,18 +3458,21 @@
     const windows = QUOTA_COLUMNS.filter(spec => quotaUsage(account[spec.used]).known);
     const reset = windows.some(spec => windowRecency(account, spec, now) === "passed");
     const current = observedAt && windows.length && windows.every(spec => windowRecency(account, spec, now) === "future");
-    const usesKnown = updates.every(item => !item.usage_error && [item.last_used_at, item.coverage_required_after]
-      .every(stamp => stamp == null || Date.parse(stamp) <= now));
+    const usageKnown = item => !item.usage_error && [item.last_used_at, item.coverage_required_after]
+      .every(stamp => stamp == null || checkTime(stamp) <= now);
+    const usesKnown = updates.every(usageKnown);
     const used = updates.some(item => usageAfterReading(item, observedAt));
     return updates.map(update => {
       const {machine, query_state:state, interval_seconds:interval} = update;
       const owner = [machine, update.native ? "原生 Codex" : update.profile].filter(Boolean).join(" / ");
       if (update.disabled !== false || update.eligibility_error) return {update, owner};
+      const coversUse = current && usageKnown(update) && (update.last_used_at || update.coverage_required_after)
+        && !usageAfterReading(update, observedAt);
       const pause = quotaMachineStates.get(machine)?.pause;
       if (!update.eligible) {
         const peer = update.update_reason === "peer_covered" && current && !used && usesKnown && currentPeerCoverage(update);
         const notice = peer && pause ? `其他机器读数已覆盖，${machine} 仍暂停` : "";
-        return {update, owner, notice};
+        return {update, owner, notice, coversUse};
       }
       const lastCheck = checks.get(machine);
       const span = Number.isSafeInteger(interval) && interval > 0 ? interval * 1000 : NaN;
@@ -3478,18 +3486,19 @@
         && (!update.observed_at || compareQuotaTimes(observedAt, update.observed_at) > 0);
       const recurring = update.fixed || (update.follow_running && update.running_tasks > 0)
         || (update.follow_used && update.coding_tasks > 0) || !update.follow_used;
-      const overdueReading = !update.native && update.profile && recurring && observedAt
+      const periodic = update.native ? update.follow_used === false : update.profile && recurring;
+      const overdueReading = periodic && observedAt
         && Number.isFinite(span) && Date.parse(observedAt) + span <= now;
       const pending = !fresh && (overdueReading || used || reset || update.usage_pending || !observedAt || passed || update.coding_tasks > 0);
-      // A later use can make the balance provisional while the last
-      // native check is still current. Its exact next time is unpublished.
-      const nativeInCycle = update.native && state === "succeeded" && current && usesKnown
+      // A later use can make the balance provisional. An overdue periodic
+      // reading is reported separately from a missing clock.
+      const nativeTimeKnown = update.native && state === "succeeded" && current && usesKnown
         && [update.attempted_at, update.observed_at].every(stamp => {
           const time = checkTime(stamp);
-          return time <= now && time + span > now;
+          return time <= now && (overdueReading || time + span > now);
         });
       const schedule = dated ? `同机查询间隔${passed ? "已到期" : "未到期"}（${formatDate(due)}）`
-        : nativeInCycle ? "" : "本机下次查询时间未核实";
+        : nativeTimeKnown ? "" : "本机下次查询时间未核实";
       let notice = "";
       if (pause) notice = "仍暂停";
       else if (state === "paused") notice = "上次采集受暂停影响";
@@ -3502,14 +3511,14 @@
       // overdue balance is shown separately, even during the local interval.
       else if (state === "pending" && !fresh) notice = "本轮尚未查询";
       else if (pending && passed) notice = "已到期，未更新";
-      else if (pending && !dated && !nativeInCycle) notice = "更新时间待核实";
+      else if (pending && !dated && !nativeTimeKnown) notice = "更新时间待核实";
       if (notice && machine && (pause || state === "paused" || checks.size > 1)) notice = machine + " " + notice;
       if (notice && peer) notice = "其他机器读数已覆盖，" + notice;
-      return {update, owner, schedule, notice, peer, overdueReading};
+      return {update, owner, schedule, notice, peer, overdueReading, coversUse};
     });
   }
 
-  function quotaCycleStatus(update, accountObservedAt) {
+  function quotaCycleStatus({update, overdueReading, coversUse}, accountObservedAt) {
     if (update.disabled === null || update.eligibility_error) return "采集资格未核实，跳过";
     if (update.disabled) return "已停用，跳过";
     if (update.query_state === "paused") return update.eligible ? "在查询范围内，最近采集受暂停保护" : "本机采集受暂停保护";
@@ -3528,6 +3537,8 @@
       }
       if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(update.query_state)) return "在查询范围内，最近采集未取得新读数";
       if (update.query_state === "pending") return "已纳入本轮，待后续采集接续";
+      if (update.native && overdueReading) return "读数已超过采集周期";
+      if (coversUse && (update.usage_pending || pendingReason(update.update_reason))) return COVERED_USE_STATUS;
       if (update.native && !pendingReason(update.update_reason)) return "原生 Codex 按正常周期更新";
       if (update.fixed) return "按固定设置周期更新";
       if (update.update_reason === "running") return "任务运行中，按周期更新";
@@ -3536,6 +3547,7 @@
       if (update.usage_pending) return "使用后的读数待更新";
       return "已纳入正常周期更新";
     }
+    if (coversUse && update.usage_pending) return COVERED_USE_STATUS;
     if (update.usage_pending) return update.follow_used ? "使用后的读数待更新，本次未纳入" : "使用后的读数待更新，未开启按使用更新";
     if (update.usage_error) return "使用记录未核实";
     if (update.last_used_at || update.coverage_required_after) {
@@ -3543,7 +3555,7 @@
         stamp != null && !(Date.parse(stamp) <= Date.now()))) return "使用记录未核实";
       const sourceTime = Date.parse(update.observed_at) <= Date.now() ? update.observed_at : null;
       if (sourceTime && !usageAfterReading(update, sourceTime)) return "读数已覆盖最近使用";
-      if (accountObservedAt && !usageAfterReading(update, accountObservedAt)) return "账号读数已覆盖最近使用";
+      if (accountObservedAt && !usageAfterReading(update, accountObservedAt)) return COVERED_USE_STATUS;
       return AFTER_USE_NOTE;
     }
     return update.follow_used ? "未记录需要更新的新使用" : "未纳入本轮更新";
@@ -3620,18 +3632,19 @@
         item.className = "quota-history-note"; item.textContent = text;
         details.appendChild(item);
       };
-      for (const {update, owner, schedule, peer, overdueReading} of quotaUpdateCycles(account, observedAt)) {
-        addDetail(owner + " · " + quotaCycleStatus(update, observedAt));
+      for (const cycle of quotaUpdateCycles(account, observedAt)) {
+        const {update, owner, schedule, peer, overdueReading} = cycle;
+        const status = quotaCycleStatus(cycle, observedAt);
+        addDetail(owner + " · " + status);
         const facts = [owner];
-        if (overdueReading) facts.push("账号有效读数已超过采集周期");
-        if (pendingReason(update.update_reason)) facts.push(pendingReason(update.update_reason));
+        if (overdueReading && !update.native) facts.push("账号有效读数已超过采集周期");
         if (update.last_used_at) facts.push("最近使用 " + formatDate(update.last_used_at));
         if (update.coverage_required_after) facts.push("在此时间确认旧任务已退出 " + formatDate(update.coverage_required_after));
         if (update.observed_at) facts.push("该来源上次有效读数 " + formatDate(update.observed_at));
         else facts.push("该来源没有已核实的读数时间");
         if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
         if (update.skip_checked_at) facts.push("上次跳过的出口检查 " + formatDate(update.skip_checked_at));
-        if (peer) facts.push(`${account.reading_from} 的同账号读数已覆盖，本来源的查询状态单独核对`);
+        if (peer && status !== COVERED_USE_STATUS) facts.push(`${account.reading_from} 的同账号读数已覆盖，本来源的查询状态单独核对`);
         if (schedule) facts.push(schedule);
         if (update.interval_seconds > 0) facts.push("正常采集间隔 " + (update.interval_seconds % 60
           ? update.interval_seconds + " 秒" : update.interval_seconds / 60 + " 分钟"));
@@ -3643,7 +3656,7 @@
         else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
         else if (update.query_state === "paused") facts.push("在采集与诊断查看原机器当前暂停，再按恢复卡处理");
         else if (update.eligible) facts.push("轮到本账号时还需核对账号和出口");
-        else if (update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
+        else if (!cycle.coversUse && update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
         addDetail(facts.join("；") + "。");
         if (diagnostic) {
           const box = document.createElement("details");

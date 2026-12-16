@@ -10,9 +10,11 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent_monitor.contracts.usage import RateLimits
 from agent_monitor.quota.quota_messages import write_message
 from agent_monitor.snapshots import sync_process
 from agent_monitor import diagnostics
@@ -33,6 +35,52 @@ def _time(value):
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except (AttributeError, TypeError, ValueError, OverflowError):
         return 0
+
+
+# rate_limit_block publishes RateLimits with plan renamed to reading_plan.
+# Membership, credential metadata and the latest attempt have separate clocks.
+_CODEX_READING = tuple("reading_plan" if f.name == "plan" else f.name for f in fields(RateLimits))
+
+
+def _keep_native_reading(current, incoming, provider):
+    from agent_monitor.quota.quota_service import quota_time
+    before, after = quota_time(current, provider), quota_time(incoming, provider)
+    if before != after or provider != "codex":
+        return before > after
+    # A blocked check on an older Hub could preserve the observation but
+    # lose its permission fields. Prefer the intact copy only for that same
+    # member's identical active reading. Never extend a hold to another one.
+    if not current.get("account_id") or not current.get("account_label"):
+        return False
+    left = quota_applicability.observation(current.get("quota_observation"))
+    right = quota_applicability.observation(incoming.get("quota_observation"))
+    if not left or not right or left["source"] != "active_query" or right["source"] != "active_query":
+        return False
+    if not left["observed_at"] or left["observed_at"] != right["observed_at"]:
+        return False
+    windows = ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at")
+    access = ("codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type")
+    return (all(current.get(k) == incoming.get(k) for k in windows)
+            and any(current.get(k) is not None for k in access)
+            and all(incoming.get(k) is None for k in access))
+
+
+def _copy_native_reading(target, selected, provider):
+    """Copy one admitted observation, clearing facts absent from legacy readings."""
+    if provider != "codex":
+        for key in ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at",
+                    "updated_at", "quota_observation", "reset_credits"):
+            target[key] = selected.get(key)
+        return
+    for key in _CODEX_READING:
+        if key in selected:
+            target[key] = selected[key]
+        else:
+            target.pop(key, None)
+    if "reading_plan" in target or "credential_plan" in target:
+        target["account_plan"] = target.get("reading_plan") or target.get("credential_plan")
+    else:
+        target["account_plan"] = selected.get("account_plan")
 
 
 def _merge_query_result(base, incoming, provider, record_at, published_at):
@@ -365,21 +413,15 @@ class Manager:
                         for provider, incoming in payload["rate_limits"].items():
                             before = previous["rate_limits"][provider]
                             if provider == "codex":
-                                from agent_monitor.quota.quota_service import _merge_managed_accounts, quota_time
+                                from agent_monitor.quota.quota_service import _merge_managed_accounts
                                 incoming["managed_accounts"] = _merge_managed_accounts(before.get("managed_accounts"), incoming.get("managed_accounts", []))
                             identity = lambda b: quota_identity(provider, b.get("account_id"), b.get("account_label"))
                             if provider == "codex":
-                                keep_before = quota_time(before, provider) > quota_time(incoming, provider)
+                                keep_before = _keep_native_reading(before, incoming, provider)
                             else:
                                 keep_before = _time(before.get("updated_at")) > _time(incoming.get("updated_at"))
                             if identity(incoming) == identity(before) and keep_before:
-                                for field in ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at", "updated_at", "quota_observation", "reset_credits"):
-                                    incoming[field] = before.get(field)
-                                if provider == "codex":
-                                    # A legacy observation without a plan cannot
-                                    # inherit the discarded observation's plan.
-                                    incoming["reading_plan"] = before.get("reading_plan")
-                                    incoming["account_plan"] = incoming["reading_plan"] or incoming.get("credential_plan")
+                                _copy_native_reading(incoming, before, provider)
                     self.records[name] = {"ssh_host": by_name[name].ssh_host,
                                           "payload": payload if payload is not None else old.get("payload"),
                                           "attempted_at": datetime.now(timezone.utc).isoformat(),
@@ -547,14 +589,8 @@ class Manager:
                     provider_error = "登录账号已变化，等待统计同步确认"
                     published_state = None
                 else:
-                    from agent_monitor.quota.quota_service import quota_time
-                    if quota_time(incoming, provider) >= quota_time(base, provider):
-                        # Reading plan belongs to the selected observation; identity
-                        # stays with the admitted snapshot.
-                        for field in ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at", "updated_at", "quota_observation", "reset_credits"):
-                            base[field] = incoming.get(field)
-                        if provider == "codex" and "reading_plan" in incoming:
-                            base["reading_plan"] = incoming["reading_plan"]
+                    if not _keep_native_reading(base, incoming, provider):
+                        _copy_native_reading(base, incoming, provider)
                     if provider == "codex":
                         from agent_monitor.quota.quota_service import _with_credential_plan
                         metadata = incoming if payload_at >= _time(current.meta.get("generated_at")) else base

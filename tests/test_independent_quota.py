@@ -48,6 +48,75 @@ class IndependentQuotaTests(unittest.TestCase):
             self.assertEqual(result["codex"]["updated_at"], "2026-10-11T01:00:00Z")
         self.assertEqual(self.current.meta["rate_limits"]["codex"]["seven_day_pct"], 20)
 
+    def test_native_access_follows_the_observation_through_hub_merge_and_restart(self):
+        from agent_monitor.quota.quota_view import QuotaView
+
+        admission = SimpleNamespace(admitted=[self.current], config=SimpleNamespace(by_name={"mini": self.machine}))
+        snapshot = self.current.meta["rate_limits"]["codex"]
+        snapshot.update(quota_observation={"source": "active_query", "observed_at": self.block["updated_at"]},
+                        reading_plan="pro", credential_plan="team", codex_quota_available=True)
+        for prior, latest in ((True, False), (False, True), (True, True), (False, False), (False, None)):
+            with self.subTest(prior=prior, latest=latest):
+                path = self.path.with_name(f"{prior}-{latest}.json")
+                manager = quota_sync.Manager(path)
+                snapshot.update(ordinary_usage_allowed=prior, spend_control_reached=not prior,
+                                rate_limit_reached_type=None if prior else "usage_limit_reached")
+                response = self.payload()
+                reading = dict(response["rate_limits"]["codex"])
+                response["rate_limits"]["codex"] = reading
+                reading["quota_observation"] = {"source": "active_query", "observed_at": reading["updated_at"]}
+                if latest is not None:
+                    reading.update(codex_quota_available=True, ordinary_usage_allowed=latest,
+                                   spend_control_reached=False, reading_plan="plus")
+                self.run_query(manager, response)
+                for late_return in (False, True):
+                    if late_return:
+                        older = self.payload(refresh_error="timeout")
+                        older["rate_limits"]["codex"] = dict(snapshot, refresh_error="timeout")
+                        self.run_query(manager, older)
+                    loaded = quota_sync.Manager(path)
+                    with mock.patch("agent_monitor.quota.quota_view.hub.enabled", return_value=True):
+                        entry = QuotaView(mock.Mock(), loaded).live_from_admission(admission)["codex"]["accounts"][0]
+                    self.assertEqual(entry["updated_at"], reading["updated_at"])
+                    self.assertEqual(entry["seven_day_used_pct"], 80)
+                    self.assertIs(entry.get("quota_usage_denied"), None if latest is None else not latest)
+                    self.assertNotIn("spend_control_reached", entry)
+                    self.assertNotIn("rate_limit_reached_type", entry)
+                    self.assertEqual(entry.get("reading_plan"), reading.get("reading_plan"))
+                    self.assertIs(snapshot["ordinary_usage_allowed"], prior)
+
+    def test_same_active_observation_survives_legacy_blocked_cache_without_permissions(self):
+        # Older Hubs retained the windows on a blocked attempt but lost the access flags.
+        snapshot = self.current.meta["rate_limits"]["codex"]
+        snapshot.update(quota_observation={"source": "active_query", "observed_at": self.block["updated_at"]},
+                        codex_quota_available=True, spend_control_reached=True, ordinary_usage_allowed=False)
+        missing = dict(snapshot, query_state="blocked", refresh_error="blocked", codex_quota_available=None,
+                       spend_control_reached=None, ordinary_usage_allowed=None)
+        for first, second in ((missing, None), (snapshot, missing), (missing, snapshot)):
+            with self.subTest(first=first.get("query_state"), repeated=bool(second)):
+                self.path.unlink(missing_ok=True)
+                manager = quota_sync.Manager(self.path)
+                for block in (first, second):
+                    if block is not None:
+                        response = self.payload()
+                        response["rate_limits"]["codex"] = block.copy()
+                        self.run_query(manager, response)
+                loaded = quota_sync.Manager(self.path)
+                merged = loaded.merge(self.current, self.machine)["codex"]
+                self.assertIs(merged["spend_control_reached"], True)
+                self.assertIs(merged["ordinary_usage_allowed"], False)
+                if second is missing or second is None:
+                    self.assertEqual(merged["refresh_error"], "blocked")
+                if second is not None:
+                    self.assertIs(loaded.records["mini"]["payload"]["rate_limits"]["codex"]["spend_control_reached"], True)
+        for change in ({"seven_day_pct": 42}, {"seven_day_resets_at": 1800000000}):
+            self.path.unlink(missing_ok=True)
+            manager = quota_sync.Manager(self.path)
+            response = self.payload()
+            response["rate_limits"]["codex"] = dict(missing, **change)
+            self.run_query(manager, response)
+            self.assertIsNone(manager.merge(self.current, self.machine)["codex"].get("spend_control_reached"))
+
     def test_codex_newer_event_is_not_out_ranked_by_active_query_metadata(self):
         manager = quota_sync.Manager(self.path)
         self.current.meta["rate_limits"]["codex"]["quota_observation"] = {

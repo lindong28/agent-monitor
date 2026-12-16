@@ -880,6 +880,33 @@ const nativeUse=updateView({...native,follow_used:true,usage_pending:true,last_u
   update_reason:'after_use'},waitingRead);
 assert.equal(nativeUse.inline,'');
 assert.match(nativeUse.detail,/最近查询尝试/);
+const expiredNative=updateView({...native,observed_at:originalRead,attempted_at:originalRead});
+assert.match(expiredNative.inline,/读数已超过采集周期.*查看诊断/);
+assert.doesNotMatch(expiredNative.inline,/已到期|更新时间待核实/);
+assert.doesNotMatch(expiredNative.source,/原生 Codex 按正常周期更新/);
+assert.equal(updateView({...native,follow_used:true,eligible:false,update_reason:'native_idle'}).inline,'');
+const stillWaiting=updateView(recent,waitingRead);
+assert.equal(stillWaiting.source.split('有新使用，余量可能已变').length,2);
+const coveredUse=updateView(recent,{updated_at:selectedRead,reading_from:'beta',machines:['alpha','beta']},[otherOwner]);
+assert.match(coveredUse.source,/alpha .*账号读数已覆盖最近使用/);
+assert.doesNotMatch(coveredUse.source,/有新使用，余量可能已变|待正常周期更新/);
+assert.doesNotMatch(expiredNative.source,/原生 Codex · 原生 Codex/);
+const freshPeer={updated_at:selectedRead,reading_from:'beta',machines:['alpha','beta']};
+for (const eligible of [true,false]) {
+  const resolved=updateView({...recent,eligible,follow_used:false},freshPeer,[{...otherOwner,usage_error:'无法核实 beta'}]);
+  assert.match(resolved.source,/alpha .*账号读数已覆盖最近使用/);
+  assert.match(resolved.source,/无法核实 beta/);
+  assert.doesNotMatch(resolved.source,/有新使用，余量可能已变|使用后的读数待更新|自动刷新设置中/);
+}
+assert.doesNotMatch(coveredUse.source,/同账号读数已覆盖/);
+for (const [query_state,outcome] of [['failed','最近采集未取得新读数'],['pending','待后续采集接续']]) {
+  const coveredAttempt=updateView({...recent,query_state,last_used_at:'2026-10-16T11:57:00Z',
+    attempted_at:'2026-10-16T11:57:30Z'},freshPeer,[otherOwner]);
+  assert(coveredAttempt.source.includes(outcome));
+  assert.match(coveredAttempt.source,/beta 的同账号读数已覆盖/);
+}
+assert.match(updateView({...recent,last_used_at:'2026-10-16T11:58:00.000001Z'}, {updated_at:selectedRead}).source,/有新使用/);
+assert.match(updateView({...recent,query_state:'failed',attempted_at:'2026-10-16T11:59:00Z'}, {updated_at:selectedRead}).source,/最近采集未取得新读数/);
 assert.doesNotMatch(nativeUse.detail,/同机查询间隔/);
 for (const incomplete of [{attempted_at:null},{observed_at:null},{observed_at:originalRead},
     {observed_at:'2026-10-16T11:50:04'},{interval_seconds:null},{attempted_at:'2027-01-01T00:00:00Z'}]) {
