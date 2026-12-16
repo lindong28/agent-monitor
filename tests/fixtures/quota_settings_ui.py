@@ -126,7 +126,10 @@ def main():
                     last_used_at=(now - timedelta(minutes=5)).isoformat(), follow_used=True)
         rows.extend([sample('used', quota_updates=[used]),
                      sample('shared', machines=['reader', machine.name],
-                            quota_updates=[dict(used, profile='shared'), dict(skipped, eligible=False)]),
+                            quota_updates=[dict(used, profile='shared'),
+                                           dict(used, profile=None, native=True, update_reason='native_schedule',
+                                                follow_used=False, last_used_at=None, usage_pending=None),
+                                           dict(skipped, eligible=False)]),
                      sample('mixed', machines=['reader', machine.name],
                             quota_updates=[dict(used, profile='mixed'), dict(skipped, skip_checked_at=fresh)])])
         for row in rows:

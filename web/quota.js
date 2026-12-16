@@ -3443,10 +3443,11 @@
   // member on one machine. Native quota uses a separate, unpublished clock.
   function quotaUpdateCycles(account, observedAt) {
     const updates = account.quota_updates || [], now = Date.now();
+    const checkTime = stamp => typeof stamp === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(stamp) ? Date.parse(stamp) : NaN;
     const checks = new Map();
     for (const {machine, attempted_at, skip_checked_at} of updates) {
       const times = [attempted_at, skip_checked_at].filter(stamp => stamp != null)
-        .map(stamp => typeof stamp === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(stamp) ? Date.parse(stamp) : NaN);
+        .map(checkTime);
       checks.set(machine, Math.max(checks.get(machine) ?? 0, ...times));
     }
     const windows = QUOTA_COLUMNS.filter(spec => quotaUsage(account[spec.used]).known);
@@ -3480,8 +3481,15 @@
       const overdueReading = !update.native && update.profile && recurring && observedAt
         && Number.isFinite(span) && Date.parse(observedAt) + span <= now;
       const pending = !fresh && (overdueReading || used || reset || update.usage_pending || !observedAt || passed || update.coding_tasks > 0);
+      // A later use can make the balance provisional while the last
+      // native check is still current. Its exact next time is unpublished.
+      const nativeInCycle = update.native && state === "succeeded" && current && usesKnown
+        && [update.attempted_at, update.observed_at].every(stamp => {
+          const time = checkTime(stamp);
+          return time <= now && time + span > now;
+        });
       const schedule = dated ? `同机查询间隔${passed ? "已到期" : "未到期"}（${formatDate(due)}）`
-        : "本机下次查询时间未核实";
+        : nativeInCycle ? "" : "本机下次查询时间未核实";
       let notice = "";
       if (pause) notice = "仍暂停";
       else if (state === "paused") notice = "上次采集受暂停影响";
@@ -3494,7 +3502,7 @@
       // overdue balance is shown separately, even during the local interval.
       else if (state === "pending" && !fresh) notice = "本轮尚未查询";
       else if (pending && passed) notice = "已到期，未更新";
-      else if (pending && !dated) notice = "更新时间待核实";
+      else if (pending && !dated && !nativeInCycle) notice = "更新时间待核实";
       if (notice && machine && (pause || state === "paused" || checks.size > 1)) notice = machine + " " + notice;
       if (notice && peer) notice = "其他机器读数已覆盖，" + notice;
       return {update, owner, schedule, notice, peer, overdueReading};
@@ -3772,11 +3780,11 @@
         for (const {update, schedule, notice, overdueReading} of quotaUpdateCycles(account, observedAt)) {
           if (overdueReading) notices.add("读数已超过采集周期");
           if (notice) notices.add(notice);
-          if (!schedule) continue;
+          if (schedule == null) continue;
           const facts = [update.machine];
           if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
           if (update.skip_checked_at) facts.push("出口检查 " + formatDate(update.skip_checked_at));
-          facts.push(schedule);
+          if (schedule) facts.push(schedule);
           seen.add(facts.join(" · "));
         }
         seen.forEach(more);

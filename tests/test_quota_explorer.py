@@ -868,6 +868,25 @@ for (const siblings of [[],[otherOwner]]) {
   assert(waiting.detail.includes(ui.formatDate('2026-10-16T12:20:00Z')));
   assert.match(waiting.source,/同机查询间隔未到期/);
 }
+// The same member can appear as both native and managed on one machine.
+const native={...dueOwner,...recent,profile:null,native:true,follow_used:false,update_reason:'native_schedule',
+  usage_pending:null,last_used_at:null,observed_at:waitingRead.updated_at};
+const dual=updateView(recent,waitingRead,[native]);
+assert.equal(dual.inline,'');
+assert.match(dual.detail,/同机查询间隔未到期/);
+assert.match(dual.source,/原生 Codex 按正常周期更新/);
+assert.doesNotMatch(dual.detail+dual.source,/下次查询时间未核实/);
+const nativeUse=updateView({...native,follow_used:true,usage_pending:true,last_used_at:usageOwner.last_used_at,
+  update_reason:'after_use'},waitingRead);
+assert.equal(nativeUse.inline,'');
+assert.match(nativeUse.detail,/最近查询尝试/);
+assert.doesNotMatch(nativeUse.detail,/同机查询间隔/);
+for (const incomplete of [{attempted_at:null},{observed_at:null},{observed_at:originalRead},
+    {observed_at:'2026-10-16T11:50:04'},{interval_seconds:null},{attempted_at:'2027-01-01T00:00:00Z'}]) {
+  assert.match(updateView(recent,waitingRead,[{...native,...incomplete}]).inline,/更新时间待核实/);
+}
+assert.match(updateView({...recent,attempted_at:null},waitingRead).inline,/更新时间待核实/);
+assert.match(updateView(recent,waitingRead,[{...native,query_state:'failed',attempted_at:selectedRead}]).inline,/上次查询未完成/);
 assert.match(updateView({...recent,interval_seconds:300}).inline,/已到期.*未更新/);
 const shared=updateView({}, {}, [{...dueOwner,...recent,profile:'other',eligible:false}]);
 assert.equal(shared.inline,'');
