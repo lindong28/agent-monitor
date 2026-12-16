@@ -28,8 +28,14 @@
     async function load(force, background = false) {
       if (background && activeLoads) return;
       activeLoads += 1;
-      const generation = ++loadGeneration;
+      let generation = force === true ? loadGeneration : ++loadGeneration;
       try {
+        if (!validDates()) return;
+        if (force === true) {
+          const receipt = await AgentMonitor.api('/api/refresh', {ack:'1'});
+          if (receipt === undefined || !isCurrentLoad(generation)) return;
+          generation = ++loadGeneration;
+        }
         await loadView(force, generation);
       } catch (error) {
         if (isCurrentLoad(generation)) {
@@ -45,12 +51,7 @@
       }
     }
     async function loadView(force, generation) {
-      if (!validDates()) return;
       AgentMonitor.qs("#pivot-status").textContent = "加载中…";
-      if (force === true) {
-        await AgentMonitor.api('/api/refresh', {ack:'1'});
-        if (!isCurrentLoad(generation)) return;
-      }
       // Establish a generation boundary before queries can acquire a view.
       // Otherwise an old pivot can be paired with two already-new statuses.
       const before = await AgentMonitor.api("/api/sync-status");

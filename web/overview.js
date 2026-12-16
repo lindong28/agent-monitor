@@ -369,12 +369,14 @@
     async function loadOverview(force) {
       if (!pageCurrent()) return;
       loadAccountSnapshot();
-      const generation = ++overviewGeneration;
+      let generation = force === true ? overviewGeneration : ++overviewGeneration;
       const selectedRange = getRange();
       if (force === true) {
         try {
           const receipt = await api("/api/refresh", { ack: "1" });
+          if (receipt === undefined) return;
           if (!pageCurrent() || generation !== overviewGeneration) return;
+          generation = ++overviewGeneration;
           observeRefresh(receipt, generation, selectedRange).catch((error) => {
             if (pageCurrent() && generation === overviewGeneration) showOverviewLoadError(error);
           });

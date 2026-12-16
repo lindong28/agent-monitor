@@ -18,7 +18,7 @@ function node() {
     setAttribute(k,v){this.attrs[k]=v;},addEventListener(k,fn){(this.listeners[k]??=[]).push(fn);},checkValidity(){return true;}};
 }
 const filters=['#filter-machine','#filter-agent','#filter-project','#filter-model','#filter-cost-status'];
-const nodes=Object.fromEntries(['#range','#session-start','#session-end','#session-dates','#sessions-body','#session-count','#page-status',...filters].map(k=>[k,node()]));
+const nodes=Object.fromEntries(['#refresh','#range','#session-start','#session-end','#session-dates','#sessions-body','#session-count','#page-status',...filters].map(k=>[k,node()]));
 nodes['#range'].value='30d';
 const location=new URL('http://fixture.test/sessions');
 let pending=null, delay=false, fail=false, tokens=10;
@@ -28,6 +28,7 @@ const context={URL,URLSearchParams,console,Date,Intl,AbortController,setTimeout,
  document:{readyState:'loading',querySelector:k=>nodes[k]||null,querySelectorAll:()=>[],addEventListener(){},createElement:node,createTextNode:text=>({textContent:text})},
  window:{location,history:{replaceState(_,__,url){location.href=new URL(url,location).href;}},addEventListener(){},setInterval(fn,ms){timers.push({fn,ms});return timers.length;}},
  fetch:async url=>{
+   if(String(url).includes('/api/refresh'))return {ok:true,json:async()=>undefined};
    if(!String(url).includes('/api/sessions'))return {ok:true,json:async()=>({machines:[],syncing:false})};
    if(fail)throw new Error('fixture unavailable');
    if(delay)return new Promise(resolve=>{pending=()=>resolve(response());});
@@ -51,6 +52,8 @@ const context={URL,URLSearchParams,console,Date,Intl,AbortController,setTimeout,
  delay=true;nodes['#filter-model'].value='M';nodes['#filter-model'].listeners.change[0]();
  assert.equal(visible().length,0,'explicit filter change still shows loading');
  await new Promise(resolve=>setImmediate(resolve));
+ // The preview can be cancelled before the selected filter finishes loading.
+ await nodes['#refresh'].listeners.click[0]();
  pending();await new Promise(resolve=>setImmediate(resolve));
  assert.equal(visible().length,1);
 })().catch(e=>{console.error(e);process.exitCode=1;});

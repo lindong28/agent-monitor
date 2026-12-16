@@ -812,6 +812,12 @@ try {
     assert.match(await read("document.querySelector('#quota-source-details').innerText"),/同机查询间隔未到期/);
     await bt('open',url);
     await until('return to overview',()=>read("document.body.innerText.includes('waiting@example.test')"));
+    const beforeCancel=await visible('shared');
+    await click('#refresh',"document.querySelector('dialog[open] button:not(.btn-primary)')");
+    await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]') && !document.querySelector('#refresh').disabled");
+    assert.equal(await read("!!document.querySelector('#overview-load-error')"),false,'cancellation is not a failure');
+    assert.equal(await visible('shared'),beforeCancel);
+    assert.equal((await stats()).refreshes,0);
     const waiting=await visible('waiting');
     assert.match(waiting,/读数已超过采集周期/);
     assert.match(waiting,/出口检查后已跳过/);
@@ -874,6 +880,20 @@ try {
       return title.contains(document.elementFromPoint(rect.left+8,rect.top+2)) && rect.bottom<=innerHeight;
     })()`));
     await bt('set','viewport','1440','1000');
+    for (const [page, selector, ready] of [
+      ['/sessions?range=30d&q=fixture', '#sessions-body', "document.querySelector('.session-row') && !document.querySelector('#session-search').disabled"],
+      ['/explore?range=7d', '#pivot-status', "document.querySelector('#pivot-status')?.textContent.includes('无记录')"],
+    ]) {
+      await bt('open',new URL(page,url).href);
+      await until('loaded before cancellation',()=>read(ready));
+      const currentView=()=>read(`[location.search,document.querySelector('${selector}').innerText]`);
+      const initial=await currentView();
+      await click('#refresh',"document.querySelector('dialog[open] button:not(.btn-primary)')");
+      await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]') && !document.querySelector('#refresh').disabled");
+      assert(await read("Boolean("+ready+")"));
+      assert.deepEqual(await currentView(),initial);
+      assert.equal((await stats()).refreshes,0);
+    }
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);
     console.log('PASS: CN and unknown automatic skips, retained quota and local statistics, next-cycle guidance and independent check time; no provider execution.');
   } else if (args['quota-settings-only']) {

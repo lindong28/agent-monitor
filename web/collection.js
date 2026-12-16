@@ -23,7 +23,10 @@
         : issues.some(issue => issue.key === "empty") ? "更新已结束，未取得机器记录"
         : attention.size ? "更新已结束，部分机器需关注"
         : automatic.length ? "更新已结束，统计可能不完整，等待自动复查" : "更新已结束";
-      if (!status.syncing && !status.polling_error) delete refreshStatus.dataset.pending;
+      if (!status.syncing && !status.polling_error) {
+        if (status.completed_at) refreshStatus.textContent = formatDate(status.completed_at) + " · " + refreshStatus.textContent;
+        delete refreshStatus.dataset.pending;
+      }
     }
     renderSpendCoverage(status.machines || []);
     const coverageElement = qs("#sync-coverage");
@@ -324,7 +327,10 @@
     // still be running when the reader is on another.
     const current = pageScope();
     const initial = await api("/api/refresh");
-    if (!current()) return initial;
+    if (initial === undefined) return null;
+    if (!current() || (options?.isCurrent && !options.isCurrent())) return initial;
+    // A cancelled preview must not invalidate a read already in flight.
+    options?.onAccepted?.();
     const status = await waitForSyncTerminal(initial, options);
     if (status.polling_error) throw new Error(status.polling_error);
     return status;

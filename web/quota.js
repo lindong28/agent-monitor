@@ -373,6 +373,7 @@
       else {
         if (reportRestriction(row)) notes.push("使用受限");
         if (usedAfterReading) notes.push("使用后的余量待更新");
+        else if (row.quota_updates?.some(update => update.usage_error && update.disabled !== true)) notes.push("使用记录未核实");
       }
     }
     return notes.join(" · ");

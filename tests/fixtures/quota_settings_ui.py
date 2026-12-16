@@ -49,7 +49,7 @@ def main():
         (folder / 'codex/auth.json').write_text(json.dumps({'tokens': {'account_id': 'workspace',
             'id_token': 'fixture.' + claim + '.fixture', 'access_token': 'fixture', 'refresh_token': 'fixture'}}))
     profile('alpha'); profile('beta')
-    counts = {'previews': 0, 'writes': 0, 'provider_requests': 0}
+    counts = {'previews': 0, 'writes': 0, 'provider_requests': 0, 'refreshes': 0}
     if args.paused_recovery:
         from agent_monitor.accounts.upstream_controls import Controls
         from parsers.accounts import Account
@@ -184,6 +184,13 @@ def main():
             path = urlsplit(self.path).path
             values = {'/api/overview': overview, '/api/collection': overview, '/api/cost-diagnostics': {'groups': []}, '/api/timezone': {'timezone': 'UTC'},
                       '/api/sync-status': sync, '/api/codex-accounts': {'accounts': []}, '/fixture/stats': counts}
+            if args.automatic_egress:
+                stamp = '2026-10-19T01:00:00Z'
+                values['/api/sessions'] = {'sessions': [dict(session_id='fixture', agent_id='codex', project='repo',
+                    machine=machine.name, model='M', started_at=stamp, ended_at=stamp, tokens=10,
+                    usage_events=1, cost_usd=None, estimated=True)], 'filters': {}}
+                values['/api/pivot-filters'] = {}
+                values['/api/pivot'] = {'dimensions': ['day'], 'rows': []}
             if path in values:
                 return self._send_json(values[path], send_body=send_body)
             if path.startswith('/web/vendor/'):
@@ -194,6 +201,10 @@ def main():
                 return
             return super()._handle_request(send_body=send_body)
         def do_POST(self):
+            if urlsplit(self.path).path == '/api/refresh':
+                counts['refreshes'] += 1
+                self.send_error(403)
+                return
             if self.path == '/fixture/stop':
                 self._send_json({'ok': True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()

@@ -301,7 +301,7 @@
       const approval = await previewUpstream(null, {
         approval_action: "refresh", approval_scope: ["statistics"], approval_expected: null,
       });
-      if (!approval) throw new Error("已取消刷新；未发出上游请求。");
+      if (!approval) return; // Cancelled before submission. No refresh receipt.
       query = Object.assign({}, query, { ack: "1", approval });
     }
     const url = new URL(path, window.location.origin);

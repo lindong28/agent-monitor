@@ -938,6 +938,7 @@ for (const [change, expected, absent] of [
   [{quota_updates:[{...usageOwner,last_used_at:'2026-10-16T11:59:00Z'}]},'使用后的余量待更新','均有余量'],
   [{quota_updates:[{...usageOwner,coverage_required_after:'2026-10-16T11:59:00Z'}]},'使用后的余量待更新','均有余量'],
   [{quota_updates:[{...usageOwner,coding_tasks:1}]},'','余量可能已变化'],
+  [{quota_updates:[{...usageOwner,usage_error:'fixture',last_used_at:null}]},'使用记录未核实','使用后的余量待更新'],
   [{account_label:null},'当前配额待核实','均有余量'],
   [{quota_observation:null},'当前配额待核实','均有余量'],
   [{updated_at:'2026-10-17T11:58:00Z'},'当前配额待核实','均有余量'],

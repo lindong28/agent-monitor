@@ -87,7 +87,7 @@
     let hasLoaded = false;
     async function load(force, background = false) {
       if (background && activeLoads) return;
-      const generation = ++sessionsGeneration;
+      let generation = force === true ? sessionsGeneration : ++sessionsGeneration;
       const start = qs("#session-start"), end = qs("#session-end");
       const dateError = getRange() !== "custom" ? ""
         : !start.value || !end.value ? "请选择起始和终止日期。"
@@ -99,15 +99,19 @@
         return;
       }
       activeLoads += 1;
-      if (!background || !hasLoaded || sessionsView.status !== "ready") {
+      if (force !== true && (!background || !hasLoaded || sessionsView.status !== "ready")) {
         sessionsView.status = "loading";
         renderSessionState("loading");
       }
       try {
-        if (force === true) await refreshStatistics({
-          isCurrent: () => pageCurrent() && generation === sessionsGeneration,
-          onProgress: () => readData(true),
-        });
+        if (force === true) {
+          const receipt = await refreshStatistics({
+            isCurrent: () => pageCurrent() && generation === sessionsGeneration,
+            onAccepted: () => { generation = ++sessionsGeneration; },
+            onProgress: () => readData(true),
+          });
+          if (receipt === null) return;
+        }
         if (!pageCurrent() || generation !== sessionsGeneration) return;
         await readData(background);
         if (!pageCurrent() || generation !== sessionsGeneration) return;
@@ -553,11 +557,17 @@
     async function load(force = false, background = false) {
       if (background && activeLoads) return;
       activeLoads++;
-      const ticket = ++generation;
+      let ticket = force === true ? generation : ++generation;
       const content = qs("#session-detail-content");
-      if (!background) content.innerHTML = '<p class="panel status-line" role="status">正在读取会话…</p>';
+      if (!background && force !== true) content.innerHTML = '<p class="panel status-line" role="status">正在读取会话…</p>';
       try {
-        if (force === true) await refreshStatistics({isCurrent: () => current() && ticket === generation});
+        if (force === true) {
+          const receipt = await refreshStatistics({
+            isCurrent: () => current() && ticket === generation,
+            onAccepted: () => { ticket = ++generation; },
+          });
+          if (receipt === null) return;
+        }
         if (!current() || ticket !== generation) return;
         const detailQuery = Object.fromEntries(params());
         delete detailQuery.q; // Page-only search state; Hub API keeps its strict contract.
