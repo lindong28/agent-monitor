@@ -452,7 +452,7 @@ async function run() {
   lateOverview.restore();
   lateOverview.release({...env.overview, sync: {polling_error: 'departed overview', machines: []}});
   await loadingOverview;
-  assert.equal(ui.qs('#sync-summary').textContent, '使用已采集数据 · 自动更新');
+  assert.equal(ui.qs('#sync-summary').textContent, '未取得机器记录');
   assert.equal(ui.qs('#today-cost'), null);
   const lateCollection = hold('/api/collection');
   const loadingCollection = ui.renderRoute(new URL('/collection?range=30d', env.window.location), {push: true});

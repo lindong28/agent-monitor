@@ -874,6 +874,8 @@
     renderedRoute = routeKey(
       new URL(next, window.location.origin || "http://localhost"),
     );
+    // Filter writers also replace the URL directly, after the range changes.
+    if (window.location.pathname !== "/") updateSyncOverviewLink();
   }
 
   function clientRouteFor(url) {

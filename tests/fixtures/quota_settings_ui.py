@@ -121,6 +121,14 @@ def main():
                        attempted_at=stale, skip_checked_at=fresh, reason='本轮出口检查已失效')
         rows.append(sample('waiting', stale, machines=[machine.name], reading_from=machine.name,
                            quota_updates=[waiting]))
+        used = dict(skipped, machine='reader', profile='used', observed_at=fresh, attempted_at=fresh,
+                    query_state='succeeded', update_reason='after_use', usage_pending=True,
+                    last_used_at=(now - timedelta(minutes=5)).isoformat(), follow_used=True)
+        rows.extend([sample('used', quota_updates=[used]),
+                     sample('shared', machines=['reader', machine.name],
+                            quota_updates=[dict(used, profile='shared'), dict(skipped, eligible=False)]),
+                     sample('mixed', machines=['reader', machine.name],
+                            quota_updates=[dict(used, profile='mixed'), dict(skipped, skip_checked_at=fresh)])])
         for row in rows:
             row['operator_disabled'] = False
         overview['rate_limits']['codex']['refresh_errors'] = [

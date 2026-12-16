@@ -3485,9 +3485,11 @@
         notice = update.skip_checked_at ? "出口检查后已跳过" : "上次查询已跳过";
       } else if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(state)
           && !(compareQuotaTimes(observedAt, update.attempted_at) > 0)) notice = "上次查询未完成";
-      else if (state === "pending") notice = "本轮尚未查询";
-      else if (pending && dated) notice = passed ? "已到期，未更新" : "查询未到期";
-      else if (pending) notice = "更新时间待核实";
+      // A routine wait belongs in the time disclosure. A use, reset or
+      // overdue balance is shown separately, even during the local interval.
+      else if (state === "pending" && !fresh) notice = "本轮尚未查询";
+      else if (pending && passed) notice = "已到期，未更新";
+      else if (pending && !dated) notice = "更新时间待核实";
       if (notice && machine && (pause || state === "paused" || checks.size > 1)) notice = machine + " " + notice;
       if (notice && peer) notice = "其他机器读数已覆盖，" + notice;
       return {update, owner, schedule, notice, peer, overdueReading};

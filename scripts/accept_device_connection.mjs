@@ -797,6 +797,21 @@ try {
     assert.match(await visible('restricted'), /使用受限/);
     assert.match(await visible('idle'), /65%/);
     assert.match(await visible('later'), /使用后的余量待更新/);
+    for (const name of ['used','shared']) {
+      const balance=await visible(name);
+      assert.match(balance,/使用后的余量待更新/);
+      assert.doesNotMatch(balance,/未到期|查看诊断/);
+    }
+    const mixed=await visible('mixed');
+    assert.match(mixed,/fixture-machine 出口检查后已跳过.*查看诊断/);
+    assert.doesNotMatch(mixed,/未到期/);
+    const time=row('shared')+' .quota-observation-details';
+    await click(time+' > summary',`document.querySelector('${time}').open`);
+    assert.match(await visible('shared'),/同机查询间隔未到期/);
+    await click(time+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('shared@example.test')");
+    assert.match(await read("document.querySelector('#quota-source-details').innerText"),/同机查询间隔未到期/);
+    await bt('open',url);
+    await until('return to overview',()=>read("document.body.innerText.includes('waiting@example.test')"));
     const waiting=await visible('waiting');
     assert.match(waiting,/读数已超过采集周期/);
     assert.match(waiting,/出口检查后已跳过/);

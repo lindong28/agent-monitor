@@ -860,11 +860,28 @@ assert.match(overdue.detail,/最近查询尝试/);
 assert(overdue.detail.includes(ui.formatDate(dueOwner.attempted_at)));
 assert.equal(overdue.summary,ui.quotaObservationAge(originalRead));
 const recent={attempted_at:'2026-10-16T11:50:00Z'};
-assert.match(updateView(recent).inline,/未到期/);
+const waitingRead={updated_at:'2026-10-16T11:50:04Z'};
+for (const siblings of [[],[otherOwner]]) {
+  const waiting=updateView(recent,waitingRead,siblings);
+  assert.equal(waiting.inline,'');
+  assert.match(waiting.detail,/同机查询间隔未到期/);
+  assert(waiting.detail.includes(ui.formatDate('2026-10-16T12:20:00Z')));
+  assert.match(waiting.source,/同机查询间隔未到期/);
+}
 assert.match(updateView({...recent,interval_seconds:300}).inline,/已到期.*未更新/);
-assert.match(updateView({}, {}, [{...dueOwner,...recent,profile:'other',eligible:false}]).inline,/未到期/);
+const shared=updateView({}, {}, [{...dueOwner,...recent,profile:'other',eligible:false}]);
+assert.equal(shared.inline,'');
+assert.match(shared.detail,/同机查询间隔未到期/);
 const mixed=updateView({}, {machines:['alpha','beta']}, [{...dueOwner,...recent,machine:'beta'}]);
-assert.match(mixed.inline,/alpha 已到期.*beta 查询未到期/);
+assert.match(mixed.inline,/alpha 已到期.*查看诊断/);
+assert.doesNotMatch(mixed.inline,/beta|未到期/);
+assert.match(mixed.detail,/beta.*同机查询间隔未到期/);
+assert.match(updateView({...recent,query_state:'failed'}, {updated_at:'2026-10-16T11:48:00Z'}).inline,/上次查询未完成/);
+assert.equal(updateView({...recent,query_state:'failed'}, {updated_at:selectedRead}).inline,'');
+assert.match(updateView({query_state:'pending'}).inline,/本轮尚未查询/);
+const coveredBatch=updateView({query_state:'pending'}, {updated_at:selectedRead,machines:['alpha','beta'],reading_from:'beta'});
+assert.equal(coveredBatch.inline,'');
+assert.match(coveredBatch.source,/待后续采集接续/);
 assert.doesNotMatch(updateView({usage_pending:false,update_reason:'running',coding_tasks:1},
   {updated_at:selectedRead}).inline,/已到期|未到期/);
 assert.match(updateView({update_reason:'window_reset',last_used_at:'2026-10-16T10:00:00Z'},

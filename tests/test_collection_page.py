@@ -175,10 +175,16 @@ const sync = {machines:[
   machine("m2",{scan_complete:false,source_error_count:1,source_error_counts:{child_counter_baseline:1}}),
   machine("m3",{}),
 ]};
-let groups=[], reload;
+let groups=[], reload, hold, costReads=0, fail=false;
 const page = require("./web/collection.js")({
   platform,qs:id=>nodes[id],qsa:()=>[],getRange:()=>"30d",params:()=>new URLSearchParams(),
-  api:async path=>path==="/api/collection" ? {sync,rate_limits:{}} : {groups},
+  api:async path=>{
+    if (path==="/api/collection") return {sync,rate_limits:{}};
+    ++costReads;
+    if (fail) throw Error("read failure");
+    if (hold) return new Promise(resolve=>{hold=resolve;});
+    return {groups};
+  },
   bindShell(fn){reload=fn;},pageScope:()=>()=>true,watchPageData(){},
   renderQuotaMachineRecords(){},renderQuotaSignedOut(){},
   integer:String,escapeHtml:String,agentLabel:String,formatDate:String,
@@ -199,6 +205,41 @@ const keys = ()=>nodes["#collection-impact"].children.map(row=>row.children[0].d
   groups = [];
   await nodes["#reload-cost-diagnostics"].click();
   assert.deepEqual(keys(),[]);
+  const prior=costReads;
+  await reload();
+  assert.equal(costReads,prior);
+  const source=sync.machines[0];
+  source.generation_id="G2";
+  groups=[{machine:"m1",agent:"codex",model:"fixture",reason:"unknown_model",entries:1}];
+  await reload();
+  assert.deepEqual(keys(),["unpriced"]);
+  hold=true;
+  const earlier=nodes["#reload-cost-diagnostics"].click();
+  const finish=hold;
+  hold=false;
+  source.generation_id="G3";
+  groups=[];
+  await reload();
+  finish({groups:[{entries:1}]});
+  await earlier;
+  assert.deepEqual(keys(),[]);
+  source.generation_id="G4";
+  fail=true;
+  await reload();
+  assert.deepEqual(keys(),["cost-error"]);
+  assert(nodes["#cost-diagnostics-table"].hidden);
+  fail=false;
+  await nodes["#reload-cost-diagnostics"].click();
+  assert.deepEqual(keys(),[]);
+  source.last_attempt_outcome="collector_busy";
+  source.stale=true;
+  await reload();
+  assert.equal(nodes["#collection-headline"].dataset.tone,"pending");
+  assert.match(nodes["#collection-headline"].textContent,/等自动复查/);
+  source.availability="unreachable";
+  await reload();
+  assert.equal(nodes["#collection-headline"].dataset.tone,"warn");
+  assert(keys().includes("failed"));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)

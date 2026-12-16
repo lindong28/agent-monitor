@@ -14,7 +14,7 @@ appendChild(v){this.children.push(v);return v;},setAttribute(k,v){this.attrs[k]=
 addEventListener(k,v){this.listeners[k]=v;},focus(){},querySelector(){return this.children[0]?.children[0];},querySelectorAll(){return this.children.filter(c=>c.className==='date-group');}};}
 const ids=['#sessions-body','#session-list-panel','#clear-session-filters','#sort','#session-count','#page-status','#page-status-top','#page-prev','#page-next','#page-prev-top','#page-next-top'];
 const nodes=Object.fromEntries(ids.map(id=>[id,node()]));nodes['#sort'].value='time';
-global.document={readyState:'loading',addEventListener(){},querySelector(s){return nodes[s]||null;},createElement(){return node();}};
+global.document={readyState:'loading',addEventListener(){},querySelectorAll(){return [];},querySelector(s){return nodes[s]||null;},createElement(){return node();}};
 global.window={location:{origin:'http://fixture.test',pathname:'/sessions',search:'?range=30d&page=9'},history:{replaceState(a,b,next){window.location.search=new URL(next,window.location.origin).search;}}};
 require("./web/app.js")();
 const ui=window.AgentMonitor, state=ui.sessionsView;

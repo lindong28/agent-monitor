@@ -622,6 +622,26 @@ assert.match(nodes['#sync-summary'].textContent,/统计可能不完整/);
 assert(partial.includes(stamp));
 assert.match(partial,/agent-monitor rollup --check/);
 assert.match(nodes['#sync-summary'].textContent,/1 台源扫描不完整/);
+const automatic={...base,statistics:{...base.statistics,source_error_count:1,source_error_counts:{unresolved_ancestor:1}}};
+render(automatic);
+assert.match(nodes['#refresh-status'].textContent,/可能不完整/);
+assert.doesNotMatch(nodes['#refresh-status'].textContent,/需关注/);
+for (const admitted of [false,true]){
+  const busy=render({...base,admitted,stale:true,statistics:{scan_complete:true},last_attempt_outcome:'collector_busy'});
+  assert.doesNotMatch(nodes['#refresh-status'].textContent,/需关注/);
+  assert.doesNotMatch(busy,/检查这台机器的接入配置|返回业务页更新/);
+  assert.match(nodes['#sync-summary'].textContent,/等待|重试/);
+}
+for (const [change,reason] of [
+  [{exclusion_reason:'digest',last_attempt_outcome:'collector_busy'},'数据版本摘要不一致'],
+  [{exclusion_reason:'source_host_identity_collision',statistics_syncing:true,syncing:true},'来源机器身份冲突'],
+]){
+  const rejected=render({...base,admitted:false,availability:null,generated_at:null,statistics:null,...change});
+  assert(rejected.includes(reason));
+  assert.doesNotMatch(rejected,/等待首份快照/);
+  assert.match(nodes['#refresh-status'].textContent,/需关注/);
+}
+render(base);
 assert.match(partial,/340 条源诊断 · 原机核对/);
 assert.match(nodes['#refresh-status'].textContent,/部分机器需关注/);
 assert.match(partial,/尚未提供原因分类/);
@@ -682,8 +702,22 @@ assert.equal(target.searchParams.get("start"), "2026-10-01");
 window.location.search = "?range=7d";
 window.AgentMonitor.updateSyncOverviewLink();
 assert.equal(new URL(link.href, window.location.origin).searchParams.get("return"), "/sessions?range=7d");
+window.history = {replaceState(a,b,path){
+  window.location = new URL(path, window.location.origin);
+}};
+for (const query of ["&machine=m1&agent=codex&model=a%2Fb&project=p", "&machine=m2", ""]) {
+  const route = "/explore?range=7d" + query;
+  window.AgentMonitor.replaceCurrentUrl(route);
+  const linked = new URL(link.href, window.location.origin);
+  assert.equal(linked.searchParams.get("return"), route);
+  linked.searchParams.delete("return");
+  assert.equal(linked.search, "?range=7d" + query);
+}
+window.location = {origin:"http://example.test",pathname:"/explore",search:"?range=7d",hash:""};
+window.AgentMonitor.renderSyncStatus({machines:[{name:"outside",admitted:false}]});
+assert.match(nodes["#spend-coverage"].textContent,/outside 未计入合计/);
 window.location.pathname = "/collection";
-const healthy = {name: "healthy", admitted: true, availability: "reachable", statistics: {usage_quality_counts: {observed: 12, incomplete: 0, unknown: 0}}};
+const healthy = {name: "healthy", admitted: true, availability: "reachable", statistics: {scan_complete: true, usage_quality_counts: {observed: 12, incomplete: 0, unknown: 0}}};
 const failed = {...healthy, name: "failed", availability: "unreachable", generated_at: "2026-10-12T00:00:00Z"};
 window.AgentMonitor.renderSyncStatus({coverage: {admitted: 2, declared: 2}, machines: [healthy, failed]});
 assert.equal(nodes["#sync-coverage"].textContent, "机器快照可读：2/2 台");
@@ -1387,9 +1421,9 @@ process.stdout.write(JSON.stringify({ shown, staleOnly, healthy }));
         self.assertFalse(payload["staleOnly"]["hidden"])
         self.assertIn("node-c", payload["staleOnly"]["text"])
         self.assertNotIn("失败", payload["staleOnly"]["text"])
-        # Only admitted machines are missing from a total; an excluded one never
-        # contributed, and the coverage count already says so.
-        self.assertNotIn("node-a", payload["shown"]["text"])
+        # Overview has no machine coverage count. An excluded source did
+        # not contribute at all, unlike a stale admitted source.
+        self.assertIn("node-a 未计入合计", payload["shown"]["text"])
         self.assertNotIn("node-c", payload["shown"]["text"])
         self.assertTrue(payload["healthy"]["hidden"])
         self.assertEqual(payload["healthy"]["text"], "")
