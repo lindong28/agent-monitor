@@ -279,6 +279,17 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([self.calls(pid) for pid in ids], [1, 1])
         self.assertEqual([self.calls(pid, "account/rateLimits/read") for pid in ids], [3, 3])
 
+    def test_confirmed_continuation_requires_fresh_permission_for_each_pending_member(self):
+        ids = [self.add(i, scenario) for i, scenario in enumerate(("success", "quota_denied", "quota_allowed"))]
+        ca.write_record(self.manager.root / "batch.json", {"id": "original", "created_at": ca.now(), "profile_ids": ids})
+        self.manager.retry_batch("original", confirmed_ids=set(ids))
+        result = self.wait()
+        self.assertEqual([self.calls(pid) for pid in ids], [0, 0, 1])
+        self.assertEqual([row["operation"]["message_status"] for row in result["batch"]["items"]],
+                         ["not_sent", "not_sent", "succeeded"])
+        self.assertFalse(result["upstream_pause"])
+        self.assertEqual(result["batch"]["id"], "original")
+
     def test_preflight_route_change_keeps_batch_for_same_device_after_two_reconnections(self):
         ids = [self.add(i, "quota_allowed") for i in range(2)]
         routes = {host: "DIRECT" for host in ca.client_network.PREVIEW_ORIGINS}

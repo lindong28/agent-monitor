@@ -101,6 +101,12 @@ class AccountActionsTests(unittest.TestCase):
                 self.assertEqual(calls.count("turn/start"), sends)
                 self.assertEqual("quota" in result.get("restrictions", {}), scenario == "quota_denied")
                 self.assertEqual(result["operation"]["message_status"], "succeeded" if sends else "not_sent")
+                if sends:
+                    self.assertFalse(result["quota_clearance"]["needs_recheck"])
+                    self.scenario = "success"
+                    next_batch = self.manager.start_batch(None, [account["id"]])
+                    self.assertTrue(next_batch["batch"])
+                    self.assertEqual(self.wait(account["id"])["operation"]["message_status"], "succeeded")
 
     def test_expired_quota_hold_rechecks_before_sending(self):
         for index, scenario in enumerate(("quota_allowed", "quota_denied", "prequota_failure", "success")):

@@ -285,6 +285,8 @@ def incident_findings(current, report, previous=None):
                 flag("trigger_outside_overview", origin)
             if current["action"] == "send" and origin["message"] == "succeeded" and origin["quota"] == "failed":
                 flag("post_send_read_pending", origin)
+            if current["action"] == "send" and origin.get("pre_send_quota"):
+                flag("pre_send_read_pending", origin)
 
     by_member = {row["member"]: row for row in items}
     if None in by_member or len(by_member) != len(items):
@@ -321,15 +323,24 @@ def incident_findings(current, report, previous=None):
             if previous["action"] or previous["operation"]:
                 sent = previous["action"] == "send"
                 item = recovery.get("result") or {}
-                if sent and any(row["operation"] == previous["operation"] for row in previous["items"]):
-                    item = by_member.get(old.get("member")) or {}
+                in_original_batch = sent and any(row["operation"] == previous["operation"]
+                                                 and row["member"] == old.get("member") for row in previous["items"])
+                current_member = by_member.get(old.get("member")) or {}
+                preflight = (in_original_batch and old.get("message") == "not_sent" and old.get("quota") == "not_read"
+                             and old.get("stage") == "failed" and previous["batch"] == current["batch"])
+                if in_original_batch and (not preflight or current_member.get("operation") == previous["operation"]):
+                    item = current_member
+                if preflight:
+                    outcome = (item.get("stage") == "interrupted" and item.get("message") == "not_sent"
+                               and (old.get("pre_send_quota") or (recovery.get("result") or {}).get("pre_send_quota")))
+                else:
+                    outcome = (item.get("stage") == "succeeded" and item.get("message") == old.get("message")
+                               and ((sent and old.get("message") == "succeeded" and old.get("quota") == "failed")
+                                    or (previous["action"] == "quota" and old.get("message") == "not_sent")))
                 matched = (matched and old.get("operation") and old["operation"] == previous["operation"]
                            and old.get("member") and old["member"] == item.get("member")
-                           and item["operation"] == old["operation"] and item["quota"] == "observed"
-                           and item["recovered"] == previous["pause"] and item["observed_at"]
-                           and item["stage"] == "succeeded" and item["message"] == old["message"]
-                           and ((sent and old["message"] == "succeeded" and old["quota"] == "failed")
-                                or (previous["action"] == "quota" and old["message"] == "not_sent")))
+                           and item.get("operation") == old["operation"] and item.get("quota") == "observed"
+                           and item.get("recovered") == previous["pause"] and item.get("observed_at") and outcome)
             if not matched:
                 flag("original_recovery_unverified", old)
     return findings

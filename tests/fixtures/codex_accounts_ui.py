@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 from types import SimpleNamespace
 from unittest import mock
 
@@ -26,6 +27,7 @@ def main():
     parser.add_argument("--post-send", action="store_true")
     parser.add_argument("--send-recovery", action="store_true",
                         help="Start with an interrupted send batch, its original device disconnected, and a separate quota hold.")
+    parser.add_argument("--facade", action="store_true", help="Open the browser on a client that forwards actions to the owner.")
     args = parser.parse_args()
     from recovery_network_ui import account_page, loopback_only  # also installs the provider-root guard
     sys.addaudithook(loopback_only)
@@ -132,6 +134,7 @@ def main():
         server.sync.load_machine_config = lambda: SimpleNamespace(by_name={machine.name: machine}, self_machine=machine)
         from agent_monitor import hub_config
         from agent_monitor.runtime import hub
+        hub_config.local_machine = lambda: machine.name
         hub.enabled = lambda: False
         hub.is_hub = hub_config.is_hub = lambda: True
 
@@ -178,12 +181,22 @@ def main():
         server.QUOTA_VIEW.action_catalog = lambda: [{"account_state": "known", "account_label": a["email"],
             "account_id": a["account_id"]} for a in manager.list()["accounts"]]
         html = account_page()
+        forwarded = {}
+        def note_hop(request):
+            if request.headers.get(server.hub_actions.HOP_HEADER) == "1":
+                action = f"{request.command} {urlsplit(request.path).path}"
+                forwarded[action] = forwarded.get(action, 0) + 1
 
         class Handler(server.Handler):
             def do_GET(self):
+                note_hop(self)
                 route.last_seen = time.monotonic()
                 if self.path.split("?")[0] in ("/", "/accounts"):
                     body, content_type = html.encode(), "text/html; charset=utf-8"
+                elif self.path.startswith("/api/overview?"):
+                    rows = [{"account_id": a["account_id"], "account_label": a["email"],
+                             "presence": "remembered", "operator_disabled": False} for a in manager.list()["accounts"]]
+                    return self._send_json({"rate_limits": {"codex": {"accounts": rows}}})
                 elif self.path == "/fixture/connection":
                     return self._send_json({"id": route.id, "capability": route.browser, "label": route.label})
                 elif self.path in ("/web/styles.css", "/web/quota.js", "/web/codex-accounts.js", "/web/device-connection.js", "/web/account-egress.js"):
@@ -200,7 +213,8 @@ def main():
                         counts[account["email"]] = {method: calls.count(method) for method in
                             ("turn/start", "account/read", "account/login/start", "account/rateLimits/read")}
                     self._send_json({"counts": counts, "starts": starts, "profiles": profiles,
-                                     "stable": fixture_network["stable"], "recovery_reads": len(recovery_reads)})
+                                     "stable": fixture_network["stable"], "recovery_reads": len(recovery_reads),
+                                     "forwarded": dict(forwarded)})
                     return
                 elif self.path.startswith(("/api/codex-accounts", "/api/quota-recovery?")):
                     return super().do_GET()
@@ -214,6 +228,7 @@ def main():
                 self.wfile.write(body)
 
             def do_POST(self):
+                note_hop(self)
                 if self.path == "/fixture/stabilize" and args.send_recovery:
                     fixture_network["stable"] = True
                     return self._send_json({"stable": True})
@@ -226,14 +241,45 @@ def main():
                     self.send_error(404)
 
         http = server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        owner_origin = f"http://127.0.0.1:{http.server_port}"
+        facade = None
+        if args.facade:
+            import requests
+            # Each handler has its own thread and simulated installation role.
+            # Hub-side code receives real forwarded HTTP requests on its own port.
+            role = threading.local()
+            server.hub_reads.origin = lambda: owner_origin if getattr(role, "client", False) else None
+            def session():
+                client = requests.Session()
+                client.trust_env = False
+                return client
+            ca.network_policy.session = session
+            class Facade(Handler):
+                def handle(self):
+                    role.client = True
+                    return super().handle()
+                def do_GET(self):
+                    if self.path.startswith("/api/"):
+                        return server.Handler.do_GET(self)
+                    return super().do_GET()
+                def do_POST(self):
+                    if self.path.startswith("/api/"):
+                        return server.Handler.do_POST(self)
+                    return super().do_POST()
+            facade = server.ThreadingHTTPServer(("127.0.0.1", 0), Facade)
+            threading.Thread(target=facade.serve_forever, daemon=True).start()
         timer = threading.Timer(600, http.shutdown)
         timer.daemon = True
         timer.start()
-        print(json.dumps({"url": "http://127.0.0.1:" + str(http.server_port), "lifetime_seconds": 600}), flush=True)
+        page_origin = f"http://127.0.0.1:{facade.server_port}" if facade else owner_origin
+        print(json.dumps({"url": page_origin, "hub_origin": owner_origin, "lifetime_seconds": 600}), flush=True)
         try:
             http.serve_forever()
         finally:
             timer.cancel()
+            if facade:
+                facade.shutdown()
+                facade.server_close()
             http.server_close()
             manager.close()
             route.close()

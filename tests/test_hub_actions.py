@@ -67,6 +67,17 @@ class HubActionsTests(unittest.TestCase):
             r=c.getresponse(); return r.status, json.loads(r.read())
         finally: c.close()
 
+    def test_clear_quota_hold_reaches_owner_with_exact_reviewed_revision(self):
+        path = "/api/codex-accounts/clear-quota-hold"
+        payload = {"id": "original-profile", "revision": "the-displayed-quota-hold"}
+        self.assertEqual(self.request(path, payload=payload, headers={"Origin": None})[0], 403)
+        self.assertEqual(self.receipts, [])
+        self.assertEqual(self.request(path, payload=payload)[0], 200)
+        method, target, headers, body = self.receipts.pop()
+        self.assertEqual((method, target, headers[hub_actions.HOP_HEADER], body), ("POST", path, "1", payload))
+        self.status = 409
+        self.assertEqual(self.request(path, payload=payload)[0], 409)
+
     def test_every_admitted_action_preserves_identity_and_owner_result(self):
         data={'account_id':'fixture-workspace', 'account_label':'fixture@example.test',
               'observed_at':'2026-10-31T00:00:00Z', 'pause_id':'a'*32,

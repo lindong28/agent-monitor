@@ -148,7 +148,7 @@ async function inView(selector) {
 async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortSignal.timeout(3000)})).json(); }
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
-  const command = args['send-recovery-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--send-recovery'] :
+  const command = args['send-recovery-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--send-recovery',...(args.facade?['--facade']:[])] :
     args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
     args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-comparison-only'] || args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['quota-comparison-only'] ? ['--comparison'] : args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
   if (args['profile-recovery-only']) command.push('--profile-recovery');
@@ -207,6 +207,25 @@ try {
     const currentBatch = async () => (await (await fetch(url+'/api/codex-accounts',
       {headers:{'X-Agent-Monitor':'codex-accounts'}})).json()).batch;
     const original = await currentBatch();
+    const baselineFile = path.join(root, 'original-incident.json');
+    async function incident(baseline) {
+      const cmd = [path.join(repo,'scripts/verify_quota_updates.py'),'--incident','--json','--port',new URL(url).port];
+      if (baseline) cmd.push('--baseline',baseline);
+      try { return {code:0,report:JSON.parse((await execute(python,cmd,{env})).stdout)}; }
+      catch (error) {
+        if (error.code !== 1) throw error;
+        return {code:1,report:JSON.parse(error.stdout)};
+      }
+    }
+    const firstIncident = await incident();
+    assert.equal(firstIncident.code,1);
+    assert(firstIncident.report.incident_findings.some(f=>f.reason==='pre_send_read_pending'));
+    fs.writeFileSync(baselineFile,JSON.stringify(firstIncident.report));
+    if (args.facade) {
+      const context = await (await fetch(url+'/api/runtime-context')).json();
+      assert.equal(context.statistics_source,'hub');
+      assert.notEqual(context.hub_url,url);
+    }
     const accounts = (await (await fetch(url+'/api/codex-accounts',
       {headers:{'X-Agent-Monitor':'codex-accounts'}})).json()).accounts;
     const held = accounts.find(a=>a.email==='quota@example.test');
@@ -224,6 +243,7 @@ try {
     await click(clear,`document.querySelector('${card}').innerText.includes('当前额度未知')`);
     assert(await read("window.fixturePrompt.includes('quota@example.test')"));
     assert.deepEqual((await stats()).counts,before);
+    if (args.facade) assert.equal((await stats()).forwarded['POST /api/codex-accounts/clear-quota-hold'],1);
     await bt('reload');
     await until('cleared account persisted',()=>read(`document.querySelector('${card}')?.innerText.includes('当前额度未知')`));
     await openAccount(held.id);
@@ -243,6 +263,10 @@ try {
     await click(probe,dialogReady);
     await click('dialog[open] .btn-primary',"document.querySelector('#codex-recovery-body h3')?.textContent==='当前没有通道暂停'");
     assert.equal((await stats()).recovery_reads,1);
+    const interim = await incident(baselineFile);
+    fs.writeFileSync(path.join(root,'recovered-incident.json'),JSON.stringify(interim.report));
+    assert.equal(interim.code,1);
+    assert.deepEqual(interim.report.incident_findings.map(f=>f.reason),Array(8).fill('not_sent'));
     const checked = await currentBatch();
     assert.equal(checked.id,original.id);
     assert.equal(checked.items[0].operation.id, original.items[0].operation.id);
@@ -260,7 +284,24 @@ try {
     const finished=await currentBatch();
     assert.equal(finished.id,original.id);
     assert.deepEqual(finished.items.map(i=>i.profile_id),original.items.map(i=>i.profile_id));
-    const counts=(await stats()).counts;
+    const finalIncident = await incident(baselineFile);
+    fs.writeFileSync(path.join(root,'completed-incident.json'),JSON.stringify(finalIncident.report));
+    assert.equal(finalIncident.code,0,JSON.stringify(finalIncident.report.incident_findings));
+    assert.deepEqual(finalIncident.report.incident_findings,[]);
+    const wrongPause = path.join(root,'different-incident.json');
+    const wrong = structuredClone(firstIncident.report);
+    wrong.incident.pause = 'unrelated-pause';
+    fs.writeFileSync(wrongPause,JSON.stringify(wrong));
+    const other = await incident(wrongPause);
+    assert.equal(other.code,1);
+    assert(other.report.incident_findings.some(f=>f.reason==='original_recovery_unverified'));
+    const counted = await stats();
+    if (args.facade) {
+      for (const action of ['GET /api/codex-accounts/receipts','POST /api/quota-recovery','POST /api/codex-accounts/batch-retry']) {
+        assert(counted.forwarded[action] > 0, action);
+      }
+    }
+    const counts=counted.counts;
     for (const [email,calls] of Object.entries(counts)) assert.equal(calls['turn/start'],email.startsWith('member')?1:0,email);
     console.log('Retained quota refusal and original eight members checked through pause, reconnection, recovery and separate send confirmation.');
   } else if (args['post-send-only']) {

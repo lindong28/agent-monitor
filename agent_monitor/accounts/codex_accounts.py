@@ -153,6 +153,10 @@ def expired_quota_hold(record):
         return False
 
 
+def receipt_digest(value):
+    return hashlib.sha256(value.encode()).hexdigest() if value else None
+
+
 def quota_hold_revision(record):
     hold = (record.get("restrictions") or {}).get("quota")
     if not hold:
@@ -1027,12 +1031,22 @@ class Manager:
                 if item["profile_id"] in eligible_ids and item["query_allowed"]
                 and (item.get("operation") or {}).get("stage") != "succeeded"]
 
-    def stored_receipts(self, management_machine=None):
-        """A passive audit must not discover accounts, finalize jobs or settle a pause."""
+    @staticmethod
+    def receipt_result(rec, op):
         from parsers.accounts import quota_identity
 
-        def digest(value):
-            return hashlib.sha256(value.encode()).hexdigest() if value else None
+        member = (quota_identity("codex", rec["account_id"], rec["email"])
+                  if rec.get("account_id") and rec.get("email") else None)
+        op = op or {}
+        reading = op.get("after") or {}
+        return dict(member=receipt_digest(member), operation=receipt_digest(op.get("id")),
+                    message=op.get("message_status"), quota=op.get("quota_status"),
+                    stage=op.get("stage"), recovered=receipt_digest(op.get("recovery_pause_id")),
+                    observed_at=reading.get("observed_at"),
+                    quota_limited=("quota" in (rec.get("restrictions") or {}) and not expired_quota_hold(rec)))
+
+    def stored_receipts(self, management_machine=None):
+        """A passive audit must not discover accounts, finalize jobs or settle a pause."""
 
         with self.guard:
             state = self.controls.read("codex")
@@ -1056,17 +1070,7 @@ class Manager:
                     raise ActionError("原账号已变化。", 409)
                 records[pid] = record
 
-            def result(rec, op):
-                member = (quota_identity("codex", rec["account_id"], rec["email"])
-                          if rec.get("account_id") and rec.get("email") else None)
-                op = op or {}
-                reading = op.get("after") or {}
-                return dict(member=digest(member), operation=digest(op.get("id")),
-                            message=op.get("message_status"), quota=op.get("quota_status"),
-                            stage=op.get("stage"), recovered=digest(op.get("recovery_pause_id")),
-                            observed_at=reading.get("observed_at"),
-                            quota_limited=("quota" in (rec.get("restrictions") or {}) and not expired_quota_hold(rec)))
-
+            result = self.receipt_result
             items = [result(records[pid], self.batch_operation(records[pid], batch["id"])) for pid in profiles]
             origin = None
             pid = source.get("profile_id")
@@ -1074,6 +1078,8 @@ class Manager:
                 operation = records[pid].get("operation") or {}
                 if operation.get("id") == source["operation_id"]:
                     origin = result(records[pid], operation)
+                    if pre_send_quota_pending(records[pid], pause):
+                        origin["pre_send_quota"] = True
             # An older recovery is not evidence that the current pause has cleared.
             recovery = None
             if (last.get("ok") is True and request.get("pause_id")
@@ -1082,7 +1088,7 @@ class Manager:
                 if (last.get("automatic") is True and "machine" not in request and not request.get("operation_id")
                         and request.get("mode") in {"temporary_quota_transport", "temporary_quota_503"}):
                     machine = management_machine
-                recovery = dict(pause=digest(request["pause_id"]), operation=digest(request.get("operation_id")),
+                recovery = dict(pause=receipt_digest(request["pause_id"]), operation=receipt_digest(request.get("operation_id")),
                                 machine=machine, observed_at=last.get("observed_at"))
                 pid = (request.get("profile") or "").removeprefix("monitor-")
                 if request.get("operation_id") and pid:
@@ -1091,15 +1097,20 @@ class Manager:
                         if not (directory / "profile.json").is_symlink():
                             rec = records.get(pid) or self._stored_record(directory)
                             op = rec.get("operation") or {}
-                            if rec.get("id") == pid and op.get("id") == request["operation_id"]:
-                                recovery["result"] = result(rec, op)
+                            if rec.get("id") == pid:
+                                saved = rec.get("last_send_preflight_receipt") or {}
+                                if (saved.get("operation") == recovery["operation"]
+                                        and saved.get("recovered") == recovery["pause"]):
+                                    recovery["result"] = saved
+                                elif op.get("id") == request["operation_id"]:
+                                    recovery["result"] = result(rec, op)
                     except ActionError:
                         pass  # A forgotten profile cannot substantiate the recovery.
             if self.read_batch() != (batch or None) or self.controls.read("codex") != state:
                 raise ActionError("核对期间状态发生变化，请重新读取。", 409)
-            return dict(pause=digest(pause.get("id")), action=source.get("action"), origin=origin,
-                        operation=digest(source.get("operation_id")), active=bool(state.get("active")),
-                        batch=digest(batch.get("id")), items=items, recovery=recovery)
+            return dict(pause=receipt_digest(pause.get("id")), action=source.get("action"), origin=origin,
+                        operation=receipt_digest(source.get("operation_id")), active=bool(state.get("active")),
+                        batch=receipt_digest(batch.get("id")), items=items, recovery=recovery)
 
     def read_batch(self):
         path = self.root / "batch.json"
@@ -1825,7 +1836,8 @@ class Manager:
                     if not post_send or (record.get("last_failure") or {}).get("id") != operation_id:
                         record["last_failure"] = copy.deepcopy(operation)
                     stage, detail = "succeeded", "恢复检查已取得配额，本次未发送消息。"
-                    if pre_send_quota_pending(record, state["pause"]):
+                    pre_send = pre_send_quota_pending(record, state["pause"])
+                    if pre_send:
                         stage, detail = "interrupted", "已补查发送前配额；原消息未发送，可从原批次重新确认后续发。"
                     elif post_send:
                         stage = "succeeded" if reading.get("seven_day_resets_at") is not None else "partial"
@@ -1838,7 +1850,11 @@ class Manager:
                     operation.update(stage=stage, quota_status="observed", after=reading,
                                      recovery_pause_id=pause_id, detail=detail)
                     operation.pop("failure", None)
-                    self.observe_permission(directory, record, reading, explicit=True)
+                    self.apply_quota_permission(record, reading, explicit=True)
+                    if pre_send:
+                        # Continuation replaces the original operation in this same batch.
+                        record["last_send_preflight_receipt"] = {
+                            **self.receipt_result(record, operation), "pre_send_quota": True}
                     self.save(directory, record)
 
     def update(self, directory, record, **fields):
@@ -1945,7 +1961,7 @@ class Manager:
                         migration.pause("previousAccountFailure")
                     finally:
                         migration.close()
-            recheck_quota = (expired_quota_hold(record) or bool(record.get("quota_clearance"))
+            recheck_quota = (expired_quota_hold(record) or (record.get("quota_clearance") or {}).get("needs_recheck")
                              or job.get("require_explicit_quota"))
             self.check_restrictions(record)
             recovery = job.get("login_recovery") or {}

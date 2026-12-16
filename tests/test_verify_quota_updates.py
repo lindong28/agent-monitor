@@ -79,6 +79,31 @@ class QuotaResultsTests(unittest.TestCase):
                 self.assertEqual([c.args[1] for c in read.call_args_list],
                                  ["overview?sync=0", "codex-accounts/receipts"])
 
+    def test_original_preflight_receipt_is_distinct_from_the_later_send(self):
+        original = dict(member="member", operation="unattempted", message="not_sent", quota="not_read",
+                        stage="failed", observed_at=None, recovered=None, quota_limited=False)
+        before = dict(pause="event", origin={**original, "pre_send_quota": True}, action="send",
+                      operation=original["operation"], management_machine="owner", active=False,
+                      batch="batch", items=[original])
+        result = dict(original, stage="interrupted", quota="observed", observed_at=stamp(5),
+                      recovered="event", pre_send_quota=True)
+        recovery = dict(pause="event", operation=original["operation"], machine="owner",
+                        observed_at=stamp(5), result=result)
+        interim = dict(before, pause=None, origin=None, action=None, operation=None, items=[result], recovery=recovery)
+        def reasons(snapshot, previous):
+            return {f["reason"] for f in verify.incident_findings(snapshot, {"accounts": {"member": {}}}, previous)}
+        self.assertEqual(reasons(interim, before), {"not_sent"})
+        later = dict(interim, items=[dict(result, operation="later-send", stage="succeeded", message="succeeded",
+                                          recovered=None)])
+        # Baselines from the previous release did not flag this kind of quota preflight.
+        old = dict(before, origin=original)
+        self.assertFalse(reasons(later, old))
+        for wrong in (dict(recovery, pause="older"), dict(recovery, machine="peer"),
+                      dict(recovery, result=dict(result, member="other")), dict(recovery, result=None),
+                      dict(recovery, result=dict(result, operation="other")), dict(recovery, result=dict(result, recovered="older"))):
+            self.assertIn("original_recovery_unverified", reasons(dict(later, recovery=wrong), old))
+        self.assertIn("original_recovery_unverified", reasons(dict(later, batch="new"), old))
+
     def test_equal_totals_and_reordered_members_cannot_substitute_for_a_reading(self):
         one = account("one@example.test", 4000, 3000)
         two = account("two@example.test", 30, 3000)
