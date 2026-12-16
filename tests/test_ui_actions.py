@@ -197,16 +197,17 @@ const fs=require('fs'), assert=require('assert');
 const nodes={};
 for(const id of ['#date-error','#pivot-panel','#ranking-panel','#pivot-status','#query-summary']) nodes[id]={textContent:'old loaded result'};
 nodes['#metric']={selectedOptions:[{textContent:'总 token'}]};
-nodes['#start-date']={checkValidity:()=>true,get value(){return dates.start;}};
+nodes['#start-date']={checkValidity:()=>!!dates.start,get value(){return dates.start;}};
 nodes['#end-date']={checkValidity:()=>true,get value(){return dates.end;}};
 let dates={start:'',end:'2026-10-16'}; const dateParams=()=>dates;
 const AgentMonitor={getRange:()=> 'custom',qs:id=>nodes[id]};
 const {validDates}=require('./web/pivot.js')(AgentMonitor);
-assert.equal(validDates(),false);assert.equal(nodes['#pivot-status'].textContent,'未加载 · 日期无效');
+assert.equal(validDates(),false);assert.equal(nodes['#pivot-status'].textContent,'');assert(nodes['#date-error'].hidden);
 assert.equal(nodes['#query-summary'].textContent,'总 token · 请选择起始和终止日期。');
 assert.equal(nodes['#ranking-panel'].hidden,true);
 dates={start:'2026-10-17',end:'2026-10-16'};assert.equal(validDates(),false);
-assert(nodes['#query-summary'].textContent.includes('不能晚于'));
+assert(nodes['#date-error'].textContent.includes('不能晚于'));assert(!nodes['#date-error'].hidden);
+assert.equal(nodes['#query-summary'].textContent,'');
 dates.start='2026-10-10';assert.equal(validDates(),true);assert.equal(nodes['#date-error'].hidden,true);
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True)

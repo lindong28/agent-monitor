@@ -865,6 +865,9 @@ try {
     if (!await read("document.querySelector('#quota-records').open")) {
       await click('#quota-records > summary',"document.querySelector('#quota-records').open");
     }
+    const shortcut=await read("document.querySelector('#quota-event-link').innerText");
+    assert.match(shortcut,/展开全部记录.*自动复查 2 条/);
+    assert.doesNotMatch(shortcut,/全部异常/);
     await click('#quota-event-link',"document.activeElement === document.querySelector('#quota-diagnostics h2')");
     await until('quota heading clear of sticky navigation',()=>read(`(() => {
       const title=document.querySelector('#quota-diagnostics h2'), rect=title.getBoundingClientRect();

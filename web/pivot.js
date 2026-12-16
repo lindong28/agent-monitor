@@ -158,18 +158,20 @@
   function validDates() {
     const { start, end } = dateParams();
     const custom = AgentMonitor.getRange() === "custom";
-    const error = custom && (!start || !end) ? "请选择起始和终止日期。"
-      : custom && (!AgentMonitor.qs("#start-date").checkValidity() || !AgentMonitor.qs("#end-date").checkValidity()) ? "请选择有效日期。"
-      : custom && start > end ? "起始日期不能晚于终止日期。" : "";
+    const choosing = custom && (!start || !end);
+    const error = !custom || choosing ? ""
+      : !AgentMonitor.qs("#start-date").checkValidity() || !AgentMonitor.qs("#end-date").checkValidity() ? "请选择有效日期。"
+      : start > end ? "起始日期不能晚于终止日期。" : "";
     const message = AgentMonitor.qs("#date-error");
     if (message) { message.textContent = error; message.hidden = !error; }
-    if (error) {
+    if (choosing || error) {
       AgentMonitor.qs("#pivot-panel").hidden = true;
       AgentMonitor.qs("#ranking-panel").hidden = true;
-      AgentMonitor.qs("#pivot-status").textContent = "未加载 · 日期无效";
-      setQueryFeedback(error);
+      AgentMonitor.qs("#pivot-status").textContent = "";
+      if (choosing) setQueryFeedback("请选择起始和终止日期。");
+      else AgentMonitor.qs("#query-summary").textContent = "";
     }
-    return !error;
+    return !choosing && !error;
   }
 
   function setDimensions(values) {

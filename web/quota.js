@@ -2194,7 +2194,7 @@
       body.quotaRecoveryPanel?.updateCollectionAccounts(rateLimits?.codex?.accounts || []);
     }
     const issues = [];
-    const eventCounts = {paused:0, error:0, skipped:0, pending:0, conflict:0, busy:0};
+    const eventCounts = {paused:0, error:0, skipped:0, conflict:0, busy:0, automatic:0, pending:0};
     QUOTA_PROVIDERS.forEach(provider => {
       const old = Array.from(table.children).find(body => body.quotaDiagnostics?.provider === provider.key);
       const failures = rateLimits?.[provider.key]?.refresh_errors || [];
@@ -2204,7 +2204,11 @@
       if (!old) details.open = true;
       table.appendChild(body);
       issues.push(...collectionQuotaIssues(provider, body.quotaDiagnostics));
-      for (const record of entries) if (record.identities) eventCounts[record.kind]++;
+      for (const record of entries) {
+        if (!record.identities) continue;
+        const kind = record.kind === "skipped" && record.automatic ? "automatic" : record.kind;
+        eventCounts[kind]++;
+      }
       if (selected?.provider.key !== provider.key) return;
       const identity = failureAccountKey(provider, selected.account);
       if (!identity) return;
@@ -2225,10 +2229,10 @@
     });
     const shortcut = qs("#quota-event-link");
     if (shortcut) {
-      const labels = {paused:"暂停", error:"查询异常", skipped:"跳过或未执行", pending:"待自动续查", conflict:"记录待核对", busy:"通道占用"};
+      const labels = {paused:"暂停", error:"查询异常", skipped:"跳过或未执行", automatic:"待自动复查", pending:"待自动续查", conflict:"记录待核对", busy:"通道占用"};
       const stats = Object.entries(eventCounts).filter(([,count]) => count).map(([kind,count]) => `${labels[kind]} ${count} 条`);
       shortcut.hidden = !stats.length;
-      shortcut.textContent = stats.length ? `展开全部异常 · ${stats.join(" · ")}` : "";
+      shortcut.textContent = stats.length ? `展开全部记录 · ${stats.join(" · ")}` : "";
     }
     if (historicalClaude.length) {
       const history = document.createElement("tbody");
