@@ -179,6 +179,34 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         baseline = {"source_incident": before}
         self.assertIsNotNone(before["pause"])
         self.assertEqual(verifier.source_findings(after, report, baseline), [])
+        self.assertTrue(before["location_binding"])
+        self.assertEqual(after["recovery"]["location_binding"], before["location_binding"])
+        # A later release can legitimately replace last_pause. The original
+        # baseline must still distinguish a missing or substituted location.
+        saved = self.controls.read("codex")
+        try:
+            state = self.controls.read("codex")
+            original = state["last_recovery"].pop("original_pause")
+            self.assertEqual(state["last_pause"]["id"], original["id"])
+            self.controls._save("codex", state)
+            self.assertEqual(verifier.source_findings(self.source_evidence(), report, baseline), [])
+            for conflict in (dict(original, id="different"), {}, None):
+                state["last_recovery"]["original_pause"] = conflict
+                self.controls._save("codex", state)
+                self.assertIn("original_source_recovery_unverified", {
+                    item["reason"] for item in verifier.source_findings(self.source_evidence(), report, baseline)})
+            state["last_recovery"]["original_pause"] = original
+            state["last_pause"] = {"id": "newer"}
+            self.controls._save("codex", state)
+            self.assertEqual(verifier.source_findings(self.source_evidence(), report, baseline), [])
+            failure = state["last_recovery"]["original_pause"]["failure"]
+            for location in ("d" * 64, None):
+                failure["source_digest"] = location
+                self.controls._save("codex", state)
+                self.assertIn("original_source_recovery_unverified", {
+                    item["reason"] for item in verifier.source_findings(self.source_evidence(), report, baseline)})
+        finally:
+            self.controls._save("codex", saved)
         for key in ("pause", "machine", "operation", "member"):
             wrong = dict(after, recovery=dict(after["recovery"], **{key: "other"}))
             self.assertIn("original_source_recovery_unverified",

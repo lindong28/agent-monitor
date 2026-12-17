@@ -400,11 +400,14 @@ def source_incident(status, machine, scope=None, profile=""):
                 blocked=bool(status.get("shared_pause") or account.get("blocked_reason")
                              or account.get("resolution_reason") or (not scope and account.get("account_quota_pause"))),
                 trigger=fingerprint(failure, member(account)), operation=digest(source.get("operation_id")),
+                location_binding=digest(pause.get("location_binding")),
                 saved_at=evidence.timestamp(status.get("saved_active_observed_at")),
                 recovery=dict(ok=last.get("ok") is True, machine=machine if owner == machine else None,
                               member=member(request), pause=digest(request.get("pause_id")),
                               original=digest(original.get("id")), profile=digest(request.get("profile")),
                               trigger=fingerprint(previous_failure, member(request)),
+                              source_conflict=bool(last.get("source_conflict")),
+                              location_binding=digest(upstream_controls.incident_location(original)),
                               scope=request.get("pause_scope") if request.get("pause_scope") in ("native", "profile") else (
                                   "machine" if not request.get("pause_scope") else None),
                               operation=digest(request.get("operation_id")),
@@ -445,6 +448,8 @@ def source_findings(current, report, baseline):
         return findings
     receipt = current["recovery"]
     if (not receipt["ok"] or receipt["original"] != previous["pause"] or receipt["trigger"] != member
+            or receipt["source_conflict"]
+            or (previous.get("location_binding") and receipt["location_binding"] != previous["location_binding"])
             or any(receipt[k] != previous[k] for k in ("machine", "member", "scope", "profile", "operation", "pause"))):
         flag("original_source_recovery_unverified")
     reading, saved = receipt["observed_at"], current["saved_at"]

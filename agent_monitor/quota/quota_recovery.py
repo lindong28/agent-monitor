@@ -204,6 +204,24 @@ def _saved_active_reading(root, account, profile):
     return None
 
 
+def _incident_source_conflict(request, original, released):
+    """Check explicit evidence before omitting private request fields from the response."""
+    failure = original.get("failure") or {}
+    profile = request.get("profile")
+    if (failure.get("account_profile") and failure["account_profile"] != profile
+            or failure.get("native_source") and profile):
+        return True
+    if ("source_digest" in request and failure.get("source_digest")
+            and request["source_digest"] != failure["source_digest"]):
+        return True
+    # The compatibility slot may already belong to another account or event.
+    if released.get("id") and released["id"] == original.get("id"):
+        earlier = released.get("failure") or {}
+        return any(earlier.get(key) and earlier[key] != failure.get(key)
+                   for key in ("source_digest", "account_profile", "native_source"))
+    return False
+
+
 def _incident_status(root, shared, state, account, auth, profile, selection, pause_scope, resolution_reason):
     """Observe saved controls directly. The interactive card may reconcile pending work."""
     from agent_monitor.accounts import account_holds
@@ -221,6 +239,8 @@ def _incident_status(root, shared, state, account, auth, profile, selection, pau
     # Return only evidence used by the incident reader. Keep private paths, network
     # details, login bindings and pending account operations off this route.
     receipt = {key: last[key] for key in ("ok", "automatic", "observed_at", "reading_observed_at") if key in last}
+    if _incident_source_conflict(request, original, state.get("last_pause") or {}):
+        receipt["source_conflict"] = True
     receipt["request"] = {key: request[key] for key in ("machine", "profile", "account_id", "account_label",
                          "pause_id", "operation_id", "mode", "pause_scope") if key in request}
     receipt["original_pause"] = {"id": original.get("id"), "failure": {
@@ -230,6 +250,7 @@ def _incident_status(root, shared, state, account, auth, profile, selection, pau
             "pause_scope": "account" if pause_scope else None, "native_source": pause_scope == "native",
             "shared_pause": bool(pause_scope and shared.get("pause")), "active": bool(state.get("active")),
             "pause": {"id": pause.get("id"), "source": {"operation_id": (pause.get("source") or {}).get("operation_id")},
+                      "location_binding": upstream_controls.incident_location(pause),
                       "failure": {"account_fingerprint": (pause.get("failure") or {}).get("account_fingerprint")}} if pause else None,
             "account": {"account_id": account.account_id if account else None,
                         "account_label": account.label if account else None,

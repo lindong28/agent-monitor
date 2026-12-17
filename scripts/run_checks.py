@@ -17,6 +17,11 @@ QUOTA_TESTS = (
     "test_independent_quota",
     "test_automatic_egress",
     "test_verify_quota_updates",
+    "test_quota_503.RecheckTests.test_due_once_then_save_and_resume",
+    "test_quota_503.TransportRecheckTests.test_transport_succeeds_once_at_normal_interval_and_saves",
+    "test_quota_auth_recovery.ExistingSourceRecoveryTests.test_native_hold_round_trip_keeps_original_member_location_and_receipt",
+    "test_quota_auth_recovery.ExistingSourceRecoveryTests.test_shared_recovery_report_reads_the_triggering_profile_after_release",
+    "test_recovery_status.RecoveryStatusTests.test_incident_read_does_not_settle_an_interrupted_admission_on_owner_or_client",
     "test_web_static.WebStaticTests.test_codex_latest_plan_replaces_old_login_plan",
     "test_web_static.SignedOutMachinesReadAsStateNotFailureTests",
 )

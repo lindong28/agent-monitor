@@ -621,11 +621,11 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
         from agent_monitor.snapshots import exporter
         from scripts import verify_quota_updates as verifier
 
-        _, _, request = self.source("profile")
+        _, controls, request = self.source("profile")
         args = SimpleNamespace(native_hold=False, profile_hold=None, source_machine="fixture", port=0)
         member = verifier.key(request)
         report = {"accounts":{member:{"active":True}}}
-        before = verifier.source_incident(dict(quota_recovery.local_status(), machine="fixture"), "fixture")
+        before = verifier.source_incident(dict(quota_recovery.local_status(incident=True), machine="fixture"), "fixture")
         baseline = {"source_incident":before}
         reading = RateLimits(17, 4102444800, None, None, updated_at=datetime.now(timezone.utc).isoformat())
         peer = mock.Mock(returncode=0)
@@ -636,9 +636,9 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
                 mock.patch.object(quota_recovery.network_policy, "observations", return_value={}):
             self.assertTrue(quota_recovery.local_recovery(request)["ok"])
         self.assertEqual(peer.communicate.call_count, 1)
-        shared = dict(quota_recovery.local_status(), machine="fixture")
+        shared = dict(quota_recovery.local_status(incident=True), machine="fixture")
         self.assertFalse(shared["account"]["quota_profile"])
-        selected = dict(quota_recovery.local_status(profile="existing", pause_scope="profile"), machine="fixture")
+        selected = dict(quota_recovery.local_status(incident=True, profile="existing", pause_scope="profile"), machine="fixture")
 
         def findings(**changes):
             with mock.patch.object(verifier, "read", side_effect=[shared, dict(selected, **changes)]) as read:
@@ -654,6 +654,13 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
                       dict(account=dict(selected["account"], account_id="peer")),
                       dict(account=dict(selected["account"], quota_profile="other"))):
             self.assertTrue(findings(**wrong), wrong)
+        state = controls.read("codex")
+        state["last_pause"] = {"id": "unrelated"}
+        state["last_recovery"]["original_pause"]["failure"]["account_profile"] = "changed"
+        controls._save("codex", state)
+        shared = dict(quota_recovery.local_status(incident=True), machine="fixture")
+        selected = dict(quota_recovery.local_status(incident=True, profile="existing", pause_scope="profile"), machine="fixture")
+        self.assertIn("original_source_recovery_unverified", {f["reason"] for f in findings()})
 
     def test_storage_must_confirm_the_recovered_observation_before_release(self):
         from dataclasses import asdict
@@ -924,7 +931,10 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
                 self.assertTrue(status["native_source"])
                 self.assertEqual(status["pause"]["id"], pause_id)
                 from scripts import verify_quota_updates as verifier
-                before = verifier.source_incident(dict(status, machine="fixture"), "fixture", "native")
+                incident = quota_recovery.local_status(incident=True, **get)
+                before = verifier.source_incident(dict(incident, machine="fixture"), "fixture", "native")
+                self.assertTrue(before["location_binding"])
+                self.assertNotIn(request["source_digest"], json.dumps(before))
                 member = verifier.key(request)
                 self.assertEqual(before["trigger"], member)
                 self.assertFalse(quota_recovery.local_status()["pause"])
@@ -981,9 +991,27 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
                 self.assertEqual(status["last_recovery"]["original_pause"]["id"], pause_id)
                 self.assertEqual(status["last_recovery"]["reading_observed_at"], reading.updated_at)
                 self.assertEqual(status["saved_active_observed_at"], reading.updated_at)
-                after = verifier.source_incident(dict(status, machine="fixture"), "fixture", "native")
-                self.assertEqual(verifier.source_findings(after, {"accounts":{member:{"active":True}}},
-                                                         {"source_incident":before}), [])
+                def findings():
+                    current = quota_recovery.local_status(incident=True, **get)
+                    self.assertNotIn("source_digest", current["last_recovery"]["request"])
+                    after = verifier.source_incident(dict(current, machine="fixture"), "fixture", "native")
+                    return verifier.source_findings(after, {"accounts":{member:{"active":True}}},
+                                                    {"source_incident":before})
+                self.assertEqual(findings(), [])
+                saved_state = controls.read("codex")
+                changed = controls.read("codex")
+                self.assertEqual(changed["last_pause"]["id"], pause_id)
+                changed["last_recovery"]["original_pause"]["id"] = "different"
+                controls._save("codex", changed)
+                self.assertIn("original_source_recovery_unverified", {f["reason"] for f in findings()})
+                self.assertNotIn("original_pause", quota_recovery.local_status(**get)["last_recovery"])
+                controls._save("codex", saved_state)
+                for mismatch in ({"profile": "native"}, {"source_digest": "f" * 64}):
+                    changed = controls.read("codex")
+                    changed["last_recovery"]["request"].update(mismatch)
+                    controls._save("codex", changed)
+                    self.assertIn("original_source_recovery_unverified", {f["reason"] for f in findings()})
+                    controls._save("codex", saved_state)
                 self.assertFalse(shared.read("codex").get("pause"))
                 saved = quota_service.read_cache(root / "state/quota_snapshot.json")["codex"]
                 self.assertEqual(saved["quota_observation"]["source"], "active_query")

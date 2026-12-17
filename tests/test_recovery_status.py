@@ -206,6 +206,23 @@ class RecoveryStatusTests(unittest.TestCase):
                     self.assertNotIn("active", local.read("codex"))
                     self.assertEqual(local.read("codex")["pause"]["id"], pause["id"])
                     self.assertTrue(all(a != b for a, b in zip(original, snapshot())))
+
+                    # Check the owner before redaction, including the forwarded path.
+                    failure = {"source_digest": "a" * 64, "native_source": True}
+                    original_pause = {"id": "b" * 32, "failure": failure}
+                    request = dict(machine="reader", profile="", account_id=account.account_id,
+                                   account_label=account.label, pause_id=original_pause["id"], mode="renew_auth")
+                    for location, conflict in (("a" * 64, False), ("c" * 64, True)):
+                        receipt = dict(ok=True, request=dict(request, source_digest=location),
+                                       original_pause=original_pause)
+                        shared._save("codex", dict(version=1, last_recovery=receipt))
+                        saved = snapshot()
+                        for server in (hub, client):
+                            status = verifier.read(server.server_port, "quota-recovery/incident?machine=reader")
+                            actual = status["last_recovery"]
+                            self.assertNotIn("source_digest", actual["request"])
+                            self.assertEqual(actual.get("source_conflict", False), conflict)
+                            self.assertEqual(snapshot(), saved)
                     provider.assert_not_called()
                 finally:
                     for server in (client, hub):

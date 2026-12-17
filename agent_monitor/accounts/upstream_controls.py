@@ -5,6 +5,7 @@ The stable lock covers admission, the entire operation and child cleanup.
 """
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -275,6 +276,14 @@ def _pause_snapshot(pause):
             "failure": diagnostics.safe_failure(pause.get("failure"))}
 
 
+def incident_location(pause):
+    """Compare a recorded login location only within this event, across credential changes."""
+    location = (pause.get("failure") or {}).get("source_digest")
+    if location and pause.get("id"):
+        return hashlib.sha256(json.dumps([pause["id"], location]).encode()).hexdigest()
+    return None
+
+
 def recovery_machine(receipt, owner, *, profile_hold=False):
     """Only local scheduled checks can omit the machine from their request."""
     request = receipt.get("request") or {}
@@ -297,11 +306,11 @@ def recovery_receipt(state):
     if not isinstance(receipt, dict):
         return None
     result = dict(receipt)
-    original = receipt.get("original_pause")
+    # Only pre-snapshot receipts may use the compatibility slot. Never
+    # replace a contradictory or incomplete snapshot with a matching one.
+    original = receipt.get("original_pause", state.get("last_pause"))
     requested = (receipt.get("request") or {}).get("pause_id")
-    if not isinstance(original, dict) or original.get("id") != requested:
-        original = state.get("last_pause") or {}
-    if requested and original.get("id") == requested:
+    if requested and isinstance(original, dict) and original.get("id") == requested:
         result["original_pause"] = _pause_snapshot(original)
     else:
         result.pop("original_pause", None)
