@@ -822,6 +822,11 @@ import runpy;""")
         reading = {"observed_at": "2026-11-01T00:00:00Z", "five_hour_used_pct": 34,
                    "five_hour_resets_at": 1900000000, "seven_day_used_pct": 12,
                    "seven_day_resets_at": 1901000000}
+        with mock.patch("agent_monitor.quota.quota_refresh.load_rate_limits", return_value=self.active(reading)):
+            scheduled = quota_service.managed_codex_rate_limits(refresh=True, scheduled=True,
+                automatic_batch=object(), root=self.root)[0]
+        self.assertEqual(scheduled["quota_observation"]["scheduled_source"],
+                         quota_service.quota_applicability.scheduled_source_id("alpha"))
         with mock.patch("agent_monitor.quota.quota_refresh.load_rate_limits",
                         side_effect=lambda provider, account, **kw: calls.append((kw["codex_home"], account.account_id)) or self.active(reading)):
             blocks = quota_service.managed_codex_rate_limits(refresh=True, root=self.root)
@@ -829,6 +834,7 @@ import runpy;""")
         self.assertEqual(blocks[0]["five_hour_pct"], 34)
         self.assertEqual(blocks[0]["seven_day_pct"], 12)
         self.assertEqual(blocks[0]["quota_observation"]["source"], "active_query")
+        self.assertNotIn("scheduled_source", blocks[0]["quota_observation"])
 
     def test_enrollment_binds_identity_and_disable_overrides_config(self):
         from agent_monitor.quota import quota_settings

@@ -30,11 +30,20 @@ def timestamp(value):
         return None
 
 
+def scheduled_source_id(profile):
+    """Keep the dispatching login distinct when a member's reading is copied to another profile."""
+    return hashlib.sha256(json.dumps(profile or "").encode()).hexdigest()
+
+
 def observation(value):
     if not isinstance(value, dict) or not isinstance(value.get("source"), str) or value["source"] not in SOURCES:
         return None
     observed = value.get("observed_at")
     result = {"source": value["source"], "observed_at": observed if timestamp(observed) is not None else None}
+    origin = value.get("scheduled_source")
+    if (value["source"] == "active_query" and isinstance(origin, str) and len(origin) == 64
+            and all(c in "0123456789abcdef" for c in origin)):
+        result["scheduled_source"] = origin
     if value["source"] == "active_query" and value.get("quota_retry"):
         from agent_monitor import diagnostics
         retry = diagnostics.safe_failure({"quota_retry": value["quota_retry"]}).get("quota_retry")

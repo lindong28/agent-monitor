@@ -55,15 +55,18 @@ def interval():
     return hub_config.interval()
 
 
-def native_quota_due(*, root=None, now=None):
+def native_quota_last_check(*, root=None):
     root = Path(root) if root is not None else ROOT
     stamp = root / "state" / "quota-collection-at"
     try:
-        last = float(stamp.read_text())
+        return float(stamp.read_text())
     except (FileNotFoundError, ValueError):
-        last = 0
+        return 0
+
+
+def native_quota_due(*, root=None, now=None):
     current = time.time() if now is None else now
-    return current - last >= hub_config.quota_interval()
+    return current - native_quota_last_check(root=root) >= hub_config.quota_interval()
 
 
 def quota_due(*, root=None, now=None):

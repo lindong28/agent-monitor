@@ -402,6 +402,9 @@ def source_incident(status, machine, scope=None, profile=""):
                 trigger=fingerprint(failure, member(account)), operation=digest(source.get("operation_id")),
                 location_binding=digest(pause.get("location_binding")),
                 saved_at=evidence.timestamp(status.get("saved_active_observed_at")),
+                scheduled_at=evidence.timestamp(status.get("scheduled_observed_at")),
+                interval_seconds=status.get("interval_seconds"),
+                schedule_checked_at=status.get("schedule_checked_at"),
                 recovery=dict(ok=last.get("ok") is True, machine=machine if owner == machine else None,
                               member=member(request), pause=digest(request.get("pause_id")),
                               original=digest(original.get("id")), profile=digest(request.get("profile")),
@@ -506,9 +509,154 @@ def read_source(args, baseline=None):
             raise ValueError()
         return dict(current, member=selected["member"], profile=selected["profile"], source_kind=selected["source_kind"],
                     saved_at=selected["saved_at"], checked_at=selected["checked_at"],
+                    scheduled_at=selected["scheduled_at"], interval_seconds=selected["interval_seconds"],
+                    schedule_checked_at=selected["schedule_checked_at"],
                     blocked=bool(selected["active"] or selected["pause"] or selected["blocked"]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException):
-        return {"machine": args.source_machine, "unavailable": True}
+        return {"machine": args.source_machine, "scope": scope or "machine",
+                "profile": evidence.scheduled_source_id(args.profile_hold) if args.profile_hold else None,
+                "unavailable": True}
+
+
+def hub_source_reading(overview, source, management_machine):
+    """Use the admitted row for the original device/login even when a peer wins the balance."""
+    sync = overview.get("sync") or {}
+    if not (isinstance(sync.get("quota_refresh"), dict)
+            and any(row.get("this_machine") is True and row.get("name") == management_machine
+                    for row in sync.get("machines", []))):
+        return None
+    members = overview["rate_limits"]["codex"]["accounts"]
+    for member in members:
+        if key(member) != source.get("member"):
+            continue
+        times = [evidence.timestamp(row.get("observed_at")) for row in member.get("quota_updates", [])
+                 if row.get("machine") == source.get("machine")
+                 and (evidence.scheduled_source_id(row["profile"]) if row.get("profile") else None) == source.get("profile")]
+        if len(times) == 1:
+            return times[0]
+    return None
+
+
+def source_selection(source):
+    return {k: source.get(k) for k in ("machine", "host", "scope", "profile", "member", "pause")}
+
+
+def incident_progress(report, baseline, checkpoints=()):
+    previous = (baseline or {}).get("source_incident") or {}
+    source = report.get("source_incident") or {}
+    original = (baseline or report)["accounts"]
+    owed = sorted(k for k, row in original.items() if row["active"] and row["pending"])
+    outstanding = (set(report["outstanding"]) | set(report["missing"])) if baseline else set(owed)
+    origin = previous or source
+    result = dict(member=origin.get("member"), scope=origin.get("scope"), pause=origin.get("pause"), recovery="unverified",
+                  original_pending=owed, still_outstanding=sorted(outstanding.intersection(owed)),
+                  missing_original=sorted(k for k in report["missing"] if original.get(k, {}).get("active")),
+                  next_cycle="unverified", due_at=None, due_bound=None, scheduled_at=None,
+                  hub_recovery="unverified", hub="unverified")
+    if not previous.get("pause"):
+        result["recovery"] = "pause_recorded" if not baseline and source.get("pause") else "no_source_baseline"
+        return result
+    # Re-evaluate each checkpoint against the original event. An unrelated successful
+    # receipt or a new event on the same machine cannot supply a historical witness.
+    points = []
+    candidates = [*checkpoints, report]
+    for point in candidates:
+        observed = point.get("source_incident") or {}
+        if (observed and (point.get("incident") or {}).get("management_machine")
+                == (baseline.get("incident") or {}).get("management_machine")
+                and not source_findings(observed, point, baseline)):
+            points.append((point, observed))
+    if source.get("unavailable"):
+        mismatched = (source.get("machine") != previous.get("machine") or
+                      (source.get("scope") and source["scope"] != previous.get("scope")) or
+                      (source.get("scope") == "profile" and source.get("profile") != previous.get("profile")))
+    else:
+        mismatched = any(source.get(k) != previous.get(k) for k in ("machine", "host", "scope", "profile", "member"))
+    if not points or mismatched:
+        return result
+    result["recovery"] = "confirmed" if points[-1][0] is report else "confirmed_at_checkpoint"
+    original_selection = source_selection(previous)
+    hub_times = {point.get("hub_source_observed_at") for point in candidates
+                 if point.get("hub_source_selection") == original_selection
+                 and (point.get("incident") or {}).get("management_machine")
+                 == (baseline.get("incident") or {}).get("management_machine")}
+    hub_times.update(point.get("hub_source_observed_at") for point, _ in points)
+    elapsed_bound = None
+    earliest = None
+    for point, observed in sorted(points, key=lambda pair: pair[0]["time"]):
+        recovered = observed["recovery"]["observed_at"]
+        if point is not report and recovered != points[-1][1]["recovery"]["observed_at"]:
+            continue
+        if point.get("hub_source_observed_at") == recovered:
+            result["hub_recovery"] = "confirmed"
+        interval = observed.get("interval_seconds")
+        clock = observed.get("schedule_checked_at")
+        if type(interval) is int and interval > 0 and type(clock) in (int, float) and 0 < clock <= observed["checked_at"]:
+            expires = clock + interval
+            if clock <= observed["recovery"]["completed_at"] and result["due_at"] is None:
+                result["due_at"] = expires
+                result["due_bound"] = "exact"
+            elif expires <= report["time"]:
+                elapsed_bound = expires if elapsed_bound is None else min(elapsed_bound, expires)
+            before_clock = previous.get("schedule_checked_at")
+            if (previous.get("interval_seconds") == interval and type(before_clock) in (int, float)
+                    and 0 < before_clock <= previous["checked_at"] and before_clock <= clock):
+                earliest = before_clock + interval
+        scheduled = observed.get("scheduled_at")
+        if scheduled and recovered < scheduled == observed["saved_at"] <= observed["checked_at"]:
+            if result["scheduled_at"] is None or scheduled < result["scheduled_at"]:
+                result["scheduled_at"] = scheduled
+    if points[-1][1]["recovery"]["observed_at"] in hub_times:
+        result["hub_recovery"] = "confirmed"
+    if result["scheduled_at"] is not None:
+        result["next_cycle"] = "confirmed"
+        # The owner and Hub may be sampled on different runs as propagation catches up.
+        if result["scheduled_at"] in hub_times:
+            result["hub"] = "confirmed"
+    else:
+        if result["due_at"] is None:
+            if earliest and report["time"] < earliest:
+                result.update(due_at=earliest, due_bound="earliest")
+            elif elapsed_bound:
+                result.update(due_at=elapsed_bound, due_bound="latest")
+        if result["due_at"] is not None:
+            result["next_cycle"] = "not_due" if report["time"] < result["due_at"] else "due_unverified"
+    return result
+
+
+def print_progress(progress, machine, overview):
+    member = (progress["member"] or "unknown")[:12]
+    recovery = {"pause_recorded": "pause recorded; retain this report before recovery",
+                "no_source_baseline": "original source baseline missing",
+                "confirmed_at_checkpoint": "recovery and saved reading confirmed in an earlier checkpoint",
+                "confirmed": "original recovery and saved reading confirmed",
+                "unverified": "original recovery and saved reading unverified"}[progress["recovery"]]
+    pause = (progress["pause"] or "unknown")[:12]
+    print(f"Original source {machine}, {progress['scope'] or 'unknown'} pause {pause}, member {member}: {recovery}.")
+    outstanding = ", ".join(k[:12] for k in progress["still_outstanding"]) or "none"
+    print(f"Original updates: {len(progress['original_pending'])} needed; still outstanding: {outstanding}.")
+    if progress["missing_original"]:
+        print("Original members now missing or inactive:", ", ".join(k[:12] for k in progress["missing_original"]))
+    def utc(stamp):
+        return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+    cycle = progress["next_cycle"]
+    if cycle == "confirmed":
+        print(f"Next automatic reading confirmed on {machine} at {utc(progress['scheduled_at'])}.")
+    elif cycle == "not_due":
+        print(f"The original source's next interval cannot expire before {utc(progress['due_at'])}. Wait for normal collection.")
+    elif cycle == "due_unverified":
+        print(f"The original source's interval expired by {utc(progress['due_at'])}. No later scheduled reading verified. Check Collection.")
+    else:
+        print("Next automatic reading unverified. Check the original source baseline, enrollment and interval in Collection.")
+    print(f"Hub receipt of the recovery reading: {progress['hub_recovery']}; scheduled reading: {progress['hub']}. "
+          "In Overview open the original member's "
+          f"reading time and compare the {machine} source and timestamp. Verify the visible row in the browser.")
+    if sys.stdout.isatty():
+        for row in overview["rate_limits"]["codex"]["accounts"]:
+            if key(row) == progress["member"]:
+                filters = urlencode({"quota_provider": "codex", "quota_search": row["account_label"] + " " + row["account_id"]})
+                print(f"Open on the affected dashboard: /?{filters}#quota-explorer")
+                break
 
 
 def main():
@@ -539,7 +687,8 @@ def main():
             parser.error("Repeat --incident --source-machine NAME and the original hold selection")
         checkpoints = [json.loads(path.read_text()) for path in args.checkpoint]
         machines = {m: read(args.port, "quota-settings?" + urlencode({"machine": m})) for m in set(args.machine)}
-        report = inspect(read(args.port, "overview?sync=0"), machines, previous, checkpoints)
+        overview = read(args.port, "overview?sync=0")
+        report = inspect(overview, machines, previous, checkpoints)
         findings = []
         source_problems = []
         if args.incident or previous and "incident" in previous:
@@ -547,9 +696,14 @@ def main():
             findings = incident_findings(incident, report, (previous or {}).get("incident"))
             if args.source_machine:
                 report["source_incident"] = read_source(args, previous)
+                original_source = (previous or {}).get("source_incident") or report["source_incident"]
+                report["hub_source_selection"] = source_selection(original_source)
+                report["hub_source_observed_at"] = hub_source_reading(overview, original_source, incident["management_machine"])
                 source_problems = source_findings(report["source_incident"], report, previous)
                 findings.extend(source_problems)
             report.update(incident=incident, incident_findings=findings)
+            if args.source_machine:
+                report["incident_progress"] = incident_progress(report, previous, checkpoints)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, OSError, HTTPException):
         print("Cannot verify quota. Check the local dashboard, device selection, baseline and any intermediate snapshots.", file=sys.stderr)
         return 2
@@ -560,6 +714,8 @@ def main():
     if args.json:
         print(json.dumps(report, allow_nan=False, sort_keys=True))
     else:
+        if args.source_machine:
+            print_progress(report["incident_progress"], args.source_machine, overview)
         print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use, task exit, reset or scheduled interval, "
               f"{uncertain} unverified, {affected} with source issues.")
         if previous and any("sources" not in item for item in previous["accounts"].values()):
@@ -612,12 +768,17 @@ def main():
                     print(args.source_machine, "original recovery and a saved source reading confirmed.")
             for finding in findings:
                 print((finding["member"] or (args.source_machine if finding in source_problems else "Hub"))[:12], finding["reason"])
-            print("Check original receipts in Accounts and the next automatic run in Collection separately.")
+            if not args.source_machine:
+                print("Check original receipts in Accounts and the next automatic run in Collection separately.")
         else:
             print("Member coverage only. Use --incident to check the originating action and last send batch.")
         if pending or uncertain or affected or report["outstanding"]:
             print("Check reading times and sources in Overview and Collection. Pending can include the normal wait.")
-    return int(bool(pending or uncertain or affected or findings or report["outstanding"]))
+    progress = report.get("incident_progress") or {}
+    cycle_missing = progress.get("next_cycle") == "due_unverified"
+    hub_missing = (progress.get("next_cycle") == "confirmed" and progress["hub"] != "confirmed"
+                   and isinstance((overview.get("sync") or {}).get("quota_refresh"), dict))
+    return int(bool(pending or uncertain or affected or findings or report["outstanding"] or cycle_missing or hub_missing))
 
 
 if __name__ == "__main__":

@@ -180,28 +180,53 @@ def _profile_pause_state(profile, root):
     return account_holds.controls(root / "state", account.account_id, account.label).read("codex")
 
 
-def _saved_active_reading(root, account, profile):
+def _saved_reading_evidence(root, account, profile, *, include_schedule=True):
     """The owner's saved quota for this member and source, independent of the fleet winner."""
     from agent_monitor.quota import quota_applicability, quota_service
     if not account or not account.label:
-        return None
+        return {}
     try:
         cache = quota_service.read_cache(root / "state/quota_snapshot.json").get("codex") or {}
         rows = cache.get("managed_accounts", []) if profile else [cache]
         matches = [row for row in rows if row.get("account_id") == account.account_id
                    and row.get("account_label") == account.label and (row.get("account_profile") or "") == (profile or "")]
         if len(matches) != 1:
-            return None
+            return {}
         row = matches[0]
+        policy = row.get("quota_update")
+        policy = policy if isinstance(policy, dict) else {}
+        interval = policy.get("interval_seconds")
+        recurring = policy.get("update_reason") in ("native_schedule", "fixed", "running")
+        details = {}
+        if (include_schedule and recurring and policy.get("eligible") is True
+                and policy.get("disabled") is False and not policy.get("eligibility_error")
+                and type(interval) is int and interval > 0):
+            from agent_monitor.runtime import hub
+            from parsers.accounts import quota_identity
+            if profile:
+                member = quota_identity("codex", account.account_id, account.label)
+                clock = max((quota_service.check_timestamp(item) for item in [cache, *rows]
+                             if quota_identity("codex", item.get("account_id"), item.get("account_label")) == member), default=0)
+            else:
+                try:
+                    clock = hub.native_quota_last_check(root=root)
+                except OSError:
+                    clock = 0  # The scheduling clock cannot hide an independently saved quota reading.
+            details["interval_seconds"] = interval
+            if 0 < clock <= datetime.now(timezone.utc).timestamp():
+                details["schedule_checked_at"] = clock
         observation = quota_applicability.observation(row.get("quota_observation")) or {}
         observed = quota_applicability.timestamp(observation.get("observed_at"))
         if (observation.get("source") == "active_query" and observed and row.get("query_state") == "succeeded"
                 and not row.get("refresh_error") and not row.get("refresh_pause") and not row.get("signed_out")
                 and quota_applicability.current_window(row, now=observed)):
-            return observation["observed_at"]
+            details["saved_active_observed_at"] = observation["observed_at"]
+            if observation.get("scheduled_source") == quota_applicability.scheduled_source_id(profile):
+                details["scheduled_observed_at"] = observation["observed_at"]
+        return details
     except (OSError, AttributeError, TypeError, ValueError):
         pass  # A missing or damaged quota cache does not hide the actual hold.
-    return None
+    return {}
 
 
 def _incident_source_conflict(request, original, released):
@@ -257,7 +282,7 @@ def _incident_status(root, shared, state, account, auth, profile, selection, pau
                         "quota_profile": profile or "", "source_kind": selection,
                         "blocked_reason": bool(blocked), "resolution_reason": bool(resolution_reason)},
             "last_recovery": receipt if last else None,
-            "saved_active_observed_at": _saved_active_reading(root, account, profile),
+            "saved_active_observed_at": None, **_saved_reading_evidence(root, account, profile),
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
@@ -459,7 +484,7 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
             **({"pause_scope": "account", "shared_pause": shared.get("pause")} if pause_scope else {}),
             **({"native_source": True} if pause_scope == "native" else {}),
             "source_host_identity": host_identity,
-            "saved_active_observed_at": _saved_active_reading(exporter.ROOT, account, profile),
+            "saved_active_observed_at": _saved_reading_evidence(exporter.ROOT, account, profile, include_schedule=False).get("saved_active_observed_at"),
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "pause": state.get("pause"), "active": state.get("active"),
             "account": {"account_id": account.account_id if account else None,

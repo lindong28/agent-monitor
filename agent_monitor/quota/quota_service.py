@@ -25,6 +25,14 @@ from agent_monitor.paths import PROJECT_ROOT
 ROOT = PROJECT_ROOT
 
 
+def _scheduled_reading(value, profile):
+    observation = quota_applicability.observation(value.quota_observation)
+    if observation and observation["source"] == "active_query" and observation["observed_at"]:
+        observation["scheduled_source"] = quota_applicability.scheduled_source_id(profile)
+        return dataclasses.replace(value, quota_observation=observation)
+    return value
+
+
 def gui_rate_limits(*, requester, request_error, blocked_accounts=None, root=None,
                     managed_refresh=False):
     root = Path(root) if root is not None else ROOT
@@ -260,6 +268,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 if recovered is not None:
                     return provider, recovered
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
+            if provider == "codex" and scheduled and automatic_batch:
+                value = _scheduled_reading(value, None)
         except quota_refresh.ObservedHold:
             block = rate_limit_block(passive() or RateLimits(None, None, None, None), account)
             block.update(query_state="passive", signed_out=False)
@@ -682,6 +692,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 current = accounts.codex_account(profile.home / "auth.json")
                 if current is None or accounts.quota_identity("codex", current.account_id, current.label) != accounts.quota_identity("codex", account.account_id, account.label):
                     raise quota_refresh.LocalUnavailable("查询期间账号已变化；未保存读数，请核对登录状态。")
+                if scheduled and automatic_batch:
+                    active = _scheduled_reading(active, profile.account["name"])
                 block = rate_limit_block(active, account)
                 block.update(account_profile=profile.account["name"], signed_out=False,
                             query_state="succeeded", refresh_error=None, refresh_failure=None)

@@ -565,6 +565,104 @@ class QuotaResultsTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 run(*wrong)
 
+    def test_incident_cli_reports_original_work_scheduled_owner_and_hub_separately(self):
+        import io
+        from contextlib import redirect_stdout
+
+        row = account("separate-member@example.test", 300, 120)
+        peer = account("separate-peer@example.test", 400, 140)
+        member = verify.key(row)
+        target = dict(account_id=row["account_id"], account_label=row["account_label"])
+        now = time.time()
+        when = lambda offset: datetime.fromtimestamp(now + offset, timezone.utc).isoformat()
+        row["quota_updates"][0].update(profile=None, native=True)
+        observed = dict(machine="laptop", source_host_identity="fixture-install", active=False,
+                        observed_at=when(-299), interval_seconds=600, schedule_checked_at=now-400,
+                        account=dict(target, quota_profile=""), pause=dict(
+                            id="original", failure=dict(account_fingerprint=member), source={}))
+        sync = dict(quota_refresh={}, machines=[dict(name="hub", this_machine=True), dict(name="laptop")])
+        overview = {"sync": sync, "rate_limits": {"codex": {"accounts": [row, peer]}}}
+        receipts = dict(pause=None, origin=None, action=None, operation=None,
+                        management_machine="hub", active=False, batch=None, items=[])
+        def read(port, path):
+            return {"overview?sync=0": overview, "codex-accounts/receipts": receipts,
+                    "quota-recovery/incident?machine=laptop": observed}[path]
+        def run(previous=None, checkpoint=None, human=False):
+            args = ["verify", "--incident", "--source-machine", "laptop"]
+            if not human:
+                args.append("--json")
+            files = {}
+            for option, snapshot in (("--baseline", previous), ("--checkpoint", checkpoint)):
+                if snapshot:
+                    path = option.removeprefix("--") + ".json"
+                    args.extend([option, path])
+                    files[path] = json.dumps(snapshot)
+            out = io.StringIO()
+            with patch.object(verify, "read", side_effect=read), patch("sys.argv", args), redirect_stdout(out), \
+                    patch.object(verify.Path, "read_text", lambda path: files[str(path)]):
+                code = verify.main()
+            return (code, out.getvalue()) if human else json.loads(out.getvalue())
+        before = run()
+        self.assertEqual(len(before["incident_progress"]["original_pending"]), 2)
+        pause = observed["pause"]
+        observed.update(pause=None, observed_at=when(0), saved_active_observed_at=when(-90),
+                        last_recovery=dict(ok=True, original_pause=pause, observed_at=when(-89),
+                            reading_observed_at=when(-90), request=dict(target, machine="laptop", pause_id="original", profile="")))
+        row["quota_observation"]["observed_at"] = when(-90)
+        row["quota_updates"][0]["observed_at"] = when(-90)
+        first = run(before)
+        progress = first["incident_progress"]
+        self.assertEqual((progress["recovery"], progress["next_cycle"]), ("confirmed", "not_due"))
+        self.assertEqual(progress["due_at"], now+200)
+        self.assertEqual(progress["still_outstanding"], [verify.key(peer)])
+        self.assertEqual(progress["hub"], "unverified")
+        # A newer manual or copied reading cannot establish automatic collection.
+        observed.update(saved_active_observed_at=when(-5))
+        self.assertEqual(run(before)["incident_progress"]["next_cycle"], "not_due")
+        with patch.object(verify, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromtimestamp(now + 700, timezone.utc)
+            self.assertEqual(run(before)["incident_progress"]["next_cycle"], "due_unverified")
+        observed.update(scheduled_observed_at=when(-5), observed_at=when(0))
+        owner = run(before)
+        self.assertEqual((owner["incident_progress"]["next_cycle"], owner["incident_progress"]["hub"]),
+                         ("confirmed", "unverified"))
+        # The member's winning balance can come from a peer. Only the exact source row witnesses propagation.
+        row["reading_from"] = "peer"
+        row["quota_updates"][0]["observed_at"] = when(-5)
+        joined = run(before)
+        self.assertEqual(joined["incident_progress"]["hub"], "confirmed")
+        # The Hub skipped the first witnessed scheduled read and got its successor.
+        observed.update(saved_active_observed_at=when(-2), scheduled_observed_at=when(-2))
+        row["quota_updates"][0]["observed_at"] = when(-2)
+        later = run(before, owner)["incident_progress"]
+        self.assertEqual(later["scheduled_at"], owner["incident_progress"]["scheduled_at"])
+        self.assertEqual(later["hub"], "unverified")
+        observed.update(scheduled_observed_at=None, saved_active_observed_at=when(-2))
+        self.assertEqual(run(before, joined)["incident_progress"]["hub"], "confirmed")
+        self.assertIn("Verify the visible row in the browser", run(before, joined, human=True)[1])
+        alternate = dict(before, source_incident=dict(before["source_incident"], scope="native"))
+        self.assertEqual(run(alternate, joined)["incident_progress"]["next_cycle"], "unverified")
+        observed["schedule_checked_at"] = now-3
+        self.assertEqual(run(before)["incident_progress"]["next_cycle"], "not_due")
+        with patch.object(verify, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromtimestamp(now + 700, timezone.utc)
+            self.assertEqual(run(before)["incident_progress"]["next_cycle"], "due_unverified")
+            observed["scheduled_observed_at"] = observed["saved_active_observed_at"]
+            self.assertIsNone(run(before)["incident_progress"]["due_at"])
+        observed["scheduled_observed_at"] = None
+        with patch.object(verify, "read_source", return_value={"machine": "laptop", "unavailable": True, "scope": "machine"}):
+            missing = run(before, joined)
+            self.assertEqual(missing["incident_progress"]["recovery"], "confirmed_at_checkpoint")
+            self.assertEqual(missing["incident_progress"]["hub"], "confirmed")
+            self.assertIn("source_unverified", [finding["reason"] for finding in missing["incident_findings"]])
+            row["quota_updates"][0]["observed_at"] = when(-5)
+            hub_only = run(before, owner)
+        row["quota_updates"][0]["observed_at"] = when(-2)
+        later = run(before)
+        self.assertEqual(verify.incident_progress(later, before, [owner, hub_only])["hub"], "confirmed")
+        observed["last_recovery"]["request"]["pause_id"] = "other-pause"
+        self.assertEqual(run(before)["incident_progress"]["recovery"], "unverified")
+
     def test_read_uses_only_local_non_syncing_overview_by_default(self):
         row = account("member", 3000, 2000)
         with patch.object(verify, "read", return_value={"rate_limits": {"codex": {"accounts": [row]}}}) as read, \
