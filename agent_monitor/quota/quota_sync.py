@@ -226,6 +226,9 @@ class Manager:
                 raise ValueError("目标机器尚未通过来源确认。")
             identity = current.meta["source_host_identity"]
         status = quota_recovery.read_status(machine, **({"profile": profile, "pause_scope": pause_scope} if pause_scope is not None else {}))
+        if pause_scope == "native" and (status.get("native_source") is not True
+                or status.get("pause_scope") != "account" or (status.get("account") or {}).get("quota_profile") != ""):
+            raise ValueError("目标机器未确认原生登录的账号范围，请核对版本和原始来源。")
         if status.get("source_host_identity") != identity:
             raise ValueError("目标机器身份变化，未采纳状态；请先重新采集确认来源。")
         return {**status, "machine": machine.name}

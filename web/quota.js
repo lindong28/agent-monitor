@@ -699,6 +699,7 @@
       }
       return value;
     }
+    const nativeLabel = row => row.source === "default" ? "原生 Codex 默认目录" : "原生 Codex 服务指定目录";
     function render(value) {
       state = value; form.textContent = "";
       intro.hidden = false;
@@ -729,7 +730,16 @@
         unavailable.textContent = `有 ${value.unavailable_renewals} 个已授权的账号或凭据来源当前无法匹配。保存自动查询设置即可撤销这些授权，原来源恢复后也需重新授权。`;
         form.append(unavailable);
       }
-      if (value.accounts.some(row => row.renewal_key)) form.append(renewalHelp);
+      if (value.native_renewal || value.accounts.some(row => row.renewal_key)) form.append(renewalHelp);
+      if (value.native_renewal) {
+        const row = value.native_renewal;
+        const line = document.createElement("p"), label = document.createElement("label"), renewal = document.createElement("input");
+        renewal.type = "checkbox"; renewal.dataset.quotaRenewal = ""; renewal.dataset.nativeRenewal = "";
+        renewal.value = row.renewal_key; renewal.checked = row.renewal_enabled;
+        label.append(renewal, document.createTextNode(` 允许 ${nativeLabel(row)} 的 ${row.account_label}（${row.account_id}）在认证过期时自动续期`));
+        line.append(label, document.createElement("br"), document.createTextNode("沿用原生查询周期。只更新此登录文件，不增加查询账号。"));
+        form.append(line);
+      }
       if (value.unavailable_replacements) {
         form.append(document.createTextNode(`有 ${value.unavailable_replacements} 项替换凭据复验授权已无法匹配来源，保存后将撤销。`));
       }
@@ -798,7 +808,9 @@
       const usedControl = form.querySelector("[data-follow-used]");
       const follow_used = usedControl?.checked;
       const renewals = Array.from(form.querySelectorAll("[data-quota-renewal]:checked"), node => node.value).sort();
-      const previousRenewals = state.accounts.filter(row => row.renewal_enabled).map(row => row.renewal_key).sort();
+      const sources = state.native_renewal
+        ? [...state.accounts, {...state.native_renewal, profile:nativeLabel(state.native_renewal)}] : state.accounts;
+      const previousRenewals = sources.filter(row => row.renewal_enabled).map(row => row.renewal_key).sort();
       const replacements = Array.from(form.querySelectorAll("[data-quota-replacement]:checked"), node => node.value).sort();
       const previousChecks = state.accounts.filter(row => row.replacement_enabled).map(row => row.renewal_key).sort();
       if (!state.unavailable_replacements && JSON.stringify(replacements) === JSON.stringify(previousChecks)
@@ -810,7 +822,7 @@
         let confirmation;
         if (selected.some(key => !previous.includes(key)) || (follow_running && !state.follow_running) || (follow_used && !state.follow_used)
             || renewals.some(key => !previousRenewals.includes(key)) || replacements.some(key => !previousChecks.includes(key))) {
-          const rows = state.accounts.filter(row => selected.includes(row.key) || renewals.includes(row.renewal_key) || replacements.includes(row.renewal_key));
+          const rows = sources.filter(row => selected.includes(row.key) || renewals.includes(row.renewal_key) || replacements.includes(row.renewal_key));
           confirmation = await window.AgentMonitor.previewUpstream?.(
             rows.map(row => ({email: row.account_label, account_id: row.account_id, profile: row.profile,
               fixed: selected.includes(row.key), renewal: renewals.includes(row.renewal_key), replacement: replacements.includes(row.renewal_key)})),
@@ -819,7 +831,7 @@
         }
         submitted = true;
         render(await request({method: "POST", body: JSON.stringify({machine, revision: state.revision, selected, follow_running, follow_used, renewals, replacements, confirmation})}));
-        notice.textContent = `设置已保存。${renewals.length} 个账号已授权自动续期，${replacements.length} 个账号已授权替换凭据复验。关闭查询或撤销续期后，已发出的请求会完成。`;
+        notice.textContent = `设置已保存。${renewals.length} 个凭据来源已授权自动续期，${replacements.length} 个账号已授权替换凭据复验。关闭查询或撤销续期后，已发出的请求会完成。`;
       } catch (error) {
         notice.textContent = submitted && !error.rejected ? "保存结果未确认；请先更新设置状态，勿重复提交。" : error.message;
         if (submitted) state = null;
@@ -1277,9 +1289,11 @@
   }
 
   function createRecoveryPanel(machine = "self", {onContinue, onSaved, getConnection, appendLoginControls, quotaPauseRouteNote, returnToQuotaList = false, sourceFailure = null, ambiguousAccount = null, machinePauseId = null, profile = "", pauseScope = ""} = {}) {
-    const discoveredProfile = pauseScope === "profile";
+    const nativeSource = pauseScope === "native";
+    const externalSource = nativeSource || pauseScope === "profile";
+    const loginSource = nativeSource ? "原生 Codex" : profile;
     const authorizationLocation = appendLoginControls ? "当前恢复面板" : "原账号的账号卡";
-    const scoped = discoveredProfile || pauseScope === "account";
+    const scoped = externalSource || pauseScope === "account";
     function canRenewAuth(value) {
       // Recovery eligibility belongs to the server; do not duplicate its code list.
       return value?.account?.auth_recovery_available === true && !value.account.replacement_credential_available;
@@ -1339,7 +1353,7 @@
     confirmReview.type = "button";
     confirmReview.className = "btn";
     const help = make("button", "查看排查步骤");
-    const resume = make("button", returnToQuotaList ? "返回配额列表" : !discoveredProfile && profile.startsWith("monitor-") ? "返回配额查询" : "返回账号操作");
+    const resume = make("button", returnToQuotaList ? "返回配额列表" : !externalSource && profile.startsWith("monitor-") ? "返回配额查询" : "返回账号操作");
     const copy = make("button", "复制诊断信息", "btn");
     for (const [button, action] of [[read,"read"],[probe,"probe"],[relogin,"reauthorize"],[checkNetwork,"network"],[commit,"commit"],[reviewPause,"review-shared"],[help,"help"],[resume,"continue"],[copy,"copy"]]) {
       button.type = "button";
@@ -1444,7 +1458,7 @@
       const unchangedAfterRenewal = failure?.authentication_recovery?.outcome === "no_new_credentials"
         || (lastMatchesPause && lastRequest.mode === "renew_auth" && last.authentication_recovery?.outcome === "no_new_credentials");
       const replacementAvailable = a.replacement_credential_available === true;
-      const externalLogin = discoveredProfile && value?.pause_scope === "account";
+      const externalLogin = externalSource && value?.pause_scope === "account";
       const hasFailure = failure && typeof failure === "object" && Object.keys(failure).length > 0;
       const failureGuidance = hasFailure ? quotaFailureGuidance({
         reason: failure.detail || "", failure, query_state: "paused",
@@ -1567,7 +1581,7 @@
             ? `设备授权轮询中断。${loginEvidence}请维护者核对原出站设备和当前路由，再决定是否解除这笔共享暂停。`
             : "先由维护者核对并处理通道故障，再明确解除通道暂停；此账号的暂停继续保留。查看下方排查步骤。";
         } else if (mode === "auth-unresolved" && externalLogin) {
-          guidance.textContent = `请在 ${value.machine} 沿原有出口，用账号来源 ${profile} 登录 ${a.account_label}，然后点击“更新状态”。检测到同一账号的新凭据后，这里会提供配额检查。`;
+          guidance.textContent = `请在 ${value.machine} 沿原有出口，用账号来源 ${loginSource} 登录 ${a.account_label}，然后点击“更新状态”。检测到同一账号的新凭据后，这里会提供配额检查。`;
         } else if (mode === "failed") {
           title.textContent = "此账号的配额检查未成功";
           guidance.textContent = "此账号暂停保留。先查看本次诊断；其他账号的结果与限制分别保留。";
@@ -1643,10 +1657,10 @@
           : `若需恢复机器自动查询，请维护者核对原设备出口和同通道故障记录。确认可以恢复后，在 ${value.machine} 运行 ${sharedResumeCommand}。该命令只解除这笔共享暂停。`;
       }
       const renewAuth = canRenewAuth(value) && !probe.hidden;
-      relogin.hidden = discoveredProfile || !["auth-unresolved", "interrupted-login"].includes(mode) || !a.login_recovery
+      relogin.hidden = externalSource || !["auth-unresolved", "interrupted-login"].includes(mode) || !a.login_recovery
         || a.login_recovery.pause_id !== pause?.id;
       relogin.disabled = busy || relogin.hidden;
-      commit.hidden = discoveredProfile || mode !== "local-commit" || !a.local_commit || a.local_commit.pause_id !== pause?.id;
+      commit.hidden = externalSource || mode !== "local-commit" || !a.local_commit || a.local_commit.pause_id !== pause?.id;
       commit.disabled = busy || commit.hidden;
       if (!commit.hidden) effect.textContent = "只保存并发布已取得的结果，不登录、不查询上游，也不发送消息。";
       if (!relogin.hidden) effect.textContent = "请在原配对设备上打开官方授权页。授权会话最多等待 10 分钟；取得同身份新凭据后查询一次配额。";
@@ -1656,7 +1670,7 @@
         effect.textContent = "最多一次认证刷新 RPC 和一次配额 RPC，共用原总时限与本次确认的出站路径；官方内部可能产生多次请求，不发送消息。";
       }
       const reviewBinding = a.shared_pause_review;
-      reviewPause.hidden = discoveredProfile || mode !== "account-blocked" || !reviewBinding
+      reviewPause.hidden = externalSource || mode !== "account-blocked" || !reviewBinding
         || reviewBinding.shared_pause_id !== sharedPause?.id || reviewBinding.pause_id !== pause?.id;
       reviewPause.disabled = busy || reviewPause.hidden;
       if (reviewPause.hidden || reviewBinding.shared_pause_id !== reviewingPause) reviewingPause = null;
@@ -1696,7 +1710,7 @@
       ] : mode === "auth-unresolved" ? [
         "本次官方认证刷新没有确认写入新凭据，程序未查询配额，原错误和暂停仍保留。",
         "展开技术详情查看认证修复结果及已保存的客户端诊断；没有明确上游原因时，不据此认定必须重新登录。",
-        externalLogin ? `在 ${host} 按原配置 ${profile} 的登录流程完成授权，返回此卡片更新状态；系统会核对同一来源、账号与工作区。请保留本次暂停记录。` : !relogin.hidden ? `若决定重新授权，点击“重新授权并复验配额”。${authorizationLocation}会显示本次官方授权入口。在配对设备的官方页面确认本账号身份，取得并验证配额后才结清原任务。` : `由维护者核对 ${host} 上本账号的后续认证恢复路径。普通登录可能仍受当前暂停约束；不要清除暂停、切换出口或重复检查。`
+        externalLogin ? `在 ${host} 按原配置 ${loginSource} 的登录流程完成授权，返回此卡片更新状态；系统会核对同一来源、账号与工作区。请保留本次暂停记录。` : !relogin.hidden ? `若决定重新授权，点击“重新授权并复验配额”。${authorizationLocation}会显示本次官方授权入口。在配对设备的官方页面确认本账号身份，取得并验证配额后才结清原任务。` : `由维护者核对 ${host} 上本账号的后续认证恢复路径。普通登录可能仍受当前暂停约束；不要清除暂停、切换出口或重复检查。`
       ] : mode === "unreadable" ? [
         `在 ${host} 的终端运行 agent-monitor status，核对服务状态及显示的日志位置。`,
         "查看日志中的状态文件读取错误，修复对应文件的权限或格式；不要删除暂停记录来恢复发送。",
@@ -1788,10 +1802,14 @@
       if (!scoped && renderedQuotaRateLimits) renderQuotaAccounts(renderedQuotaRateLimits);
       try {
         const query = new URLSearchParams({machine});
-        if (scoped) { query.set("profile", profile); query.set("pause_scope", pauseScope); }
+        if (scoped) {
+          if (profile) query.set("profile", profile);
+          query.set("pause_scope", pauseScope);
+        }
         const {response, value} = await requestJSON(`/api/quota-recovery?${query}`);
         if (!response.ok || !value.machine || !value.observed_at || !Object.hasOwn(value, "pause") || !Object.hasOwn(value, "active")) throw new Error(value.error || "状态回执不完整");
-        if (scoped && (value.pause_scope !== "account" || value.account?.quota_profile !== profile)) throw new Error("账号恢复状态与所选对象不一致");
+        if (scoped && (value.pause_scope !== "account" || value.account?.quota_profile !== profile
+            || nativeSource !== (value.native_source === true))) throw new Error("账号恢复状态与所选对象不一致");
         if (scoped && sourceFailure && (value.machine !== machine ||
             (value.account.account_id && value.account.account_id !== sourceFailure.account_id)
             || (value.account.account_label && value.account.account_label.toLowerCase() !== sourceFailure.account_label.toLowerCase()))) {
@@ -1800,7 +1818,8 @@
         if (controller.signal.aborted) return;
         if (machinePauseId && value.machine !== machine) throw new Error("返回状态的机器与原暂停不符。");
         if (!scoped) updateQuotaMachineState(machine, value, readVersion);
-        const originalPauseEnded = machinePauseId && value.pause?.id !== machinePauseId;
+        const originalPauseId = machinePauseId || (scoped && value.pause && sourceFailure?.pause?.id);
+        const originalPauseEnded = originalPauseId && value.pause?.id !== originalPauseId;
         state = originalPauseEnded ? null : value;
         const submitted = pendingRequest || unrecordedRequest;
         if (submitted) {
@@ -1820,9 +1839,9 @@
         if (originalPauseEnded) {
           const last = value.last_recovery;
           const refusal = value.last_recovery_refusal;
-          const originalResult = (last?.request?.pause_id || last?.pause_id) === machinePauseId ? last : null;
+          const originalResult = (last?.request?.pause_id || last?.pause_id) === originalPauseId ? last : null;
           render({machine, observed_at:value.observed_at, pause:null, active:null, last_recovery:originalResult,
-            last_recovery_refusal:refusal?.pause_id === machinePauseId ? refusal : null});
+            last_recovery_refusal:refusal?.pause_id === originalPauseId ? refusal : null});
           title.textContent = value.pause ? "原暂停记录已更新" : "原暂停已结束";
           guidance.textContent = value.pause ? "请返回总览核对最新暂停对应的账号，再从该账号行查看恢复。" : "这条记录无需继续恢复。";
         } else render(value);
@@ -1947,7 +1966,7 @@
     async function requestRecovery(reauthorize = false) {
       if (busy || (reauthorize ? relogin.disabled : probe.disabled) || !state) return;
       const request = {machine:state.machine,account_id:state.account.account_id,account_label:state.account.account_label,pause_id:state.pause.id,profile:state.account.quota_profile || ""};
-      if (state.pause_scope === "account") request.pause_scope = discoveredProfile ? "profile" : "account";
+      if (state.pause_scope === "account") request.pause_scope = pauseScope;
       if (canRenewAuth(state)) request.mode = "renew_auth";
       if (request.mode === "renew_auth" && state.account.source_digest) request.source_digest = state.account.source_digest;
       if (!reauthorize && state.account.credential_recovery) {
@@ -1968,7 +1987,7 @@
       notice.textContent = "";
       let receipt, code, previewError, attempted = false;
       try {
-        if (!discoveredProfile && request.profile.startsWith("monitor-")) {
+        if (!externalSource && request.profile.startsWith("monitor-")) {
           request.network_context = state.network_context;
           request.operation_id ||= state.network_context?.operation_id;
           request.connection = await (getConnection ? getConnection() : window.AgentMonitor.requireRecoveryDevice?.(controller.signal));
@@ -2016,7 +2035,7 @@
     commit.addEventListener("click", async () => {
       const binding = state?.account?.local_commit;
       const profile = state?.account?.quota_profile;
-      if (busy || discoveredProfile || !binding || !profile?.startsWith("monitor-")) return;
+      if (busy || externalSource || !binding || !profile?.startsWith("monitor-")) return;
       busy = true; render(state);
       notice.textContent = "正在保存已有结果，不查询上游…";
       let success = false, message = "";
@@ -2050,8 +2069,14 @@
 
   function accountPauseProfile(failure) {
     if (failure?.pause?.scope !== "account" || !failure.pause.id || !failureAccountKey({key:"codex"}, failure)) return null;
+    if (failure.pause.native === true && !failure.pause.profile) return "原生 Codex";
     const profile = failure.pause.profile;
     return typeof profile === "string" && profile && (!failure.account_profile || profile === failure.account_profile) ? profile : null;
+  }
+
+  function accountPauseSelection(failure) {
+    return failure.pause.native === true ? {profile:"", pauseScope:"native"}
+      : {profile:accountPauseProfile(failure), pauseScope:"profile"};
   }
 
   function quotaFailureGroups(provider, failures) {
@@ -2200,7 +2225,7 @@
       const heading = document.createElement('h3');
       heading.textContent = sourceFailure ? `${requestedMachine} · ${sourceFailure.account_label} 的配额恢复` : `${requestedMachine} 当前查询状态与恢复`;
       const panel = createRecoveryPanel(requestedMachine, sourceFailure
-        ? {sourceFailure, profile:accountPauseProfile(sourceFailure), pauseScope:"profile"} : {machinePauseId});
+        ? {sourceFailure, ...accountPauseSelection(sourceFailure)} : {machinePauseId});
       body.quotaRecoveryPanel = panel;
       body.dataset.quotaRecoveryTarget = requestedMachine;
       cell.append(heading, panel); row.appendChild(cell); body.appendChild(row); table.appendChild(body);
@@ -2390,7 +2415,7 @@
               item.account_label === a.account_label && item.account_id && item.account_id !== a.account_id)};
             if (sourceFailure.pause?.scope === "account") {
               if (!accountPauseProfile(sourceFailure)) return;
-              Object.assign(options, {profile:accountPauseProfile(sourceFailure), pauseScope:"profile"});
+              Object.assign(options, accountPauseSelection(sourceFailure));
             }
             record.panel = createRecoveryPanel(record.machine, options);
             record.panel.updateCollectionAccounts(record.collectedAccounts);

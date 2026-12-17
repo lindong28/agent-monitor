@@ -234,7 +234,7 @@ def safe_failure(value):
     version = value.get("transport_client_version")
     if isinstance(version, str) and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
         result["transport_client_version"] = version
-    for key in ("official_quota_503", "official_quota_transport"):
+    for key in ("official_quota_503", "official_quota_transport", "native_source"):
         if value.get(key) is True:
             result[key] = True
     for key in ("account_fingerprint", "reader_sha256", "source_digest", "quota_egress_sha256",

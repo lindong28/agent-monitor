@@ -73,6 +73,15 @@ For a dashboard change, use the [browser prerequisites below](#explicit-browser-
 
 The browser checks cover sorting (`--quota-comparison-only`), waits and skips alongside real exceptions (`--automatic-egress-only`), peer coverage and expiry (`--peer-coverage-only`), and access restrictions on both pages (`--quota-actions-only`). Each flag can still be used separately with `scripts/accept_device_connection.mjs`. Supply `--vendor /path/to/web/vendor` or `--agent-browser /absolute/path/to/agent-browser` to reuse installed dependencies. A failed stage makes the command exit nonzero even if other stages pass. Without `--browser`, the runner reports only Python and Node results. These fixtures do not verify provider access or deployed data.
 
+For changes to scheduled quota, grants or recovery, also run these scenarios with the [same browser prerequisites](#explicit-browser-and-connector-acceptance).
+
+```bash
+node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome --quota-settings-only --facade
+node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome --profile-recovery-only --facade
+```
+
+They check separate permission for the native login, retained settings and cancellation, a changed collection interval through Overview, Collection and the read-only verifier, and exact source recovery through the client forwarding handler. Omit `--facade` for a direct owner. The fixtures use synthetic identities and observations. For a live incident, [retain the original owner and source baselines](docs/operations/services.md#check-a-codex-quota-incident-by-member) before any authorized recovery.
+
 ## Explicit browser and connector acceptance
 
 `scripts/accept_device_connection.mjs` is an optional developer acceptance runner, not a runtime dependency or part of the default CI command. It uses the public [agent-browser](https://github.com/vercel-labs/agent-browser) CLI pinned in `package-lock.json`; no maintainer helper or private harness is required. Run the development setup above first, then install the optional Node dependency and supply an installed Chrome/Chromium executable:

@@ -151,6 +151,7 @@ async function startFixture() {
   const command = args['send-recovery-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--send-recovery',...(args.facade?['--facade']:[])] :
     args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
     args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-comparison-only'] || args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['quota-comparison-only'] ? ['--comparison'] : args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
+  if (args['quota-settings-only'] && args.facade) command.push('--facade');
   if (args['profile-recovery-only']) command.push('--profile-recovery');
   if (args['quota-actions-only'] || args['profile-recovery-only']) command.push('--overview','--vendor',args.vendor || path.join(repo,'web/vendor'));
   fixture=spawn(python,command,{env,cwd:repo,stdio:['ignore','pipe','pipe']});
@@ -390,7 +391,31 @@ try {
     await until('closed historical link',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('暂停记录已更新。请在概览中查看该账号的最新配额与恢复入口')"));
     assert.equal(await read(`!!document.querySelector('[data-quota-recovery-target]')`),false,'stale scoped link never opens a shared or different account target');
     assert.equal((await stats()).recoveries.length,1);
-    console.log('PASS: two account pauses on the same host have distinct overview links. Changed identity blocked, same-source replacement enabled one confirmed quota-only check; the other pause survived reload.');
+    await bt('open',url);
+    await until('native login has a distinct target',()=>read(`!!document.querySelector('${sourceLink(3)}')`));
+    assert.match(await read(`document.querySelector('${sourceLink(3)}').innerText`), /原生 Codex/);
+    await click(sourceLink(3),`document.querySelector('${panel} h3')?.innerText==='认证刷新未取得新凭据'`);
+    assert.match(await read(`document.querySelector('${panel}').innerText`), /fixture-hub.*原生 Codex.*fixture3@example.test/);
+    await configure({changed_event:true});
+    await click(button('read'),`document.querySelector('${panel} h3').innerText==='原暂停记录已更新'`);
+    assert.equal(await read(`document.querySelector('${button('probe')}').checkVisibility()`), false);
+    await configure({changed_event:false,replacement:''});
+    await click(button('read'),`document.querySelector('${panel} h3').innerText==='已检测到此账号的新凭据'`);
+    await click(button('probe'),"!!document.querySelector('dialog.account-egress-dialog[open] .btn-primary:not(:disabled)')");
+    await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${panel} h3')?.innerText==='此账号当前没有配额暂停'`);
+    const receipt = await stats();
+    assert.equal(receipt.recoveries.length,2);
+    assert.deepEqual([receipt.recoveries[1].pause_scope, receipt.recoveries[1].profile,
+      receipt.recoveries[1].account_label, receipt.recoveries[1].pause_id], ['native','','fixture3@example.test','4'.repeat(32)]);
+    assert.deepEqual(receipt.cleared_scopes,['1','3']);
+    if (args.facade) {
+      assert.equal(receipt.forwarded['POST /api/quota-recovery'],2);
+      assert.ok(receipt.forwarded['GET /api/quota-recovery']>=2);
+    }
+    await bt('open',url);
+    await until('remaining named source',()=>read(`!!document.querySelector('${sourceLink(0)}')`));
+    assert.equal(await read(`!!document.querySelector('${sourceLink(3)}')`), false);
+    console.log('PASS: named and native holds have distinct links. Changed identity and event blocked. Replacement checks were confirmed and saved for two exact sources. An unrelated hold survived reload.');
   } else if (args['quota-actions-only']) {
     const row='tr[data-account-id="workspace-0"]', refresh=row+' .quota-account-links button';
     await until('overview quota actions',()=>read(`!!document.querySelector('${refresh}') && !document.querySelector('${refresh}').disabled`));
@@ -945,7 +970,7 @@ try {
     assert.deepEqual(stored.renewals, [], 'fixed enrollment does not grant permission to renew credentials');
     assert.deepEqual(stored.replacements, [], 'ordinary enrollment does not authorize recovery');
     const check = group+' input[data-quota-replacement]:not(:disabled)';
-    const renewal = group+' input[data-quota-renewal]:not(:disabled)';
+    const renewal = group+' input[data-quota-renewal]:not([data-native-renewal]):not(:disabled)';
     const target = await read(`document.querySelector('${renewal}').closest('label').textContent`);
     await click(renewal,`document.querySelector('${renewal}').checked`);
     await click(check,`document.querySelector('${check}').checked`);
@@ -1021,6 +1046,35 @@ try {
     await click(group+' section > button:nth-of-type(2)',`document.querySelector('${group} [role="status"]').textContent===''`);
     assert.equal(await read(`document.querySelectorAll('${group} input[data-quota-renewal]:checked').length`),0, 'orphaned grant stays revoked after source returns');
     assert.equal((await stats()).previews,7,'clearing an unavailable source is local');
+    const native = group+' input[data-native-renewal]';
+    const persisted = () => JSON.parse(fs.readFileSync(path.join(root,'state/quota-settings.json'),'utf8'));
+    const original = persisted();
+    assert.equal(await read(`document.querySelector('${native}').checked`), false);
+    const nativeKey = await read(`document.querySelector('${native}').value`);
+    assert.notEqual(nativeKey,await read(`document.querySelector('${renewal}').value`));
+    await click(native,`document.querySelector('${native}').checked`);
+    await click(save,"!!document.querySelector('dialog[open]')");
+    await until('native grant',()=>read("!document.querySelector('dialog.account-egress-dialog .btn-primary').disabled"));
+    const nativePreview = await read("document.querySelector('dialog.account-egress-dialog').innerText");
+    assert.match(nativePreview,/原生 Codex 默认目录 · alpha@example.test（workspace）/);
+    assert.match(nativePreview,/token_expired/);
+    assert(!nativePreview.includes('0 个账号'));
+    await click('dialog.account-egress-dialog button:not(.btn-primary)',"!document.querySelector('dialog.account-egress-dialog')");
+    assert.deepEqual(persisted(), original);
+    await click(save,"!!document.querySelector('dialog[open]')");
+    await until('native re-confirmation',()=>read("!document.querySelector('dialog.account-egress-dialog .btn-primary').disabled"));
+    await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${group} [role="status"]').textContent.includes('设置已保存')`);
+    assert.deepEqual(persisted().renewals,[nativeKey]);
+    assert.deepEqual(persisted().selected,original.selected);
+    assert.deepEqual(persisted().replacements,original.replacements);
+    await click(group+' section > button:nth-of-type(2)',`document.querySelector('${group} [role="status"]').textContent===''`);
+    assert.equal(await read(`document.querySelector('${native}').checked && !document.querySelector('${renewal}').checked`),true);
+    await click(native,`!document.querySelector('${native}').checked`);
+    await click(save,`document.querySelector('${group} [role="status"]').textContent.includes('设置已保存')`);
+    assert.deepEqual(persisted().renewals,[]);
+    assert.deepEqual(persisted().selected,original.selected);
+    assert.equal((await stats()).previews,9,'native revocation is local');
+    assert.equal((await stats()).provider_requests,0);
     await bt('screenshot',path.join(root,'quota-settings.png'));
     assert.equal(await read(`document.querySelector('${save}').checkVisibility()`),true,'populated settings allow saving');
     await configure({empty:true});
@@ -1050,6 +1104,41 @@ try {
     assert.equal(savedSettings().follow_used,false);
     assert.equal((await stats()).previews,beforeRevoke.previews);
     assert.equal((await stats()).provider_requests,0);
+    if (args.facade) {
+      const context = await (await fetch(url+'/api/runtime-context')).json();
+      assert.equal(context.statistics_source,'hub');
+      assert.notEqual(new URL(context.hub_url).origin,new URL(url).origin);
+      const counted = await stats();
+      assert.equal(counted.forwarded_writes,counted.writes);
+      assert(counted.forwarded_reads > 0);
+    }
+    let savedTimes;
+    for (const minutes of [20,60]) {
+      await configure({interval:minutes*60});
+      const overdue = minutes===20;
+      const result = await execute(python, ['-B','scripts/verify_quota_updates.py','--port',new URL(url).port,'--json'],
+        {env,cwd:repo,timeout:15000}).then(r=>({...r,code:0}),err=>err);
+      assert.equal(result.code,overdue?1:0, result.stderr || result.stdout);
+      const members = Object.values(JSON.parse(result.stdout).accounts);
+      assert.equal(members.length,2);
+      const readingTimes = members.map(m=>m.observed_at);
+      if (savedTimes) assert.deepEqual(readingTimes,savedTimes);
+      savedTimes=readingTimes;
+      for (const member of members) {
+        assert.equal(member.unknown,false);
+        assert.equal(member.pending,overdue?'periodic':null);
+      }
+      for (const row of [alphaRow,pausedRow]) {
+        await bt('open',url);
+        await until('periodic row visible',()=>read(`!!document.querySelector('${row} .quota-source-link')`));
+        const link = row+' .quota-source-link';
+        assert.equal(await read(`document.querySelector('${link}').textContent.includes('读数已超过采集周期')`),overdue);
+        if(!overdue) await click(row+' .quota-observation-details > summary',`document.querySelector('${row} details').open`);
+        await click(link,`document.querySelector('#quota-source-details')?.innerText.includes('正常采集间隔 ${minutes} 分钟')`);
+        assert.equal(await read("document.querySelector('#quota-source-details').innerText.includes('超过采集周期')"),overdue);
+      }
+    }
+    console.log('PASS: one Hub interval changed from 20 to 60 minutes. The same two 30-minute-old native and fixed readings changed from overdue to current on the overview, in diagnostics and in the CLI.');
     console.log('PASS: per-source usage and window status, usage opt-in with preview and local revoke, full dashboard settings, separate per-source renewal grant, cancellation and local revocation, exact enrollment persistence, new profile exclusion, polling preservation, disable/reload; no provider execution.');
   } else if (args['dashboard-only']) {
     await until('overview data',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));

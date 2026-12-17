@@ -152,13 +152,14 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         from agent_monitor.network.client_network import ConfirmedRoute, NetworkError
         before_start = network_route.check_before_start if isinstance(network_route, ConfirmedRoute) else None
         if pause_scope == "account":
-            if provider != "codex" or not probe_pause_id or not account_profile:
+            if provider != "codex" or not probe_pause_id or not (account_profile or source_digest):
                 raise LocalUnavailable("账号恢复范围无效，未发出请求。")
-            if source_digest or not account_profile.startswith("monitor-"):
+            if source_digest or not (account_profile or "").startswith("monitor-"):
                 from agent_monitor.quota import codex_quota
                 held = account_holds.controls(root / "state", account.account_id, account.label).read("codex")
                 first = (held.get("pause") or {}).get("failure") or {}
                 if (not source_digest or first.get("account_profile") != account_profile
+                        or (not account_profile and first.get("native_source") is not True)
                         or first.get("account_fingerprint") != account_fingerprint("codex", account)
                         or first.get("source_digest") != source_digest
                         or source_digest != codex_quota.recovery_source_digest(auth_path)):
@@ -210,8 +211,17 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
     transport_probe = temporary_503 and temporary_503.get("policy") == "transport"
     try:
         auth_failure = None
-        automatic_profile = bool(automatic_batch and provider == "codex" and account_profile and codex_home
-                                 and scheduled_records is not None and not probe_pause_id and not renew_auth)
+        scheduled_file = bool(automatic_batch and provider == "codex" and account.label
+                              and scheduled_records is not None and not any((probe_pause_id, renew_auth,
+                                  pause_scope, post_send_operation_id, replacement, temporary_503, network_route))
+                              and ((account_profile and codex_home) or (account_profile is None and codex_home is None)))
+        native_source = None
+        # Do not claim an independent native file for an alias or ambiguous registration.
+        if scheduled_file and account_profile is None:
+            from agent_monitor.quota import quota_settings
+            native_source = quota_settings.native_renewal_source(root)
+            scheduled_file = bool(native_source and (native_source["account_id"], native_source["account_label"])
+                                  == (account.account_id, account.label))
         source_at_start = None
         if provider == "codex" and automatic_batch and not probe_pause_id:
             from agent_monitor.quota import codex_quota
@@ -242,7 +252,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             if reason:
                 raise LocalUnavailable(reason)
         env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
-        if automatic_profile:
+        if scheduled_file:
             from agent_monitor.quota import codex_quota, quota_settings
             if quota_settings.renewal_authorized(root, account_profile, account, auth_path, activity_records=scheduled_records):
                 strict_env = automatic_batch.renewal_environment()
@@ -295,8 +305,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         try:
             # The lease remains held through the bounded child's cleanup.
             target = dataclasses.asdict(account)
-            if automatic_profile:
-                target["discovered_source_digest"] = source_at_start
+            if scheduled_file:
+                target["scheduled_source_digest"] = source_at_start
                 if auto_renewal:
                     target["automatic_renewal"] = auto_renewal
             if transport_binding:
@@ -345,9 +355,11 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     transport_block = reader_block
                 transport_proof = payload.get("transport_credential_sha256")
                 transport_version = payload.get("transport_client_version")
-                if provider == "codex" and (pause_scope == "account" or (automatic_profile
+                if provider == "codex" and (pause_scope == "account" or (scheduled_file
                         and payload.get("official_quota_rejection") is True
-                        and source_at_start == codex_quota.recovery_source_digest(auth_path))):
+                        and codex_quota.authentication_quota_failure(detail)
+                        and source_at_start == codex_quota.recovery_source_digest(auth_path)
+                        and (not native_source or native_source == quota_settings.native_renewal_source(root)))):
                     from agent_monitor.quota import codex_quota
                     proof = payload.get("account_quota_rejection")
                     if (isinstance(proof, str) and len(proof) == 64
@@ -432,12 +444,14 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 facts["network"] = diagnostics.safe_network(None)
         facts["account_fingerprint"] = hashlib.sha256(
             quota_identity(provider, account.account_id, account.label).encode()).hexdigest()
-        if automatic_profile and source_at_start:
+        if scheduled_file and source_at_start:
             facts["source_digest"] = source_at_start
         elif probe_pause_id and source_digest:
             facts["source_digest"] = source_digest
         if account_profile is not None:
             facts["account_profile"] = account_profile
+        elif (scheduled_file or pause_scope == "account") and facts.get("source_digest"):
+            facts["native_source"] = True
         if (provider == "codex" and facts.get("official_quota_503") and automatic_batch
                 and not probe_pause_id and child is not None):
             from agent_monitor.quota import codex_quota, quota_unavailable
@@ -469,7 +483,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             try:
                 no_new = (pause_scope == "account" and renew_auth and admitted_probe is not None
                     and (admitted_probe.get("authentication_recovery") or {}).get("outcome") == "no_new_credentials")
-                if automatic_profile and account_rejection:
+                if scheduled_file and account_rejection:
                     # The shared lane remains locked while binding the account's
                     # hold. Failure to establish the narrower hold falls back to
                     # the already-held machine protection.
@@ -493,7 +507,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     try:
                         pause("quotaRefreshFailed", failure=facts)
                     except OSError:
-                        if not (automatic_profile and account_rejection):
+                        if not (scheduled_file and account_rejection):
                             raise
                         lease.shared.pause("quotaRefreshFailed", failure=facts)
                         raise
@@ -751,12 +765,12 @@ def _bind_original_transport(facts, root, batch, env, started_at, account, auth_
         return check
 
 
-def _read_discovered(request, auth_path, account, retry, env, recovery, original_file, on_windows=None):
+def _read_scheduled_file(request, auth_path, account, retry, env, recovery, original_file, on_windows=None):
     from agent_monitor.quota import codex_quota, quota_settings
     from agent_monitor.accounts import account_holds
 
     identity = Account(account["account_id"], account.get("label"))
-    source = account["discovered_source_digest"]
+    source = account["scheduled_source_digest"]
 
     def read(**options):
         return codex_quota.read_bound(request, auth_path, identity.account_id, identity.label, on_windows=on_windows, **options)
@@ -888,7 +902,7 @@ def _codex(account, *, recovery=None, on_windows=None):
     original_digest = codex_quota.credential_digest(auth_path)
     auto = account.get("automatic_renewal")
     replacement = account.get("replacement")
-    initial_source = account.get("discovered_source_digest")
+    initial_source = account.get("scheduled_source_digest")
     original_file = _file_digest(auth_path) if auto else None
     env = {key: value for key, value in env.items()
            if key in codex_quota.FILE_AUTH_ENV_KEYS or key in {"HOME", "CODEX_HOME", network_policy.INTERNAL}}
@@ -1092,7 +1106,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                 options = ({"renew_auth": True, "recovery": recovery} if account.get("renew_auth") else
                            {"retry": retry} if not account.get("recovery_probe") else {})
                 if initial_source:
-                    reading = _read_discovered(request, auth_path, account, retry, env, recovery, original_file, on_windows)
+                    reading = _read_scheduled_file(request, auth_path, account, retry, env, recovery, original_file, on_windows)
                 else:
                     reading = codex_quota.read_bound(request, auth_path, account["account_id"], account.get("label"),
                                                       on_windows=on_windows, **options)

@@ -847,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
                 selected, follow, renewals, replacements = quota_settings.settings_selection(raw, current)
                 follow_used = raw.get("follow_used", current.get("follow_used", False))
                 previous = {row["key"] for row in current["accounts"] if row["enabled"]}
-                previous_renewals = {row["renewal_key"] for row in current["accounts"] if row.get("renewal_enabled")}
+                previous_renewals = {row["renewal_key"] for row in quota_settings.renewal_sources(current) if row.get("renewal_enabled")}
                 previous_checks = {row['renewal_key'] for row in current['accounts'] if row.get('replacement_enabled')}
                 if (set(selected) - previous or (follow and not current.get('follow_running'))
                         or (follow_used and not current.get('follow_used'))

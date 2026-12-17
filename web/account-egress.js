@@ -72,7 +72,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       if (followRunning) {
         dialog.append(node("p", "将按页面所示周期自动查询这台机器上现在及以后注册的、正在运行 codex-account 任务的账号。最后一个任务退出后停止按运行状态跟随。"));
       }
-      if (!settings || fixed.length || !(followUsed || followRunning)) dialog.append(node("p", settings
+      if (!settings || fixed.length || !(followUsed || followRunning || hasRenewals)) dialog.append(node("p", settings
         ? `将持续为以下 ${fixed.length} 个账号按固定设置的周期查询配额，直到取消勾选。不会发送消息。`
         : `本次将逐个查询以下 ${targets.length} 个账号的配额，不发送消息：`));
       const identities = node("ul", undefined, "account-egress-identities");

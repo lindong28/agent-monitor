@@ -288,6 +288,29 @@ class QuotaResultsTests(unittest.TestCase):
             self.assertFalse(result["outstanding"])
             self.assertIsNone(result["accounts"][verify.key(row)]["pending"])
 
+    def test_native_interval_uses_the_exported_schedule_without_a_managed_clock(self):
+        row = account("native", 1800)
+        update = row["quota_updates"][0]
+        update.update(native=True, profile=None, disabled=False, follow_used=False, fixed=False, usage_pending=None,
+                      attempted_at=None, interval_seconds=1200)
+        initial = check(row)
+        member = verify.key(row)
+        self.assertEqual(initial["accounts"][member]["pending"], "periodic")
+        self.assertIsNone(initial["accounts"][member]["managed_interval"])
+        self.assertFalse(initial["accounts"][member]["unknown"])
+        update.update(interval_seconds=3600)
+        self.assertFalse(check(row)["accounts"][member]["pending"])
+        self.assertEqual(check(row, baseline=initial)["outstanding"], [member])
+        for change in (dict(eligible=False), dict(follow_used=True), dict(disabled=True)):
+            row["quota_updates"] = [dict(update, interval_seconds=1200, **change)]
+            self.assertIsNone(check(row)["accounts"][member]["pending"])
+        row["quota_updates"] = [dict(update, interval_seconds=None)]
+        self.assertTrue(check(row)["accounts"][member]["unknown"])
+        row["quota_updates"] = [dict(update, interval_seconds=1200)]
+        row["reading_from"] = "peer"
+        row["quota_observation"]["observed_at"] = stamp(10)
+        self.assertFalse(check(row, baseline=initial)["outstanding"])
+
     def test_running_profile_without_a_query_clock_needs_verification(self):
         active = account("running", 7500, 9500)
         idle = account("idle", 7500, 9500)
@@ -391,6 +414,115 @@ class QuotaResultsTests(unittest.TestCase):
                 inspect(invalid)
         newer["operator_disabled"] = True
         self.assertEqual(inspect(seen)["missing"], [identity])
+
+    def test_source_card_needs_original_device_scope_event_receipt_and_saved_reading(self):
+        row = account("same@example.test", 40)
+        row["reading_from"] = "peer"
+        row["machines"] = ["laptop", "peer"]
+        report = check(row)
+        member = verify.key(row)
+        event = "a" * 32
+        other = "b" * 32
+        for selection, profile in ((None, ""), ("native", ""), ("profile", "native")):
+            with self.subTest(scope=selection):
+                target = dict(account_id=row["account_id"], account_label=row["account_label"])
+                source = dict(machine="laptop", source_host_identity="host-id",
+                              account=dict(target, quota_profile=profile), active=None, observed_at=stamp(240))
+                if selection:
+                    source.update(pause_scope="account", native_source=selection == "native")
+                pause = dict(id=event, failure=dict(account_fingerprint=member), source={"operation_id": "original"})
+                before = dict(source, pause=pause, saved_active_observed_at=stamp(600))
+                snapshot = lambda status: verify.source_incident(status, "laptop", selection, profile)
+                baseline = dict(report, source_incident=snapshot(before))
+                self.assertIn("source_paused", {f["reason"] for f in verify.source_findings(snapshot(before), report, None)})
+                request = dict(target, machine="laptop", pause_id=event, profile=profile,
+                               operation_id="original", pause_scope=selection)
+                receipt = dict(ok=True, original_pause=pause, request=request,
+                               reading_observed_at=stamp(122), observed_at=stamp(120))
+                after = dict(source, pause=None, last_recovery=receipt,
+                             saved_active_observed_at=stamp(121), observed_at=stamp(6))
+                def reasons(status, prior=baseline):
+                    return {f["reason"] for f in verify.source_findings(snapshot(status), report, prior)}
+                self.assertFalse(reasons(after))
+                serialized = json.dumps(snapshot(after))
+                for raw in ("same@example.test", "shared-workspace", "host-id", event):
+                    self.assertNotIn(raw, serialized)
+                self.assertIn("source_baseline_unverified", reasons(after, report))
+                missing = dict(baseline["source_incident"], member=None)
+                self.assertIn("source_baseline_unverified", reasons(after, dict(baseline, source_incident=missing)))
+                self.assertIn("source_pause_not_found", {f["reason"] for f in verify.source_findings(snapshot(after), report, None)})
+                malformed = dict(before, pause=dict(pause, failure={"account_fingerprint":"sensitive value"}))
+                self.assertNotIn("sensitive value", json.dumps(snapshot(malformed)))
+                self.assertIn("source_unverified", verify.source_findings({"unavailable":True}, report, baseline)[0]["reason"])
+                for wrong in (dict(active=True), dict(blocked=True, shared_pause=pause), dict(pause=dict(pause, id=other)),
+                              dict(source_host_identity="different"), dict(last_recovery=None),
+                              dict(account=dict(source["account"], account_id="another")),
+                              dict(saved_active_observed_at=stamp(130)), dict(saved_active_observed_at=stamp(-5)),
+                              dict(saved_active_observed_at=None)):
+                    self.assertTrue(reasons(dict(after, **wrong)), wrong)
+                for change in (dict(pause_id=other), dict(operation_id="new"), dict(machine="peer"),
+                               dict(account_label="other@example.test"), dict(pause_scope="account"),
+                               dict(profile="other"), dict(account_id="different")):
+                    self.assertIn("original_source_recovery_unverified",
+                        reasons(dict(after, last_recovery=dict(receipt, request=dict(request, **change)))))
+                for change in (dict(ok=False), dict(original_pause=dict(pause, id=other)),
+                               dict(reading_observed_at=stamp(300)), dict(observed_at=stamp(900)),
+                               dict(reading_observed_at=None), dict(original_pause=None)):
+                    self.assertTrue(reasons(dict(after, last_recovery=dict(receipt, **change))))
+                with self.assertRaises(ValueError):
+                    snapshot(dict(after, machine="peer"))
+                if selection:
+                    with self.assertRaises(ValueError):
+                        snapshot(dict(after, pause_scope=None))
+
+    def test_incident_cli_distinguishes_settings_and_optional_source_read(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        from pathlib import Path
+        import tempfile
+
+        row = account("member@example.test", 60)
+        member = verify.key(row)
+        hub = dict(pause=None, origin=None, action=None, operation=None, management_machine="hub",
+                   active=False, batch=None, items=[])
+        source = dict(machine="laptop", source_host_identity="device", observed_at=stamp(10),
+                      account=dict(account_id=row["account_id"], account_label=row["account_label"], quota_profile=""),
+                      pause=dict(id="a"*32, failure=dict(account_fingerprint=member)), active=None)
+        paths = []
+        def read(port, path):
+            paths.append(path)
+            return {"overview?sync=0":{"rate_limits":{"codex":{"accounts":[row]}}},
+                    "codex-accounts/receipts":hub,
+                    "quota-settings?machine=laptop":{"accounts":[], "machine":"laptop", "follow_used":False},
+                    "quota-recovery?machine=laptop":source,
+                    "quota-recovery?machine=laptop&pause_scope=native":dict(source, pause_scope="account", native_source=True)}[path]
+        def run(*args):
+            out = io.StringIO()
+            with patch.object(verify, "read", side_effect=read), patch("sys.argv", ["verify_quota_updates.py", *args]), \
+                    redirect_stdout(out), redirect_stderr(io.StringIO()):
+                result = verify.main()
+            return result, out.getvalue()
+        status, text = run("--incident", "--machine", "laptop")
+        self.assertEqual(status, 0)
+        self.assertIn("Hub receipts only", text)
+        self.assertFalse(any(p.startswith("quota-recovery") for p in paths))
+        status, text = run("--incident", "--source-machine", "laptop", "--json")
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(text)["incident_findings"], [{"member": member, "reason": "source_paused"}])
+        self.assertNotIn(row["account_label"], text)
+        self.assertEqual(paths[-1], "quota-recovery?machine=laptop")
+        status, _ = run("--incident", "--source-machine", "laptop", "--native-hold")
+        self.assertEqual(status, 1)
+        self.assertEqual(paths[-1], "quota-recovery?machine=laptop&pause_scope=native")
+        with tempfile.TemporaryDirectory() as d:
+            saved = Path(d) / "before.json"
+            saved.write_text(text)
+            with self.assertRaises(SystemExit):
+                run("--baseline", str(saved))
+        for wrong in (("--source-machine","laptop"), ("--incident","--native-hold"),
+                      ("--incident","--source-machine","laptop","--profile-hold","native","--native-hold")):
+            with self.assertRaises(SystemExit):
+                run(*wrong)
 
     def test_read_uses_only_local_non_syncing_overview_by_default(self):
         row = account("member", 3000, 2000)

@@ -134,12 +134,24 @@ def inspect_account(row, settings, now):
     cycle = None
     next_checks = []
     due = []
+    native_due = False
     for item in updates if live else []:
-        if not item.get("eligible") or item.get("native") or not item.get("profile"):
+        if not item.get("eligible") or item.get("disabled") is not False or item.get("eligibility_error"):
             continue
         interval = item.get("interval_seconds")
-        checked = clocks[item["machine"]]
         valid_interval = type(interval) is int and interval > 0
+        if item.get("native"):
+            # A native reading has an interval but no managed per-member dispatch clock.
+            if not reason and item.get("follow_used") is False:
+                if not valid_interval or observed is None:
+                    unknown = True
+                elif observed + interval <= now:
+                    native_due = True
+                    due.append(now - interval)
+            continue
+        if not item.get("profile"):
+            continue
+        checked = clocks[item["machine"]]
         dated = valid_interval and 0 < checked <= now
         if dated:
             next_checks.append(checked + interval)
@@ -156,7 +168,7 @@ def inspect_account(row, settings, now):
     if due:
         reason = "periodic"
         after = max(due)
-    if reason:
+    if reason and (not native_due or next_checks):
         cycle = ("unverified" if not next_checks else
                  "due" if min(next_checks) <= now else "interval not elapsed")
     if reason and not tracked:
@@ -346,6 +358,131 @@ def incident_findings(current, report, previous=None):
     return findings
 
 
+def source_incident(status, machine, scope=None, profile=""):
+    """Keep only device and operation bindings needed to verify the original recovery."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() if value else None
+
+    def member(row):
+        return key(row) if row.get("account_id") and row.get("account_label") else None
+
+    def fingerprint(failure, identity):
+        return identity if identity and failure.get("account_fingerprint") == identity else None
+
+    if (status.get("machine") != machine or not status.get("source_host_identity")
+            or not {"active", "pause", "account"}.issubset(status)
+            or status.get("pause_scope") != ("account" if scope else None)
+            or (scope == "native") != (status.get("native_source") is True)):
+        raise ValueError()
+    account = status["account"]
+    selected = account.get("quota_profile")
+    if not isinstance(selected, str) or (scope and selected != profile):
+        raise ValueError()
+    pause = status.get("pause") or {}
+    source = pause.get("source") or {}
+    failure = pause.get("failure") or {}
+    last = status.get("last_recovery") or {}
+    request = last.get("request") or {}
+    original = last.get("original_pause") or {}
+    previous_failure = original.get("failure") or {}
+    host = digest(status["source_host_identity"])
+    return dict(machine=machine, host=host, scope=scope or "machine", profile=digest(selected),
+                checked_at=evidence.timestamp(status.get("observed_at")),
+                member=member(account), active=bool(status["active"]), pause=digest(pause.get("id")),
+                blocked=bool(status.get("shared_pause") or account.get("blocked_reason")
+                             or account.get("resolution_reason") or (not scope and account.get("account_quota_pause"))),
+                trigger=fingerprint(failure, member(account)), operation=digest(source.get("operation_id")),
+                saved_at=evidence.timestamp(status.get("saved_active_observed_at")),
+                recovery=dict(ok=last.get("ok") is True, machine=machine if request.get("machine") == machine else None,
+                              member=member(request), pause=digest(request.get("pause_id")),
+                              original=digest(original.get("id")), profile=digest(request.get("profile")),
+                              trigger=fingerprint(previous_failure, member(request)),
+                              scope=request.get("pause_scope") if request.get("pause_scope") in ("native", "profile") else (
+                                  "machine" if not request.get("pause_scope") else None),
+                              operation=digest(request.get("operation_id")),
+                              observed_at=evidence.timestamp(last.get("reading_observed_at")),
+                              completed_at=evidence.timestamp(last.get("observed_at"))))
+
+
+def source_findings(current, report, baseline):
+    """A peer reading cannot stand in for recovery on the selected machine."""
+    previous = (baseline or {}).get("source_incident") or {}
+    member = previous.get("member") or current.get("member")
+    findings = []
+
+    def flag(reason):
+        findings.append({"reason": reason, "member": member})
+
+    if not current.get("checked_at") or not current.get("member") or current.get("unavailable"):
+        flag("source_unverified")
+    if current.get("active") or current.get("blocked"):
+        flag("source_not_available")
+    if current.get("pause"):
+        flag("source_paused")
+        if current.get("trigger") != current.get("member"):
+            flag("source_trigger_unverified")
+    if not baseline:
+        if not current.get("pause") and not current.get("unavailable"):
+            flag("source_pause_not_found")
+        return findings
+    if (not previous.get("pause") or not previous.get("checked_at")
+            or not previous.get("member") or previous.get("trigger") != member):
+        flag("source_baseline_unverified")
+        return findings
+    if (not previous.get("host") or not previous.get("machine") or not previous.get("scope")
+            or any(previous.get(k) != current.get(k) for k in ("host", "machine", "scope", "member", "profile"))
+            or not report["accounts"].get(member, {}).get("active")):
+        flag("original_source_unverified")
+        return findings
+    receipt = current["recovery"]
+    if (not receipt["ok"] or receipt["original"] != previous["pause"] or receipt["trigger"] != member
+            or any(receipt[k] != previous[k] for k in ("machine", "member", "scope", "profile", "operation", "pause"))):
+        flag("original_source_recovery_unverified")
+    reading, saved = receipt["observed_at"], current["saved_at"]
+    completed, checked = receipt["completed_at"], current["checked_at"]
+    if (not all((reading, saved, completed, checked))
+            or not max(previous["checked_at"], previous.get("saved_at") or 0) < reading <= completed <= checked
+            or not reading <= saved <= checked):
+        flag("source_reading_unverified")
+    return findings
+
+
+def read_source(args, baseline=None):
+    scope = "native" if args.native_hold else "profile" if args.profile_hold else None
+    params = {"machine": args.source_machine}
+    if scope:
+        params["pause_scope"] = scope
+    if args.profile_hold:
+        params["profile"] = args.profile_hold
+    try:
+        status = read(args.port, "quota-recovery?" + urlencode(params))
+        current = source_incident(status, args.source_machine, scope, args.profile_hold or "")
+        original = (baseline or {}).get("source_incident") or {}
+        receipt = current["recovery"]
+        if (scope or current["pause"] or current["active"] or not original.get("profile")
+                or not receipt["ok"] or receipt["scope"] != "machine"
+                or receipt["pause"] != original.get("pause") or receipt["profile"] != original["profile"]
+                or current["host"] != original.get("host")):
+            return current
+        # A released shared card describes the default login. Read the exact
+        # profile from the successful receipt without changing that card.
+        from agent_monitor.quota import quota_recovery
+        profile = status["last_recovery"]["request"]["profile"]
+        selection = "account" if quota_recovery.is_monitor_recovery(profile, None) else "profile"
+        quota_recovery.validate_selection(profile, selection)
+        params.update(pause_scope=selection, profile=profile)
+        selected = source_incident(read(args.port, "quota-recovery?" + urlencode(params)),
+                                   args.source_machine, selection, profile)
+        if (selected["host"] != current["host"] or not current["checked_at"]
+                or not selected["checked_at"] or selected["checked_at"] < current["checked_at"]):
+            raise ValueError()
+        return dict(current, member=selected["member"], profile=selected["profile"],
+                    saved_at=selected["saved_at"], checked_at=selected["checked_at"],
+                    blocked=bool(selected["active"] or selected["pause"] or selected["blocked"]))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException):
+        return {"machine": args.source_machine, "unavailable": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=39001)
@@ -355,17 +492,35 @@ def main():
                         help="Intermediate --json observation with the same devices. Requires --baseline. Repeatable.")
     parser.add_argument("--incident", action="store_true",
                         help="Also verify the Hub's saved pause, triggering operation and last send batch (no sync or provider request)")
+    parser.add_argument("--source-machine", metavar="NAME",
+                        help="With --incident capture this machine's pause before recovery, then use --baseline to check the original receipt and saved reading")
+    hold = parser.add_mutually_exclusive_group()
+    hold.add_argument("--native-hold", action="store_true", help="Select the native account hold on --source-machine")
+    hold.add_argument("--profile-hold", metavar="PROFILE", help="Select this discovered account hold on --source-machine")
     parser.add_argument("--json", action="store_true", help="Emit pseudonymous evidence for a later comparison")
     args = parser.parse_args()
+    if (args.native_hold or args.profile_hold is not None) and not args.source_machine:
+        parser.error("An account hold needs --source-machine NAME")
+    if args.source_machine is not None and (not args.source_machine.strip() or not args.incident):
+        parser.error("Use --incident --source-machine NAME to compare a source with the Hub")
+    if args.profile_hold is not None and not args.profile_hold.strip():
+        parser.error("--profile-hold needs a profile name")
     try:
         previous = json.loads(args.baseline.read_text()) if args.baseline else None
+        if previous and "source_incident" in previous and not args.source_machine:
+            parser.error("Repeat --incident --source-machine NAME and the original hold selection")
         checkpoints = [json.loads(path.read_text()) for path in args.checkpoint]
         machines = {m: read(args.port, "quota-settings?" + urlencode({"machine": m})) for m in set(args.machine)}
         report = inspect(read(args.port, "overview?sync=0"), machines, previous, checkpoints)
         findings = []
+        source_problems = []
         if args.incident or previous and "incident" in previous:
             incident = read(args.port, "codex-accounts/receipts")
             findings = incident_findings(incident, report, (previous or {}).get("incident"))
+            if args.source_machine:
+                report["source_incident"] = read_source(args, previous)
+                source_problems = source_findings(report["source_incident"], report, previous)
+                findings.extend(source_problems)
             report.update(incident=incident, incident_findings=findings)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, OSError, HTTPException):
         print("Cannot verify quota. Check the local dashboard, device selection, baseline and any intermediate snapshots.", file=sys.stderr)
@@ -414,8 +569,21 @@ def main():
             items = incident["items"]
             sent = sum(r["message"] == "succeeded" for r in items)
             print(incident["management_machine"], f"latest batch: {sent}/{len(items)} sent." if items else "No saved send batch.")
+            if not args.source_machine:
+                print("Hub receipts only. Add --source-machine NAME before recovery to record a separate device pause.")
+            else:
+                source = report["source_incident"]
+                if source.get("unavailable"):
+                    print(args.source_machine, "source status unavailable. Check the device's recovery card and version.")
+                elif not previous:
+                    print(args.source_machine, "source pause recorded." if source["pause"] else
+                          "no pause in this scope. Check the selected machine and account hold before recovery.")
+                elif source_problems:
+                    print(args.source_machine, "source recovery unverified. Check the original device, event, member and saved reading.")
+                else:
+                    print(args.source_machine, "original recovery and a saved source reading confirmed.")
             for finding in findings:
-                print((finding["member"] or "Hub")[:12], finding["reason"])
+                print((finding["member"] or (args.source_machine if finding in source_problems else "Hub"))[:12], finding["reason"])
             print("Check original receipts in Accounts and the next automatic run in Collection separately.")
         else:
             print("Member coverage only. Use --incident to check the originating action and last send batch.")

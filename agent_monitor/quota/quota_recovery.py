@@ -64,6 +64,8 @@ def is_monitor_recovery(profile, pause_scope):
 
 
 def validate_selection(profile, pause_scope):
+    if pause_scope == "native" and profile == "":
+        return
     if pause_scope not in ("account", "profile") or not isinstance(profile, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile):
         raise ValueError("账号恢复范围无效。")
     if not is_monitor_recovery(profile, pause_scope):
@@ -115,6 +117,33 @@ def approval_action(value):
     return {"renew_auth": "quota-auth-recovery", "reauthorize": "quota-login-recovery"}.get(value.get("mode"), "quota-recovery")
 
 
+def _native_pause_state(root):
+    """One active native login. A changed login cannot take over the old event."""
+    from parsers import accounts
+    from agent_monitor.accounts import account_holds
+    from agent_monitor.accounts.upstream_controls import Controls
+    account = accounts.codex_account()
+    current = None
+    if account and account.label:
+        current = account_holds.controls(root / "state", account.account_id, account.label).read("codex")
+        if ((current.get("pause") or {}).get("failure") or {}).get("native_source") is True:
+            return current
+        if ((current.get("last_recovery") or {}).get("request") or {}).get("pause_scope") == "native":
+            return current
+    # Keep an unresolved hold visible after sign-out, without borrowing an
+    # unrelated member's successful action or falling back to a named profile.
+    matches = []
+    for path in (root / "state/upstream_controls/accounts").glob("*/codex.json"):
+        state = Controls(path.parent).read("codex")
+        if ((state.get("pause") or {}).get("failure") or {}).get("native_source") is True:
+            matches.append(state)
+    if len(matches) == 1:
+        return matches[0]
+    if matches or current is None:
+        raise ValueError("无法确定原生登录的暂停记录，请在原机器核对登录身份。")
+    return current
+
+
 def _profile_pause_state(profile, root):
     """Keep the original incident visible even if its local credentials moved."""
     from agent_monitor.accounts import account_holds
@@ -133,6 +162,30 @@ def _profile_pause_state(profile, root):
     if account is None:
         raise ValueError("账号目录或登录身份已变化，请核对原凭据来源。")
     return account_holds.controls(root / "state", account.account_id, account.label).read("codex")
+
+
+def _saved_active_reading(root, account, profile):
+    """The owner's saved quota for this member and source, independent of the fleet winner."""
+    from agent_monitor.quota import quota_applicability, quota_service
+    if not account or not account.label:
+        return None
+    try:
+        cache = quota_service.read_cache(root / "state/quota_snapshot.json").get("codex") or {}
+        rows = cache.get("managed_accounts", []) if profile else [cache]
+        matches = [row for row in rows if row.get("account_id") == account.account_id
+                   and row.get("account_label") == account.label and (row.get("account_profile") or "") == (profile or "")]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        observation = quota_applicability.observation(row.get("quota_observation")) or {}
+        observed = quota_applicability.timestamp(observation.get("observed_at"))
+        if (observation.get("source") == "active_query" and observed and row.get("query_state") == "succeeded"
+                and not row.get("refresh_error") and not row.get("refresh_pause") and not row.get("signed_out")
+                and quota_applicability.current_window(row, now=observed)):
+            return observation["observed_at"]
+    except (OSError, AttributeError, TypeError, ValueError):
+        pass  # A missing or damaged quota cache does not hide the actual hold.
+    return None
 
 
 def local_status(*, profile=None, pause_scope=None):
@@ -155,25 +208,31 @@ def local_status(*, profile=None, pause_scope=None):
             if record.get("id") != profile[8:] or not record.get("account_id"):
                 raise ValueError("账号来源已变化。")
             state = account_holds.controls(exporter.ROOT / "state", record["account_id"], record["email"]).read("codex")
+        elif pause_scope == "native":
+            state = _native_pause_state(exporter.ROOT)
         else:
             state = _profile_pause_state(profile, exporter.ROOT)
     failure = (state.get("pause") or {}).get("failure") or {}
     scoped_file = bool(pause_scope and not is_monitor_recovery(profile, pause_scope))
     profile, auth, account, resolution_reason = quota_service.resolve_recovery_source(
-        {**failure, **({"account_profile": profile} if pause_scope else {})}, exporter.ROOT, **({"discovered": True} if scoped_file else {}))
+        {**failure, **({"account_profile": profile} if profile and pause_scope else {})}, exporter.ROOT,
+        **({"discovered": True} if scoped_file else {}))
     from agent_monitor.quota import codex_quota
     replacement_available = False
     if (not pause_scope and account and failure.get("source_digest")
             and failure["source_digest"] != codex_quota.recovery_source_digest(auth)):
         account, resolution_reason = None, "source_changed"
     if scoped_file and state.get("pause"):
-        if (not auth or failure.get("account_profile") != profile
+        if (not auth or failure.get("account_profile") != (profile or None)
+                or (pause_scope == "native") != (failure.get("native_source") is True)
                 or failure.get("source_digest") != codex_quota.recovery_source_digest(auth)):
             account, resolution_reason = None, "source_inconsistent"
         if account and not resolution_reason:
             rejected = state.get("rejected_credentials") or {}
             current = codex_quota.credential_digest(auth)
             replacement_available = bool(rejected and current and current not in rejected)
+            if pause_scope == "native" and not (current and rejected):
+                account, resolution_reason = None, "source_inconsistent"
     auth = auth or accounts.CODEX_AUTH
     home = auth.parent
     source = "default" if home == Path.home() / ".codex" else "configured"
@@ -317,7 +376,9 @@ def local_status(*, profile=None, pause_scope=None):
     return {**context, **({"finished_recovery_request_id": finished_request} if finished_request else {}),
             **({"last_recovery_refusal": last_refusal} if last_refusal else {}),
             **({"pause_scope": "account", "shared_pause": shared.get("pause")} if pause_scope else {}),
+            **({"native_source": True} if pause_scope == "native" else {}),
             "source_host_identity": host_identity,
+            "saved_active_observed_at": _saved_active_reading(exporter.ROOT, account, profile),
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "pause": state.get("pause"), "active": state.get("active"),
             "account": {"account_id": account.account_id if account else None,
@@ -358,7 +419,9 @@ def read_status(machine, *, profile=None, pause_scope=None):
         validate_selection(profile, pause_scope)
         if is_monitor_recovery(profile, pause_scope):
             raise ValueError("Monitor 账号恢复只支持账号所在 Hub 本机。")
-        command += " --pause-scope " + pause_scope + " --profile " + shlex.quote(profile)
+        command += " --pause-scope " + pause_scope
+        if profile:
+            command += " --profile " + shlex.quote(profile)
     from agent_monitor.snapshots import sync
     result = subprocess.run([*sync._SSH_PREFIX, machine.ssh_host, command],
                             capture_output=True, text=True, timeout=15, check=True)
@@ -454,6 +517,8 @@ def local_recovery(value, *, network_route=None, pinned_endpoint=None):
                   "observed_at": datetime.now(timezone.utc).isoformat(),
                   "pause_id": receipt.get("pause_id"),
                   "failure": diagnostics.safe_failure(receipt.get("failure")), "network": receipt["network"]}
+    if receipt["ok"]:
+        historical["reading_observed_at"] = (block.get("quota_observation") or {}).get("observed_at")
     if network_route:
         context = {"device": {"id": network_route.id, "label": network_route.label},
                    "preview": network_route.approval_context}
@@ -507,10 +572,14 @@ def main():
     mode.add_argument("--request", help="JSON: machine, account_id, account_label, pause_id; authorizes one probe")
     mode.add_argument("--status", action="store_true", help="Read local state without querying a provider")
     mode.add_argument("--egress-preview", action="store_true", help="Preview this machine's configured route bridge")
-    parser.add_argument("--pause-scope", choices=["account", "profile"], help="Read the selected profile's pause")
+    parser.add_argument("--pause-scope", choices=["account", "profile", "native"], help="Read a managed, discovered or native account pause")
     parser.add_argument("--profile", help="Existing profile name for scoped status")
     args = parser.parse_args()
-    if (args.profile is not None or args.pause_scope is not None) and not (args.status and args.profile and args.pause_scope):
+    if args.pause_scope == "native":
+        if not args.status or args.profile is not None:
+            parser.error("native status requires --status without --profile")
+        args.profile = ""
+    elif (args.profile is not None or args.pause_scope is not None) and not (args.status and args.profile and args.pause_scope):
         parser.error("--profile and --pause-scope require --status and each other")
     try:
         if args.egress_preview:

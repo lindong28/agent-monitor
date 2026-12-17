@@ -77,12 +77,10 @@ class ManagedCodexTests(unittest.TestCase):
             (codex_home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "shared-workspace", "id_token": "fixture." + claim + ".fixture"}}))
         return codex_home
 
-    def test_scheduled_expiration_and_account_hold(self):
+    def scheduled_peer(self):
         import sys
-        from agent_monitor.accounts import account_holds
-        from agent_monitor.accounts.upstream_controls import Controls
         from agent_monitor.network import network_policy
-        from agent_monitor.quota import codex_quota, quota_refresh, quota_settings
+        from agent_monitor.quota import quota_refresh
 
         shim = self.root / ".local/libexec/agent-shims/codex"
         shim.parent.mkdir(parents=True)
@@ -172,6 +170,8 @@ from agent_monitor.network import automatic_egress
 def check_route(env):
     from agent_monitor.quota import quota_settings
     home = Path.home() / '.local/share/codex-accounts/alpha/codex'
+    if (Path.home() / '.codex/mode').is_file():
+        home = Path.home() / '.codex'
     if (home / 'mode').read_text() == 'revoke_during_check' and (home / 'calls').is_file():
         root = Path((home / 'fixture_root').read_text())
         current = quota_settings.read(root)
@@ -185,6 +185,15 @@ automatic_egress.check_renewal_route = check_route
 import runpy;""")
             return argv
 
+        return route, strict_route, batch, child_command
+
+    def test_scheduled_expiration_and_account_hold(self):
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.accounts.upstream_controls import Controls
+        from agent_monitor.network import network_policy
+        from agent_monitor.quota import codex_quota, quota_refresh, quota_settings
+
+        route, strict_route, batch, child_command = self.scheduled_peer()
         homes = {name: self.profile(name) for name in ("alpha", "beta")}
         for mode, expected, scope in [
                 ("denied_transport", 1, "skip"), ("unexplained_transport", 1, "machine"),
@@ -193,7 +202,7 @@ import runpy;""")
                 ("no_change", 2, "account"), ("late_revoke", 2, "machine"),
                 ("wrong_result", 3, "machine"), ("revoked", 1, "account"), ("manual", 1, "machine"),
                 ("missing_reset", 3, "machine"), ("expired_window", 3, "machine"), ("cache_failure", 3, "machine"), ("refused_again", 3, "account"),
-                ("native_replaced", 1, "account"), ("replaced_offline", 1, "account"), ("replaced_changed", 1, "account"), ("native_alias", 3, None), ("native_no_grant", 1, "account"), ("other_source", 0, "machine")]:
+                ("native_replaced", 1, "account"), ("replaced_offline", 1, "account"), ("replaced_changed", 1, "account"), ("native_alias", 3, None), ("native_no_grant", 1, "account"), ("other_source", 0, "account")]:
             with self.subTest(mode=mode):
                 root = self.root / mode
                 old = {"account_profile": "alpha", "account_id": "shared-workspace", "account_label": "alpha@example.test",
@@ -273,12 +282,22 @@ import runpy;""")
                 if scope == "account":
                     pause = account_holds.controls(root / "state", "shared-workspace", "alpha@example.test").read("codex")["pause"]
                     self.assertEqual(alpha["refresh_pause"]["scope"], scope)
-                    self.assertEqual(alpha["refresh_pause"]["profile"], "alpha")
+                    if mode == "other_source":
+                        self.assertTrue(alpha["refresh_pause"]["native"])
+                        self.assertNotIn("profile", alpha["refresh_pause"])
+                        self.assertTrue(pause["failure"]["native_source"])
+                    else:
+                        self.assertEqual(alpha["refresh_pause"]["profile"], "alpha")
                     self.assertEqual(alpha["refresh_pause"]["id"], pause["id"])
-                    self.assertEqual(pause["failure"]["source_digest"], codex_quota.recovery_source_digest(homes["alpha"] / "auth.json"))
+                    origin = native_auth if mode == "other_source" else homes["alpha"] / "auth.json"
+                    self.assertEqual(pause["failure"]["source_digest"], codex_quota.recovery_source_digest(origin))
                     self.assertEqual(pause["failure"]["upstream_code"], "token_revoked" if mode in {"revoked", "native_replaced", "replaced_offline", "replaced_changed"} else "token_expired")
                     self.assertEqual(run()[0]["refresh_pause"]["id"], pause["id"])
-                    self.assertEqual((homes["alpha"] / "calls").read_text().splitlines(), calls)
+                    if mode == "other_source":
+                        self.assertFalse(call_file.exists())
+                        self.assertEqual((self.default / "calls").read_text().splitlines(), [quota_rpc])
+                    else:
+                        self.assertEqual(call_file.read_text().splitlines(), calls)
                 if mode in {"revoked", "native_replaced", "replaced_offline", "replaced_changed"}:
                     auth_path = homes["alpha"] / "auth.json"
                     replacement = json.loads(auth_path.read_text())
@@ -392,6 +411,140 @@ import runpy;""")
                 if not scope:
                     self.assertEqual(saved[0]["five_hour_pct"], 17)
                     self.assertEqual(saved[0]["quota_observation"]["authentication_recovery"]["outcome"], "quota_confirmed")
+
+    def test_independent_native_grant_and_scheduled_refusal(self):
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.accounts.upstream_controls import Controls
+        from agent_monitor.network import network_policy
+        from agent_monitor.quota import codex_quota, quota_refresh, quota_settings, quota_recovery
+        from parsers import accounts
+
+        route, _, batch, child_command = self.scheduled_peer()
+        self.default.mkdir(exist_ok=True)
+        # A real profile named native remains independently selectable.
+        alias = self.profile("native")
+        auth = self.default / "auth.json"
+        login = json.loads((alias / "auth.json").read_text())
+        login["tokens"].update(access_token="fixture-native", refresh_token="fixture-refresh")
+        (alias / "auth.json").write_text(json.dumps(login))
+        read = "account/rateLimits/read"
+        renew = "account/read"
+        calls = self.default / "calls"
+        for mode, expected, scope in [
+                ("healthy", [read], None), ("expired", [read, renew, read], None),
+                ("no_consent", [read], "account"), ("revoked", [read], "account"),
+                ("changed_route", [read], "account"), ("revoke", [read], "account"),
+                ("revoke_during_check", [read], "account"), ("no_change", [read, renew], "account"),
+                ("refused_again", [read, renew, read], "account"),
+                ("changed_file", [read], "machine"), ("late_revoke", [read, renew], "machine"),
+                ("other_rpc_error", [read], "machine"), ("wrong_result", [read, renew, read], "machine"),
+                ("missing_reset", [read, renew, read], "machine")]:
+            with self.subTest(mode=mode), contextlib.ExitStack() as stack:
+                root = self.root / mode
+                auth.write_text(json.dumps(login))
+                (self.default / "mode").write_text(mode)
+                (self.default / "route").touch()
+                (self.default / "fixture_root").write_text(str(root))
+                calls.unlink(missing_ok=True)
+                current = quota_settings.read(root)
+                row = current["native_renewal"]
+                self.assertFalse(row["renewal_enabled"])
+                self.assertNotEqual(row["renewal_key"], current["accounts"][0]["renewal_key"])
+                if mode != "no_consent":
+                    grant = quota_settings.change(dict(revision=current["revision"], selected=[],
+                        renewals=[row["renewal_key"]]), root)
+                    self.assertTrue(grant["native_renewal"]["renewal_enabled"])
+                    self.assertFalse(grant["accounts"][0]["renewal_enabled"])
+                    self.assertFalse(grant["accounts"][0]["enabled"])
+                    self.assertFalse(grant["follow_used"] or grant["follow_running"])
+                stack.enter_context(mock.patch.object(network_policy, "observations", return_value={}))
+                stack.enter_context(mock.patch.object(quota_refresh, "module_command", side_effect=child_command))
+                stack.enter_context(network_policy.using_route(route))
+                stack.enter_context(mock.patch.object(accounts, "claude_account", return_value=None))
+                stack.enter_context(mock.patch.object(quota_service.automatic_egress, "Batch", return_value=batch))
+                stack.enter_context(mock.patch("agent_monitor.snapshots.exporter.ROOT", root))
+                stack.enter_context(mock.patch("agent_monitor.snapshots.generation.self_certified_host_identity", return_value="fixture"))
+                snapshot = quota_service.rate_limits(root=root, refresh=True, scheduled=True, automatic=True)["codex"]
+                self.assertEqual(calls.read_text().splitlines(), expected)
+                self.assertFalse((alias / "calls").exists())
+                shared = Controls(root / "state/upstream_controls").read("codex").get("pause")
+                self.assertEqual(bool(shared), scope == "machine")
+                account = accounts.codex_account()
+                held = account_holds.controls(root / "state", account.account_id, account.label)
+                local = held.read("codex")
+                self.assertEqual(bool(local.get("pause")), scope == "account")
+                if not scope:
+                    saved = quota_service.read_cache(root / "state/quota_snapshot.json")["codex"]
+                    self.assertEqual(saved["five_hour_pct"], 17)
+                    self.assertFalse(any(not r.get("account_profile") for r in saved.get("managed_accounts", [])))
+                    self.assertEqual(snapshot["query_state"], "succeeded")
+                    if mode == "expired":
+                        self.assertEqual(saved["quota_observation"]["authentication_recovery"]["outcome"], "quota_confirmed")
+                        self.assertNotIn(codex_quota.credential_digest(auth), local["rejected_credentials"])
+                        self.assertEqual(len(local["rejected_credentials"]), 1)
+                if scope != "account":
+                    continue
+                status = quota_recovery.local_status(profile="", pause_scope="native")
+                pause_id = local["pause"]["id"]
+                self.assertTrue(status["native_source"])
+                self.assertEqual(status["pause"]["id"], pause_id)
+                self.assertEqual(status["account"]["quota_profile"], "")
+                self.assertEqual(snapshot["refresh_pause"]["id"], pause_id)
+                self.assertTrue(snapshot["refresh_pause"]["native"])
+                self.assertIn(codex_quota.credential_digest(auth), local["rejected_credentials"])
+                with mock.patch("agent_monitor.hub_config.quota_interval", return_value=0):
+                    again = quota_service.rate_limits(root=root, refresh=True, scheduled=True, automatic=True)
+                    self.assertEqual(again["codex"]["refresh_pause"]["id"], pause_id)
+                self.assertEqual(calls.read_text().splitlines(), expected)
+
+    def test_native_grant_denies_alias_transfer_wrong_identity_and_disabled_source(self):
+        from agent_monitor.quota import quota_settings
+        from parsers import accounts
+        from agent_monitor.snapshots import machine_config
+
+        home = self.profile("native")
+        self.default.mkdir(exist_ok=True)
+        auth = self.default / "auth.json"
+        login = json.loads((home / "auth.json").read_text())
+        login["tokens"].update(access_token="synthetic", refresh_token="synthetic-refresh")
+        auth.write_text(json.dumps(login))
+        account = accounts.codex_account()
+        current = quota_settings.read(self.root)
+        key = current["native_renewal"]["renewal_key"]
+        request = dict(revision=current["revision"], selected=[])
+        for invalid in (dict(selected=[key]), dict(replacements=[key])):
+            with self.assertRaises(ValueError):
+                quota_settings.settings_selection({**request, **invalid}, current)
+        granted = quota_settings.change(dict(request, renewals=[key]), self.root)
+        def allowed():
+            return quota_settings.renewal_authorized(self.root, None, account, auth)
+        self.assertTrue(allowed())
+        self.assertFalse(quota_settings.renewal_authorized(self.root, None, account, auth, replacement=True))
+        self.assertFalse(quota_settings.renewal_authorized(self.root, "native", account, home / "auth.json"))
+        with mock.patch.object(machine_config, "load_machine_config", return_value=SimpleNamespace(self_machine=SimpleNamespace(name="second"))):
+            self.assertFalse(allowed())
+            with self.assertRaises(ValueError):
+                quota_settings.change(dict(request, revision=granted["revision"], renewals=[key]), self.root)
+        with mock.patch.object(accounts, "CODEX_AUTH", home / "auth.json"):
+            self.assertNotIn("native_renewal", quota_settings.read(self.root))
+        auth.rename(self.default / "moved")
+        auth.symlink_to(self.default / "moved")
+        self.assertFalse(allowed())
+        auth.unlink()
+        (self.default / "moved").rename(auth)
+        changed = dict(login, tokens={**login["tokens"], "account_id": "other-workspace"})
+        auth.write_text(json.dumps(changed))
+        self.assertFalse(allowed())
+        auth.write_text(json.dumps(login))
+        operator = self.root / "state/codex-accounts/disabled/profile.json"
+        operator.parent.mkdir(parents=True)
+        operator.write_text(json.dumps(dict(disabled=True, email=account.label, account_id=account.account_id)))
+        self.assertFalse(allowed())
+        operator.unlink()
+        self.assertTrue(allowed())
+        current = quota_settings.read(self.root)
+        quota_settings.change(dict(request, revision=current["revision"], renewals=[]), self.root)
+        self.assertFalse(allowed())
 
     def test_automatic_managed_skip_keeps_old_reading_and_normal_cadence(self):
         from agent_monitor.network import automatic_egress as gate

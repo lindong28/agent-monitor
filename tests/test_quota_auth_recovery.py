@@ -611,6 +611,77 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
                 self.assertFalse((root / 'state/codex-accounts').exists())
                 self.assertEqual(block['five_hour_pct'], 17)
 
+    def test_shared_recovery_report_reads_the_triggering_profile_after_release(self):
+        from dataclasses import asdict
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from agent_monitor.contracts.usage import RateLimits
+        from agent_monitor.quota import quota_refresh
+        from agent_monitor.snapshots import exporter
+        from scripts import verify_quota_updates as verifier
+
+        _, _, request = self.source("profile")
+        args = SimpleNamespace(native_hold=False, profile_hold=None, source_machine="fixture", port=0)
+        member = verifier.key(request)
+        report = {"accounts":{member:{"active":True}}}
+        before = verifier.source_incident(dict(quota_recovery.local_status(), machine="fixture"), "fixture")
+        baseline = {"source_incident":before}
+        reading = RateLimits(17, 4102444800, None, None, updated_at=datetime.now(timezone.utc).isoformat())
+        peer = mock.Mock(returncode=0)
+        peer.communicate.return_value = (json.dumps(dict(reading=asdict(reading),
+            authentication_recovery=dict(outcome="quota_confirmed"))), "")
+        with mock.patch.object(exporter, "exporter_version", return_value="fixture"), \
+                mock.patch.object(quota_refresh.subprocess, "Popen", return_value=peer), \
+                mock.patch.object(quota_recovery.network_policy, "observations", return_value={}):
+            self.assertTrue(quota_recovery.local_recovery(request)["ok"])
+        self.assertEqual(peer.communicate.call_count, 1)
+        shared = dict(quota_recovery.local_status(), machine="fixture")
+        self.assertFalse(shared["account"]["quota_profile"])
+        selected = dict(quota_recovery.local_status(profile="existing", pause_scope="profile"), machine="fixture")
+
+        def findings(**changes):
+            with mock.patch.object(verifier, "read", side_effect=[shared, dict(selected, **changes)]) as read:
+                current = verifier.read_source(args, baseline)
+            self.assertEqual(read.call_args_list, [
+                mock.call(0, "quota-recovery?machine=fixture"),
+                mock.call(0, "quota-recovery?machine=fixture&pause_scope=profile&profile=existing")])
+            return verifier.source_findings(current, report, baseline)
+
+        self.assertEqual(findings(), [])
+        for wrong in (dict(source_host_identity="another"), dict(saved_active_observed_at=None),
+                      dict(pause={"id":"c"*32}), dict(shared_pause={"id":"d"*32}), dict(active={"id":"busy"}),
+                      dict(account=dict(selected["account"], account_id="peer")),
+                      dict(account=dict(selected["account"], quota_profile="other"))):
+            self.assertTrue(findings(**wrong), wrong)
+
+    def test_storage_must_confirm_the_recovered_observation_before_release(self):
+        from dataclasses import asdict
+        from datetime import datetime, timezone
+        from agent_monitor.contracts.usage import RateLimits
+        from agent_monitor.quota import quota_service, quota_refresh
+        from parsers import accounts
+
+        for kind in ("native", "profile"):
+            with self.subTest(source=kind):
+                root, controls, request = self.source(kind)
+                stamp = datetime.now(timezone.utc).isoformat()
+                reading = RateLimits(17, 4102444800, None, None, updated_at=stamp, quota_observation={
+                    "source":"active_query", "observed_at":stamp, "authentication_recovery":{"outcome":"quota_confirmed"}})
+                account = accounts.codex_account(self.auth)
+                peer = mock.Mock(returncode=0)
+                peer.communicate.return_value = (json.dumps(dict(reading=asdict(reading),
+                    authentication_recovery=dict(outcome="quota_confirmed"))), "")
+                with mock.patch.object(quota_service, "save_cache", return_value=None), \
+                        mock.patch.object(quota_refresh.subprocess, "Popen", return_value=peer):
+                    with self.assertRaises(quota_refresh.RefreshError):
+                        quota_service.save_renewed_reading(root, account, request["profile"] or None, self.auth, reading)
+                    with self.assertRaises(quota_refresh.RefreshError):
+                        quota_service.recover_codex_quota(request["account_label"], request["pause_id"],
+                            expected_id=request["account_id"], root=root, profile=request["profile"], renew_auth=True,
+                            source_digest=request["source_digest"], admitted_probe={})
+                self.assertEqual(controls.read("codex")["pause"]["id"], request["pause_id"])
+                self.assertEqual(peer.communicate.call_count, 1)
+
     def test_changed_source_or_missing_binding_never_starts_provider(self):
         from agent_monitor.quota import quota_service, quota_refresh
         for kind in ('native', 'profile'):
@@ -681,6 +752,99 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
         self.assertIsNone(controls.read("codex").get("pause"))
         self.assertEqual(json.loads((root / "state/quota_snapshot.json").read_text())
                          ["codex"]["managed_accounts"][0]["account_profile"], request["profile"])
+
+    def test_native_hold_round_trip_keeps_original_member_location_and_receipt(self):
+        from dataclasses import asdict
+        from datetime import datetime, timezone
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.contracts.usage import RateLimits
+        from agent_monitor.quota import quota_service, quota_refresh
+        from agent_monitor.snapshots import exporter
+        from parsers import accounts
+
+        for kind, replace in (("native", False), ("configured", True)):
+            with self.subTest(kind=kind):
+                root, shared, request = self.source(kind)
+                original = shared.read("codex")["pause"]
+                shared.resume("codex", original["id"])
+                controls = account_holds.controls(root / "state", request["account_id"], request["account_label"])
+                lease = controls.acquire("codex")
+                lease.state["rejected_credentials"] = {quota.credential_digest(self.auth): "fixture"}
+                lease.pause("quotaRefreshFailed", failure=dict(original["failure"], source_digest=request["source_digest"],
+                                                               native_source=True))
+                lease.close()
+                pause_id = controls.read("codex")["pause"]["id"]
+                request.update(pause_scope="native", pause_id=pause_id)
+                get = dict(profile="", pause_scope="native")
+                status = quota_recovery.local_status(**get)
+                self.assertTrue(status["account"]["auth_recovery_available"])
+                self.assertTrue(status["native_source"])
+                self.assertEqual(status["pause"]["id"], pause_id)
+                from scripts import verify_quota_updates as verifier
+                before = verifier.source_incident(dict(status, machine="fixture"), "fixture", "native")
+                member = verifier.key(request)
+                self.assertEqual(before["trigger"], member)
+                self.assertFalse(quota_recovery.local_status()["pause"])
+                self.assertNotEqual(quota_recovery.approval_scope(request),
+                                    quota_recovery.approval_scope({k:v for k,v in request.items() if k != "pause_scope"}))
+                for invalid in (dict(profile="native"), dict(pause_scope="profile"), dict(pause_scope="account")):
+                    with self.assertRaises(ValueError):
+                        quota_recovery.validate_request({**request, **invalid})
+                with mock.patch.object(quota_refresh, "load_rate_limits") as fetch:
+                    for options in (dict(pause_scope="account"), dict(pause_scope=None), dict(source_digest="f" * 64)):
+                        with self.assertRaises(quota_refresh.RefreshError):
+                            quota_service.recover_codex_quota(request["account_label"], pause_id, root=root,
+                                **{**get, "renew_auth":True, "source_digest":request["source_digest"], **options})
+                    self.write_auth("changed", email="another@example.test")
+                    wrong = quota_recovery.local_status(**get)
+                    self.assertEqual(wrong["pause"]["id"], pause_id)
+                    self.assertFalse(wrong["account"]["auth_recovery_available"])
+                    self.assertEqual(wrong["account"]["resolution_reason"], "identity_changed")
+                    self.write_auth("before")
+                    other = self.auth.with_name("other.json")
+                    other.write_bytes(self.auth.read_bytes())
+                    with mock.patch.object(accounts, "CODEX_AUTH", other):
+                        self.assertEqual(quota_recovery.local_status(**get)["account"]["resolution_reason"], "source_inconsistent")
+                    if replace:
+                        self.write_auth("replacement")
+                        with self.assertRaises(quota_refresh.RefreshError):
+                            quota_service.recover_codex_quota(request["account_label"], pause_id, root=root, **get,
+                                renew_auth=True, source_digest=request["source_digest"])
+                        self.assertTrue(quota_recovery.local_status(**get)["account"]["replacement_credential_available"])
+                        request.pop("mode")
+                        request.pop("source_digest")
+                    fetch.assert_not_called()
+                reading = RateLimits(17, 4102444800, None, None, updated_at=datetime.now(timezone.utc).isoformat())
+                peer = mock.Mock(returncode=0)
+                def issue_receipt(*_args, **_kwargs):
+                    if not replace:
+                        self.write_auth("new-generation")
+                    return json.dumps(dict(reading=asdict(reading),
+                        authentication_recovery={} if replace else dict(outcome="quota_confirmed"))), ""
+                peer.communicate.side_effect = issue_receipt
+                with mock.patch.object(exporter, "exporter_version", return_value="fixture"), \
+                        mock.patch.object(quota_refresh.subprocess, "Popen", return_value=peer), \
+                        mock.patch.object(quota_recovery.network_policy, "observations", return_value={}):
+                    result = quota_recovery.local_recovery(request)
+                self.assertTrue(result["ok"], result.get("failure"))
+                self.assertEqual(peer.communicate.call_count, 1)
+                target = json.loads(peer.communicate.call_args.args[0])
+                self.assertEqual(bool(target.get("renew_auth")), not replace)
+                self.assertEqual(target["source_digest"], quota.recovery_source_digest(self.auth))
+                status = quota_recovery.local_status(**get)
+                self.assertIsNone(status["pause"])
+                self.assertTrue(status["last_recovery"]["ok"])
+                self.assertEqual(status["last_recovery"]["request"]["pause_id"], pause_id)
+                self.assertEqual(status["last_recovery"]["original_pause"]["id"], pause_id)
+                self.assertEqual(status["last_recovery"]["reading_observed_at"], reading.updated_at)
+                self.assertEqual(status["saved_active_observed_at"], reading.updated_at)
+                after = verifier.source_incident(dict(status, machine="fixture"), "fixture", "native")
+                self.assertEqual(verifier.source_findings(after, {"accounts":{member:{"active":True}}},
+                                                         {"source_incident":before}), [])
+                self.assertFalse(shared.read("codex").get("pause"))
+                saved = quota_service.read_cache(root / "state/quota_snapshot.json")["codex"]
+                self.assertEqual(saved["quota_observation"]["source"], "active_query")
+                self.assertFalse(saved.get("managed_accounts"))
 
     def test_remote_status_selects_only_the_discovered_profile(self):
         from types import SimpleNamespace

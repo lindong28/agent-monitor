@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--automatic-egress', action='store_true')
     parser.add_argument('--paused-recovery', action='store_true')
     parser.add_argument('--periodic-use', action='store_true')
+    parser.add_argument('--facade', action='store_true')
     parser.add_argument('--peer-coverage', action='store_true')
     parser.add_argument('--comparison', action='store_true')
     args = parser.parse_args()
@@ -38,6 +39,7 @@ def main():
     from agent_monitor.quota import quota_settings, quota_refresh
     from agent_monitor.network import account_egress
     from agent_monitor import hub_config
+    from agent_monitor.snapshots import machine_config
     registry = Path.home() / '.local/share/codex-accounts'
     def profile(name):
         folder = registry / name
@@ -49,6 +51,10 @@ def main():
         (folder / 'codex/auth.json').write_text(json.dumps({'tokens': {'account_id': 'workspace',
             'id_token': 'fixture.' + claim + '.fixture', 'access_token': 'fixture', 'refresh_token': 'fixture'}}))
     profile('alpha'); profile('beta')
+    if args.periodic_use:
+        login = Path.home() / '.codex/auth.json'
+        login.parent.mkdir(exist_ok=True)
+        login.write_bytes((registry / 'alpha/codex/auth.json').read_bytes())
     counts = {'previews': 0, 'writes': 0, 'provider_requests': 0, 'refreshes': 0}
     if args.paused_recovery:
         from agent_monitor.accounts.upstream_controls import Controls
@@ -177,6 +183,41 @@ def main():
             for row in current['accounts']:
                 row.update(usage_pending=True, last_used_at=used, peer_coverage=peer if row['profile'] == 'alpha' else past)
             return current
+    def interval_rows(interval):
+        """Drive both schedules from one real Hub configuration and the same saved observations."""
+        from agent_monitor.quota import quota_service, quota_view
+        root = args.artifacts / 'cycle'
+        state = root / 'state'
+        state.mkdir(parents=True, exist_ok=True)
+        config = root / 'hub.json'
+        config.write_text(json.dumps(dict(schema_version=1, hub=machine.name, machines=[machine.name],
+            port=http.server_port, url=f'http://127.0.0.1:{http.server_port}', sync_interval_seconds=120,
+            quota_interval_seconds=interval)))
+        cache = state / 'quota_snapshot.json'
+        if not cache.exists():
+            now = datetime.now(timezone.utc)
+            stamp = (now - timedelta(minutes=30)).isoformat()
+            block = dict(account_id='workspace', account_label='alpha@example.test', updated_at=stamp,
+                         seven_day_pct=33, seven_day_resets_at=now.timestamp()+7200, query_state='succeeded',
+                         refresh_attempted_at=stamp, quota_observation=dict(source='active_query', observed_at=stamp))
+            named = dict(block, account_label='beta@example.test', account_profile='beta')
+            cache.write_text(json.dumps({'codex':dict(block, managed_accounts=[named])}))
+            key = next(r['key'] for r in catalog(root=root) if r['profile'] == 'beta')
+            (state / 'quota-settings.json').write_text(json.dumps(dict(version=1, revision='fixed', selected=[key])))
+        counts.pop('empty', None)
+        with mock.patch.object(hub_config, 'CONFIG_PATH', config):
+            native = quota_service.rate_limits(root=root, use_cache=True)['codex']
+        managed = next(b for b in native['managed_accounts'] if b.get('account_profile') == 'beta')
+        records = []
+        for block in (native, managed):
+            evidence = block['quota_observation']
+            update = quota_view.codex_quota_update(block, machine.name, evidence)
+            records.append(dict(account_state='known', account_id=block['account_id'], account_label=block['account_label'],
+                machines=[machine.name], presence='in_use', operator_disabled=False, reading_from=machine.name,
+                updated_at=evidence['observed_at'], seven_day_used_pct=block['seven_day_pct'],
+                seven_day_resets_at=block['seven_day_resets_at'], quota_observation=evidence, quota_updates=[update]))
+        return records
+
     def preview():
         counts['previews'] += 1
         return {'checked_host': machine.name, 'targets': [dict(target=key, ip='192.0.2.1', country_code='US',
@@ -185,6 +226,12 @@ def main():
         def log_message(self, *_args): pass
         def _handle_request(self, send_body=True):
             path = urlsplit(self.path).path
+            if path == '/api/runtime-context':
+                target = hub_reads.origin()
+                return self._send_json(dict(local_network=True, statistics_source='hub' if target else 'local',
+                                            hub_url=target), send_body=send_body)
+            if path == '/api/quota-settings' and self.server is http and self.headers.get(server.hub_actions.HOP_HEADER) == '1':
+                counts['forwarded_reads'] = counts.get('forwarded_reads', 0) + 1
             values = {'/api/overview': overview, '/api/collection': overview, '/api/cost-diagnostics': {'groups': []}, '/api/timezone': {'timezone': 'UTC'},
                       '/api/sync-status': sync, '/api/codex-accounts': {'accounts': []}, '/fixture/stats': counts}
             if args.automatic_egress:
@@ -210,7 +257,7 @@ def main():
                 return
             if self.path == '/fixture/stop':
                 self._send_json({'ok': True})
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                threading.Thread(target=http.shutdown, daemon=True).start()
                 return
             if self.path == '/fixture/config':
                 value = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
@@ -224,6 +271,7 @@ def main():
                     auth.unlink()
                     auth.with_suffix('.moved').rename(auth)
                 if value.get('empty'): counts['empty'] = True
+                if value.get('interval'): rows[:] = interval_rows(value['interval'])
                 if value.get('running'):
                     from agent_monitor.runtime.process_identity import identity
                     name = value['running']; folder = registry / name
@@ -234,27 +282,53 @@ def main():
                 if value.get('stopped'):
                     (registry / value['stopped'] / 'running-tasks/fixture.json').unlink()
                 self._send_json({'ok': True}); return
-            if self.path == '/api/quota-settings': counts['writes'] += 1
+            if self.path == '/api/quota-settings' and self.server is http:
+                counts['writes'] += 1
+                if self.headers.get(server.hub_actions.HOP_HEADER) == '1':
+                    counts['forwarded_writes'] = counts.get('forwarded_writes', 0) + 1
             return super().do_POST()
     http = server.ThreadingHTTPServer(('0.0.0.0', 0), Handler)
     http.views = server.create_views()
     http.routes = server.create_routes(http.views)
+    origin = f'http://127.0.0.1:{http.server_port}'
+    context = threading.local()
+    page = http
     with contextlib.ExitStack() as stack:
+        if args.facade:
+            import requests
+            from agent_monitor.network import network_policy
+
+            def direct_fixture_session():
+                result = requests.Session()
+                result.trust_env = False
+                return result
+
+            class Facade(Handler):
+                def handle(self):
+                    context.target = origin
+                    super().handle()
+
+            page = server.ThreadingHTTPServer(('127.0.0.1', 0), Facade)
+            page.views, page.routes = http.views, http.routes
+            stack.enter_context(mock.patch.object(network_policy, 'session', side_effect=direct_fixture_session))
+            threading.Thread(target=page.serve_forever, daemon=True).start()
+            stack.callback(page.server_close)
+            stack.callback(page.shutdown)
         if args.peer_coverage:
             stack.enter_context(mock.patch.object(quota_settings, 'on_machine', side_effect=covered_settings))
         if args.paused_recovery:
             stack.enter_context(mock.patch.object(server.QUOTA_REFRESH, 'recovery_status', side_effect=recovery_status))
-        for patch in (mock.patch.object(hub_reads, 'origin', return_value=None),
+        for patch in (mock.patch.object(hub_reads, 'origin', side_effect=lambda: getattr(context, 'target', None)),
+                      mock.patch.object(machine_config, 'load_machine_config', return_value=SimpleNamespace(self_machine=machine, by_name={machine.name: machine})),
                       mock.patch.object(quota_settings, 'PROJECT_ROOT', args.artifacts),
                       mock.patch.object(quota_settings, 'catalog', side_effect=lambda **kw: [] if counts.get('empty') else catalog(**kw)),
                       mock.patch.object(server.sync, 'load_machine_config', return_value=SimpleNamespace(by_name={machine.name: machine})),
                       mock.patch.object(account_egress, 'preview', side_effect=preview),
-                      mock.patch.object(hub_config, 'quota_interval', return_value=3600),
                       mock.patch.object(hub_config, 'managed_quota_auto_refresh', return_value=False),
                       mock.patch.object(quota_refresh, 'load_rate_limits', side_effect=AssertionError('no provider in browser fixture'))):
             stack.enter_context(patch)
         timer = threading.Timer(180, http.shutdown); timer.daemon = True; timer.start()
-        print(json.dumps({'url': f'http://127.0.0.1:{http.server_port}', 'guard': 'positive_control_passed'}), flush=True)
+        print(json.dumps({'url': f'http://127.0.0.1:{page.server_port}', 'guard': 'positive_control_passed'}), flush=True)
         try: http.serve_forever()
         finally: timer.cancel(); http.server_close()
 

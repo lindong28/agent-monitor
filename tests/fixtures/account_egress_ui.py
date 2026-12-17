@@ -63,7 +63,7 @@ def main():
                  pause_record='matched', probe_used=False, recovery_mode='success', recoveries=[], resumes=[], restricted=False, recovery_reads=0, last_recovery=None, pause_id='fixture-pause', recovery_state='ready')
     state.update(process_reads=0, server_reads=0, process_probes=0, process_probe_kinds=[], process_mode="ready",
                  account_scopes=False, cleared_scopes=[], scoped_receipts={}, scoped_reads=[])
-    state.update(refreshes=[], preview_payloads=[])
+    state.update(refreshes=[], preview_payloads=[], forwarded={})
     recovery_approvals = client_network.ApprovalStore()
     from agent_monitor.network import process_network
     def process_report():
@@ -106,6 +106,8 @@ def main():
         return dict(id='f' * 32 if state['account_scopes'] and state['paused'] else state['pause_id'], at=1793004570, failure=failure, **({'probe_attempt':dict(id='used')} if state['probe_used'] else {}))
     def source_profile(account):
         if args.profile_recovery:
+            if account['id'] == '3':
+                return ''
             return 'monitor-team' if account['id'] == '1' else 'monitor-00000000-0000-4000-8000-000000000000'
         return 'monitor-' + account['id']
 
@@ -126,12 +128,14 @@ def main():
         if args.profile_recovery:
             failures = [dict(machine='fixture-hub', account_id=a['account_id'], account_label=a['email'],
                 account_profile=source_profile(a) if a['id'] == '1' else '', query_state='paused', reason='fixture account pause',
-                pause=dict(id=account_pause(a['id'])['id'], scope='account', profile=source_profile(a)))
-                for a in accounts[:2] if a['id'] not in state['cleared_scopes']]
+                pause=dict(id=account_pause(a['id'])['id'], scope='account',
+                           **({'native': True} if a['id'] == '3' else {'profile': source_profile(a)})))
+                for a in (accounts[0], accounts[1], accounts[3]) if a['id'] not in state['cleared_scopes']]
         return dict(codex=dict(accounts=[], refresh_errors=failures), claude=dict(accounts=[]))
     def account_pause(profile_id):
         if args.profile_recovery:
-            return dict(id=(str(int(profile_id) + 1) * 32), at=1793004570,
+            event = '9' if profile_id == '3' and state.get('changed_event') else str(int(profile_id) + 1)
+            return dict(id=event * 32, at=1793004570,
                 failure=dict(stage='quota_read', kind='rpc_error', http_status=401, upstream_code='token_expired',
                     authentication_recovery=dict(outcome='no_new_credentials')))
         return dict(id='account-pause-' + profile_id, at=1793004570,
@@ -163,6 +167,9 @@ def main():
             pass
 
         def send(self, data, kind='application/json', status=200):
+            if args.facade and self.headers.get(hub_actions.HOP_HEADER) == '1':
+                action = self.command + ' ' + urlsplit(self.path).path
+                state['forwarded'][action] = state['forwarded'].get(action, 0) + 1
             body = json.dumps(data).encode() if kind == 'application/json' else data
             self.send_response(status)
             self.send_header('Content-Type', kind)
@@ -197,7 +204,7 @@ def main():
                             row.update(machines=['fixture-hub'], quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}])
                     rows[1].update(seven_day_used_pct=5, reset_credits={'available_count': 0, 'credits': []})
                     rows[3].update(seven_day_resets_at=(now - timedelta(minutes=5)).timestamp(),
-                                   account_plan='promax', reading_plan='promax', machines=['desk', 'secondary'])
+                                   account_plan='promax', reading_plan='promax', machines=['fixture-hub'] if args.profile_recovery else ['desk', 'secondary'])
                     rows[4].update(seven_day_used_pct=None, account_plan='pro', reading_plan='pro', machines=['desk'])
                     rows[4]['reset_credits'] = {'available_count': 1, 'credits': [
                         {'expires_at': (now - timedelta(minutes=2)).timestamp()}]}
@@ -269,21 +276,22 @@ def main():
             elif self.path.startswith('/api/quota-recovery?'):
                 state['recovery_reads'] += 1
                 query = parse_qs(urlsplit(self.path).query)
-                if (state['account_scopes'] or args.profile_recovery) and query.get('pause_scope') == ['profile' if args.profile_recovery else 'account']:
+                native_source = args.profile_recovery and query.get('pause_scope') == ['native']
+                if native_source or ((state['account_scopes'] or args.profile_recovery) and query.get('pause_scope') == ['profile' if args.profile_recovery else 'account']):
                     profile = query.get('profile', [''])[0]
-                    account = next((a for a in accounts[:2] if source_profile(a) == profile), None)
+                    account = accounts[3] if native_source and not profile else next((a for a in accounts[:2] if source_profile(a) == profile), None)
                     if not account:
                         self.send(dict(error='Unknown synthetic account'), status=400)
                         return
                     state['scoped_reads'].append(profile)
-                    self.send(dict(machine='fixture-hub' if args.profile_recovery else 'self', observed_at='2026-11-07T00:00:00Z', pause_scope='account', active=None,
+                    self.send(dict(machine='fixture-hub' if args.profile_recovery else 'self', observed_at='2026-11-07T00:00:00Z', pause_scope='account', native_source=native_source, active=None,
                         pause=account_pause(account['id']) if account['id'] not in state['cleared_scopes'] else None,
                         shared_pause=pause() if state['paused'] else None,
                         account=dict(account_id=account['account_id'], account_label='different@example.test' if state.get('wrong_identity') else account['email'], quota_profile=profile,
                             replacement_credential_available=state.get('replacement') == profile or bool(state.get('saved_login')),
                             credential_recovery=dict(operation_id='retained-quota-operation', source_digest='a'*64,
                                 credential_digest='b'*64) if state.get('saved_login') else None,
-                            source='managed', auth_recovery_available=not state['paused'] and not account.get('disabled'),
+                            source='default' if native_source else 'managed', auth_recovery_available=not state['paused'] and not account.get('disabled'),
                             **({'login_transport_evidence': 'confirmed_generation_changed'}
                                if state['paused'] and account['id'] == '1' else {}),
                             account_quota_pause=account_pause(account['id']),
@@ -381,7 +389,7 @@ def main():
             elif self.path == '/fixture/config':
                 if 'disabled' in payload:
                     accounts[0]['disabled'] = payload['disabled']
-                for key in ('disclosure', 'quota_failure', 'mode', 'delay', 'paused', 'pair_mode', 'status_mode', 'pause_record', 'probe_used', 'recovery_mode', 'restricted', 'recovery_state', 'process_mode', 'account_scopes', 'wrong_identity', 'replacement', 'saved_login'):
+                for key in ('disclosure', 'quota_failure', 'mode', 'delay', 'paused', 'pair_mode', 'status_mode', 'pause_record', 'probe_used', 'recovery_mode', 'restricted', 'recovery_state', 'process_mode', 'account_scopes', 'wrong_identity', 'replacement', 'saved_login', 'changed_event'):
                     if key in payload:
                         state[key] = payload[key]
                 self.send(state)
@@ -401,8 +409,9 @@ def main():
                     self.send(dict(error=str(exc)), status=exc.status)
                     return
                 state['recoveries'].append(payload)
-                if payload.get('pause_scope') == ('profile' if args.profile_recovery else 'account'):
-                    account = next((a for a in accounts[:2] if source_profile(a) == payload.get('profile')), None)
+                native_source = args.profile_recovery and payload.get('pause_scope') == 'native'
+                if native_source or payload.get('pause_scope') == ('profile' if args.profile_recovery else 'account'):
+                    account = accounts[3] if native_source else next((a for a in accounts[:2] if source_profile(a) == payload.get('profile')), None)
                     assert account and payload['pause_id'] == account_pause(account['id'])['id']
                     if args.profile_recovery:
                         assert (payload['machine'], payload['account_id'], payload['account_label'], payload.get('mode')) == (

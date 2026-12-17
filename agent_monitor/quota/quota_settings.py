@@ -1,4 +1,4 @@
-"""Machine-owned opt-in for discovered Codex profiles; never contacts a provider."""
+"""Machine-owned Codex query and renewal permissions. Never contacts a provider."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -28,6 +28,43 @@ def _renewal_key(key, auth_path):
         return _digest([key, recovery_source_digest(auth_path)])
     except (OSError, RuntimeError):
         return None
+
+
+def native_renewal_source(root):
+    """Describe a distinct native login. Never inherit a profile's file permission."""
+    from parsers import accounts, codex_profiles
+    from agent_monitor.snapshots import machine_config
+    path = accounts.CODEX_AUTH
+    try:
+        account = accounts.codex_account()
+        if not account or not account.label or path.is_symlink() or path.stat().st_nlink != 1:
+            return None
+        home = path.parent.resolve(strict=True)
+        # A profile-backed home already has its own grant and operation lock.
+        # Reject ambiguous links and unregistered Monitor account directories too.
+        if home.is_relative_to((Path(root or PROJECT_ROOT) / 'state/codex-accounts').resolve()):
+            return None
+        errors, homes = [], []
+        profiles = codex_profiles.discover(source_errors=errors, storage_homes=homes)
+        if errors:
+            return None
+        for directory in set(homes) | {p.home for p in profiles}:
+            if home == directory.resolve() or (directory / 'auth.json').resolve() == path.resolve():
+                return None
+        owner = machine_config.load_machine_config().self_machine.name
+        kind = 'default' if path.parent == Path.home() / '.codex' else 'configured'
+        key = _digest(['native', owner, kind, account.account_id, account.label])
+        renewal = _renewal_key(key, path)
+        if renewal:
+            return {'source': kind, 'account_id': account.account_id, 'account_label': account.label,
+                    'renewal_key': renewal}
+    except (OSError, RuntimeError, ValueError, RecursionError):
+        return None
+
+
+def renewal_sources(current):
+    native = current.get('native_renewal')
+    return [*current['accounts'], native] if native else current['accounts']
 
 
 def reading_covers_use(block, last_use):
@@ -218,12 +255,19 @@ def read(root=None, *, activity_records=False, include_activity=True):
         row['effective_enabled'] = row['disabled'] is False and (row['enabled'] or (follow and row.get('running_tasks', 0) > 0) or (follow_used and row['last_used_at'] is not None and (row.get('coding_tasks', 0) > 0 or row['usage_pending'])))
     # Live activity changes must not invalidate a user's pending settings edit.
     grants = set(state.get('renewals', []))
-    unavailable_renewals = len(grants - {row.get('renewal_key') for row in rows})
+    native = native_renewal_source(root) if include_activity and not activity_records else None
+    if native:
+        native['renewal_enabled'] = native['renewal_key'] in grants
+    unavailable_renewals = len(grants - {row.get('renewal_key') for row in rows}
+                               - ({native['renewal_key']} if native else set()))
     unavailable_replacements = len(set(state.get('replacements', [])) - {row.get('renewal_key') for row in rows})
     configuration = [(row['key'], row.get('renewal_key'), row['enabled'], row['renewal_enabled'], row['replacement_enabled']) for row in rows]
+    if native:
+        configuration.append((native['renewal_key'], native['renewal_enabled']))
     fingerprint = hashlib.sha256(json.dumps([state['revision'], configuration, unavailable_renewals, follow, follow_used, hub_config.quota_interval()], sort_keys=True).encode()).hexdigest()
     native_since = hub_config.configuration().get('native_codex_quota_after_use_since')
     return {'revision': fingerprint, 'accounts': rows, 'follow_running': follow, 'follow_used': follow_used,
+            **({'native_renewal': native} if native else {}),
             **({'native_codex_quota_after_use_since': native_since} if native_since else {}),
             'unavailable_renewals': unavailable_renewals, 'unavailable_replacements': unavailable_replacements, 'interval_seconds': hub_config.quota_interval()}
 
@@ -256,6 +300,22 @@ def renewal_authorized(root, profile, account, auth_path, *, activity_records=()
         state = _load(root if root is not None else PROJECT_ROOT)
     except (OSError, ValueError, RecursionError):
         return False
+    if profile is None:
+        from parsers import accounts
+        from agent_monitor.accounts import account_holds
+        if replacement or not state.get('renewals') or Path(auth_path).absolute() != accounts.CODEX_AUTH.absolute():
+            return False
+        native = native_renewal_source(root)
+        if (not native or native['renewal_key'] not in state['renewals']
+                or (native['account_id'], native['account_label']) != (account.account_id, account.label)):
+            return False
+        # This renewal itself records the rejected token before dispatch. Check
+        # independent holds here, and check that exact generation in the reader.
+        try:
+            return not account_holds.blocked(Path(root or PROJECT_ROOT) / 'state', account.account_id,
+                                             account.label, allow_rejected_login=True)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
     return bool(renewal_key and renewal_key in state.get('replacements' if replacement else 'renewals', [])
                 and (key in (state['selected'] or []) or (state.get('follow_running') and codex_activity.live(activity_records))))
 
@@ -287,10 +347,13 @@ def settings_selection(request, current):
     if type(follow_used) is not bool:
         raise ValueError('使用账号跟随设置必须为布尔值。')
     eligible = {row['renewal_key'] for row in rows if row.get('renewal_key') and (row['key'] in keys or follow)}
-    previous = {row['renewal_key'] for row in rows if row.get('renewal_enabled')}
-    renewals = request.get('renewals', sorted(previous & eligible))
+    renewable = set(eligible)
+    if current.get('native_renewal'):
+        renewable.add(current['native_renewal']['renewal_key'])
+    previous = {row['renewal_key'] for row in renewal_sources(current) if row.get('renewal_enabled')}
+    renewals = request.get('renewals', sorted(previous & renewable))
     if (not isinstance(renewals, list) or any(not isinstance(key, str) for key in renewals)
-            or len(set(renewals)) != len(renewals) or not set(renewals).issubset(eligible)):
+            or len(set(renewals)) != len(renewals) or not set(renewals).issubset(renewable)):
         raise ValueError('请为已启用自动查询的账号选择当前凭据来源，然后更新设置。')
     previous_checks = {row['renewal_key'] for row in rows if row.get('replacement_enabled')}
     replacements = request.get('replacements', sorted(previous_checks & eligible))
@@ -309,11 +372,21 @@ def change(request, root=None):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         current = read(root)
         keys, follow, renewals, replacements = settings_selection(request, current)
-        added = set(renewals) - {row['renewal_key'] for row in current['accounts'] if row.get('renewal_enabled')}
+        added = set(renewals) - {row['renewal_key'] for row in renewal_sources(current) if row.get('renewal_enabled')}
         added.update(set(replacements) - {row['renewal_key'] for row in current['accounts'] if row.get('replacement_enabled')})
         if added:
-            from parsers import codex_profiles
+            from parsers import accounts, codex_profiles
             from agent_monitor.quota import codex_quota
+            native = current.get('native_renewal')
+            if native and native['renewal_key'] in added:
+                if (native_renewal_source(root) or {}).get('renewal_key') != native['renewal_key']:
+                    raise RenewalSourceUnavailable()
+                try:
+                    codex_quota.check_identity(accounts.CODEX_AUTH, native['account_id'], native['account_label'])
+                    codex_quota.file_auth_recovery_preflight(accounts.CODEX_AUTH)
+                except codex_quota.ReadingError:
+                    raise RenewalSourceUnavailable() from None
+                added.remove(native['renewal_key'])
             for profile in codex_profiles.discover():
                 if not profile.account:
                     continue
