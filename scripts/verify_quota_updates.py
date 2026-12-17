@@ -404,6 +404,7 @@ def source_incident(status, machine, scope=None, profile=""):
                 saved_at=evidence.timestamp(status.get("saved_active_observed_at")),
                 scheduled_at=evidence.timestamp(status.get("scheduled_observed_at")),
                 interval_seconds=status.get("interval_seconds"),
+                current_interval_seconds=status.get("current_interval_seconds"),
                 schedule_checked_at=status.get("schedule_checked_at"),
                 recovery=dict(ok=last.get("ok") is True, machine=machine if owner == machine else None,
                               member=member(request), pause=digest(request.get("pause_id")),
@@ -510,7 +511,7 @@ def read_source(args, baseline=None):
         return dict(current, member=selected["member"], profile=selected["profile"], source_kind=selected["source_kind"],
                     saved_at=selected["saved_at"], checked_at=selected["checked_at"],
                     scheduled_at=selected["scheduled_at"], interval_seconds=selected["interval_seconds"],
-                    schedule_checked_at=selected["schedule_checked_at"],
+                    current_interval_seconds=selected["current_interval_seconds"], schedule_checked_at=selected["schedule_checked_at"],
                     blocked=bool(selected["active"] or selected["pause"] or selected["blocked"]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException):
         return {"machine": args.source_machine, "scope": scope or "machine",
@@ -518,7 +519,7 @@ def read_source(args, baseline=None):
                 "unavailable": True}
 
 
-def hub_source_reading(overview, source, management_machine):
+def hub_source_update(overview, source, management_machine):
     """Use the admitted row for the original device/login even when a peer wins the balance."""
     sync = overview.get("sync") or {}
     if not (isinstance(sync.get("quota_refresh"), dict)
@@ -529,11 +530,11 @@ def hub_source_reading(overview, source, management_machine):
     for member in members:
         if key(member) != source.get("member"):
             continue
-        times = [evidence.timestamp(row.get("observed_at")) for row in member.get("quota_updates", [])
+        matches = [row for row in member.get("quota_updates", [])
                  if row.get("machine") == source.get("machine")
                  and (evidence.scheduled_source_id(row["profile"]) if row.get("profile") else None) == source.get("profile")]
-        if len(times) == 1:
-            return times[0]
+        if len(matches) == 1:
+            return matches[0]
     return None
 
 
@@ -581,6 +582,15 @@ def incident_progress(report, baseline, checkpoints=()):
                  and (point.get("incident") or {}).get("management_machine")
                  == (baseline.get("incident") or {}).get("management_machine")}
     hub_times.update(point.get("hub_source_observed_at") for point, _ in points)
+    # A checkpoint can attest a reading indefinitely. A deadline also needs the
+    # scheduler configuration and enrollment on this owner at the current check.
+    interval = source.get("current_interval_seconds") if points[-1][0] is report else None
+    current_clock = source.get("schedule_checked_at")
+    can_date = (type(interval) is int and interval > 0 and type(current_clock) in (int, float)
+                and 0 < current_clock <= source["checked_at"])
+    policies = [previous, *(observed for _, observed in points)]
+    stable = can_date and all(point.get("current_interval_seconds") == interval
+                              and point.get("interval_seconds") == interval for point in policies)
     elapsed_bound = None
     earliest = None
     for point, observed in sorted(points, key=lambda pair: pair[0]["time"]):
@@ -589,14 +599,13 @@ def incident_progress(report, baseline, checkpoints=()):
             continue
         if point.get("hub_source_observed_at") == recovered:
             result["hub_recovery"] = "confirmed"
-        interval = observed.get("interval_seconds")
         clock = observed.get("schedule_checked_at")
-        if type(interval) is int and interval > 0 and type(clock) in (int, float) and 0 < clock <= observed["checked_at"]:
+        if stable and type(clock) in (int, float) and 0 < clock <= observed["checked_at"]:
             expires = clock + interval
             if clock <= observed["recovery"]["completed_at"] and result["due_at"] is None:
                 result["due_at"] = expires
                 result["due_bound"] = "exact"
-            elif expires <= report["time"]:
+            elif expires <= source["checked_at"]:
                 elapsed_bound = expires if elapsed_bound is None else min(elapsed_bound, expires)
             before_clock = previous.get("schedule_checked_at")
             if (previous.get("interval_seconds") == interval and type(before_clock) in (int, float)
@@ -614,13 +623,24 @@ def incident_progress(report, baseline, checkpoints=()):
         if result["scheduled_at"] in hub_times:
             result["hub"] = "confirmed"
     else:
+        if can_date and not stable:
+            # An edit has no effective timestamp in these reports. If already due,
+            # the owner's check establishes an upper bound, not the historical deadline.
+            current_due = current_clock + interval
+            if current_due <= source["checked_at"]:
+                result.update(due_at=source["checked_at"], due_bound="latest")
+            elif (current_clock <= source["recovery"]["completed_at"]
+                  and all(type(point.get("current_interval_seconds")) is int
+                          and point["current_interval_seconds"] >= interval for point in policies)
+                  and source["checked_at"] < current_due):
+                result.update(due_at=current_due, due_bound="earliest")
         if result["due_at"] is None:
-            if earliest and report["time"] < earliest:
+            if earliest and source["checked_at"] < earliest:
                 result.update(due_at=earliest, due_bound="earliest")
             elif elapsed_bound:
                 result.update(due_at=elapsed_bound, due_bound="latest")
         if result["due_at"] is not None:
-            result["next_cycle"] = "not_due" if report["time"] < result["due_at"] else "due_unverified"
+            result["next_cycle"] = "not_due" if source["checked_at"] < result["due_at"] else "due_unverified"
     return result
 
 
@@ -698,7 +718,9 @@ def main():
                 report["source_incident"] = read_source(args, previous)
                 original_source = (previous or {}).get("source_incident") or report["source_incident"]
                 report["hub_source_selection"] = source_selection(original_source)
-                report["hub_source_observed_at"] = hub_source_reading(overview, original_source, incident["management_machine"])
+                admitted = hub_source_update(overview, original_source, incident["management_machine"]) or {}
+                report["hub_source_observed_at"] = evidence.timestamp(admitted.get("observed_at"))
+                report["hub_source_interval_seconds"] = admitted.get("interval_seconds")
                 source_problems = source_findings(report["source_incident"], report, previous)
                 findings.extend(source_problems)
             report.update(incident=incident, incident_findings=findings)
@@ -715,7 +737,18 @@ def main():
         print(json.dumps(report, allow_nan=False, sort_keys=True))
     else:
         if args.source_machine:
-            print_progress(report["incident_progress"], args.source_machine, overview)
+            progress = report["incident_progress"]
+            print_progress(progress, args.source_machine, overview)
+            if progress["recovery"] in ("pause_recorded", "confirmed"):
+                source = report["source_incident"]
+                current = source.get("current_interval_seconds")
+                saved = source.get("interval_seconds")
+                admitted = report.get("hub_source_interval_seconds")
+                if type(current) is int and current > 0 and any(
+                        type(value) is int and value != current for value in (saved, admitted)):
+                    print(f"Current interval on {args.source_machine}: {current}s. "
+                          f"Last saved source interval: {saved or 'unverified'}. "
+                          f"Hub snapshot interval for this login: {admitted or 'unverified'}.")
         print(f"Codex overview: {len(accounts)} accounts, {pending} pending after use, task exit, reset or scheduled interval, "
               f"{uncertain} unverified, {affected} with source issues.")
         if previous and any("sources" not in item for item in previous["accounts"].values()):

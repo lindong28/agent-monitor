@@ -439,6 +439,17 @@ runpy.run_path({str(peer)!r}, run_name="__main__")
         member = Account("fixture-workspace", "fixture@example.test", "pro")
         evidence = quota_recovery._saved_reading_evidence(self.root, member, None)
         self.assertEqual(evidence["scheduled_observed_at"], stored["quota_observation"]["observed_at"])
+        from agent_monitor import hub_config
+        saved_interval = stored["quota_update"]["interval_seconds"]
+        for current_interval in (3600, 1200):
+            with mock.patch.object(hub_config, "quota_interval", return_value=current_interval):
+                owner = quota_recovery._saved_reading_evidence(self.root, member, None)
+            self.assertEqual((owner["interval_seconds"], owner["current_interval_seconds"]),
+                             (saved_interval, current_interval))
+        with mock.patch.object(hub_config, "quota_interval", side_effect=ValueError("invalid config")):
+            owner = quota_recovery._saved_reading_evidence(self.root, member, None)
+        self.assertNotIn("current_interval_seconds", owner)
+        self.assertEqual(owner["scheduled_observed_at"], evidence["scheduled_observed_at"])
         self.assertEqual(stored["quota_observation"]["quota_retry"]["outcome"], "quota_confirmed")
         state = Controls(self.root / "state/upstream_controls").read("codex")
         self.assertEqual(state["last_quota_retry"]["first_failure"]["rpc_code"], -32603)

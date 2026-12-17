@@ -198,6 +198,12 @@ def _saved_reading_evidence(root, account, profile, *, include_schedule=True):
         interval = policy.get("interval_seconds")
         recurring = policy.get("update_reason") in ("native_schedule", "fixed", "running")
         details = {}
+        if include_schedule:
+            from agent_monitor import hub_config
+            try:
+                details["current_interval_seconds"] = hub_config.quota_interval()
+            except (OSError, TypeError, ValueError):
+                pass  # Current configuration and historical quota can fail independently.
         if (include_schedule and recurring and policy.get("eligible") is True
                 and policy.get("disabled") is False and not policy.get("eligibility_error")
                 and type(interval) is int and interval > 0):

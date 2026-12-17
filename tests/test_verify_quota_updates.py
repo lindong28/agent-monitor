@@ -577,7 +577,7 @@ class QuotaResultsTests(unittest.TestCase):
         when = lambda offset: datetime.fromtimestamp(now + offset, timezone.utc).isoformat()
         row["quota_updates"][0].update(profile=None, native=True)
         observed = dict(machine="laptop", source_host_identity="fixture-install", active=False,
-                        observed_at=when(-299), interval_seconds=600, schedule_checked_at=now-400,
+                        observed_at=when(-299), interval_seconds=600, current_interval_seconds=600, schedule_checked_at=now-400,
                         account=dict(target, quota_profile=""), pause=dict(
                             id="original", failure=dict(account_fingerprint=member), source={}))
         sync = dict(quota_refresh={}, machines=[dict(name="hub", this_machine=True), dict(name="laptop")])
@@ -616,10 +616,40 @@ class QuotaResultsTests(unittest.TestCase):
         self.assertEqual(progress["due_at"], now+200)
         self.assertEqual(progress["still_outstanding"], [verify.key(peer)])
         self.assertEqual(progress["hub"], "unverified")
+        # Current configuration changes before either stored projection. Use the
+        # existing incident read only; an old exact checkpoint cannot date the edit.
+        update = row["quota_updates"][0]
+        with patch.dict(observed, interval_seconds=3600, current_interval_seconds=3600,
+                        schedule_checked_at=now-1500), patch.dict(update, interval_seconds=3600):
+            with patch.dict(observed, pause=pause, last_recovery=None, saved_active_observed_at=when(-450), observed_at=when(-299)):
+                original = run()
+            checkpoint = run(original)
+            self.assertEqual(checkpoint["incident_progress"]["due_at"], now+2100)
+            observed["current_interval_seconds"] = 1200
+            # The source endpoint is called after the dashboard overview was sampled.
+            observed["observed_at"] = when(2)
+            lag = run(original, checkpoint)
+            state = lag["incident_progress"]
+            self.assertEqual((state["recovery"], state["next_cycle"], state["due_bound"]),
+                             ("confirmed", "due_unverified", "latest"))
+            self.assertAlmostEqual(state["due_at"], now+2, places=4)
+            self.assertEqual(lag["source_incident"]["interval_seconds"], 3600)
+            self.assertEqual(lag["hub_source_interval_seconds"], 3600)
+            self.assertIn("Current interval on laptop: 1200s", run(original, checkpoint, human=True)[1])
+            observed["interval_seconds"] = 1200
+            self.assertIn("Hub snapshot interval for this login: 3600", run(original, checkpoint, human=True)[1])
+            update["interval_seconds"] = 1200
+            self.assertEqual(run(original, checkpoint)["hub_source_interval_seconds"], 1200)
+            with patch.dict(observed["last_recovery"]["request"], pause_id="different"):
+                wrong = run(original)["incident_progress"]
+                self.assertEqual((wrong["recovery"], wrong["next_cycle"]), ("unverified", "unverified"))
+            del observed["current_interval_seconds"]
+            legacy = run(original, checkpoint)["incident_progress"]
+            self.assertEqual((legacy["recovery"], legacy["next_cycle"]), ("confirmed", "unverified"))
         # A newer manual or copied reading cannot establish automatic collection.
         observed.update(saved_active_observed_at=when(-5))
         self.assertEqual(run(before)["incident_progress"]["next_cycle"], "not_due")
-        with patch.object(verify, "datetime", wraps=datetime) as clock:
+        with patch.dict(observed, observed_at=when(700)), patch.object(verify, "datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime.fromtimestamp(now + 700, timezone.utc)
             self.assertEqual(run(before)["incident_progress"]["next_cycle"], "due_unverified")
         observed.update(scheduled_observed_at=when(-5), observed_at=when(0))
@@ -644,7 +674,7 @@ class QuotaResultsTests(unittest.TestCase):
         self.assertEqual(run(alternate, joined)["incident_progress"]["next_cycle"], "unverified")
         observed["schedule_checked_at"] = now-3
         self.assertEqual(run(before)["incident_progress"]["next_cycle"], "not_due")
-        with patch.object(verify, "datetime", wraps=datetime) as clock:
+        with patch.dict(observed, observed_at=when(700)), patch.object(verify, "datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime.fromtimestamp(now + 700, timezone.utc)
             self.assertEqual(run(before)["incident_progress"]["next_cycle"], "due_unverified")
             observed["scheduled_observed_at"] = observed["saved_active_observed_at"]
