@@ -30,9 +30,20 @@ def _renewal_key(key, auth_path):
         return None
 
 
+def native_profile_owners(path, errors):
+    """Keep invalid overlapping registrations visible even without an identity."""
+    from parsers import codex_profiles
+    homes = []
+    profiles = codex_profiles.discover(source_errors=errors, storage_homes=homes)
+    by_home = {item.home: item.account for item in profiles}
+    home, auth = path.parent.resolve(), path.resolve()
+    return {directory: by_home.get(directory) for directory in set(homes) | by_home.keys()
+            if directory.resolve() == home or (directory / 'auth.json').resolve() == auth}
+
+
 def native_renewal_source(root):
     """Describe a distinct native login. Never inherit a profile's file permission."""
-    from parsers import accounts, codex_profiles
+    from parsers import accounts
     from agent_monitor.snapshots import machine_config
     path = accounts.CODEX_AUTH
     try:
@@ -44,13 +55,9 @@ def native_renewal_source(root):
         # Reject ambiguous links and unregistered Monitor account directories too.
         if home.is_relative_to((Path(root or PROJECT_ROOT) / 'state/codex-accounts').resolve()):
             return None
-        errors, homes = [], []
-        profiles = codex_profiles.discover(source_errors=errors, storage_homes=homes)
-        if errors:
+        errors = []
+        if native_profile_owners(path, errors) or errors:
             return None
-        for directory in set(homes) | {p.home for p in profiles}:
-            if home == directory.resolve() or (directory / 'auth.json').resolve() == path.resolve():
-                return None
         owner = machine_config.load_machine_config().self_machine.name
         kind = 'default' if path.parent == Path.home() / '.codex' else 'configured'
         key = _digest(['native', owner, kind, account.account_id, account.label])

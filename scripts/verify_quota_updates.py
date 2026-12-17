@@ -11,6 +11,7 @@ import sys
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agent_monitor.accounts import upstream_controls
 from agent_monitor.quota import quota_applicability as evidence, quota_settings
 from parsers.accounts import quota_identity
 
@@ -386,14 +387,21 @@ def source_incident(status, machine, scope=None, profile=""):
     original = last.get("original_pause") or {}
     previous_failure = original.get("failure") or {}
     host = digest(status["source_host_identity"])
-    return dict(machine=machine, host=host, scope=scope or "machine", profile=digest(selected),
+    source_kind = account.get("source_kind")
+    if source_kind is None and not selected.startswith("monitor-"):
+        source_kind = "profile" if selected else "native"
+    if (source_kind not in ("account", "profile", "native")
+            or (source_kind == "native") != (selected == "") or (scope and source_kind != scope)):
+        raise ValueError()
+    owner = upstream_controls.recovery_machine(last, machine, profile_hold=scope == "profile")
+    return dict(machine=machine, host=host, scope=scope or "machine", profile=digest(selected), source_kind=source_kind,
                 checked_at=evidence.timestamp(status.get("observed_at")),
                 member=member(account), active=bool(status["active"]), pause=digest(pause.get("id")),
                 blocked=bool(status.get("shared_pause") or account.get("blocked_reason")
                              or account.get("resolution_reason") or (not scope and account.get("account_quota_pause"))),
                 trigger=fingerprint(failure, member(account)), operation=digest(source.get("operation_id")),
                 saved_at=evidence.timestamp(status.get("saved_active_observed_at")),
-                recovery=dict(ok=last.get("ok") is True, machine=machine if request.get("machine") == machine else None,
+                recovery=dict(ok=last.get("ok") is True, machine=machine if owner == machine else None,
                               member=member(request), pause=digest(request.get("pause_id")),
                               original=digest(original.get("id")), profile=digest(request.get("profile")),
                               trigger=fingerprint(previous_failure, member(request)),
@@ -431,6 +439,7 @@ def source_findings(current, report, baseline):
         return findings
     if (not previous.get("host") or not previous.get("machine") or not previous.get("scope")
             or any(previous.get(k) != current.get(k) for k in ("host", "machine", "scope", "member", "profile"))
+            or previous.get("source_kind", current["source_kind"]) != current["source_kind"]
             or not report["accounts"].get(member, {}).get("active")):
         flag("original_source_unverified")
         return findings
@@ -455,7 +464,7 @@ def read_source(args, baseline=None):
     if args.profile_hold:
         params["profile"] = args.profile_hold
     try:
-        status = read(args.port, "quota-recovery?" + urlencode(params))
+        status = read(args.port, "quota-recovery/incident?" + urlencode(params))
         current = source_incident(status, args.source_machine, scope, args.profile_hold or "")
         original = (baseline or {}).get("source_incident") or {}
         receipt = current["recovery"]
@@ -467,16 +476,30 @@ def read_source(args, baseline=None):
         # A released shared card describes the default login. Read the exact
         # profile from the successful receipt without changing that card.
         from agent_monitor.quota import quota_recovery
-        profile = status["last_recovery"]["request"]["profile"]
-        selection = "account" if quota_recovery.is_monitor_recovery(profile, None) else "profile"
+        last = status["last_recovery"]
+        profile = last["request"]["profile"]
+        selection = original.get("source_kind")
+        if receipt["operation"]:
+            # A bound operation is exclusive to Monitor, even for reports
+            # captured before source_kind. A directory name alone is not.
+            if receipt["operation"] != original.get("operation") or selection not in (None, "account"):
+                raise ValueError()
+            quota_recovery.validate_request(last["request"])
+            selection = "account"
+        elif "source_kind" not in original and not profile.startswith("monitor-"):
+            selection = "profile"
+        if selection not in ("account", "profile"):
+            raise ValueError()
+        if last.get("automatic") is True and selection != "profile":
+            raise ValueError()
         quota_recovery.validate_selection(profile, selection)
         params.update(pause_scope=selection, profile=profile)
-        selected = source_incident(read(args.port, "quota-recovery?" + urlencode(params)),
+        selected = source_incident(read(args.port, "quota-recovery/incident?" + urlencode(params)),
                                    args.source_machine, selection, profile)
         if (selected["host"] != current["host"] or not current["checked_at"]
                 or not selected["checked_at"] or selected["checked_at"] < current["checked_at"]):
             raise ValueError()
-        return dict(current, member=selected["member"], profile=selected["profile"],
+        return dict(current, member=selected["member"], profile=selected["profile"], source_kind=selected["source_kind"],
                     saved_at=selected["saved_at"], checked_at=selected["checked_at"],
                     blocked=bool(selected["active"] or selected["pause"] or selected["blocked"]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException):

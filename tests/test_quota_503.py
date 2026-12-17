@@ -163,6 +163,27 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         state["pause"]["at"] -= 601
         self.controls._save("codex", state)
 
+    def source_evidence(self):
+        from agent_monitor.quota import quota_recovery
+        from agent_monitor.snapshots import exporter, generation
+        from scripts import verify_quota_updates as verifier
+        with mock.patch.object(exporter, "ROOT", self.root), \
+                mock.patch.object(generation, "self_certified_host_identity", return_value="host"):
+            card = quota_recovery.local_status(incident=True)
+        return verifier.source_incident(dict(card, machine="reader"), "reader")
+
+    def check_source_result(self, before):
+        from scripts import verify_quota_updates as verifier
+        after = self.source_evidence()
+        report = {"accounts": {before["member"]: {"active": True}}}
+        baseline = {"source_incident": before}
+        self.assertIsNotNone(before["pause"])
+        self.assertEqual(verifier.source_findings(after, report, baseline), [])
+        for key in ("pause", "machine", "operation", "member"):
+            wrong = dict(after, recovery=dict(after["recovery"], **{key: "other"}))
+            self.assertIn("original_source_recovery_unverified",
+                          {item["reason"] for item in verifier.source_findings(wrong, report, baseline)})
+
     def successful_response(self):
         self.response.write_text(json.dumps({"result": {"accountId": "workspace", "rateLimits": {
             "primary": {"usedPercent": 17, "resetsAt": int(time.time())+7200, "windowDurationMins": 300}}}}))
@@ -176,10 +197,12 @@ class RecheckTests(ScheduledReaderFixture):
         self.tick()
         self.assertEqual(self.count(), 1)
         self.due(state)
+        before = self.source_evidence()
         self.successful_response()
         result = self.tick()
         self.assertEqual(self.count(), 2)
         self.assertEqual(result["query_state"], "succeeded", result.get("refresh_error"))
+        self.check_source_result(before)
         saved = self.controls.read("codex")
         self.assertNotIn("pause", saved)
         self.assertEqual(saved["last_recovery"]["request"]["pause_id"], state["pause"]["id"])
@@ -557,8 +580,10 @@ class TransportRecheckTests(ScheduledReaderFixture):
         self.successful_response()
         self.assert_still_paused(state)
         self.due(state)
+        before = self.source_evidence()
         result = self.tick()
         self.assertEqual(result["query_state"], "succeeded", result.get("refresh_error"))
+        self.check_source_result(before)
         self.assertEqual(self.count(), 2)
         local = self.controls.read("codex")
         self.assertNotIn("pause", local)

@@ -151,7 +151,10 @@ class EvidenceTests(unittest.TestCase):
         account = accounts.Account("a", "fixture@example.test")
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(exporter, "ROOT", Path(tmp)),\
                 mock.patch("agent_monitor.quota.quota_service.accounts.codex_account", return_value=account),\
+                mock.patch.object(accounts, "CODEX_AUTH", Path(tmp) / "auth.json"),\
+                mock.patch("parsers.codex_profiles.discover", return_value=[]),\
                 mock.patch("agent_monitor.quota.quota_service.quota_refresh.load_rate_limits", return_value=RateLimits(5, 1, None, None)) as query:
+            accounts.CODEX_AUTH.write_text("{}")  # The test supplies the account and the reading.
             controls = Controls(Path(tmp) / "state/upstream_controls")
             lease = controls.acquire("codex")
             lease.pause("fixture")
@@ -162,6 +165,7 @@ class EvidenceTests(unittest.TestCase):
             query.assert_not_called()
             with self.assertRaises(quota_refresh.RefreshError):
                 exporter.recover_codex_quota(account.label, pause_id, expected_id="a")
+            query.assert_called_once()
             self.assertIn("pause", controls.read("codex"))
             self.assertFalse((Path(tmp) / "state/quota_snapshot.json").exists())
 

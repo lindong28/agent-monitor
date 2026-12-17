@@ -398,6 +398,8 @@ class ProviderTests(unittest.TestCase):
         lease.close()
         pause_id = controls.read("codex")["pause"]["id"]
         account = accounts.Account("workspace", "expected@example.test")
+        accounts.CODEX_AUTH.parent.mkdir()
+        accounts.CODEX_AUTH.write_text("{}")  # Identity is mocked, file ownership checks are real.
         reading = RateLimits(5, 4102444800, 20, 4102444800, updated_at="2026-10-22T00:00:00Z")
         payload = json.dumps({"reading": dataclasses.asdict(reading)})
         child = SimpleNamespace(pid=0, returncode=0, communicate=lambda *a, **k: (payload, ""))
@@ -428,6 +430,8 @@ class ProviderTests(unittest.TestCase):
     def test_recovery_mismatch_failure_and_cache_failure_keep_pause(self):
         from agent_monitor.accounts.upstream_controls import Controls
         account = accounts.Account("workspace", "expected@example.test")
+        accounts.CODEX_AUTH.parent.mkdir()
+        accounts.CODEX_AUTH.write_text("{}")  # Identity is mocked, file ownership checks are real.
         other = accounts.Account("workspace", "other@example.test")
         reading = RateLimits(5, 4102444800, 20, 4102444800, updated_at="2026-10-22T00:00:00Z")
         for mode in ("before", "after", "upstream", "cache"):

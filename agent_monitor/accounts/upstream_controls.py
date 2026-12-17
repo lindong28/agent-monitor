@@ -242,7 +242,7 @@ class Controls:
         state.pop("active", None)
         self._save(provider, state)
 
-    def record_recovery(self, receipt, *, attempt_id):
+    def record_recovery(self, receipt, *, attempt_id, block=None):
         """Attach one historical result without overwriting a later operation."""
         handle = self._lock("codex", threading.Event(), 0)
         try:
@@ -255,6 +255,8 @@ class Controls:
             if (state.get("active") or not matching
                     or (state.get("pause") or {}).get("id") != receipt.get("pause_id")):
                 raise Paused("恢复记录对应的暂停已变化或操作未结束；未覆盖现有记录。")
+            if receipt.get("ok") is True and block is not None:
+                receipt = dict(receipt, reading_observed_at=(block.get("quota_observation") or {}).get("observed_at"))
             state["last_recovery"] = {**receipt, "original_pause": _pause_snapshot(matching)}
             self._save("codex", state)
         finally:
@@ -271,6 +273,22 @@ def _remember_acknowledgement(state, pause):
 def _pause_snapshot(pause):
     return {"id": pause.get("id"), "at": pause.get("at"),
             "failure": diagnostics.safe_failure(pause.get("failure"))}
+
+
+def recovery_machine(receipt, owner, *, profile_hold=False):
+    """Only local scheduled checks can omit the machine from their request."""
+    request = receipt.get("request") or {}
+    if "machine" in request or receipt.get("automatic") is not True or request.get("operation_id"):
+        return request.get("machine")
+    if "pause_scope" not in request and request.get("mode") in ("temporary_quota_transport", "temporary_quota_503"):
+        return owner
+    # A discovered profile can also verify a replacement credential during collection.
+    failure = (receipt.get("original_pause") or {}).get("failure") or {}
+    if (profile_hold and request.get("pause_scope") == "profile" and "mode" not in request
+            and request.get("profile") and request["profile"] == failure.get("account_profile")
+            and failure.get("upstream_code") == "token_revoked" and failure.get("source_digest")):
+        return owner
+    return None
 
 
 def recovery_receipt(state):

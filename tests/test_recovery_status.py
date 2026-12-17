@@ -138,6 +138,135 @@ class RecoveryStatusTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 controls.record_recovery(value, attempt_id='not-admitted')
 
+    def test_incident_read_does_not_settle_an_interrupted_admission_on_owner_or_client(self):
+        from contextlib import nullcontext
+        import threading
+        import requests
+        from agent_monitor import http_server
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.snapshots import generation
+        from agent_monitor.views import hub_actions
+        from scripts import verify_quota_updates as verifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            account = accounts.Account("workspace", "reader@example.test")
+            local = account_holds.controls(root / "state", account.account_id, account.label)
+            lease = local.acquire("codex")
+            pause = lease.pause("fixture", failure={"account_fingerprint": quota_refresh.account_fingerprint("codex", account)})
+            lease.close()
+            shared = Controls(root / "state/upstream_controls")
+            pending = shared.acquire("codex", account_preflight={"account": local.root.name, "pause_id": pause["id"]})
+            trial = local.acquire("codex", probe_pause_id=pause["id"], upstream_lease=pending.state["active"]["id"])
+            trial.close(completed=False)
+            pending.close(completed=False)
+
+            def snapshot():
+                return [(store.root / "codex.json").read_bytes() for store in (shared, local)]
+
+            original = snapshot()
+            machine = SimpleNamespace(name="reader", is_self=True)
+            owner = SimpleNamespace(admitted=[SimpleNamespace(host=machine.name, meta={"source_host_identity": "host"})])
+            current = threading.local()
+
+            class Client(http_server.Handler):
+                def do_GET(self):
+                    current.hub = url
+                    super().do_GET()
+
+            def isolated_session():
+                session = requests.Session()
+                session.trust_env = False
+                return session
+
+            with (mock.patch.object(http_server.hub_reads, "origin", side_effect=lambda: getattr(current, "hub", None)),
+                  mock.patch.object(hub_actions.network_policy, "session", side_effect=isolated_session),
+                  mock.patch.object(http_server.sync, "load_machine_config", return_value=SimpleNamespace(by_name={"reader":machine})),
+                  mock.patch.object(generation, "generation_admission_snapshot", return_value=nullcontext(owner)),
+                  mock.patch.object(generation, "self_certified_host_identity", return_value="host"),
+                  mock.patch.object(exporter, "ROOT", root),
+                  mock.patch.object(accounts, "CODEX_AUTH", root / "native/auth.json"),
+                  mock.patch.object(accounts, "codex_account", return_value=account),
+                  mock.patch("agent_monitor.quota.quota_service.recover_codex_quota") as provider,
+                  http_server.ThreadingHTTPServer(("127.0.0.1", 0), http_server.Handler) as hub,
+                  http_server.ThreadingHTTPServer(("127.0.0.1", 0), Client) as client):
+                url = f"http://127.0.0.1:{hub.server_port}"
+                threads = [threading.Thread(target=s.serve_forever, args=(.05,), daemon=True) for s in (hub, client)]
+                for thread in threads:
+                    thread.start()
+                try:
+                    for server in (hub, client):
+                        status = verifier.read(server.server_port, "quota-recovery/incident?machine=reader")
+                        self.assertTrue(status["active"])
+                        self.assertNotIn("credential_path", status["account"])
+                        self.assertEqual(status["machine"], "reader")
+                        self.assertEqual(snapshot(), original)
+                    # The ordinary recovery card can still repair a proven local interruption.
+                    self.assertFalse(verifier.read(hub.server_port, "quota-recovery?machine=reader")["active"])
+                    self.assertNotIn("active", local.read("codex"))
+                    self.assertEqual(local.read("codex")["pause"]["id"], pause["id"])
+                    self.assertTrue(all(a != b for a, b in zip(original, snapshot())))
+                    provider.assert_not_called()
+                finally:
+                    for server in (client, hub):
+                        server.shutdown()
+                    for thread in threads:
+                        thread.join(3)
+                        self.assertFalse(thread.is_alive())
+
+    def test_ssh_incident_read_cannot_fall_back_to_ordinary_status(self):
+        machine = SimpleNamespace(name="reader", is_self=False, ssh_host="fixture")
+        with mock.patch.object(quota_recovery.subprocess, "run", side_effect=quota_recovery.subprocess.CalledProcessError(2, "fixture")) as run:
+            with self.assertRaises(quota_recovery.subprocess.CalledProcessError):
+                quota_recovery.read_status(machine, incident=True)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1], "~/.local/bin/agent-monitor quota-recover --status --incident")
+
+    def test_incident_keeps_discovered_and_monitor_sources_separate(self):
+        import json
+        from agent_monitor import hub_config
+        from agent_monitor.quota import codex_quota
+        from agent_monitor.snapshots import generation
+        from parsers import codex_profiles
+
+        account = accounts.Account("workspace", "reader@example.test")
+        pid = "08a22731-cf62-4843-bec0-64406d2ccc7a"
+        for profile in ("monitor-test", "monitor-" + pid, "native"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                folder = root / "registry" / profile
+                auth = folder / "codex/auth.json"
+                auth.parent.mkdir(parents=True)
+                auth.write_text("{}")
+                (folder / "profile.json").write_text(json.dumps({"schema_version": 1, "name": profile,
+                    "identity":{"subject":"fixture", "account_id":account.account_id, "email":account.label}}))
+                other = root / "state/codex-accounts" / pid
+                (other / "codex").mkdir(parents=True)
+                (other / "codex/auth.json").write_text("{}")
+                (other / "profile.json").write_text(json.dumps({"id":pid,"account_id":account.account_id,"email":account.label}))
+                shared = Controls(root / "state/upstream_controls")
+                failure = dict(account_profile=profile, source_digest=codex_quota.recovery_source_digest(auth),
+                               account_fingerprint=quota_refresh.account_fingerprint("codex", account))
+                lease = shared.acquire("codex")
+                lease.pause("quotaRefreshFailed", failure=failure)
+                lease.close()
+                discover = codex_profiles.discover
+                with (mock.patch.object(codex_profiles, "discover", side_effect=lambda: discover(root / "registry")),
+                      mock.patch.object(exporter, "ROOT", root), mock.patch.object(hub_config, "is_hub", return_value=True),
+                      mock.patch.object(generation, "self_certified_host_identity", return_value="host"),
+                      mock.patch.object(accounts, "CODEX_AUTH", root / "native/auth.json"),
+                      mock.patch.object(accounts, "codex_account", return_value=account),
+                      mock.patch("agent_monitor.accounts.codex_accounts.Manager.current_record",
+                                 side_effect=AssertionError("unexpected account reconciliation"))):
+                    self.assertEqual(quota_recovery.local_status()["account"]["credential_path"], str(auth))
+                    original = quota_recovery.local_status(incident=True)
+                    self.assertEqual(original["account"]["source_kind"], "profile")
+                    self.assertEqual(original["account"]["quota_profile"], profile)
+                    if profile == "monitor-" + pid:
+                        monitor = quota_recovery.local_status(incident=True, pause_scope="account", profile=profile)
+                        self.assertEqual(monitor["account"]["source_kind"], "account")
+                        self.assertEqual(monitor["account"]["quota_profile"], profile)
+
     def test_status_is_read_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

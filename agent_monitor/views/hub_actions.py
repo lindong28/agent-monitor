@@ -11,7 +11,8 @@ ACCOUNT_ACTIONS = frozenset(('egress-preview', 'network-status', 'add', 'batch-s
                             'forget-login', 'clear-quota-hold', 'release-rate-limit', 'review-shared-pause', 'commit-recovery', 'confirm-browser-callback'))
 POST_PATHS = frozenset('/api/codex-accounts/' + name for name in ACCOUNT_ACTIONS) | {
     '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-settings', '/api/refresh'}
-GET_PATHS = frozenset(('/api/codex-accounts', '/api/codex-accounts/receipts', '/api/quota-recovery', '/api/quota-settings'))
+GET_PATHS = frozenset(('/api/codex-accounts', '/api/codex-accounts/receipts', '/api/quota-recovery',
+                       '/api/quota-recovery/incident', '/api/quota-settings'))
 HOP_HEADER = 'X-Agent-Monitor-Action-Hop'
 
 
@@ -30,6 +31,7 @@ def forward(method, path, query, payload, *, target, session_factory=None):
     if not supports(method, path):
         return 404, {'error': '未找到此操作。'}
     keys = ({'ack', 'approval'} if path == '/api/refresh' else
+            {'machine', 'profile', 'pause_scope'} if path == '/api/quota-recovery/incident' else
             {'machine', 'profile', 'pause_scope', 'summary'} if method == 'GET' and path == '/api/quota-recovery' else
             {'machine'} if method == 'GET' and path == '/api/quota-settings' else set())
     if set(query) - keys:

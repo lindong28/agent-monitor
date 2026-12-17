@@ -337,7 +337,7 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False):
             receipt = {"ok": error is None, "request": request, "observed_at": datetime.now(timezone.utc).isoformat(),
                        "pause_id": current.get("id"), "failure": error, "automatic": True}
             try:
-                controls.record_recovery(receipt, attempt_id=admitted["id"])
+                controls.record_recovery(receipt, attempt_id=admitted["id"], block=block if error is None else None)
             except (OSError, RuntimeError) as exc:
                 diagnostics.monitor.record_failure("recovery_receipt", exc)
 

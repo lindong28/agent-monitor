@@ -14,6 +14,7 @@ from agent_monitor.network import network_policy
 from agent_monitor.quota import quota_recovery
 from agent_monitor.quota import quota_refresh
 from parsers import RateLimits, accounts
+from parsers.codex_profiles import SessionLinks
 from agent_monitor.accounts.upstream_controls import Controls
 
 
@@ -28,9 +29,13 @@ class RecoveryNetworkTests(unittest.TestCase):
                         "HTTPS_PROXY": "http://127.0.0.1:49999", "NO_PROXY": "*"}, clear=True),\
                     mock.patch.object(exporter, "ROOT", Path(tmp)),\
                     mock.patch.object(quota_refresh, "ROOT", Path(tmp)),\
+                    mock.patch.object(accounts, "CODEX_AUTH", Path(tmp) / "auth.json"),\
+                    mock.patch("parsers.codex_profiles.discover", return_value=[]),\
+                    mock.patch("parsers.codex_profiles.session_links", return_value=SessionLinks()),\
                     mock.patch("agent_monitor.quota.quota_service.accounts.codex_account", return_value=account),\
                     mock.patch("agent_monitor.snapshots.exporter.exporter_version", return_value="a" * 40),\
                     mock.patch("agent_monitor.snapshots.generation.self_certified_host_identity", return_value="fixture-host"):
+                accounts.CODEX_AUTH.write_text("{}")  # Keep source ownership local to this test.
                 controls = Controls(Path(tmp) / "state/upstream_controls")
                 lease = controls.acquire("codex")
                 lease.pause("fixture")

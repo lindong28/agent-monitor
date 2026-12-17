@@ -475,6 +475,47 @@ class QuotaResultsTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         snapshot(dict(after, pause_scope=None))
 
+    def test_legacy_monitor_baseline_requires_its_original_operation(self):
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(port=0, source_machine="laptop", native_hold=False, profile_hold=None)
+        profile = "monitor-11111111-1111-4111-8111-111111111111"
+        operation = "22222222-2222-4222-8222-222222222222"
+        identity = dict(account_id="workspace", account_label="member@example.test")
+        member = verify.key(identity)
+        report = {"accounts": {member: {"active": True}}}
+        origin = dict(machine="laptop", source_host_identity="host", active=None)
+        pause = dict(id="a" * 32, failure=dict(account_fingerprint=member), source=dict(operation_id=operation))
+        managed = dict(identity, quota_profile=profile, source_kind="account")
+        before = dict(origin, pause=pause, account=managed, observed_at=stamp(240))
+        legacy = verify.source_incident(before, "laptop")
+        del legacy["source_kind"]
+        request = dict(identity, profile=profile, machine="laptop", pause_id=pause["id"], operation_id=operation)
+        receipt = dict(ok=True, request=request, original_pause=pause, reading_observed_at=stamp(121), observed_at=stamp(120))
+        cleared = dict(origin, pause=None, observed_at=stamp(40), account=dict(quota_profile="", source_kind="native"))
+        selected = dict(origin, pause=None, pause_scope="account", observed_at=stamp(20),
+                        saved_active_observed_at=stamp(121), account=managed)
+
+        def compare(previous=legacy, recovery=request, source=managed):
+            baseline = {"source_incident": previous}
+            shared = dict(cleared, last_recovery=dict(receipt, request=recovery))
+            with patch.object(verify, "read", side_effect=[shared, dict(selected, account=source)]) as read:
+                current = verify.read_source(args, baseline)
+            return verify.source_findings(current, report, baseline), read
+
+        findings, read = compare()
+        self.assertEqual(findings, [])
+        self.assertEqual(read.call_args.args[1], "quota-recovery/incident?machine=laptop&pause_scope=account&profile=" + profile)
+        self.assertTrue(compare(recovery=dict(request, operation_id="33333333-3333-4333-8333-333333333333"))[0])
+        self.assertTrue(compare(recovery=dict(request, pause_id="b" * 32))[0])
+        self.assertTrue(compare(source=dict(managed, source_kind="profile"))[0])
+        self.assertTrue(compare(previous=dict(legacy, source_kind="profile"))[0])
+        unbound = dict(request)
+        del unbound["operation_id"]
+        findings, read = compare(previous=dict(legacy, operation=None), recovery=unbound)
+        self.assertTrue(findings)
+        self.assertEqual(read.call_count, 1)
+
     def test_incident_cli_distinguishes_settings_and_optional_source_read(self):
         import io
         from contextlib import redirect_stdout, redirect_stderr
@@ -494,8 +535,8 @@ class QuotaResultsTests(unittest.TestCase):
             return {"overview?sync=0":{"rate_limits":{"codex":{"accounts":[row]}}},
                     "codex-accounts/receipts":hub,
                     "quota-settings?machine=laptop":{"accounts":[], "machine":"laptop", "follow_used":False},
-                    "quota-recovery?machine=laptop":source,
-                    "quota-recovery?machine=laptop&pause_scope=native":dict(source, pause_scope="account", native_source=True)}[path]
+                    "quota-recovery/incident?machine=laptop":source,
+                    "quota-recovery/incident?machine=laptop&pause_scope=native":dict(source, pause_scope="account", native_source=True)}[path]
         def run(*args):
             out = io.StringIO()
             with patch.object(verify, "read", side_effect=read), patch("sys.argv", ["verify_quota_updates.py", *args]), \
@@ -510,10 +551,10 @@ class QuotaResultsTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(json.loads(text)["incident_findings"], [{"member": member, "reason": "source_paused"}])
         self.assertNotIn(row["account_label"], text)
-        self.assertEqual(paths[-1], "quota-recovery?machine=laptop")
+        self.assertEqual(paths[-1], "quota-recovery/incident?machine=laptop")
         status, _ = run("--incident", "--source-machine", "laptop", "--native-hold")
         self.assertEqual(status, 1)
-        self.assertEqual(paths[-1], "quota-recovery?machine=laptop&pause_scope=native")
+        self.assertEqual(paths[-1], "quota-recovery/incident?machine=laptop&pause_scope=native")
         with tempfile.TemporaryDirectory() as d:
             saved = Path(d) / "before.json"
             saved.write_text(text)

@@ -1084,10 +1084,8 @@ class Manager:
             recovery = None
             if (last.get("ok") is True and request.get("pause_id")
                     and (last.get("original_pause") or {}).get("id") == request["pause_id"]):
-                machine = request.get("machine")
-                if (last.get("automatic") is True and "machine" not in request and not request.get("operation_id")
-                        and request.get("mode") in {"temporary_quota_transport", "temporary_quota_503"}):
-                    machine = management_machine
+                from agent_monitor.accounts.upstream_controls import recovery_machine
+                machine = recovery_machine(last, management_machine)
                 recovery = dict(pause=receipt_digest(request["pause_id"]), operation=receipt_digest(request.get("operation_id")),
                                 machine=machine, observed_at=last.get("observed_at"))
                 pid = (request.get("profile") or "").removeprefix("monitor-")
@@ -1364,7 +1362,7 @@ class Manager:
         candidate = self.completed_reauthorization(record, recovery, reading)
         previous = recovery["previous_recovery"]
         committed = copy.deepcopy(locked_state)
-        committed["last_recovery"] = {"ok": True, "observed_at": now(),
+        committed["last_recovery"] = {"ok": True, "observed_at": now(), "reading_observed_at": reading["observed_at"],
             "request": {**previous["request"], "pause_id": recovery["pause_id"], "mode": "verify_login" if verify_saved else "reauthorize",
                         "operation_id": recovery["operation_id"],
                         **({"request_id": recovery["request_id"]} if recovery.get("request_id") else {}),

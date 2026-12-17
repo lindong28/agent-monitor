@@ -11,6 +11,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -506,10 +507,8 @@ def scheduled_replacement(root, profile, account, pause, records, batch):
             receipt = {"ok": error is None, "request": request, "observed_at": datetime.now(timezone.utc).isoformat(),
                        "pause_id": current.get("id"), "failure": error, "automatic": True,
                        "network": diagnostics.safe_network(network_policy.observations(route))}
-            if error is None:
-                receipt["reading_observed_at"] = (block.get("quota_observation") or {}).get("observed_at")
             try:
-                controls.record_recovery(receipt, attempt_id=admitted["id"])
+                controls.record_recovery(receipt, attempt_id=admitted["id"], block=block if error is None else None)
             except (OSError, RuntimeError) as exc:
                 diagnostics.monitor.record_failure("recovery_receipt", exc)
 
@@ -1095,6 +1094,71 @@ def resolve_recovery_source(failure, root=None, *, discovered=False):
     return None, auth, None, "ambiguous" if candidates else reason
 
 
+def _native_registration(auth, account):
+    """Identify the operation owner without changing the native credential source."""
+    from agent_monitor.quota import quota_settings
+
+    try:
+        home = auth.parent.resolve(strict=True)
+        if auth.is_symlink() or auth.stat().st_nlink != 1:
+            raise ValueError("ambiguous credential file")
+        errors = []
+        owners = quota_settings.native_profile_owners(auth, errors)
+        # Discovery also returns the storage homes of malformed records.
+        # An unreadable registry, unlike an unrelated bad record, can hide an owner.
+        if any(Path(error["path"]).name != "profile.json" for error in errors):
+            raise ValueError("unavailable registry")
+        if home.name == "codex" and home not in {p.resolve() for p in owners}:
+            try:
+                (home.parent / "profile.json").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("unverified registration")
+        if not owners:
+            return home, None
+        if len(owners) != 1:
+            raise ValueError("ambiguous registration")
+        directory, identity = next(iter(owners.items()))
+        if (not identity or identity["account_id"] != account.account_id
+                or identity["email"].casefold() != account.label.casefold()):
+            raise ValueError("registration identity changed")
+        parent = directory.resolve(strict=True).parent
+        meta = (parent / "profile.json").lstat()
+        return home, (parent, meta.st_dev, meta.st_ino, meta.st_mtime_ns, identity["name"])
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise quota_refresh.LocalUnavailable("无法核实原生登录的目录登记，原暂停保留。") from exc
+
+
+@contextmanager
+def _native_recovery_guard(auth, account):
+    """Keep an overlapping profile's existing lock through read, save and release."""
+    original = _native_registration(auth, account)
+    _, registered = original
+    guard = nullcontext()
+    if registered:
+        from agent_monitor.accounts.codex_accounts import ActionError, lock_file
+        path = registered[0] / ".lock"
+        try:
+            guard = lock_file(path)
+        except (OSError, ActionError) as exc:
+            raise quota_refresh.LocalUnavailable("原登录目录正忙或不可用，请稍后从原恢复卡更新状态。") from exc
+
+    with guard as held:
+        def check():
+            if _native_registration(auth, account) != original:
+                raise quota_refresh.LocalUnavailable("原生登录的目录登记已变化，原暂停保留。")
+            if held is not None:
+                try:
+                    if not os.path.samestat(os.fstat(held.fileno()), path.lstat()):
+                        raise OSError()
+                except OSError as exc:
+                    raise quota_refresh.LocalUnavailable("登录目录操作锁有变化，原暂停保留。") from exc
+
+        check()
+        yield check
+
+
 def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None, temporary_503=None):
     """One operator-approved probe; retain the pause until its reading is saved."""
     from agent_monitor.quota import codex_quota
@@ -1190,64 +1254,74 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                 raise quota_refresh.LocalUnavailable(str(exc), failure=exc.failure) from None
             home = auth.absolute().parent
             options["source_digest"] = source_digest
-    value = quota_refresh.load_rate_limits("codex", account, probe_pause_id=pause_id, root=root,
-                                           codex_home=home, account_profile=profile or None, **options)
-    current = accounts.codex_account(home / "auth.json") if home else accounts.codex_account()
-    if temporary_503:
-        from agent_monitor.quota import codex_quota
-        auth = home / "auth.json" if home else accounts.CODEX_AUTH
-        if temporary_503["source_digest"] != codex_quota.recovery_source_digest(auth):
-            raise quota_refresh.LocalUnavailable("配额复查期间账号来源已变化，原暂停保留。")
-    if (source_digest or bound_source) and codex_quota.recovery_source_digest(auth_path) != (source_digest or bound_source):
-        raise quota_refresh.LocalUnavailable("探测期间认证来源已变化；未保存读数，暂停保留。")
-    if current is None or accounts.quota_identity("codex", current.account_id, current.label) != accounts.quota_identity(
-            "codex", account.account_id, account.label):
-        raise quota_refresh.RefreshError("探测期间账号已变化；未保存读数，暂停保留。")
-    if native:
-        generation = codex_quota.credential_digest(auth_path)
-        if not generation or generation in selected_controls.read("codex").get("rejected_credentials", {}):
-            raise quota_refresh.LocalUnavailable("当前原生登录凭据仍不可用，原暂停保留。")
-    if replacement and codex_quota.credential_digest(home / "auth.json") != replacement["digest"]:
-        raise quota_refresh.LocalUnavailable("复验期间凭据已变化，暂停保留。")
-    block = rate_limit_block(value, account)
-    if not quota_applicability.current_window(block):
-        raise quota_refresh.RefreshError("探测未返回当前有效额度窗口；暂停保留。")
-    block.update(refresh_error=None, refresh_failure=None, refresh_pause=None, refresh_skip=None, query_state="succeeded", signed_out=False)
-    block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
-    if profile:
-        block["account_profile"] = profile
-    payload = {"codex": {"managed_accounts": [block]} if profile else block}
-    if temporary_503:
-        from agent_monitor.quota import quota_unavailable
-        with quota_unavailable.dispatch(root, account, auth, temporary_503):
-            cache = root / "state/quota_snapshot.json"
-            save_cache(cache, payload)
-            if not _saved_recovery(cache, block, profile):
-                raise quota_refresh.LocalUnavailable("配额复查的新读数未在本机保存，原暂停保留。")
-            selected_controls.resume("codex", pause_id, saved_quota_503=True)
+    guard = nullcontext() if profile else _native_recovery_guard(auth_path, account)
+    with guard as check_native:
+        if check_native:
+            options["check_native"] = check_native
+        value = quota_refresh.load_rate_limits("codex", account, probe_pause_id=pause_id, root=root,
+                                               codex_home=home, account_profile=profile or None, **options)
+        if check_native:
+            check_native()
+        current = accounts.codex_account(home / "auth.json") if home else accounts.codex_account()
+        if temporary_503:
+            from agent_monitor.quota import codex_quota
+            auth = home / "auth.json" if home else accounts.CODEX_AUTH
+            if temporary_503["source_digest"] != codex_quota.recovery_source_digest(auth):
+                raise quota_refresh.LocalUnavailable("配额复查期间账号来源已变化，原暂停保留。")
+        if (source_digest or bound_source) and codex_quota.recovery_source_digest(auth_path) != (source_digest or bound_source):
+            raise quota_refresh.LocalUnavailable("探测期间认证来源已变化；未保存读数，暂停保留。")
+        if current is None or accounts.quota_identity("codex", current.account_id, current.label) != accounts.quota_identity(
+                "codex", account.account_id, account.label):
+            raise quota_refresh.RefreshError("探测期间账号已变化；未保存读数，暂停保留。")
+        if native:
+            generation = codex_quota.credential_digest(auth_path)
+            if not generation or generation in selected_controls.read("codex").get("rejected_credentials", {}):
+                raise quota_refresh.LocalUnavailable("当前原生登录凭据仍不可用，原暂停保留。")
+        if replacement and codex_quota.credential_digest(home / "auth.json") != replacement["digest"]:
+            raise quota_refresh.LocalUnavailable("复验期间凭据已变化，暂停保留。")
+        block = rate_limit_block(value, account)
+        if not quota_applicability.current_window(block):
+            raise quota_refresh.RefreshError("探测未返回当前有效额度窗口；暂停保留。")
+        block.update(refresh_error=None, refresh_failure=None, refresh_pause=None, refresh_skip=None, query_state="succeeded", signed_out=False)
+        block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
+        if profile:
+            block["account_profile"] = profile
+        payload = {"codex": {"managed_accounts": [block]} if profile else block}
+        if temporary_503:
+            from agent_monitor.quota import quota_unavailable
+            with quota_unavailable.dispatch(root, account, auth, temporary_503):
+                cache = root / "state/quota_snapshot.json"
+                save_cache(cache, payload)
+                if not _saved_recovery(cache, block, profile):
+                    raise quota_refresh.LocalUnavailable("配额复查的新读数未在本机保存，原暂停保留。")
+                if check_native:
+                    check_native()
+                selected_controls.resume("codex", pause_id, saved_quota_503=True)
+            return block
+        cache = root / "state/quota_snapshot.json"
+        save_cache(cache, payload)
+        if not _saved_recovery(cache, block, profile):
+            raise quota_refresh.LocalUnavailable("复查的新读数未在本机保存，原暂停保留。")
+        if not discovered and profile and profile.startswith("monitor-") and (recovery_operation or (pause.get("source") or {}).get("action") == "quota"):
+            from agent_monitor.accounts.codex_accounts import ActionError, Manager
+            from agent_monitor.accounts.upstream_controls import Busy
+            source = pause.get("source") or {}
+            reading = dict(five_hour_used_pct=value.five_hour_pct, five_hour_resets_at=value.five_hour_resets_at,
+                           seven_day_used_pct=value.seven_day_pct, seven_day_resets_at=value.seven_day_resets_at)
+            reading["plan"] = value.plan
+            reading.update(observed_at=value.updated_at,
+                           **{key: getattr(value, key, None) for key in (
+                               "codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type", "reset_credits")})
+            try:
+                Manager(root / "state/codex-accounts").record_quota_recovery(
+                    profile.removeprefix("monitor-"), recovery_operation or source.get("operation_id"), pause_id, reading,
+                    **({"pause_scope": "account"} if pause_scope == "account" else {}))
+            except (ActionError, Busy) as exc:
+                raise quota_refresh.LocalUnavailable(str(exc)) from None
+        if check_native:
+            check_native()
+        selected_controls.resume("codex", pause_id)
         return block
-    cache = root / "state/quota_snapshot.json"
-    save_cache(cache, payload)
-    if not _saved_recovery(cache, block, profile):
-        raise quota_refresh.LocalUnavailable("复查的新读数未在本机保存，原暂停保留。")
-    if not discovered and profile and profile.startswith("monitor-") and (recovery_operation or (pause.get("source") or {}).get("action") == "quota"):
-        from agent_monitor.accounts.codex_accounts import ActionError, Manager
-        from agent_monitor.accounts.upstream_controls import Busy
-        source = pause.get("source") or {}
-        reading = dict(five_hour_used_pct=value.five_hour_pct, five_hour_resets_at=value.five_hour_resets_at,
-                       seven_day_used_pct=value.seven_day_pct, seven_day_resets_at=value.seven_day_resets_at)
-        reading["plan"] = value.plan
-        reading.update(observed_at=value.updated_at,
-                       **{key: getattr(value, key, None) for key in (
-                           "codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type", "reset_credits")})
-        try:
-            Manager(root / "state/codex-accounts").record_quota_recovery(
-                profile.removeprefix("monitor-"), recovery_operation or source.get("operation_id"), pause_id, reading,
-                **({"pause_scope": "account"} if pause_scope == "account" else {}))
-        except (ActionError, Busy) as exc:
-            raise quota_refresh.LocalUnavailable(str(exc)) from None
-    selected_controls.resume("codex", pause_id)
-    return block
 
 
 def recover_claude_quota(expected_id, expected_label, pause_id, *, root=None):

@@ -385,6 +385,14 @@ import runpy;""")
                         self.assertTrue(control["last_recovery"]["ok"])
                         self.assertTrue(control["last_recovery"]["automatic"])
                         self.assertEqual(control["last_recovery"]["original_pause"]["id"], pause["id"])
+                        from agent_monitor.accounts.upstream_controls import recovery_machine
+                        last = control["last_recovery"]
+                        self.assertEqual(recovery_machine(last, "owner", profile_hold=True), "owner")
+                        self.assertIsNone(recovery_machine(last, "owner"))
+                        self.assertTrue(last["reading_observed_at"])
+                        for change in ({"profile":"other"}, {"mode":"other"}, {"operation_id":"other"}):
+                            other = dict(last, request=dict(last["request"], **change))
+                            self.assertIsNone(recovery_machine(other, "owner", profile_hold=True))
                     self.assertEqual(call_file.read_text().splitlines(), [quota_rpc, quota_rpc])
                     rows = quota_service.read_cache(root / "state/quota_snapshot.json")["codex"]["managed_accounts"]
                     self.assertEqual(next(r["five_hour_pct"] for r in rows if r["account_profile"] == "alpha"), 17)

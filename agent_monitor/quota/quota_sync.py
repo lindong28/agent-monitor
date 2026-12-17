@@ -217,7 +217,7 @@ class Manager:
             with self.condition:
                 self.recovering = False
 
-    def recovery_status(self, machine, *, profile=None, pause_scope=None):
+    def recovery_status(self, machine, *, profile=None, pause_scope=None, incident=False):
         from agent_monitor.snapshots import generation
         from agent_monitor.quota import quota_recovery
         with generation.generation_admission_snapshot() as admission:
@@ -225,7 +225,10 @@ class Manager:
             if current is None:
                 raise ValueError("目标机器尚未通过来源确认。")
             identity = current.meta["source_host_identity"]
-        status = quota_recovery.read_status(machine, **({"profile": profile, "pause_scope": pause_scope} if pause_scope is not None else {}))
+        options = {"profile": profile, "pause_scope": pause_scope} if pause_scope is not None else {}
+        if incident:
+            options["incident"] = True
+        status = quota_recovery.read_status(machine, **options)
         if pause_scope == "native" and (status.get("native_source") is not True
                 or status.get("pause_scope") != "account" or (status.get("account") or {}).get("quota_profile") != ""):
             raise ValueError("目标机器未确认原生登录的账号范围，请核对版本和原始来源。")

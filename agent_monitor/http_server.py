@@ -474,7 +474,8 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _hub_action_path(path):
         return path.startswith('/api/codex-accounts') or path in (
-            '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-settings', '/api/refresh')
+            '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-recovery/incident',
+            '/api/quota-settings', '/api/refresh')
 
     def _forward_hub_action(self, parsed, *, post=False, send_body=True):
         method = 'POST' if post else self.command
@@ -1103,7 +1104,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/quota-settings":
             self._handle_quota_settings(parsed, send_body=send_body)
             return
-        if parsed.path == "/api/quota-recovery":
+        if parsed.path in ("/api/quota-recovery", "/api/quota-recovery/incident"):
+            incident = parsed.path == "/api/quota-recovery/incident"
+            if incident and not self._check_browser_boundary("action", send_body=send_body):
+                return
             query = parse_qs(parsed.query)
             config = sync.load_machine_config()
             name = _first(query, "machine", "")
@@ -1118,6 +1122,8 @@ class Handler(BaseHTTPRequestHandler):
                     profile, pause_scope = _first(query, "profile", ""), _first(query, "pause_scope", "")
                     quota_recovery.validate_selection(profile, pause_scope)
                     options = {"profile": profile, "pause_scope": pause_scope}
+                if incident:
+                    options["incident"] = True
                 if not options and getattr(machine, "quota_device_fingerprint", None) and not machine.is_self and _first(query, "summary", "") == "1":
                     _, identity, report = device_recovery.connected(machine)
                     if report["clear"]:

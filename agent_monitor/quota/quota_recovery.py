@@ -204,12 +204,49 @@ def _saved_active_reading(root, account, profile):
     return None
 
 
-def local_status(*, profile=None, pause_scope=None):
+def _incident_status(root, shared, state, account, auth, profile, selection, pause_scope, resolution_reason):
+    """Observe saved controls directly. The interactive card may reconcile pending work."""
+    from agent_monitor.accounts import account_holds
+    from agent_monitor.snapshots import generation
+
+    pause = state.get("pause") or {}
+    blocked = shared.get("active") if pause_scope else None
+    if account and not blocked:
+        blocked = account_holds.blocked(root / "state", account.account_id, account.label,
+            auth_path=auth, probe_pause_id=pause.get("id") if pause_scope else None)
+    last = upstream_controls.recovery_receipt(state) or {}
+    request = last.get("request") or {}
+    original = last.get("original_pause") or {}
+    failure = original.get("failure") or {}
+    # Return only evidence used by the incident reader. Keep private paths, network
+    # details, login bindings and pending account operations off this route.
+    receipt = {key: last[key] for key in ("ok", "automatic", "observed_at", "reading_observed_at") if key in last}
+    receipt["request"] = {key: request[key] for key in ("machine", "profile", "account_id", "account_label",
+                         "pause_id", "operation_id", "mode", "pause_scope") if key in request}
+    receipt["original_pause"] = {"id": original.get("id"), "failure": {
+        key: failure[key] for key in ("account_fingerprint", "account_profile", "source_digest", "upstream_code")
+        if key in failure}}
+    return {"source_host_identity": generation.self_certified_host_identity(),
+            "pause_scope": "account" if pause_scope else None, "native_source": pause_scope == "native",
+            "shared_pause": bool(pause_scope and shared.get("pause")), "active": bool(state.get("active")),
+            "pause": {"id": pause.get("id"), "source": {"operation_id": (pause.get("source") or {}).get("operation_id")},
+                      "failure": {"account_fingerprint": (pause.get("failure") or {}).get("account_fingerprint")}} if pause else None,
+            "account": {"account_id": account.account_id if account else None,
+                        "account_label": account.label if account else None,
+                        "quota_profile": profile or "", "source_kind": selection,
+                        "blocked_reason": bool(blocked), "resolution_reason": bool(resolution_reason)},
+            "last_recovery": receipt if last else None,
+            "saved_active_observed_at": _saved_active_reading(root, account, profile),
+            "observed_at": datetime.now(timezone.utc).isoformat()}
+
+
+def local_status(*, profile=None, pause_scope=None, incident=False):
     """Read local files and machine identity, without initializing a provider."""
     from agent_monitor.snapshots import exporter, generation
     from agent_monitor.accounts.upstream_controls import Controls
     from parsers import accounts
-    shared = Controls(exporter.ROOT / "state/upstream_controls").current("codex")
+    controls = Controls(exporter.ROOT / "state/upstream_controls")
+    shared = controls.read("codex") if incident else controls.current("codex")
     state = shared
     from agent_monitor.quota import quota_service, quota_refresh
     from agent_monitor.accounts import account_holds
@@ -255,7 +292,14 @@ def local_status(*, profile=None, pause_scope=None):
     if (home.parent / "profile.json").is_file() and home.name == "codex":
         source = "managed"
     record = None
-    managed_monitor = source == "managed" and is_monitor_recovery(profile, pause_scope)
+    managed_monitor = (source == "managed" and is_monitor_recovery(profile, pause_scope)
+                       and home.parent == exporter.ROOT / "state/codex-accounts" / profile[8:])
+    selection = "account" if managed_monitor else "profile" if profile else "native"
+    if incident:
+        if pause_scope and selection != pause_scope:
+            raise ValueError("原账号来源无法核实。")
+        return _incident_status(exporter.ROOT, shared, state, account, auth, profile, selection,
+                                pause_scope, resolution_reason)
     if managed_monitor:
         from agent_monitor.accounts import codex_accounts
         reader = codex_accounts.manager if codex_accounts.manager.root == home.parent.parent else codex_accounts.Manager(home.parent.parent)
@@ -419,18 +463,19 @@ def local_status(*, profile=None, pause_scope=None):
             "last_recovery": upstream_controls.recovery_receipt(state)}
 
 
-def read_status(machine, *, profile=None, pause_scope=None):
+def read_status(machine, *, profile=None, pause_scope=None, incident=False):
+    options = {"profile": profile, "pause_scope": pause_scope} if pause_scope is not None else {}
     if machine.is_self:
-        return local_status(**({"profile": profile, "pause_scope": pause_scope} if pause_scope is not None else {}))
+        return local_status(**options, **({"incident": True} if incident else {}))
     if getattr(machine, "quota_device_fingerprint", None):
         from agent_monitor.quota import device_recovery
         route, identity, _ = device_recovery.connected(machine)
-        options = {}
         if pause_scope is not None:
             validate_selection(profile, pause_scope)
-            options = {"profile": profile, "pause_scope": pause_scope}
-        return device_recovery.exchange(route, identity, "status", options, 15)
+        return device_recovery.exchange(route, identity, "incident" if incident else "status", options, 15)
     command = "~/.local/bin/agent-monitor quota-recover --status"
+    if incident:
+        command += " --incident"
     if pause_scope is not None:
         validate_selection(profile, pause_scope)
         if is_monitor_recovery(profile, pause_scope):
@@ -533,8 +578,6 @@ def local_recovery(value, *, network_route=None, pinned_endpoint=None):
                   "observed_at": datetime.now(timezone.utc).isoformat(),
                   "pause_id": receipt.get("pause_id"),
                   "failure": diagnostics.safe_failure(receipt.get("failure")), "network": receipt["network"]}
-    if receipt["ok"]:
-        historical["reading_observed_at"] = (block.get("quota_observation") or {}).get("observed_at")
     if network_route:
         context = {"device": {"id": network_route.id, "label": network_route.label},
                    "preview": network_route.approval_context}
@@ -544,7 +587,7 @@ def local_recovery(value, *, network_route=None, pinned_endpoint=None):
         historical["authentication_recovery"] = auth_recovery
     if admitted_probe.get("id"):
         try:
-            selected_controls.record_recovery(historical, attempt_id=admitted_probe["id"])
+            selected_controls.record_recovery(historical, attempt_id=admitted_probe["id"], block=receipt.get("block"))
         except (OSError, RuntimeError):
             receipt["record_error"] = "本次诊断记录未保存；请保留当前回执，重新读取状态核对，勿重复探测。"
     return receipt
@@ -588,9 +631,12 @@ def main():
     mode.add_argument("--request", help="JSON: machine, account_id, account_label, pause_id; authorizes one probe")
     mode.add_argument("--status", action="store_true", help="Read local state without querying a provider")
     mode.add_argument("--egress-preview", action="store_true", help="Preview this machine's configured route bridge")
+    parser.add_argument("--incident", action="store_true", help="With --status read saved incident evidence without reconciliation")
     parser.add_argument("--pause-scope", choices=["account", "profile", "native"], help="Read a managed, discovered or native account pause")
     parser.add_argument("--profile", help="Existing profile name for scoped status")
     args = parser.parse_args()
+    if args.incident and not args.status:
+        parser.error("--incident requires --status")
     if args.pause_scope == "native":
         if not args.status or args.profile is not None:
             parser.error("native status requires --status without --profile")
@@ -602,7 +648,8 @@ def main():
             from agent_monitor.network import account_egress
             result = account_egress.preview()
         else:
-            result = local_status(profile=args.profile, pause_scope=args.pause_scope) if args.status else local_recovery(json.loads(args.request))
+            result = (local_status(profile=args.profile, pause_scope=args.pause_scope, incident=args.incident)
+                      if args.status else local_recovery(json.loads(args.request)))
     except (ValueError, RuntimeError, OSError) as exc:
         result = {"ok": False, "error": "恢复未开始或未完成，请核对请求与本机部署。", "failure": diagnostics.failure_details(exc)}
     print(json.dumps(result, ensure_ascii=False))

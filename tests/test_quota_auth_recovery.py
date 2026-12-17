@@ -11,6 +11,7 @@ from unittest import mock
 
 from agent_monitor.quota import codex_quota as quota, quota_recovery
 from agent_monitor.quota.quota_refresh import RefreshError
+from parsers.codex_profiles import discover as discover_profiles
 
 
 def run_commit_until_exit(case, profile, operation, pause, route, at):
@@ -643,8 +644,8 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
             with mock.patch.object(verifier, "read", side_effect=[shared, dict(selected, **changes)]) as read:
                 current = verifier.read_source(args, baseline)
             self.assertEqual(read.call_args_list, [
-                mock.call(0, "quota-recovery?machine=fixture"),
-                mock.call(0, "quota-recovery?machine=fixture&pause_scope=profile&profile=existing")])
+                mock.call(0, "quota-recovery/incident?machine=fixture"),
+                mock.call(0, "quota-recovery/incident?machine=fixture&pause_scope=profile&profile=existing")])
             return verifier.source_findings(current, report, baseline)
 
         self.assertEqual(findings(), [])
@@ -752,6 +753,148 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
         self.assertIsNone(controls.read("codex").get("pause"))
         self.assertEqual(json.loads((root / "state/quota_snapshot.json").read_text())
                          ["codex"]["managed_accounts"][0]["account_profile"], request["profile"])
+
+    def registered_recovery(self, *, member=False, alias=False, sibling=False, linked_file=False):
+        import fcntl
+        from dataclasses import asdict
+        from datetime import datetime, timezone
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.contracts.usage import RateLimits
+        from agent_monitor.quota import quota_refresh, quota_service
+        from parsers import accounts, codex_profiles
+
+        root, controls, request = self.source("native" if sibling else "configured")
+        options = dict(renew_auth=True, source_digest=request["source_digest"])
+        if member:
+            original = controls.read("codex")["pause"]
+            controls.resume("codex", original["id"])
+            controls = account_holds.controls(root / "state", request["account_id"], request["account_label"])
+            lease = controls.acquire("codex")
+            lease.state["rejected_credentials"] = {quota.credential_digest(self.auth): "fixture"}
+            lease.pause("quotaRefreshFailed", failure=dict(original["failure"], native_source=True,
+                                                           source_digest=request["source_digest"]))
+            lease.close()
+            self.write_auth("replacement")
+            options = dict(pause_scope="native")
+        event = controls.read("codex")["pause"]["id"]
+
+        # Registration can occur after the original refusal, with the native
+        # path still selected via a directory link or next to a profile.
+        parent = self.auth.parent.parent
+        (parent / "codex").mkdir(exist_ok=True)
+        marker = parent / "profile.json"
+        marker.write_text(json.dumps(dict(schema_version=1, name=parent.name, identity=dict(
+            account_id=request["account_id"], email=request["account_label"], subject="fixture"))))
+        self.assertEqual([p.home for p in discover_profiles(parent.parent)], [parent / "codex"])
+        if linked_file:
+            (parent / "codex/auth.json").symlink_to(self.auth)
+        if alias:
+            link = root / "alias"
+            link.symlink_to(self.auth.parent, target_is_directory=True)
+            self.auth = link / "auth.json"
+        child = mock.Mock(returncode=0)
+        reading = RateLimits(17, 4102444800, None, None, updated_at=datetime.now(timezone.utc).isoformat())
+        child.communicate.return_value = (json.dumps(dict(reading=asdict(reading))), "")
+        lock = parent / ".lock"
+        spawn = mock.Mock(return_value=child)
+        save = quota_service.save_cache
+
+        def locked_save(*args, **kwargs):
+            with lock.open("r") as handle, self.assertRaises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return save(*args, **kwargs)
+
+        def attempt(*, busy=False):
+            with mock.patch.object(accounts, "CODEX_AUTH", self.auth), \
+                    mock.patch.object(codex_profiles, "discover", side_effect=lambda *a, **kw: discover_profiles(parent.parent, **kw)), \
+                    mock.patch.object(quota_service, "save_cache", side_effect=locked_save), \
+                    mock.patch.object(quota_refresh.subprocess, "Popen", spawn), lock.open("a") as holder:
+                if busy:
+                    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    quota_service.recover_codex_quota(request["account_label"], event, root=root,
+                        expected_id=request["account_id"], profile="", admitted_probe={}, **options)
+                except quota_refresh.LocalUnavailable:
+                    self.assertEqual(controls.read("codex")["pause"]["id"], event)
+                    self.assertFalse((root / "state/quota_snapshot.json").exists())
+                    raise
+            target = json.loads(child.communicate.call_args.args[0])
+            self.assertEqual(target["codex_home"], str(self.auth.parent))
+            self.assertFalse(target.get("account_profile"))
+            self.assertIsNone(controls.read("codex").get("pause"))
+            result = json.loads((root / "state/quota_snapshot.json").read_text())["codex"]
+            self.assertEqual(result["five_hour_pct"], 17)
+            with lock.open("r") as released:
+                fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        return attempt, marker, spawn, child
+
+    def test_registered_native_recovery_obeys_same_profile_lock(self):
+        from agent_monitor.quota import quota_refresh
+
+        attempt, _, spawn, _ = self.registered_recovery(member=True)
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            attempt(busy=True)
+        spawn.assert_not_called()
+        attempt()
+        spawn.assert_called_once()
+
+    def test_shared_renewal_via_directory_alias_obeys_same_profile_lock(self):
+        from agent_monitor.quota import quota_refresh
+
+        attempt, _, spawn, _ = self.registered_recovery(alias=True)
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            attempt(busy=True)
+        spawn.assert_not_called()
+        attempt()
+        spawn.assert_called_once()
+
+    def test_registered_file_link_uses_profile_lock_without_changing_native_home(self):
+        from agent_monitor.quota import quota_refresh
+
+        attempt, _, spawn, _ = self.registered_recovery(member=True, sibling=True, linked_file=True)
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            attempt(busy=True)
+        spawn.assert_not_called()
+        attempt()
+        spawn.assert_called_once()
+
+    def test_multiple_registered_links_cannot_claim_same_native_login(self):
+        from agent_monitor.quota import quota_refresh
+
+        attempt, marker, spawn, _ = self.registered_recovery(member=True, sibling=True, linked_file=True)
+        other = marker.parent.with_name("second")
+        (other / "codex").mkdir(parents=True)
+        (other / "profile.json").write_text(json.dumps(dict(json.loads(marker.read_text()), name=other.name)))
+        (other / "codex/auth.json").symlink_to(self.auth)
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            attempt()
+        spawn.assert_not_called()
+
+    def test_unrelated_sibling_registration_cannot_block_native_login(self):
+        attempt, _, spawn, _ = self.registered_recovery(sibling=True)
+        attempt(busy=True)
+        spawn.assert_called_once()
+
+    def test_invalid_or_changing_registration_cannot_clear_native_pause(self):
+        from agent_monitor.quota import quota_refresh
+
+        attempt, marker, spawn, child = self.registered_recovery(member=True)
+        original = marker.read_text()
+        marker.write_text(original.replace("workspace", "other"))
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            attempt()
+        spawn.assert_not_called()
+        marker.write_text(original)
+
+        def change(*args, **kwargs):
+            marker.unlink()
+            return child.communicate.return_value
+
+        child.communicate.side_effect = change
+        with self.assertRaises(quota_refresh.LocalUnavailable):
+            attempt()
+        spawn.assert_called_once()
 
     def test_native_hold_round_trip_keeps_original_member_location_and_receipt(self):
         from dataclasses import asdict

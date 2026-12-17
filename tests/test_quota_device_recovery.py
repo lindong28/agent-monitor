@@ -126,7 +126,7 @@ class QuotaDeviceRecoveryTests(unittest.TestCase):
 
     def test_poll_status_and_confirmed_action_are_bound_to_live_device(self):
         state = {"source_host_identity": self.identity, "pause": None, "active": None}
-        self.enter_patch(quota_recovery, "local_status", return_value=state)
+        observe = self.enter_patch(quota_recovery, "local_status", return_value=state)
         network = {"generation": 1, "routes": {origin: "DIRECT" for origin in client_network.PREVIEW_ORIGINS}}
         self.connector.observe = Mock(return_value=network)
         self.connector.endpoint = "http://agent-monitor:fixture@127.0.0.1:12345"
@@ -151,6 +151,13 @@ class QuotaDeviceRecoveryTests(unittest.TestCase):
                 worker.join(3)
                 self.assertFalse(worker.is_alive())
         self.assertEqual(call("status", {}), state)
+        observe.assert_called_once_with()
+        self.assertEqual(call("incident", {}), state)
+        observe.assert_called_with(incident=True)
+        scoped = {"pause_scope": "profile", "profile": "monitor-test"}
+        self.assertEqual(call("incident", scoped), state)
+        observe.assert_called_with(incident=True, **scoped)
+        upstream.assert_not_called()
         request = {"machine": "laptop", "pause_id": "7" * 32, "account_id": "account", "account_label": "a@example.test", "profile": ""}
         preview = {"action": "quota-recovery", "scope": quota_recovery.approval_scope(request), "pause": request["pause_id"]}
         ticket = call("preview", preview)["device_confirmation"]

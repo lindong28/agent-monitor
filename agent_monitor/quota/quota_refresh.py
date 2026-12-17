@@ -128,7 +128,8 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
-                     post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None):
+                     post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
+                     check_native=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -290,6 +291,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             if not probe_file:
                 raise LocalUnavailable("原配额文件无法核实，保留暂停。")
         deadline = time.monotonic() + TIMEOUT
+        if check_native:
+            check_native()
         # Bridge events use UTC timestamps with millisecond precision.
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         parent_read, parent_write = os.pipe()
@@ -325,6 +328,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 target["managed_auth"] = managed_auth
             if codex_home is not None:
                 target["codex_home"] = str(Path(codex_home).absolute())
+            elif check_native:
+                target["codex_home"] = str(auth_path.absolute().parent)
             output, _ = child.communicate(json.dumps(target),
                                           timeout=max(0, deadline - time.monotonic()) + 2)
         except BaseException:

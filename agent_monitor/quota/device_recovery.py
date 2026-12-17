@@ -125,14 +125,14 @@ def execute(connector, message):
             or type(message.get("expires")) not in (int, float) or not 0 < message["expires"] - time.time() <= 15):
         raise ValueError("设备或任务已变化")
     op, payload = message["operation"], message["payload"]
-    if op == "status":
+    if op in ("status", "incident"):
         if payload:
             if set(payload) != {"profile", "pause_scope"}:
                 raise ValueError("无效的状态范围")
             quota_recovery.validate_selection(payload["profile"], payload["pause_scope"])
             if quota_recovery.is_monitor_recovery(payload["profile"], payload["pause_scope"]):
                 raise ValueError("账号属于 Hub")
-        return quota_recovery.local_status(**payload)
+        return quota_recovery.local_status(**payload, **({"incident": True} if op == "incident" else {}))
     if op == "preview":
         result = account_egress.preview(connector)
         confirmed = client_network.confirmation(result)

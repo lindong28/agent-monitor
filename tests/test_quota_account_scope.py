@@ -452,6 +452,9 @@ class ScopedReauthorizationTests(unittest.TestCase):
         self.assertNotIn("pause", self.manager.controls.read("codex"))
         self.assertEqual(other.read("codex"), other_before)
         self.assertIn("a" * 64, self.local.read("codex")["rejected_credentials"])
+        receipt = self.local.read("codex")["last_recovery"]
+        self.assertTrue(receipt["reading_observed_at"])
+        self.assertEqual(receipt["reading_observed_at"], result["operation"]["after"]["observed_at"])
 
     def use_settled_installation(self):
         self.manager.close()
