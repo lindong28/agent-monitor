@@ -385,6 +385,8 @@ Status exits zero when the lookup succeeds, even if the release is incomplete. N
 
 Run `./agent-monitor service release status` on the Hub to read the current release ID, fixed revision and recorded node states. `--json` returns the complete local record; it does not contact nodes or check service health, and remains usable with a dirty checkout or broken topology configuration. Read an archived release with `./agent-monitor service release status --id RELEASE_ID [--json]`.
 
+When resuming after a timeout, compare the release ID, revision and targets with the original request. For an installed release with pending cleanup, use `./agent-monitor service release resume --id RELEASE_ID --expect FULL_SHA` to finish releasing reservations. Read status again. Once cleanup is empty, verify the recorded installation time and each target's observed revision, then check the live overview. A successful status lookup alone cannot establish delivery.
+
 To stop an incomplete release deliberately, use its exact ID and revision from status on the clean primary Hub checkout:
 
 ```sh

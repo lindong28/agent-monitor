@@ -301,6 +301,38 @@ class TopologyReleaseTests(unittest.TestCase):
         self.assertEqual(self.record()['id'], first['id'])
         self.assertEqual(self.record()['verified_at'], first['verified_at'])
 
+    def test_json_receipt_distinguishes_cleanup_from_completed_installation(self):
+        def status():
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(rollout.main(['status', '--json']), 0)
+            receipt = json.loads(output.getvalue())
+            self.assertIsNone(receipt['abandonment'])
+            return receipt['original']
+
+        self.failures.add(('mini', 'release'))
+        self.assertEqual(rollout.run(self.revision), 1)
+        self.calls.clear()
+        pending = status()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(pending['status'], 'installed')
+        self.assertEqual(pending['cleanup_pending'], ['mini', 'hub'])
+        self.failures.clear()
+        self.assertEqual(rollout.resume(pending['id'], self.revision), 0)
+        self.assertCountEqual(self.calls[:3], [(name, 'inspect') for name in pending['nodes']])
+        self.assertEqual(self.calls[3:], [('mini', 'release'), ('hub', 'release')])
+        self.calls.clear()
+        final = status()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(final['cleanup_pending'], [])
+        self.assertTrue(final['verified_at'])
+        for key in ('id', 'revision', 'targets', 'verified_at'):
+            self.assertEqual(pending[key], final[key])
+        self.assertEqual(set(final['nodes']), {'hub', 'mini', 'laptop'})
+        for node in final['nodes'].values():
+            self.assertEqual(node['status'], 'installed')
+            self.assertEqual(node['observed']['revision'], self.revision)
+
     def test_failure_retains_release_and_resumes_unfinished_nodes(self):
         self.failures.add(('mini', 'apply'))
         self.assertEqual(rollout.run(self.revision), 1)
