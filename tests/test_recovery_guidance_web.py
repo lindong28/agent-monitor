@@ -512,7 +512,7 @@ async function render(changes={}, error=false) {
     await action(p,'probe').click();
     assert.equal(preview.approval_action,'quota-auth-recovery');
     assert.equal(preview.approval_machine,'fixture-host');
-    assert.deepEqual(preview.approval_scope,['fixture-host','fixture-id','fixture@example.test','monitor-fixture','renew_auth','fixture-operation']);
+    assert.deepEqual(preview.approval_scope,['fixture-host','fixture-id','fixture@example.test','profile:monitor-fixture','renew_auth','fixture-operation']);
     assert.equal(submitted.mode,'renew_auth');
     assert.equal(submitted.connection,'fixture-connection');
     assert.equal(submitted.operation_id,'fixture-operation');

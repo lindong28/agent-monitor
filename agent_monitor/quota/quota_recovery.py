@@ -17,6 +17,9 @@ from agent_monitor.accounts import upstream_controls
 from agent_monitor.network import network_policy
 
 
+_PROFILE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+
+
 def validate_exclusions(value):
     if (not isinstance(value, dict) or set(value) - {"claude", "codex"}
             or any(not isinstance(items, list) or len(items) > 256
@@ -31,7 +34,7 @@ def validate_request(value):
             or any(not isinstance(value[k], str) or not value[k] or len(value[k]) > 256 for k in fields)
             or not re.fullmatch(r"[0-9a-f]{32}", value["pause_id"])):
         raise ValueError("请指定机器、完整账号身份和当前暂停标识。")
-    if "profile" in value and (not isinstance(value["profile"], str) or (value["profile"] and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", value["profile"]))):
+    if "profile" in value and (not isinstance(value["profile"], str) or (value["profile"] and not _PROFILE.fullmatch(value["profile"]))):
         raise ValueError("账号来源无效。")
     if "mode" in value and (not isinstance(value["mode"], str) or value["mode"] not in {"renew_auth", "reauthorize", "verify_login"}
             or value["mode"] in {"reauthorize", "verify_login"} and not is_monitor_recovery(value.get("profile"), value.get("pause_scope"))):
@@ -66,7 +69,7 @@ def is_monitor_recovery(profile, pause_scope):
 def validate_selection(profile, pause_scope):
     if pause_scope == "native" and profile == "":
         return
-    if pause_scope not in ("account", "profile") or not isinstance(profile, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile):
+    if pause_scope not in ("account", "profile") or not isinstance(profile, str) or not _PROFILE.fullmatch(profile):
         raise ValueError("账号恢复范围无效。")
     if not is_monitor_recovery(profile, pause_scope):
         return
@@ -78,13 +81,26 @@ def validate_selection(profile, pause_scope):
 
 
 def approval_scope(value):
-    scope = [value["machine"], value["account_id"]]
-    scope = scope + [value["account_label"], value["profile"] or "native"] if "profile" in value else scope
+    profile = value.get("profile")
+    source = "profile:" + profile if profile else "source:native"
+    scope = [value["machine"], value["account_id"], value["account_label"], source]
     scope = scope + [value["mode"]] if "mode" in value else scope
     scope = scope + [value["operation_id"]] if "operation_id" in value else scope
     scope = scope + [value["pause_scope"]] if value.get("pause_scope") else scope
     scope = scope + [value["source_digest"]] if "source_digest" in value else scope
     return scope + [value["credential_digest"]] if "credential_digest" in value else scope
+
+
+def preview_source(scope):
+    """Reject stale or incomplete recovery targets before an egress preview."""
+    source = scope[3] if len(scope) >= 4 else None
+    if source == "source:native":
+        return ""
+    if isinstance(source, str) and source.startswith("profile:"):
+        profile = source.removeprefix("profile:")
+        if _PROFILE.fullmatch(profile):
+            return profile
+    raise ValueError("恢复账号或凭据来源不完整，请刷新页面后重新预览。")
 
 
 def managed_network_context(value, supplied):

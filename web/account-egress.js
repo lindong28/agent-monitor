@@ -99,8 +99,12 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     }
     if (["quota-recovery", "quota-auth-recovery", "quota-login-recovery"].includes(payload.approval_action)
         && payload.approval_scope?.[1] && payload.approval_scope[2]) {
-      const [, accountId, label] = payload.approval_scope;
-      dialog.append(node("p", `本次恢复账号：${label}（${accountId}）`, "account-egress-identities"));
+      const [, accountId, label, source] = payload.approval_scope;
+      const profile = source?.startsWith("profile:") ? source.slice("profile:".length) : "";
+      const origin = source === "source:native" ? "原生 Codex"
+        : payload.connection && profile.startsWith("monitor-") ? "Monitor 账号"
+        : profile ? `配置 ${profile}` : "来源未核实";
+      dialog.append(node("p", `本次恢复账号：${label}（${accountId}） · ${origin}`, "account-egress-identities"));
     }
     if (payload.approval_action === "quota-auth-recovery") {
       dialog.append(node("p", "将为所选账号调用一次官方认证刷新 RPC；仅同身份的新凭据已保存时，再查询一次配额。共用原总时限，失败即停。官方内部可能有多次 HTTP/OAuth 请求；不发送消息，也不保证恢复。", "quota-scope"));

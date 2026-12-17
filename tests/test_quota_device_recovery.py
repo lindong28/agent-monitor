@@ -158,6 +158,10 @@ class QuotaDeviceRecoveryTests(unittest.TestCase):
             call("recover", {"request": dict(request, pause_id="8" * 32), "ticket": ticket})
         upstream.assert_not_called()
         ticket = call("preview", preview)["device_confirmation"]
+        with self.assertRaises(device.DeviceUnavailable):
+            call("recover", {"request": dict(request, profile="native"), "ticket": ticket})
+        upstream.assert_not_called()
+        ticket = call("preview", preview)["device_confirmation"]
         self.connector.observe.return_value = dict(network, generation=2)
         with self.assertRaises(device.DeviceUnavailable):
             call("recover", {"request": request, "ticket": ticket})

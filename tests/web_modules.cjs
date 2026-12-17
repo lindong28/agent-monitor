@@ -131,7 +131,7 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   const recovery = calls.find(call => call.options.method === 'POST');
   assert.equal(JSON.parse(recovery.options.body).pause_scope, 'account');
   assert.deepEqual(approvals[0].options.approval_scope,
-    ['self', 'workspace-a', 'a@example.test', profile, 'renew_auth', 'account']);
+    ['self', 'workspace-a', 'a@example.test', 'profile:' + profile, 'renew_auth', 'account']);
   assert.equal(events, 2, 'status refresh emits the existing owning-view update event');
   value = {...value, account: {...value.account, auth_recovery_available: false,
     local_commit: {operation_id: 'operation-a', pause_id: 'pause-a'}},
@@ -159,7 +159,7 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
     assert.equal(posted.source_digest, 'a'.repeat(64));
     assert.equal(posted.mode, 'renew_auth');
     assert.deepEqual(approvals.at(-1).options.approval_scope,
-      ['self', 'native-workspace', 'native@example.test', 'native', 'renew_auth', 'a'.repeat(64)]);
+      ['self', 'native-workspace', 'native@example.test', 'source:native', 'renew_auth', 'a'.repeat(64)]);
   }
   immediateRefusal = '设备网络已变化，出口确认失效；请重新查看出口并确认。';
   value = {...managedState, pause:{id:'pause-a', failure:{stage:'quota_read', kind:'rpc_error',

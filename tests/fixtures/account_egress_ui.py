@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from agent_monitor.network import client_network
 from agent_monitor.network.client_connector import Connector
+from agent_monitor.quota import quota_recovery
 from agent_monitor.quota.codex_quota import decode
 
 
@@ -395,16 +396,8 @@ def main():
                 self.send(state)
             elif self.path == '/api/quota-recovery':
                 try:
-                    scope = [payload['machine'], payload['account_id'], payload['account_label'], payload.get('profile') or 'native']
-                    if payload.get('mode'):
-                        scope.append(payload['mode'])
-                    if payload.get('operation_id'):
-                        scope.append(payload['operation_id'])
-                    if payload.get('pause_scope'):
-                        scope.append(payload['pause_scope'])
-                    for key in ('source_digest', 'credential_digest'):
-                        if payload.get(key): scope.append(payload[key])
-                    recovery_approvals.consume(payload.get('confirmation'), 'quota-auth-recovery' if payload.get('mode') == 'renew_auth' else 'quota-recovery', scope, payload['pause_id'])
+                    scope = quota_recovery.approval_scope(payload)
+                    recovery_approvals.consume(payload.get('confirmation'), quota_recovery.approval_action(payload), scope, payload['pause_id'])
                 except client_network.NetworkError as exc:
                     self.send(dict(error=str(exc)), status=exc.status)
                     return

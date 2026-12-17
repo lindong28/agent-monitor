@@ -584,8 +584,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise codex_accounts.ActionError("请求内容无效或超过大小限制。")
             if path == "/api/codex-accounts/egress-preview":
                 approval_action = payload.get("approval_action") or ""
-                local_actions = {"quota-recovery", "quota-auth-recovery", "quota-login-recovery", "quota-settings", "refresh"}
-                recovery_actions = {"quota-recovery", "quota-auth-recovery", "quota-login-recovery"}
+                recovery_actions = client_network.RECOVERY_ACTIONS
+                local_actions = recovery_actions | {"quota-settings", "refresh"}
                 recovery_request = payload.get("recovery_request")
                 if approval_action in recovery_actions and (payload.get("connection") or recovery_request):
                     from agent_monitor.quota import quota_recovery
@@ -611,9 +611,6 @@ class Handler(BaseHTTPRequestHandler):
                         route_change=(context.get("device") or {}).get("id") != route.id)
                 elif approval_action in local_actions and not payload.get("connection"):
                     scope = payload.get("approval_scope")
-                    if (approval_action in recovery_actions and isinstance(scope, list) and len(scope) >= 4
-                            and isinstance(scope[3], str) and scope[3].startswith("monitor-") and "profile" not in scope[4:]):
-                        raise codex_accounts.ActionError("Monitor 账号恢复需要确认原任务的设备网络，请更新页面。", 409)
                     expected = payload.get("approval_expected")
                     device_ticket = None
                     if (not isinstance(scope, list) or not scope or
@@ -628,6 +625,13 @@ class Handler(BaseHTTPRequestHandler):
                         if machine is None:
                             raise codex_accounts.ActionError("预览目标机器未配置。")
                         from agent_monitor.quota import quota_recovery
+                        if approval_action in recovery_actions:
+                            try:
+                                profile = quota_recovery.preview_source(scope)
+                            except ValueError as exc:
+                                raise codex_accounts.ActionError(str(exc), 409) from exc
+                            if profile.startswith("monitor-") and "profile" not in scope[4:]:
+                                raise codex_accounts.ActionError("Monitor 账号恢复需要确认原任务的设备网络，请更新页面。", 409)
                         if approval_action in recovery_actions and getattr(machine, "quota_device_fingerprint", None) and not machine.is_self:
                             route, identity, _ = device_recovery.connected(machine)
                             result = device_recovery.exchange(route, identity, "preview", {

@@ -468,6 +468,31 @@ class NetworkTests(unittest.TestCase):
         queued = route.queue.get_nowait()
         self.assertTrue(queued.done.is_set())
 
+    def test_receipt_targets_preserve_recovery_fields_and_batch_set_semantics(self):
+        route = self.hub.register("fixture")
+        store = client_network.ApprovalStore()
+        for name, issue, consume in [
+            ("local", lambda action, values: store.issue(action, values, "pause"),
+             lambda token, action, values: store.consume(token, action, values, "pause")),
+            ("paired", lambda action, values: route.issue(values, "pause", action),
+             lambda token, action, values: route.consume(token, values, "pause", action)),
+        ]:
+            target = ["account", "workspace", "a@example.test", "profile:work", "account"]
+            for action in ("quota-recovery", "quota-auth-recovery", "quota-login-recovery"):
+                with self.subTest(path=name, action=action):
+                    for changed in (target[:-1], [target[1], target[0], *target[2:]]):
+                        token = issue(action, target)
+                        with self.assertRaises(client_network.NetworkError):
+                            consume(token, action, changed)
+                    token = issue(action, target)
+                    consume(token, action, target)
+                    with self.assertRaises(client_network.NetworkError):
+                        consume(token, action, target)
+            for action in ("batch-start", "quota-settings"):
+                with self.subTest(path=name, action=action):
+                    token = issue(action, ["first", "second"])
+                    consume(token, action, ["second", "first"])
+
     def test_receipts_bind_route_selection_cas_expiry_and_replay(self):
         a, b = self.hub.register('a'), self.hub.register('b')
         token = a.issue(['one', 'two'], 'old')

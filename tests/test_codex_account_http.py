@@ -156,12 +156,27 @@ class AccountHttpTests(unittest.TestCase):
         with mock.patch.object(server.sync, 'load_machine_config', return_value=config), \
                 mock.patch('agent_monitor.quota.quota_recovery.preview_egress', return_value={'targets': [], 'checked_host': 'fixture'}) as preview:
             status, value = self.request('/egress-preview', {
-                'approval_action': 'quota-recovery', 'approval_scope': ['fixture', 'account'],
+                'approval_action': 'quota-recovery', 'approval_scope': ['fixture', 'account', 'a@example.test', 'source:native'],
                 'approval_expected': 'pause-id', 'approval_machine': 'fixture'})
             self.assertEqual(status, 200)
             self.assertTrue(value['confirmation'])
             self.assertEqual(value['confirmation_ttl_seconds'], server.client_network.APPROVAL_TTL_SECONDS)
             preview.assert_called_once_with(machine)
+
+    def test_stale_or_ambiguous_recovery_preview_refused_before_network(self):
+        machine = SimpleNamespace(name="fixture", is_self=True)
+        with mock.patch.object(server.sync, "load_machine_config", return_value=SimpleNamespace(by_name={"fixture": machine})), \
+                mock.patch('agent_monitor.quota.quota_recovery.preview_egress') as preview:
+            for suffix in ([], ["a@example.test", "native"], ["a@example.test", "profile:"],
+                           ["a@example.test", "profile:monitor-abc", "account"]):
+                with self.subTest(suffix=suffix):
+                    status, result = self.request("/egress-preview", {"approval_action": "quota-recovery",
+                        "approval_scope": ["fixture", "account", *suffix], "approval_expected": "pause-id",
+                        "approval_machine": "fixture"})
+                    self.assertEqual(status, 409)
+                    self.assertNotIn("confirmation", result)
+                    self.assertIn("页面", result["error"])
+            preview.assert_not_called()
 
     def test_unavailable_legacy_preview_cannot_issue_approval(self):
         from agent_monitor.quota import quota_recovery
@@ -169,7 +184,7 @@ class AccountHttpTests(unittest.TestCase):
         with mock.patch.object(server.sync, "load_machine_config", return_value=SimpleNamespace(by_name={"fixture": machine})), \
                 mock.patch.object(quota_recovery, "preview_egress", side_effect=quota_recovery.EgressPreviewError("fixture unavailable")):
             status, result = self.request("/egress-preview", {"approval_action": "quota-recovery",
-                "approval_scope": ["fixture", "account"], "approval_expected": "pause-id", "approval_machine": "fixture"})
+                "approval_scope": ["fixture", "account", "a@example.test", "source:native"], "approval_expected": "pause-id", "approval_machine": "fixture"})
             self.assertEqual(status, 503)
             self.assertNotIn("confirmation", result)
 
@@ -181,7 +196,7 @@ class AccountHttpTests(unittest.TestCase):
                 mock.patch('agent_monitor.quota.quota_recovery.preview_egress', return_value=target_preview) as preview, \
                 mock.patch.object(server.account_egress, 'preview', side_effect=AssertionError('Hub egress must not be used')):
             status, value = self.request('/egress-preview', {
-                'approval_action': 'quota-recovery', 'approval_scope': ['macbook', 'account'],
+                'approval_action': 'quota-recovery', 'approval_scope': ['macbook', 'account', 'a@example.test', 'profile:work'],
                 'approval_expected': 'pause-id', 'approval_machine': 'macbook'})
         self.assertEqual(status, 200)
         self.assertTrue(value['confirmation'])

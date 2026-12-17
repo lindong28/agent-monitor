@@ -116,6 +116,8 @@ After an account match, `bucket: missing` means no ordinary Codex bucket was sel
 
 ## Paused Codex quota queries
 
+Check the credential source next to the account in the recovery preview. **原生 Codex** and a named configuration such as **配置 native** are distinct even when their account identities match. If an older page cannot confirm the source, reopen the dashboard after updating the Hub and affected device, read the same pause again and preview the intended action. A refused or expired confirmation cannot be reused.
+
 If an anonymous preview has an unknown IP or region, consult each target's result. For a connection failure or timeout before HTTP headers, have the named device's operator check its existing network or proxy for that target and time. If the target responded, use the HTTP status or missing exit information to guide investigation. A body timeout reports the HTTP status already received. Earlier records may contain only a generic timeout. After addressing the reported condition, select **重新预览出口** in the same dialog. The action becomes available after the longest cooldown displayed for its targets. It rechecks the original exits without starting an account operation. Return to the original recovery card to read the quota and pause status after a confirmed check. See [incomplete egress previews](../adr/20261206-5ec1-incomplete-egress-preview.md).
 
 When the overview shows **暂停状态未核实**, follow **查看状态与诊断** in the affected row. **更新状态** reads the selected machine without contacting a provider. If the machine remains unavailable, the panel identifies the failed step and offers a diagnostic to pass to the operator. After the connection returns, a clear machine needs no recovery; a current pause opens its own account and event checks.

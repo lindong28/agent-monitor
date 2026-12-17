@@ -139,6 +139,15 @@ class ConfirmedRoute:
         return f"http://agent-monitor:{self._password}@127.0.0.1:{self._route.server.server_port}"
 
 
+def _approval_selection(action, values):
+    """Recovery binds an ordered target. Batch and settings selections are sets."""
+    if action in RECOVERY_ACTIONS:
+        if not isinstance(values, (list, tuple)):
+            raise NetworkError("请重新核对原账号的恢复范围。", 400)
+        return tuple(values)
+    return frozenset(values)
+
+
 class ApprovalStore:
     """Short-lived, single-use approvals for actions using the local bridge."""
 
@@ -149,7 +158,7 @@ class ApprovalStore:
     def issue(self, action, scope, expected, *, context=None):
         if not isinstance(action, str) or not action or not isinstance(scope, (list, tuple, set)):
             raise NetworkError("出口确认范围无效。", 400)
-        selected = frozenset(scope)
+        selected = _approval_selection(action, scope)
         if not selected or any(not isinstance(item, str) or not item or len(item) > 256 for item in selected):
             raise NetworkError("出口确认范围无效。", 400)
         with self._lock:
@@ -164,7 +173,7 @@ class ApprovalStore:
     def consume(self, token, action, scope, expected):
         with self._lock:
             receipt = self._receipts.pop(token, None) if isinstance(token, str) else None
-            if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, frozenset(scope), expected):
+            if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, _approval_selection(action, scope), expected):
                 raise NetworkError("出口确认已失效或与本次操作不符，请重新查看出口并确认。")
             return receipt[4]
 
@@ -535,7 +544,7 @@ class Route:
             preview = preview if preview is not None else self.preview_context
             if preview is not None:
                 confirmation(preview)
-            self.receipts[token] = (now + APPROVAL_TTL_SECONDS, action, frozenset(selected), expected, copy.deepcopy(preview))
+            self.receipts[token] = (now + APPROVAL_TTL_SECONDS, action, _approval_selection(action, selected), expected, copy.deepcopy(preview))
             return token
 
     def consume(self, token, selected, expected, action="batch-start"):
@@ -544,7 +553,7 @@ class Route:
             receipt = self.receipts.pop(token, None) if isinstance(token, str) else None
             if receipt and len(receipt) == 3:
                 receipt = (receipt[0], "batch-start", receipt[1], receipt[2])
-            if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, frozenset(selected), expected):
+            if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, _approval_selection(action, selected), expected):
                 raise NetworkError("出口确认已失效或与本轮账号不符，请重新查看出口并确认。")
             preview = receipt[4] if len(receipt) > 4 else None
         if preview is None:

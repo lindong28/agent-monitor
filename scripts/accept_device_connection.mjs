@@ -373,6 +373,7 @@ try {
     await click('dialog.account-egress-dialog button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
     assert.deepEqual((await stats()).recoveries,[]);
     await click(button('probe'),"!!document.querySelector('dialog.account-egress-dialog[open] .btn-primary:not(:disabled)')");
+    assert.match(await read("document.querySelector('dialog.account-egress-dialog[open] .account-egress-identities').innerText"), /fixture1@example\.test.*配置 monitor-team/);
     await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${panel} h3')?.innerText==='此账号当前没有配额暂停'`);
     const recorded=(await stats()).recoveries;
     assert.equal(recorded.length,1);
@@ -402,6 +403,7 @@ try {
     await configure({changed_event:false,replacement:''});
     await click(button('read'),`document.querySelector('${panel} h3').innerText==='已检测到此账号的新凭据'`);
     await click(button('probe'),"!!document.querySelector('dialog.account-egress-dialog[open] .btn-primary:not(:disabled)')");
+    assert.match(await read("document.querySelector('dialog.account-egress-dialog[open] .account-egress-identities').innerText"), /fixture3@example\.test.*原生 Codex/);
     await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${panel} h3')?.innerText==='此账号当前没有配额暂停'`);
     const receipt = await stats();
     assert.equal(receipt.recoveries.length,2);
