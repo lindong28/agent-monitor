@@ -11,13 +11,16 @@ test_home="$(mktemp -d)"
 HOME="$test_home" CLAUDE_CONFIG_DIR="$test_home/.claude" CODEX_HOME="$test_home/.codex" \
   ./install.sh --no-services
 .venv/bin/python -m pip install -r requirements-dev.txt
-HOME="$test_home" CLAUDE_CONFIG_DIR="$test_home/.claude" CODEX_HOME="$test_home/.codex" \
-  .venv/bin/python -m unittest discover -s tests
+.venv/bin/python scripts/run_checks.py full
 ```
 
-Python 3.10+ and Node are required by the existing tests. A subset can be run with `-p 'test_machine_config.py'`. Some platform-specific tests are skipped on other platforms. The test suite does not require a Gateway checkout. Installer tests isolate launchd and downloads; their pass is not evidence of a production deployment or a fresh dependency download.
+Python 3.10+ and Node are required by the existing tests. For a single test module, see [validation entries](#choose-a-validation-entry). Some platform-specific tests are skipped on other platforms. The test suite does not require a Gateway checkout. Installer tests isolate launchd and downloads; their pass is not evidence of a production deployment or a fresh dependency download.
 
-When reusing an interpreter from another development checkout instead of installing this checkout's `.venv`, set `AGENT_MONITOR_PYTHON` to that interpreter's absolute path for CLI subprocesses too. This is dependency reuse, not a clean-install check. Use the current checkout as the working directory so imports exercise your changes. Internal responsibilities and source-registration requirements are in the [architecture boundaries](docs/public-architecture.md#dependency-and-state-boundaries); Node tests call frontend factories directly rather than modifying source text before evaluation.
+Run `scripts/run_checks.py` from the root of a separate development checkout with fixture state. Both `full` and `quota` first check the Python dependencies, Node, source imports, isolated paths and the interpreter and virtual environment actually used by `./agent-monitor bundle-read --help`. Use `preflight` to run only these shared checks. The `full` task also binds and closes a temporary Unix socket before discovery. If its path is too long, set `TMPDIR` to a shorter writable directory. A failed preflight stops before the suite starts.
+
+If you reuse a virtual environment, run `/absolute/path/to/other/.venv/bin/python scripts/run_checks.py full` here. The runner puts that Python first on PATH and sets `AGENT_MONITOR_PYTHON` for CLI children. Unset a conflicting override. This checks the current checkout with reused dependencies. A clean install is a separate check.
+
+The runner creates a fresh HOME for each invocation and sets the provider and XDG paths before importing the application. Its Python guard rejects opens, directory scans and SQLite connections under the original provider roots, including managed accounts, session links and symlink aliases. A child with its own environment or interpreter startup must provide its own isolation. Continue using explicit fixture roots and mocks in tests. The runner removes its temporary HOME on exit and leaves [test evidence](#local-task-evidence) outside it. When invoking unittest directly, supply the isolated environment and CLI interpreter yourself.
 
 [GitHub Actions](https://github.com/lindong28/agent-monitor/actions/workflows/ci.yml) runs the existing suite on Linux with Python 3.10 and macOS with Python 3.13, using Node 24 and an isolated HOME. Each job first runs the real installer with `--no-services`, including public dependency downloads. These two combinations are the CI coverage, not every supported OS, CPU or Python version. The jobs do not query provider accounts or install user services. A passing test suite does not replace the browser sample check below.
 
@@ -41,7 +44,8 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 
 | Purpose | Command / guide | Scope |
 | --- | --- | --- |
-| Full regression suite | `.venv/bin/python -m unittest discover -s tests` | Python tests and the JavaScript checks invoked by their Python wrappers; mocks do not establish provider availability |
+| Full regression suite | `.venv/bin/python scripts/run_checks.py full` | Runs `python -m unittest discover -s tests` after preflight. Includes JavaScript checks invoked by Python wrappers. Browser acceptance is separate. |
+| Quota comparison and notices (配额比较、配额提示) | `.venv/bin/python scripts/run_checks.py quota` | [Check sorting, waits, skips, access restrictions and real exceptions before publishing](#quota-comparison-and-notices) |
 | One affected Python test module | `.venv/bin/python -m unittest discover -s tests -p 'test_machine_config.py'` | Replace the pattern with the affected module from the map |
 | Shared models and import boundaries | `.venv/bin/python -m unittest discover -s tests -p 'test_shared_contracts.py'` | Model compatibility, metadata isolation and dependency-light generation imports |
 | Frontend factories and navigation | `node tests/web_modules.cjs && node tests/web_routes.cjs` | Node fixtures using normal module/route interfaces; real browser loading remains separate |
@@ -50,6 +54,24 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 | First-use browser check | [README sample](README.md#try-the-included-sample-without-your-accounts) | Real parser/dashboard with fabricated logs; inspect 1,800 tokens and two records |
 | Connector/device browser acceptance | [Explicit procedure below](#explicit-browser-and-connector-acceptance) | Optional browser tooling; `--launchd` changes an isolated macOS test job |
 | Backend and background measurements | [Isolated benchmark commands](docs/operations/services.md#isolated-backend-investigation) | Synthetic snapshots/history, not production latency or live provider evidence |
+
+## Quota comparison and notices
+
+Before publishing a change to quota messages, ordering or merged readings, run the `quota` task from the table. It uses synthetic data and runs the following checks together.
+
+| Reader question | Regression checks |
+| --- | --- |
+| Which balance or reset comes first? Is a warning actionable? | `test_quota_explorer` exercises the renderer. Routine waits and covered use stay out of the row. A skip, failed check or genuinely overdue source stays visible when another source is waiting. |
+| Does the selected reading still carry its restrictions? | `test_independent_quota` exercises the Hub merge and reload with missing permissions, same-reading repairs and out-of-order replies. A different reading must not inherit old access flags. |
+| What changed after a skip, failure or new observation? | `test_automatic_egress`, `test_verify_quota_updates`, `test_quota_current_state` and related `test_web_static` checks cover admission, outstanding work, refresh races and account-specific failures. |
+
+For a dashboard change, use the [browser prerequisites below](#explicit-browser-and-connector-acceptance). One command includes the same tests and starts each browser scenario separately.
+
+```bash
+.venv/bin/python scripts/run_checks.py quota --browser /absolute/path/to/Chrome
+```
+
+The browser checks cover sorting (`--quota-comparison-only`), waits and skips alongside real exceptions (`--automatic-egress-only`), peer coverage and expiry (`--peer-coverage-only`), and access restrictions on both pages (`--quota-actions-only`). Each flag can still be used separately with `scripts/accept_device_connection.mjs`. Supply `--vendor /path/to/web/vendor` or `--agent-browser /absolute/path/to/agent-browser` to reuse installed dependencies. A failed stage makes the command exit nonzero even if other stages pass. Without `--browser`, the runner reports only Python and Node results. These fixtures do not verify provider access or deployed data.
 
 ## Explicit browser and connector acceptance
 

@@ -8,7 +8,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class QuotaExplorerTests(unittest.TestCase):
     def test_filters_notices_polling_and_removal_keep_full_snapshot(self):
-        script = r'''
+        # Give independent notice regressions their own renderer and assertion report.
+        def check(scenario, script):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run(["node", "-e", renderer + script], cwd=ROOT, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        renderer = r'''
 const fs = require('fs'), assert = require('assert');
 function node(tag = 'div') {
   let text = '';
@@ -80,6 +86,8 @@ function account(id,state='known',presence='in_use',machine='alpha') {
     machines:[machine],reading_from:machine,five_hour_used_pct:91,seven_day_used_pct:37,
     five_hour_resets_at:4102444800,seven_day_resets_at:4102444800,updated_at:'2026-01-01T00:00:00Z'};
 }
+'''
+        script = r'''
 // Older Hubs can send a percentage and no source. The table must leave it
 // out of the current reading and of remaining-quota ranking.
 const uncertain={...account('unknown-source'),seven_day_used_pct:5};
@@ -646,8 +654,12 @@ const data={claude:{accounts:[account('alice'),account('past','known','remembere
   refresh_errors:[{machine:'alpha',reason:'fixture failure'}],signed_out_machines:['signedout']},
   codex:{accounts:[account('bob')],refresh_errors:[]}};
 // Reader tasks: identity, machine relation, and age of the displayed observation.
+'''
+        clock = r'''
 const fixedNow=Date.parse('2026-10-16T12:00:00Z'), realNow=Date.now;
 Date.now=()=>fixedNow;
+'''
+        script += clock + r'''
 for (const [machines, source, expected] of [
   [['alpha'], 'alpha', 'alpha'],
   [['alpha','beta'], 'beta', 'alpha · beta'],
@@ -707,6 +719,8 @@ for (const [provider,label] of [['claude','Claude'],['codex','Codex']]) {
     }
   }
 }
+'''
+        check("stale account action without a false alarm", clock + r'''
 const staleAction = {...account('stale-action'), updated_at:'2026-10-14T12:00:00Z', quota_source:'account_action'};
 ui.renderQuotaAccounts({codex:{accounts:[staleAction]}});
 const staleRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='stale-action');
@@ -714,6 +728,8 @@ assert(field(staleRow,'配额更新').textContent.includes('读数来源：账�
 assert(!field(staleRow,'配额更新').textContent.includes('读数过期'));
 assert(!field(staleRow,'配额更新').textContent.includes('已超过 6 小时'));
 assert(!field(staleRow,'配额更新').textContent.includes('读数可能过期'));
+''')
+        check("last use without a covering observation", clock + r'''
 // A last-use timestamp alone is not proof of a covering observation.
 for (const [change, expected] of [
   [{last_used_at:'2026-01-01T00:00:00.000001Z'}, '有新使用，余量可能已变'],
@@ -728,9 +744,15 @@ for (const [change, expected] of [
   assert(sourceFacts(details,[row]).includes('alpha · '+expected),expected);
   assert.doesNotMatch(table.textContent,/使用后的余量待更新|有新使用|读数已覆盖最近记录的使用/);
 }
+''')
+        sources = r'''
 const usageOwner={machine:'alpha',profile:'work',eligible:true,follow_used:true,usage_pending:true,
   last_used_at:'2026-10-16T11:57:00Z',observed_at:'2026-10-15T10:05:00Z',interval_seconds:1800};
 const otherOwner={...usageOwner,machine:'beta',usage_pending:false,eligible:false,observed_at:'2026-10-16T11:58:00Z'};
+const coverage={observed_at:(fixedNow-60000)/1000,valid_until:(fixedNow+60000)/1000};
+const selectedRead='2026-10-16T11:58:00Z', pastReset=(fixedNow-1000)/1000;
+'''
+        script += sources + r'''
 const cycleAccount={...account('used'),machines:['alpha','beta','legacy'],reading_from:'beta',quota_updates:[usageOwner,otherOwner]};
 for (const [changed,expected] of [
   [{},'使用后的读数待更新'],[{disabled:true},'已停用，跳过'],[{query_state:'paused'},'在查询范围内，最近采集受暂停保护'],
@@ -817,7 +839,6 @@ for (const [readAt,checked,change,hasLater] of [
   assert.equal(diagnostic.includes('账号此后已有新读数'),hasLater,diagnostic);
   assert.equal(diagnostic.includes('等待本来源下轮复查'),!hasLater,diagnostic);
 }
-const coverage={observed_at:(fixedNow-60000)/1000,valid_until:(fixedNow+60000)/1000};
 const inactive={...usageOwner,eligible:false,usage_pending:false,query_state:'skipped',
   skip_checked_at:'2026-10-16T11:00:00Z',reason:'本机上次出口握手失败'};
 for (const [change,expected] of [
@@ -839,7 +860,8 @@ for (const [change,expected] of [
   assert(source.includes(expected),expected);
   assert(source.includes(inactive.reason));
 }
-const selectedRead='2026-10-16T11:58:00Z', pastReset=(fixedNow-1000)/1000;
+'''
+        notices = clock + sources + r'''
 // Due times belong to the machine and account; observations belong to the displayed member.
 ui.resetQuotaReadings();
 const originalRead='2026-10-16T10:30:00Z';
@@ -854,13 +876,19 @@ function updateView(update={}, changes={}, siblings=[]) {
   return {inline:cell.children.slice(1).map(n=>n.textContent).join(' '),detail:cell.children[0].textContent,
     source:sample.presence==='remembered' ? '' : sourceFacts(cell,[sample]),summary:cell.children[0].children[0].textContent};
 }
+const recent={attempted_at:'2026-10-16T11:50:00Z'};
+const waitingRead={updated_at:'2026-10-16T11:50:04Z'};
+const freshPeer={updated_at:selectedRead,reading_from:'beta',machines:['alpha','beta']};
+'''
+        check("overdue reading", notices + r'''
 const overdue=updateView();
 assert.match(overdue.inline,/已到期.*未更新/);
 assert.match(overdue.detail,/最近查询尝试/);
 assert(overdue.detail.includes(ui.formatDate(dueOwner.attempted_at)));
 assert.equal(overdue.summary,ui.quotaObservationAge(originalRead));
-const recent={attempted_at:'2026-10-16T11:50:00Z'};
-const waitingRead={updated_at:'2026-10-16T11:50:04Z'};
+assert.match(updateView({...recent,interval_seconds:300}).inline,/已到期.*未更新/);
+''')
+        check("routine waits with and without a peer", notices + r'''
 for (const siblings of [[],[otherOwner]]) {
   const waiting=updateView(recent,waitingRead,siblings);
   assert.equal(waiting.inline,'');
@@ -868,9 +896,13 @@ for (const siblings of [[],[otherOwner]]) {
   assert(waiting.detail.includes(ui.formatDate('2026-10-16T12:20:00Z')));
   assert.match(waiting.source,/同机查询间隔未到期/);
 }
+''')
+        native_source = notices + r'''
 // The same member can appear as both native and managed on one machine.
 const native={...dueOwner,...recent,profile:null,native:true,follow_used:false,update_reason:'native_schedule',
   usage_pending:null,last_used_at:null,observed_at:waitingRead.updated_at};
+'''
+        check("native and managed readings on one machine", native_source + r'''
 const dual=updateView(recent,waitingRead,[native]);
 assert.equal(dual.inline,'');
 assert.equal(dual.detail.split('最近查询尝试').length,2);
@@ -878,22 +910,38 @@ assert.equal(updateView(recent,waitingRead,[{...native,attempted_at:selectedRead
 assert.match(dual.detail,/同机查询间隔未到期/);
 assert.match(dual.source,/原生 Codex 按正常周期更新/);
 assert.doesNotMatch(dual.detail+dual.source,/下次查询时间未核实/);
+''')
+        check("native reading after use", native_source + r'''
 const nativeUse=updateView({...native,follow_used:true,usage_pending:true,last_used_at:usageOwner.last_used_at,
   update_reason:'after_use'},waitingRead);
 assert.equal(nativeUse.inline,'');
 assert.match(nativeUse.detail,/最近查询尝试/);
+assert.doesNotMatch(nativeUse.detail,/同机查询间隔/);
+''')
+        check("expired native reading", native_source + r'''
 const expiredNative=updateView({...native,observed_at:originalRead,attempted_at:originalRead});
 assert.match(expiredNative.inline,/读数已超过采集周期.*查看诊断/);
 assert.doesNotMatch(expiredNative.inline,/已到期|更新时间待核实/);
 assert.doesNotMatch(expiredNative.source,/原生 Codex 按正常周期更新/);
+assert.doesNotMatch(expiredNative.source,/原生 Codex · 原生 Codex/);
+''')
+        check("idle, incomplete and failed native checks", native_source + r'''
 assert.equal(updateView({...native,follow_used:true,eligible:false,update_reason:'native_idle'}).inline,'');
+for (const incomplete of [{attempted_at:null},{observed_at:null},{observed_at:originalRead},
+    {observed_at:'2026-10-16T11:50:04'},{interval_seconds:null},{attempted_at:'2027-01-01T00:00:00Z'}]) {
+  assert.match(updateView(recent,waitingRead,[{...native,...incomplete}]).inline,/更新时间待核实/);
+}
+assert.match(updateView({...recent,attempted_at:null},waitingRead).inline,/更新时间待核实/);
+assert.match(updateView(recent,waitingRead,[{...native,query_state:'failed',attempted_at:selectedRead}]).inline,/上次查询未完成/);
+''')
+        check("one notice for use after the displayed reading", notices + r'''
 const stillWaiting=updateView(recent,waitingRead);
-assert.equal(stillWaiting.source.split('有新使用，余量可能已变').length,2);
+assert.equal(stillWaiting.source.split('有新使用，余量可能已变').length-1,1,'show 有新使用，余量可能已变 once');
+''')
+        check("use covered by a newer peer reading", notices + r'''
 const coveredUse=updateView(recent,{updated_at:selectedRead,reading_from:'beta',machines:['alpha','beta']},[otherOwner]);
 assert.match(coveredUse.source,/alpha .*账号读数已覆盖最近使用/);
 assert.doesNotMatch(coveredUse.source,/有新使用，余量可能已变|待正常周期更新/);
-assert.doesNotMatch(expiredNative.source,/原生 Codex · 原生 Codex/);
-const freshPeer={updated_at:selectedRead,reading_from:'beta',machines:['alpha','beta']};
 for (const eligible of [true,false]) {
   const resolved=updateView({...recent,eligible,follow_used:false},freshPeer,[{...otherOwner,usage_error:'无法核实 beta'}]);
   assert.match(resolved.source,/alpha .*账号读数已覆盖最近使用/);
@@ -901,6 +949,8 @@ for (const eligible of [true,false]) {
   assert.doesNotMatch(resolved.source,/有新使用，余量可能已变|使用后的读数待更新|自动刷新设置中/);
 }
 assert.doesNotMatch(coveredUse.source,/同账号读数已覆盖/);
+''')
+        check("out-of-order readings and local check outcomes", notices + r'''
 for (const [query_state,outcome] of [['failed','最近采集未取得新读数'],['pending','待后续采集接续']]) {
   const coveredAttempt=updateView({...recent,query_state,last_used_at:'2026-10-16T11:57:00Z',
     attempted_at:'2026-10-16T11:57:30Z'},freshPeer,[otherOwner]);
@@ -909,21 +959,19 @@ for (const [query_state,outcome] of [['failed','最近采集未取得新读数']
 }
 assert.match(updateView({...recent,last_used_at:'2026-10-16T11:58:00.000001Z'}, {updated_at:selectedRead}).source,/有新使用/);
 assert.match(updateView({...recent,query_state:'failed',attempted_at:'2026-10-16T11:59:00Z'}, {updated_at:selectedRead}).source,/最近采集未取得新读数/);
-assert.doesNotMatch(nativeUse.detail,/同机查询间隔/);
-for (const incomplete of [{attempted_at:null},{observed_at:null},{observed_at:originalRead},
-    {observed_at:'2026-10-16T11:50:04'},{interval_seconds:null},{attempted_at:'2027-01-01T00:00:00Z'}]) {
-  assert.match(updateView(recent,waitingRead,[{...native,...incomplete}]).inline,/更新时间待核实/);
-}
-assert.match(updateView({...recent,attempted_at:null},waitingRead).inline,/更新时间待核实/);
-assert.match(updateView(recent,waitingRead,[{...native,query_state:'failed',attempted_at:selectedRead}]).inline,/上次查询未完成/);
-assert.match(updateView({...recent,interval_seconds:300}).inline,/已到期.*未更新/);
+''')
+        check("same-machine profiles share the query interval", notices + r'''
 const shared=updateView({}, {}, [{...dueOwner,...recent,profile:'other',eligible:false}]);
 assert.equal(shared.inline,'');
 assert.match(shared.detail,/同机查询间隔未到期/);
+''')
+        check("mixed sources with one overdue and one waiting", notices + r'''
 const mixed=updateView({}, {machines:['alpha','beta']}, [{...dueOwner,...recent,machine:'beta'}]);
 assert.match(mixed.inline,/alpha 已到期.*查看诊断/);
 assert.doesNotMatch(mixed.inline,/beta|未到期/);
 assert.match(mixed.detail,/beta.*同机查询间隔未到期/);
+''')
+        check("failed or pending queries", notices + r'''
 assert.match(updateView({...recent,query_state:'failed'}, {updated_at:'2026-10-16T11:48:00Z'}).inline,/上次查询未完成/);
 assert.equal(updateView({...recent,query_state:'failed'}, {updated_at:selectedRead}).inline,'');
 assert.match(updateView({query_state:'pending'}).inline,/本轮尚未查询/);
@@ -932,6 +980,8 @@ assert.equal(coveredBatch.inline,'');
 assert.match(coveredBatch.source,/待后续采集接续/);
 assert.doesNotMatch(updateView({usage_pending:false,update_reason:'running',coding_tasks:1},
   {updated_at:selectedRead}).inline,/已到期|未到期/);
+''')
+        check("overdue reset and ineligible sources", notices + r'''
 assert.match(updateView({update_reason:'window_reset',last_used_at:'2026-10-16T10:00:00Z'},
   {five_hour_resets_at:pastReset}).inline,/已到期.*未更新/);
 for (const change of [{attempted_at:null},{attempted_at:'bad'},{attempted_at:'2027-01-01T00:00:00Z'},
@@ -940,13 +990,21 @@ for (const change of [{attempted_at:null},{attempted_at:'bad'},{attempted_at:'20
 }
 assert.doesNotMatch(updateView({}, {operator_disabled:true}).inline,/已到期|未到期/);
 assert.doesNotMatch(updateView({}, {presence:'remembered'}).inline,/已到期|未到期/);
+''')
+        skipped = notices + r'''
 const previousSkip={query_state:'skipped',skip_checked_at:'2026-10-16T11:25:00Z',
   attempted_at:null,last_used_at:'2026-10-16T11:36:00Z',coding_tasks:0,fixed:false};
 const newerPeer={...freshPeer,updated_at:'2026-10-16T11:28:00Z'};
+'''
+        check("waiting after a previous skip", skipped + r'''
 assert.equal(updateView({...previousSkip,interval_seconds:3600},newerPeer).inline,'');
+''')
+        check("overdue after a previous skip", skipped + r'''
 const missed=updateView(previousSkip,newerPeer);
 assert.match(missed.inline,/已到期，未更新/);
 assert.doesNotMatch(missed.inline,/跳过/);
+''')
+        check("current and periodic skips", notices + r'''
 const stopped=updateView({query_state:'skipped',skip_checked_at:selectedRead,reason:'fixture 出口变化'});
 assert.match(stopped.inline,/出口检查.*跳过/);
 assert.doesNotMatch(stopped.inline,/已到期|未到期/);
@@ -960,6 +1018,8 @@ assert.match(periodicSkip.source,/读数已超过采集周期/);
 assert.match(periodicSkip.source,/同机查询间隔未到期/);
 assert.doesNotMatch(updateView(staleSkip,{updated_at:selectedRead}).inline,/读数已超过采集周期/);
 assert(stopped.source.includes(ui.formatDate(selectedRead)));
+''')
+        check("shared machine pause and peer coverage", notices + r'''
 const sharedHold={machine:'alpha',active:null,observed_at:selectedRead,pause:{id:'shared',failure:{account_fingerprint:'bound'}},
   account:{account_id:'different',account_label:'different@example.test'}};
 ui.updateQuotaMachineState('alpha',sharedHold);
@@ -981,12 +1041,17 @@ const released=updateView({...recent,query_state:'paused'},peer);
 assert.doesNotMatch(released.inline,/暂停/);
 assert.match(released.source,/最近采集受暂停保护/);
 assert.doesNotMatch(released.source,/再按恢复卡处理/);
+''')
+        check("legacy skip without a check time", notices + r'''
 for (const last_used_at of [null,'2026-10-16T11:59:00Z']) {
-  const undated=updateView({query_state:'skipped',skip_checked_at:null,attempted_at:null,last_used_at},peer);
+  const undated=updateView({query_state:'skipped',skip_checked_at:null,attempted_at:null,last_used_at},freshPeer);
   assert.equal(undated.inline,'');
   assert.match(undated.source,/上次跳过/);
 }
-assert.doesNotMatch(updateView({query_state:'skipped',skip_checked_at:null},peer).inline,/跳过/);
+assert.doesNotMatch(updateView({query_state:'skipped',skip_checked_at:null},freshPeer).inline,/跳过/);
+''')
+        script += r'''
+ui.resetQuotaReadings();
 for (const [change, expected, absent] of [
   [{}, '', '均有余量'],
   [{quota_usage_denied:false},'', '允许'],
@@ -1035,6 +1100,8 @@ for (const [used,label,exact] of [
   assert.equal(balance.children[2].attributes['aria-valuenow'],String(Number(exact.slice(0,-1))));
   assert.equal(balance.children[2].attributes['aria-label'],'余量');
 }
+'''
+        check("one diagnostic link for the failed member", clock + r'''
 // A failed read for the same member stays actionable even on an older snapshot
 // with no scheduling record. A failure from another member must stay scoped.
 for (const failedMember of ['missing','neighbour']) {
@@ -1042,9 +1109,13 @@ for (const failedMember of ['missing','neighbour']) {
   ui.renderQuotaAccounts({codex:{accounts:[member],refresh_errors:[{machine:'alpha',account_id:'missing',
     account_label:failedMember+'@example.test',query_state:'failed',reason:'fixture read error'}]}});
   const memberRow=table.tBodies.flatMap(body=>body.children).find(row=>row.dataset.accountId==='missing');
-  const link=field(memberRow,'配额更新').children.find(n=>n.tagName==='A' && n.href?.includes('#quota-source='));
-  assert.equal(Boolean(link),failedMember==='missing');
+  const cell=field(memberRow,'配额更新');
+  const links=descendants(cell).filter(n=>n.tagName==='A' && n.href?.includes('#quota-source='));
+  assert.equal(links.length,1,'one member diagnostic link across the row and its details');
+  assert.equal(cell.children.includes(links[0]),failedMember==='missing');
 }
+''')
+        script += r'''
 Date.now=realNow;
 const original=JSON.stringify(data);
 const rows=()=>table.tBodies.flatMap(b=>b.children).filter(r=>r.dataset.accountId);
@@ -1300,5 +1371,4 @@ for (const [sort,hidden] of [['default',true],['remaining',false],['reset',false
   assert(rows()[1].textContent.includes('beta 暂停状态未核实'));
 })().catch(e => {console.error(e);process.exitCode=1;});
 '''
-        result = subprocess.run(["node", "-e", script], cwd=ROOT, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        check("filters, source details, polling and removal", script)
