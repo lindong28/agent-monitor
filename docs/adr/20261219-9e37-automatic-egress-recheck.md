@@ -1,0 +1,13 @@
+# Recheck a revoked quota batch at one later collection
+
+Accepted 2026-12-19 following independent decision review. Supersedes only the wait until the normal interval after a configuration change in [automatic egress admission](20261109-a214-automatic-model-egress.md).
+
+A collection returned some new readings before a network notification stopped the remaining accounts. The check timestamp deferred the next opportunity for a whole quota interval. Neither the notification nor the passage of an hour establishes where the next connection will go. A local skip can also occur after starting a reader. The historical incident cannot establish which requests were unsent.
+
+Keep revocation immediate. Allow one **later scheduled** batch on the same machine to check the two anonymous targets again, after the probe cache window and any longer indicated backoff. Use fresh generation and route admission with the same regional restrictions. Only ordinary readers stopped by this notification before dispatch can qualify. Recheck the original identity, source, current eligibility, due work and existing controls. Never replay an ambiguous send. Preserve normal schedules for unrelated sources, account for a rescheduled read in the next interval and keep manual actions and pause recovery separate.
+
+Consume the opportunity durably before probing, under local exclusion. A crash can forfeit that opportunity. Failed admission or another invalidation returns to the usual schedule. Keep the recent cause, dispatch evidence and recheck outcome separate from the balance and its observation time. Share only bounded diagnostic categories. Previous exports remain readable without creating new opportunities.
+
+Ignoring selected notifications or comparing proxy settings cannot establish geography. Reviving the same batch breaks revocation. Per-member probes and repeated scheduler retries multiply work during instability. Memory alone loses the budget on restart and exported snapshots can be merged or replayed. Use bounded owner-local state and the existing scheduler and reader, with no new daemon, provider, confirmation or database.
+
+At acceptance, isolated scheduling tests on the previous code reproduced the full wait. Implementation, deployed consumers, the next real notification and any actual reduction in delay remained unverified. Check per-member dispatch counts, route denial, competing collectors, crash and old data, the next normal interval and the existing dashboard. A source rollback restores the old timing without resetting accounts or deleting readings. It cannot retract requests that have already been sent.

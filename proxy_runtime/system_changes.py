@@ -22,6 +22,44 @@ def _verified_debug_schema_host():
         return False
 
 
+def _network_category(cf, string):
+    """Classify notification keys only. Never read values or publish key names."""
+    ptr = ctypes.c_void_p
+    for name, args, result in (
+        ("CFGetTypeID", [ptr], ctypes.c_ulong),
+        ("CFArrayGetTypeID", [], ctypes.c_ulong),
+        ("CFStringGetTypeID", [], ctypes.c_ulong),
+        ("CFArrayGetCount", [ptr], ctypes.c_long),
+        ("CFArrayGetValueAtIndex", [ptr, ctypes.c_long], ptr),
+        ("CFEqual", [ptr, ptr], ctypes.c_bool),
+        ("CFStringHasSuffix", [ptr, ptr], ctypes.c_bool),
+    ):
+        function = getattr(cf, name)
+        function.argtypes, function.restype = args, result
+    debug = string(b"State:/Network/mDNSResponder/DebugState")
+    suffixes = [(string(key), label) for key, label in (
+        (b"/DNS", "dns"), (b"/Proxies", "proxy"), (b"/IPv4", "address"),
+        (b"/IPv6", "address"), (b"/Link", "link"), (b"/AirPort", "link"))]
+
+    def category(keys):
+        if not keys or cf.CFGetTypeID(keys) != cf.CFArrayGetTypeID():
+            return "unknown"
+        kinds = set()
+        for index in range(cf.CFArrayGetCount(keys)):
+            key = cf.CFArrayGetValueAtIndex(keys, index)
+            if not key or cf.CFGetTypeID(key) != cf.CFStringGetTypeID():
+                return "unknown"
+            if debug and cf.CFEqual(key, debug):
+                kinds.add("mdns_debug")
+            else:
+                kinds.add(next((label for suffix, label in suffixes
+                                if suffix and cf.CFStringHasSuffix(key, suffix)), "other"))
+            if len(kinds) > 1:
+                return "mixed"
+        return next(iter(kinds), "unknown")
+    return category
+
+
 def _debug_state_checker(cf, sc, string):
     # Read exactly this one value, and only after checking the whole batch.
     ptr = ctypes.c_void_p
@@ -110,7 +148,14 @@ class SystemChanges:
                 unrelated = checker is not None and checker(store, keys)
             except Exception:
                 unrelated = False
-            (self.debug_only if unrelated else self.callback)()
+            if unrelated:
+                self.debug_only()
+                return
+            try:
+                category = classify(keys)
+            except Exception:
+                category = "unknown"  # Diagnostics must never suppress revocation.
+            self.callback(category=category)
         changed = callback_type(notify)
         cf.CFStringCreateWithCString.argtypes = [ptr, ctypes.c_char_p, ctypes.c_uint32]
         cf.CFStringCreateWithCString.restype = ptr
@@ -133,6 +178,7 @@ class SystemChanges:
             return result
         store = source = patterns = None
         try:
+            classify = _network_category(cf, string)
             if self.debug_only is not None:
                 checker = _debug_state_checker(cf, sc, string)
             store = sc.SCDynamicStoreCreate(None, string(b"agent-monitor-system-proxy"), changed, None)
@@ -164,7 +210,7 @@ class SystemChanges:
         kde = Path(os.environ.get("KDEHOME", home / ".kde"))
         directories = [config, kde / "share/config", home / ".kde4/share/config"]
         dconf = [config / "dconf", Path("/etc/dconf/db"), Path("/etc/dconf/profile")]
-        settings = _GnomeChanges(self.callback)
+        settings = _GnomeChanges(lambda: self.callback(category="settings"))
         def fingerprint():
             output = []
             paths = [directory / name for directory in directories for name in ("kioslaverc", "kdeglobals")]
@@ -188,16 +234,16 @@ class SystemChanges:
         self.ready.set()
         try:
             while not self.stopping.is_set():
-                changed = False
+                category = None
                 if select.select([channel], [], [], .5)[0]:
                     channel.recv(65536)
-                    changed = True
+                    category = "routing"
                 current = fingerprint()
                 if current != previous:
                     previous = current
-                    changed = True
-                if changed:
-                    self.callback()
+                    category = "mixed" if category else "settings"
+                if category:
+                    self.callback(category=category)
                 settings.dispatch()
         finally:
             channel.close()

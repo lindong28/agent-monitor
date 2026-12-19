@@ -112,8 +112,9 @@ class _Runtime:
             except (OSError, ValueError):
                 return False
 
-    def _invalidate(self, *, debug_only=False):
-        if not self._write({"op": "invalidate", "debugOnly": debug_only}):
+    def _invalidate(self, *, debug_only=False, category="unknown"):
+        if not self._write({"op": "invalidate", "debugOnly": debug_only,
+                            "category": "mdns_debug" if debug_only else category}):
             self._observer_failed()
 
     def _observer_failed(self):

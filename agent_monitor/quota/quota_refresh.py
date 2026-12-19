@@ -75,6 +75,10 @@ class LocalUnavailable(RefreshError):
     """A local prerequisite is missing; no upstream attempt was made."""
 
 
+class RecheckSuperseded(LocalUnavailable):
+    """A later decision removed the need or authority before dispatch."""
+
+
 class ObservedHold(RefreshError):
     """This collection performed no query because it observed a shared hold."""
 
@@ -129,7 +133,7 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
                      post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
-                     check_native=None):
+                     check_native=None, recheck_current=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -252,7 +256,15 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 probe_pause_id=probe_pause_id if pause_scope == "account" else None)
             if reason:
                 raise LocalUnavailable(reason)
-        env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
+        try:
+            env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
+        except automatic_egress.Skipped as exc:
+            # This is the only automatic exit that proves the quota reader
+            # never started. A timeout or a rejected socket cannot prove it.
+            if not any((probe_pause_id, renew_auth, pause_scope, post_send_operation_id, pre_send_quota,
+                        replacement, temporary_503, network_route)):
+                raise exc.before_dispatch() from None
+            raise
         if scheduled_file:
             from agent_monitor.quota import codex_quota, quota_settings
             if quota_settings.renewal_authorized(root, account_profile, account, auth_path, activity_records=scheduled_records):
@@ -293,6 +305,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         deadline = time.monotonic() + TIMEOUT
         if check_native:
             check_native()
+        if recheck_current and not recheck_current():
+            raise RecheckSuperseded("复查时账号、采集条件或读数已变化，未启动额度查询。")
         # Bridge events use UTC timestamps with millisecond precision.
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         parent_read, parent_write = os.pipe()
@@ -393,7 +407,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                         replacement_dispatched = bool(replacement)
                         replacement_unspent = bool(replacement and status.get("quota_connected") is False)
                         targets = automatic_batch.targets if automatic_batch else ()
-                        raise automatic_egress.Skipped("route_changed", targets, guard_reason=rejection)
+                        raise automatic_egress.Skipped("route_changed", targets, guard_reason=rejection,
+                                                       category=status.get("network_change"))
                 bridge_explainable = _bridge_explainable_failure(detail) and not detail.get("authentication_recovery")
                 kind = (NotSignedIn if payload.get("signed_out") is True else
                         LocalUnavailable if payload.get("local_unavailable") is True else RefreshError)

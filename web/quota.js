@@ -1052,6 +1052,67 @@
     return "error";
   }
 
+  function pendingEgressCheck(item) {
+    const check = item.egress_recheck;
+    const skip = item.refresh_skip;
+    return check?.outcome === "pending" && Date.parse(check.expires_at) > Date.now()
+      && item.query_state === "skipped" && skip?.dispatch === "not_started"
+      && skip.guard_reason === "automatic_route_changed"
+      && check.triggered_at === (item.skip_checked_at || skip.checked_at);
+  }
+
+  function egressNotice(item) {
+    const skip = item.refresh_skip;
+    if (pendingEgressCheck(item)) return "网络配置变更，待自动复查";
+    if (skip?.reason === "china") return "检测到中国出口，本轮未更新";
+    if (skip?.reason === "unknown") return "未确认出口地区，本轮未更新";
+    if (skip?.guard_reason === "automatic_route_changed") {
+      return item.egress_recheck?.outcome === "route_changed"
+        && item.egress_recheck.checked_at === (item.skip_checked_at || skip.checked_at)
+        ? "复查时网络配置再次变更，等正常周期" : "网络配置变更，本轮未更新";
+    }
+    if (skip?.guard_reason === "automatic_admission_expired") return "出口检查已过期，本轮未更新";
+    if (skip?.guard_reason === "automatic_route_unobserved") return "未核实当前线路，本轮未更新";
+    if (skip?.guard_reason === "automatic_admission_missing") return "未找到出口检查记录，本轮未更新";
+    return "出口检查后已跳过";
+  }
+
+  function egressFacts(item) {
+    const skip = item.refresh_skip, check = item.egress_recheck;
+    const categories = {dns:"DNS", proxy:"代理设置", address:"网络地址", link:"网络连接",
+      mdns_debug:"mDNSResponder 调试状态", settings:"系统网络设置", routing:"路由或网卡", mixed:"多类网络设置", other:"其他网络设置"};
+    const facts = [];
+    const change = category => Object.hasOwn(categories, category) ? categories[category] : "类别未记录";
+    if (skip?.guard_reason === "automatic_route_changed") {
+      facts.push("本机收到网络配置变更通知（" + change(skip.network_change) + "），上次出口检查已失效。公网出口是否改变尚未核实。");
+    }
+    if (skip && item.query_state === "skipped") {
+      facts.push(skip.dispatch === "not_started" ? "该账号本次未发出额度查询。"
+        : "无法确认该账号是否已发出查询，不提前重发。");
+    }
+    if (check?.triggered_at) {
+      const when = check.checked_at ? formatDate(check.checked_at) + " " : "";
+      if (check.triggered_at !== (item.skip_checked_at || skip?.checked_at)) {
+        facts.push(formatDate(check.triggered_at) + " 本机收到网络配置变更通知（" + change(check.network_change) + "）。");
+      }
+      if (pendingEgressCheck(item)) {
+        const start = check.eligible_at ? formatDate(check.eligible_at) + " 起，" : "";
+        facts.push(start + "若仍需更新，后续采集可提前自动复查一次出口。暂无复查结果，无需操作。");
+      } else if (check.outcome === "unconfirmed" || check.outcome === "pending") {
+        facts.push("未核实提前复查的结果，后续按正常采集规则判断。");
+      } else if (check.outcome === "admitted") {
+        facts.push(when + "出口复查通过。" + (check.observed_at
+          ? formatDate(check.observed_at) + " 已取得新额度读数。" : "未核实本次是否取得新额度读数。"));
+      } else if (check.outcome === "not_run") {
+        facts.push(when + "本次未对该账号提前查询，后续按正常采集规则判断。");
+      } else if (["china", "unknown", "route_changed"].includes(check.outcome)) {
+        const reason = {china:"检测到中国出口", unknown:"未确认出口地区", route_changed:"出口检查失效"}[check.outcome];
+        facts.push(when + "提前复查时" + reason + "，不再提前重试，等待正常采集周期。");
+      }
+    }
+    return facts;
+  }
+
   function quotaFailureGuidance(failure) {
     if (failure?.query_state === "succeeded") {
       return {key:"conflict", label:"记录待核对", summary:"查询标记成功，同时留有错误记录",
@@ -1061,9 +1122,11 @@
       return {key:"pending", label:"尚未查询", summary:"本轮未查询", action:"后续采集自动继续，暂不需要处理。"};
     }
     if (failure?.query_state === "skipped") {
+      const pending = pendingEgressCheck(failure);
       return {
-        key: "egress_skipped", label: "自动查询已跳过", summary: "出口地区保护",
-        action: "保留上次额度读数；下一个正常采集周期会重新检查出口。无需解除账号暂停。本地统计与 GitHub 更新继续。",
+        key: "egress_skipped", label: "自动查询已跳过", summary: egressNotice(failure),
+        action: pending ? "保留上次读数。若仍需更新，系统会尝试提前复查一次出口，无需操作。"
+          : "保留上次额度读数，下一个正常采集周期按需检查出口。这次跳过无需解停。本地统计与 GitHub 更新继续。",
       };
     }
     const detail = failure?.failure || {};
@@ -2502,7 +2565,8 @@
       let nextStep = "核对当前状态";
       if (group.kind === "conflict") nextStep = "到总览核对观测时间和来源";
       else if (group.kind === "pending") nextStep = "后续采集自动继续";
-      else if (failure.query_state === "skipped") nextStep = "下个采集周期自动复查出口";
+      else if (failure.query_state === "skipped") nextStep = pendingEgressCheck(failure)
+        ? "按需提前自动复查出口一次" : "下个正常采集周期按需自动复查出口";
       else if (failure.pause?.scope === "account" && !accountPauseProfile(failure)) nextStep = "先核对账号来源";
       else if (!record.sourceText) nextStep = "展开错误详情，交原机维护者核对";
       else if (group.kind === "error") nextStep = "先核对错误详情，勿直接重试";
@@ -2516,6 +2580,11 @@
           : group.failures.map(f => `${f.account_label || "账号身份未确认"}${f.account_profile ? " · " + f.account_profile : ""}：${f.reason || "未记录错误详情"}`).join("\n\n");
         if (failure.refresh_skip?.checked_at) {
           record.sourceText.textContent += `\n出口检查时间：${failure.refresh_skip.checked_at}（不是额度观测时间）。`;
+        }
+        for (const item of group.failures) {
+          const facts = egressFacts(item);
+          if (facts.length) record.sourceText.textContent += "\n"
+            + (group.failures.length > 1 ? sourceName(item) + " · " : "") + facts.join(" ");
         }
         for (const target of failure.refresh_skip?.targets || []) {
           const country = target.country_code || "地区未知";
@@ -2577,7 +2646,7 @@
         saved.details.appendChild(record.entry);
         continue;
       }
-      const key = JSON.stringify([record.machine, record.kind]);
+      const key = JSON.stringify([record.machine, record.kind, record.automatic.nextStep]);
       if (!batches.has(key)) batches.set(key, []);
       batches.get(key).push(record);
     }
@@ -2661,6 +2730,9 @@
       && !(block?.signed_out_machines || []).includes(account.reading_from);
     const fresh = Number.isFinite(Date.parse(account.updated_at)) && !quotaIsStale(account.updated_at);
     if (sourceHealthy && fresh && hasValue) return null;
+    if (failures.every(item => item.query_state === "skipped" && item.refresh_skip && !item.pause)) {
+      return [...new Set(failures.map(item => (concise ? "" : item.machine + " ") + egressNotice(item)))].join(" · ");
+    }
     const kinds = new Set(failures.map(({ reason, query_state }) => quotaFailureKind(reason, query_state)));
     const state = kinds.has("paused") ? "查询已暂停" : kinds.has("skipped") ? (failures.some(f => f.query_state === "skipped") ? "查询已跳过或停止" : "上次查询未执行")
       : kinds.has("conflict") ? "记录待核对" : kinds.has("busy") ? "查询通道占用" : kinds.has("pending") && !kinds.has("error") ? "待自动续查" : null;
@@ -3543,7 +3615,7 @@
       else if (state === "skipped" && !update.skip_checked_at) {
         if (!recentReading) notice = "上次查询已跳过";
       } else if (state === "skipped" && !(compareQuotaTimes(observedAt, update.skip_checked_at) > 0)) {
-        notice = "出口检查后已跳过";
+        notice = egressNotice(update);
       } else if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(state)
           && !(compareQuotaTimes(observedAt, update.attempted_at) > 0)) notice = "上次查询未完成";
       // Ordinary scheduling belongs in the disclosure. Report actual delays separately.
@@ -3570,7 +3642,8 @@
     if (update.eligible) {
       if (update.query_state === "skipped") {
         const laterReading = compareQuotaTimes(accountObservedAt, update.skip_checked_at) > 0;
-        const outcome = laterReading ? "账号此后已有新读数" : "等待本来源下轮复查";
+        const outcome = laterReading ? "账号此后已有新读数"
+          : pendingEgressCheck(update) ? "待自动复查一次出口" : "等待本来源下轮复查";
         return `上次跳过，${outcome} · ${update.reason || "原因未记录"}`;
       }
       if (["failed", "blocked", "busy", "local_unavailable", "unknown"].includes(update.query_state)) return "在查询范围内，最近采集未取得新读数";
@@ -3641,6 +3714,13 @@
     when.textContent = (observedAt ? formatDate(observedAt) : "未核实读数时间") + " · " + quotaReadingSource(account)
       + (account.reading_from ? " · " + account.reading_from : "");
     details.appendChild(when);
+    for (const check of account.egress_rechecks || []) {
+      const line = document.createElement("span");
+      line.className = "quota-history-note";
+      const checked = check.skip_checked_at ? ["上次跳过的出口检查 " + formatDate(check.skip_checked_at)] : [];
+      line.textContent = [check.machine, ...checked, ...egressFacts(check)].join(" · ");
+      details.appendChild(line);
+    }
     const retry = account.quota_observation?.quota_retry;
     if (retry) {
       const note = document.createElement("span");
@@ -3682,6 +3762,7 @@
         else facts.push("该来源没有已核实的读数时间");
         if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
         if (update.skip_checked_at) facts.push("上次跳过的出口检查 " + formatDate(update.skip_checked_at));
+        facts.push(...egressFacts(update));
         if (peer && status !== COVERED_USE_STATUS) facts.push(`${account.reading_from} 的同账号读数已覆盖，本来源的查询状态单独核对`);
         if (schedule) facts.push(schedule);
         if (update.interval_seconds > 0) facts.push("正常采集间隔 " + (update.interval_seconds % 60

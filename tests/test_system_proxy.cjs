@@ -515,9 +515,13 @@ test('automatic scopes fail closed without admission, on expiry and generation c
   assert.equal((await get(proxy.port, url, auth)).status, 502); assert.equal(received, 1);
   const next = 'auto-' + 'b'.repeat(32);
   assert.equal(await admit(proxy, next), 201);
-  proxy.router.invalidate();
+  proxy.router.invalidate(false, Promise.resolve(), 'dns');
+  proxy.router.invalidate(false, Promise.resolve(), 'private-setting');
   assert.equal((await get(proxy.port, url, automaticAuth(next))).status, 502); assert.equal(received, 1);
-  assert.equal(JSON.parse((await get(proxy.port, '/status', automaticAuth(next))).body).automatic_rejection, 'automatic_route_changed');
+  const status = JSON.parse((await get(proxy.port, '/status', automaticAuth(next))).body);
+  assert.equal(status.automatic_rejection, 'automatic_route_changed');
+  assert.equal(status.network_change, 'dns');
+  assert.equal(JSON.parse((await get(proxy.port, '/status')).body).network_change, 'unknown');
   assert.equal((await get(proxy.port, url)).status, 200); assert.equal(received, 2);
   assert.equal(await admit(proxy, 'auto-' + 'c'.repeat(32), ['DIRECT'], 60, 0), 409);
 });

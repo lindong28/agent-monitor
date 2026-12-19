@@ -8,7 +8,7 @@ from agent_monitor.accounts import codex_accounts
 from agent_monitor.snapshots import generation
 from agent_monitor import hub_config as hub
 from agent_monitor import diagnostics
-from agent_monitor.quota import quota_applicability, quota_settings
+from agent_monitor.quota import egress_recheck, quota_applicability, quota_settings
 from agent_monitor.quota import reset_credits
 from .account_memory import (NUMERIC_FIELDS, identity_id, account_key, parse_observed_at, quota_number, text)
 
@@ -197,7 +197,7 @@ def codex_quota_update(block, machine, evidence):
             and any((pct := quota_number(block.get(key))) is not None and 0 <= pct <= 100
                     for key in ("five_hour_pct", "seven_day_pct"))):
         read_at = evidence.get("observed_at")
-    return {**update, "machine": machine, "profile": profile,
+    return {**update, **egress_recheck.diagnostic(block), "machine": machine, "profile": profile,
             "update_reason": text(policy.get("update_reason")), "eligibility_error": text(policy.get("eligibility_error")),
             "coverage_required_after": text(policy.get("coverage_required_after")),
             "last_used_at": text(policy.get("last_used_at")), "usage_error": text(policy.get("usage_error")),
@@ -423,6 +423,7 @@ class QuotaView:
                     failure_entry = {"machine": current.host, "reason": refresh_error}
                     if isinstance(block, dict):
                         # Identity and outcome do not depend on diagnostic availability.
+                        failure_entry.update(egress_recheck.diagnostic(block))
                         for key in ("account_id", "account_label", "account_profile", "query_state", "refresh_skip"):
                             value = identity_id(block) if key == "account_id" else block.get(key)
                             if value is not None:
@@ -483,6 +484,12 @@ class QuotaView:
                 bucket = buckets[key]
                 if update is not None:
                     bucket["quota_updates"].append(update)
+                elif provider == "claude":
+                    facts = egress_recheck.diagnostic(block)
+                    if facts:
+                        bucket.setdefault("egress_rechecks", []).append(dict(
+                            machine=current.host, query_state=block.get("query_state"),
+                            skip_checked_at=(block.get("refresh_skip") or {}).get("checked_at"), **facts))
                 note = quota_applicability.confirmation(block.get("subscription_confirmation"))
                 if note:
                     bucket["confirmations"].append(note)
@@ -518,6 +525,8 @@ class QuotaView:
                         entry["quota_usage_denied"] = False
                 if bucket["quota_updates"]:
                     entry["quota_updates"] = sorted(bucket["quota_updates"], key=lambda row: (row["machine"], row["profile"] or ""))
+                if bucket.get("egress_rechecks"):
+                    entry["egress_rechecks"] = bucket["egress_rechecks"]
                 if bucket["confirmations"]:
                     entry["subscription_confirmation"] = max(bucket["confirmations"], key=quota_applicability.confirmation_time)
                 if any(failure.get("http_status") == 403 for failure in bucket["failures"] if isinstance(failure, dict)):

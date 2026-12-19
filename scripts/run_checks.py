@@ -16,6 +16,7 @@ QUOTA_TESTS = (
     "test_quota_current_state",
     "test_independent_quota",
     "test_automatic_egress",
+    "test_egress_recheck",
     "test_verify_quota_updates",
     "test_quota_503.RecheckTests.test_due_once_then_save_and_resume",
     "test_quota_503.TransportRecheckTests.test_transport_succeeds_once_at_normal_interval_and_saves",
@@ -27,7 +28,7 @@ QUOTA_TESTS = (
 )
 QUOTA_BROWSER = (
     ("--quota-comparison-only", "balance and reset sorting"),
-    ("--automatic-egress-only", "normal waits, skips, mixed sources and actual exceptions"),
+    ("--automatic-egress-only", "normal waits, early rechecks, mixed sources and diagnostic handoff"),
     ("--peer-coverage-only", "current and expired peer coverage"),
     ("--quota-actions-only", "access restrictions on the overview and account page"),
 )

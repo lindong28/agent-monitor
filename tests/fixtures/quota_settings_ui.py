@@ -100,6 +100,7 @@ def main():
                     daily_cost_30d=[], top_projects_week=[], model_mix_month=[], sync=sync)
     if args.automatic_egress:
         from agent_monitor.network.automatic_egress import Skipped
+        from agent_monitor.quota.quota_view import QuotaView, codex_quota_update
         # Same workspace, distinct members. Keep a failed machine visible next to a current weekly reading.
         now = datetime.now(timezone.utc)
         old = (now - timedelta(days=2)).isoformat()
@@ -123,10 +124,40 @@ def main():
                                                               follow_used=True, coding_tasks=0, query_state='passive')]),
                      sample('later', quota_updates=[dict(skipped, machine='reader', last_used_at=now.isoformat())])])
         stale = (now - timedelta(minutes=118)).isoformat()
-        waiting = dict(skipped, profile='waiting', coding_tasks=1, follow_used=True, observed_at=stale,
-                       attempted_at=stale, skip_checked_at=fresh, reason='本轮出口检查已失效')
-        rows.append(sample('waiting', stale, machines=[machine.name], reading_from=machine.name,
-                           quota_updates=[waiting]))
+        # One revoked batch. Use the real source projection for the four
+        # undispatched members and a completed recheck from an earlier batch.
+        change = Skipped("route_changed", guard_reason="automatic_route_changed", category="dns").before_dispatch()
+        receipt = dict(triggered_at=fresh, eligible_at=(now - timedelta(minutes=9)).isoformat(),
+                       expires_at=(now + timedelta(minutes=50)).isoformat(),
+                       network_change="dns", outcome="pending")
+        claude = dict(account_id="native", account_label="native@example.test", updated_at=stale,
+                      query_state="skipped", signed_out=False, refresh_error=str(change),
+                      refresh_skip=dict(change.details, checked_at=fresh), egress_recheck=receipt,
+                      seven_day_pct=35, seven_day_resets_at=future,
+                      quota_observation=dict(source="active_query", observed_at=stale))
+        source = SimpleNamespace(host=machine.name, meta={"rate_limits": {"claude": claude}})
+        with mock.patch.object(hub_config, "enabled", return_value=False):
+            overview["rate_limits"]["claude"] = QuotaView(None, None).live_from_admission(
+                SimpleNamespace(admitted=[source]))["claude"]
+        affected = []
+        for name in ("waiting", "stopped2", "stopped3", "stopped4"):
+            block = dict(account_id="workspace", account_label=name + "@example.test", account_profile=name,
+                         query_state="skipped", refresh_error=str(change), refresh_attempted_at=stale,
+                         refresh_skip=dict(change.details, checked_at=fresh), egress_recheck=receipt,
+                         quota_update=dict(skipped, profile=name, coding_tasks=1, follow_used=True),
+                         seven_day_pct=35, quota_observation=dict(source="active_query", observed_at=stale))
+            update = codex_quota_update(block, machine.name, block["quota_observation"])
+            rows.append(sample(name, stale, machines=[machine.name], reading_from=machine.name, quota_updates=[update]))
+            affected.append(dict(machine=machine.name, account_id="workspace", account_label=block["account_label"],
+                                 account_profile=name, query_state="skipped", reason=str(change),
+                                 refresh_skip=block["refresh_skip"], egress_recheck=receipt))
+        recovered = dict(skipped, profile="recovered", query_state="succeeded", observed_at=fresh, attempted_at=fresh,
+                         egress_recheck=dict(triggered_at=stale, checked_at=fresh, outcome="admitted",
+                                             network_change="proxy", observed_at=fresh))
+        rows.append(sample("recovered", machines=[machine.name], reading_from=machine.name, quota_updates=[recovered]))
+        rows.append(sample("uncertain", stale, machines=[machine.name], reading_from=machine.name,
+                           quota_updates=[dict(skipped, profile="uncertain", observed_at=stale, skip_checked_at=fresh,
+                                               refresh_skip=dict(change.details, dispatch="unknown"))]))
         used = dict(skipped, machine='reader', profile='used', observed_at=fresh, attempted_at=fresh,
                     query_state='succeeded', update_reason='after_use', usage_pending=True,
                     last_used_at=(now - timedelta(minutes=5)).isoformat(), follow_used=True)
@@ -144,7 +175,7 @@ def main():
             dict(machine=machine.name, account_id='workspace', account_label=name+'@example.test',
                  account_profile=name, query_state='skipped', reason=str(Skipped(reason)),
                  refresh_skip=Skipped(reason).details)
-            for name, reason in (('alpha', 'china'), ('beta', 'unknown'))]
+            for name, reason in (('alpha', 'china'), ('beta', 'unknown'))] + affected
     if args.comparison:
         now = datetime.now(timezone.utc)
         observed = (now - timedelta(minutes=5)).isoformat()

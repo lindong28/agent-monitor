@@ -70,6 +70,12 @@ def native_quota_due(*, root=None, now=None):
 
 
 def quota_due(*, root=None, now=None):
+    from agent_monitor.quota import egress_recheck
+    root = Path(root) if root is not None else ROOT
+    return regular_quota_due(root=root, now=now) or egress_recheck.due(root, now)
+
+
+def regular_quota_due(*, root=None, now=None):
     if native_quota_due(root=root, now=now):
         return True
     from agent_monitor.quota import quota_settings, quota_service

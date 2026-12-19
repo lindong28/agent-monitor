@@ -55,6 +55,7 @@ class DebugSchemaTests(unittest.TestCase):
             return self.plist(self.fields)
 
         self.matches = system_changes._debug_state_checker(self.cf, SimpleNamespace(SCDynamicStoreCopyValue=copy_value), string)
+        self.category = system_changes._network_category(self.cf, string)
 
     def plist(self, value):
         xml = plistlib.dumps(value, fmt=plistlib.FMT_BINARY)
@@ -70,6 +71,19 @@ class DebugSchemaTests(unittest.TestCase):
             return self.matches(None, keys)
         finally:
             self.cf.CFRelease(keys)
+
+    def test_category_never_reads_a_value_or_names_a_service(self):
+        for keys, expected in (([self.key], "mdns_debug"), (["State:/Network/Service/private/DNS"], "dns"),
+                (["Setup:/Network/Global/Proxies"], "proxy"), (["State:/Network/Interface/private/Link"], "link"),
+                (["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"], "address"),
+                ([self.key, "Setup:/Network/Global/DNS"], "mixed"), (["private"], "other"),
+                ([], "unknown"), ([12], "unknown"), (self.key, "unknown")):
+            value = self.plist(keys)
+            try:
+                self.assertEqual(self.category(value), expected)
+            finally:
+                self.cf.CFRelease(value)
+        self.assertEqual(self.reads, 0)
 
     def test_only_exact_complete_batch_reads_single_dictionary(self):
         self.assertTrue(self.check([self.key]))

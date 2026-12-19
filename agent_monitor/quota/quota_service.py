@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_monitor.quota import quota_applicability
+from agent_monitor.quota import egress_recheck, quota_applicability
 from agent_monitor.quota import quota_refresh
 from agent_monitor.network import automatic_egress
 from agent_monitor.contracts.usage import RateLimits
@@ -84,6 +84,36 @@ def gui_rate_limits(*, requester, request_error, blocked_accounts=None, root=Non
         return result
 
 
+def _recheck_current(schedule, root, provider, account, selection, profile=None):
+    """Revalidate under the provider lease after the anonymous probes."""
+    from agent_monitor.quota import quota_settings
+    if provider == "claude":
+        current = accounts.claude_account()
+    else:
+        current = accounts.codex_account(profile.home / "auth.json") if profile else accounts.codex_account()
+        if profile:
+            if not quota_settings.dispatch_selected(profile, selection.get("_records", []), root):
+                return False
+        else:
+            disabled, unavailable = quota_settings.disabled_status(root)
+            if unavailable or (account.account_id, str(account.label).casefold()) in disabled:
+                return False
+    if not current or (current.account_id, current.label) != (account.account_id, account.label):
+        return False
+    cache = read_cache(root / "state/quota_snapshot.json").get(provider) or {}
+    rows = cache.get("managed_accounts") or []
+    if provider == "codex":
+        from agent_monitor.quota import quota_coordination
+        if selection.get("usage_error") or quota_coordination.coverage(
+                root, account.account_id, account.label, last_used_at=selection.get("last_used_at"),
+                coverage_required_after=selection.get("coverage_required_after"), interval_seconds=schedule.interval,
+                local_readings=[cache, *rows]):
+            return False
+    name = profile.account["name"] if profile else None
+    previous = next((row for row in rows if row.get("account_profile") == name), None) if profile else cache
+    return schedule.matches(provider, account, previous, [cache, *rows], profile=name, home=profile.home if profile else None)
+
+
 def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=None,
                 managed_refresh=False, scheduled=False, automatic=False):
     root = Path(root) if root is not None else ROOT
@@ -94,6 +124,13 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     cached = read_cache(cache_path)
     deadline = time.monotonic() + 100
     automatic_batch = automatic_egress.Batch() if automatic else None
+    schedule = None
+    if automatic and refresh and scheduled:
+        from agent_monitor.runtime import hub as runtime_hub
+        schedule = egress_recheck.Collection(root)
+        regular_native = runtime_hub.native_quota_due(root=root)
+        if schedule.claim or schedule.clocks:
+            schedule.only_early = not regular_native and not runtime_hub.regular_quota_due(root=root)
     local_codex_history = cached.get("codex") or {}
     rejected_codex_cache = not links.accepts_cached_quota(local_codex_history)
     if rejected_codex_cache:
@@ -151,6 +188,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         account = accounts.claude_account() if provider == "claude" else accounts.codex_account()
         note = quota_applicability.Store(root / "state").get(provider, account.account_id) if account else None
         if quota_applicability.unavailable(note):
+            if schedule and provider in schedule.clocks:
+                schedule.changed_clocks[provider] = None
             value = passive() or RateLimits(None, None, None, None)
             block = rate_limit_block(value, account)
             previous = cached.get(provider)
@@ -161,7 +200,21 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 block = _with_credential_plan(block, {"credential_plan": account.plan})
             return provider, query_state(provider, account, block)
         from agent_monitor.runtime import hub as runtime_hub
-        due = refresh and (not scheduled or runtime_hub.native_quota_due(root=root))
+        early = False
+        if schedule:
+            due = schedule.native_due(provider, account, regular_native, cached.get(provider) or {})
+            if not due and schedule.claim and account:
+                previous = cached.get(provider) or {}
+                related = [previous, *(previous.get("managed_accounts") or [])]
+                early = schedule.matches(provider, account, previous, related)
+                if early and provider == "codex":
+                    from agent_monitor.quota import quota_settings
+                    disabled, unavailable = quota_settings.disabled_status(root)
+                    early = (not unavailable and (account.account_id, str(account.label).casefold()) not in disabled
+                             and not _discovered_pause(root, account)[0])
+                due = early
+        else:
+            due = refresh and (not scheduled or runtime_hub.native_quota_due(root=root))
         if provider == "codex" and account:
             from agent_monitor import hub_config
             from parsers import native_codex_usage
@@ -215,7 +268,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     # A newer local reading does not make another active query.
                     block["refresh_error"] = previous["refresh_error"]
                     block["refresh_failure"] = previous.get("refresh_failure")
-                    for field in ("query_state", "refresh_skip", "refresh_attempted_at"):
+                    for field in ("query_state", "refresh_skip", "refresh_attempted_at", "egress_recheck"):
                         if field in previous:
                             block[field] = previous[field]
             if block is not None:
@@ -248,6 +301,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 block.update(refresh_error="本轮同服务账号已有失败或结果未知；本机未再次查询。", query_state="blocked", signed_out=False)
                 return provider, query_state(provider, account, block)
             options = {"automatic_batch": automatic_batch} if automatic_batch else {}
+            if early:
+                options["recheck_current"] = lambda: _recheck_current(schedule, root, provider, account, native_policy)
             if provider == "codex" and account and automatic_batch and scheduled:
                 options["scheduled_records"] = []
                 # A configured native home can itself be a registered profile.
@@ -263,13 +318,18 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                                        scheduled_records=codex_activity.observe(profile)["_records"])
                         break
                 from agent_monitor.quota import quota_unavailable
-                recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
-                    accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True)
-                if recovered is not None:
-                    return provider, recovered
+                if not early:
+                    recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
+                        accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True)
+                    if recovered is not None:
+                        return provider, recovered
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
             if provider == "codex" and scheduled and automatic_batch:
                 value = _scheduled_reading(value, None)
+        except quota_refresh.RecheckSuperseded:
+            # The exit was checked but there was no account query. Keep
+            # both original clocks until the next eligible collection.
+            return provider, query_state(provider, account, dict(cached[provider]))
         except quota_refresh.ObservedHold:
             block = rate_limit_block(passive() or RateLimits(None, None, None, None), account)
             block.update(query_state="passive", signed_out=False)
@@ -282,7 +342,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 else:
                     # A newer log reading and the last active-query outcome have
                     # separate clocks, just as on the normal passive export path.
-                    for key in ("query_state", "refresh_error", "refresh_failure", "refresh_skip", "refresh_attempted_at"):
+                    for key in ("query_state", "refresh_error", "refresh_failure", "refresh_skip", "refresh_attempted_at", "egress_recheck"):
                         if key in previous:
                             block[key] = previous[key]
             return provider, query_state(provider, account, block)
@@ -330,6 +390,11 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
         if previous and account and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label) and quota_time(previous, provider) > quota_time(block, provider):
             block = {**previous, **{key: block.get(key) for key in ("refresh_error", "refresh_failure", "signed_out", "query_state", "refresh_attempted_at", "refresh_skip")}}
+        if schedule:
+            schedule.record(block, provider, account, automatic_batch, early)
+            schedule.native_checked(provider, account, regular_native, block)
+        if previous and account and (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label):
+            egress_recheck.preserve_receipt(block, block, previous)
         if provider == "codex" and account:
             block = _with_credential_plan(block, {"credential_plan": account.plan})
         return provider, query_state(provider, account, block)
@@ -374,6 +439,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     managed = managed_codex_rate_limits(
         links, refresh=refresh and managed_enabled, root=root, blocked_accounts=blocked_accounts,
         deadline=deadline, scheduled=scheduled, enrollment=True, automatic_batch=automatic_batch, settings=settings,
+        schedule=schedule,
     )
     if managed:
         native = result.get("codex") or {}
@@ -414,8 +480,13 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             policy.pop("peer_coverage")
             policy.pop("usage_basis", None)
             policy.update(update_reason="native_schedule", eligible=policy["disabled"] is False and not native.get("signed_out"))
+    if schedule:
+        schedule.complete_receipts(result)
     if refresh:
         save_cache(cache_path, result, session_links=links)
+    if schedule:
+        schedule.finish()
+    egress_recheck.reconcile(root, result)
     return result
 
 
@@ -523,7 +594,8 @@ def scheduled_replacement(root, profile, account, pause, records, batch):
                 diagnostics.monitor.record_failure("recovery_receipt", exc)
 
 
-def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, blocked_accounts=None, deadline=None, scheduled=False, enrollment=False, automatic_batch=None, settings=None):
+def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, blocked_accounts=None, deadline=None,
+                              scheduled=False, enrollment=False, automatic_batch=None, settings=None, schedule=None):
     """Read managed profiles, optionally using the shared account quota reader.
 
     Passive log observations remain the default.  Active reads are bounded,
@@ -608,7 +680,13 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             fresh = (datetime.now(timezone.utc) - datetime.fromisoformat(last_attempt)).total_seconds() < hub_config.quota_interval()
         except (ValueError, TypeError):
             fresh = False
-        do_refresh = refresh and enrolled and identity_key not in queried and not (scheduled and fresh)
+        early = bool(schedule and schedule.claim and refresh and fresh and enrolled and same_credential
+                     and identity_key not in queried and not selection.get("eligibility_error") and not selection.get("usage_error")
+                     and schedule.matches("codex", account, cached_block, [*same_account, block],
+                                          profile=profile.account["name"], home=profile.home))
+        do_refresh = refresh and enrolled and identity_key not in queried and (early or not (scheduled and fresh))
+        if schedule and (schedule.held("codex", account) or (schedule.only_early and not early)):
+            do_refresh = False
         peer_coverage = selection.get("peer_coverage") if not refresh else None
         if do_refresh and scheduled and enrollment and automatic_batch and not selection.get('usage_error'):
             from agent_monitor.quota import quota_coordination
@@ -647,7 +725,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             if not block.get("refresh_error"):
                 from agent_monitor.accounts import upstream_controls
                 block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
-            if (refresh and scheduled and enrollment and automatic_batch and enrolled
+            if (refresh and scheduled and enrollment and automatic_batch and enrolled and not (schedule and schedule.only_early)
                     and not projection.get("scope") and identity_key not in queried
                     and quota_settings.dispatch_selected(profile, selection.get('_records', []), root, allow_used=False)
                     and time.monotonic() + quota_refresh.TIMEOUT + 2 <= deadline):
@@ -665,7 +743,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                     if recovered is not None:
                         block = recovered
                         queried[identity_key] = block
-            elif (refresh and scheduled and enrollment and automatic_batch and enrolled
+            elif (refresh and scheduled and enrollment and automatic_batch and enrolled and not (schedule and schedule.only_early)
                     and selection.get("replacement_enabled") and projection.get("scope") == "account"
                     and identity_key not in queried and time.monotonic() + quota_refresh.TIMEOUT + 2 <= deadline):
                 try:
@@ -687,6 +765,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             skipped = None
             try:
                 active = quota_refresh.load_rate_limits("codex", account, codex_home=profile.home, root=root, account_profile=profile.account["name"],
+                    **({"recheck_current": lambda: _recheck_current(schedule, root, "codex", account,
+                        selection, profile)} if early else {}),
                     **({"scheduled_records": selection.get("_records", [])} if automatic_batch and scheduled and enrollment else {}),
                     **({"automatic_batch": automatic_batch} if automatic_batch else {}))
                 current = accounts.codex_account(profile.home / "auth.json")
@@ -697,6 +777,11 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 block = rate_limit_block(active, account)
                 block.update(account_profile=profile.account["name"], signed_out=False,
                             query_state="succeeded", refresh_error=None, refresh_failure=None)
+            except quota_refresh.RecheckSuperseded:
+                # The selected member has a proven unsent skip. Close its
+                # pending receipt at the end without advancing either clock.
+                skipped = cached_block["refresh_skip"]
+                early = False
             except automatic_egress.Skipped as exc:
                 skipped = exc.details
                 block.update(query_state="skipped", refresh_error=str(exc), refresh_failure=None, refresh_pause=None)
@@ -715,6 +800,11 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             block["refresh_skip"] = skipped
             if not skipped:
                 block["refresh_attempted_at"] = attempted
+            if schedule:
+                schedule.record(block, "codex", account, automatic_batch, early,
+                                profile=profile.account["name"], home=profile.home)
+            if same_identity:
+                egress_recheck.preserve_receipt(block, block, cached_block)
             queried[identity_key] = block
             # Preserve each finished attempt even if the outer caller times out.
             save_cache(root / "state/quota_snapshot.json", {"codex": {"managed_accounts": [block]}},
@@ -836,9 +926,20 @@ def save_cache(cache_path, result, *, session_links=None):
                         "refresh_pause": block.get("refresh_pause"),
                         "query_state": block.get("query_state"),
                         "refresh_skip": block.get("refresh_skip"),
+                        "egress_recheck": block.get("egress_recheck"),
                         "refresh_attempted_at": block.get("refresh_attempted_at"),
                         "subscription_confirmation": block.get("subscription_confirmation"),
                     })
+            if (old and block and (old.get("egress_recheck") or block.get("egress_recheck"))
+                    and accounts.quota_identity(provider, old.get("account_id"), old.get("account_label"))
+                    == accounts.quota_identity(provider, block.get("account_id"), block.get("account_label"))):
+                # Another export can finish after a recheck, even when the
+                # balance itself hasn't changed. Keep the newer *check*.
+                current = previous[provider] = dict(previous[provider])
+                if check_timestamp(old) > check_timestamp(block):
+                    copy_check_outcome(current, old)
+                    current["signed_out"] = old.get("signed_out", False)
+                egress_recheck.preserve_receipt(current, block, old)
             if provider == "codex" and block is not None and ("managed_accounts" in block or "managed_accounts" in (old or {})):
                 managed = _merge_managed_accounts(
                     (old or {}).get("managed_accounts"), block.get("managed_accounts")
@@ -900,7 +1001,7 @@ def check_timestamp(block):
 
 def copy_check_outcome(target, source, *, partial=False):
     """A pause and its underlying state belong to the same published check."""
-    for field in ("refresh_attempted_at", "refresh_skip", "refresh_error", "refresh_failure",
+    for field in ("refresh_attempted_at", "refresh_skip", "egress_recheck", "refresh_error", "refresh_failure",
                   "refresh_pause", "query_state", "pre_pause_query"):
         if field in source:
             target[field] = source[field]
@@ -940,6 +1041,7 @@ def _merge_managed_accounts(old_rows, new_rows, *, incoming_metadata=True):
         attempt = row if candidate > current or (candidate == current and incoming_metadata) else previous
         # Legacy or metadata-only records can omit fields of the prior outcome.
         copy_check_outcome(newest, attempt, partial=not (candidate or current))
+        egress_recheck.preserve_receipt(newest, row, previous)
         old_update = previous.get('quota_update') or {}
         update = dict(row['quota_update'] if incoming_metadata and 'quota_update' in row else old_update)
         # Runs inside save_cache's lock too: a newer observation or a stale

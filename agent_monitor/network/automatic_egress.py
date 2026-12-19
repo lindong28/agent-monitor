@@ -15,6 +15,8 @@ from agent_monitor.network import account_egress, network_policy
 # durable files: each target is observed at most once a minute in this process.
 _lock = threading.Lock()
 _cache = None
+PROBE_WINDOW = 60
+CHANGE_CATEGORIES = ("dns", "proxy", "address", "link", "mdns_debug", "other", "mixed", "routing", "settings")
 
 
 # Codes from the local bridge only. Never persist arbitrary diagnostic text.
@@ -27,7 +29,7 @@ _GUARD_MESSAGES = {
 
 
 class Skipped(RuntimeError):
-    def __init__(self, reason, targets=(), *, guard_reason=None):
+    def __init__(self, reason, targets=(), *, guard_reason=None, category=None):
         self.details = {"reason": reason, "checked_at": datetime.now(timezone.utc).isoformat(),
                         "targets": list(targets)}
         message = {
@@ -37,8 +39,16 @@ class Skipped(RuntimeError):
         }[reason]
         if reason == "route_changed" and isinstance(guard_reason, str) and guard_reason in _GUARD_MESSAGES:
             self.details["guard_reason"] = guard_reason
+            if guard_reason == "automatic_route_changed":
+                self.details["network_change"] = category if category in CHANGE_CATEGORIES else "unknown"
             message = _GUARD_MESSAGES[guard_reason] + "本批剩余自动查询已停止。"
         super().__init__(message)
+
+    def before_dispatch(self):
+        # Batch.skipped is shared even with a sibling whose reader already ran.
+        skip = Skipped(self.details["reason"], guard_reason=self.details.get("guard_reason"))
+        skip.details = dict(self.details, dispatch="not_started")
+        return skip
 
 
 def _observed_probe(host, route):
@@ -74,11 +84,15 @@ def _evidence(route):
                     delay = 0
                 # A failed target's backoff must never extend another target's
                 # successful geography evidence. Successful evidence lasts 60s.
-                ttl = 60 if result.get("country_code") and not result.get("error") else max(60, delay)
+                ttl = PROBE_WINDOW if result.get("country_code") and not result.get("error") else max(PROBE_WINDOW, delay)
                 cached[host] = (time.monotonic() + ttl, result, event)
         readings = [cached[host][1:] for host in account_egress.TARGETS]
         targets = [{key: result.get(key) for key in ("host", "ip", "country_code", "observed_at", "error")}
                    for result, _event in readings]
+        for host, row in zip(account_egress.TARGETS, targets):
+            remaining = math.ceil(cached[host][0] - time.monotonic())
+            if remaining > PROBE_WINDOW:
+                row["retry_after_seconds"] = remaining
         after = network_policy.observations(route)
         origins = {"https://" + host: event["route"]
                    for host, (result, event) in zip(account_egress.TARGETS, readings)
@@ -87,13 +101,21 @@ def _evidence(route):
         reason = ("china" if any(row.get("country_code") == "CN" for row in targets) else
                   "unknown" if not origins or type(after.get("generation")) is not int else
                   "route_changed" if after["generation"] != generation else None)
+        if reason == "route_changed":
+            raise Skipped(reason, _safe_targets(targets), guard_reason="automatic_route_changed",
+                          category=after.get("network_change"))
         return generation, origins, targets, reason
+
+
+def _safe_targets(targets):
+    return [{k: v for k, v in row.items() if k != "ip"} for row in targets]
 
 
 class Batch:
     def __init__(self):
         self.lock = threading.Lock()
         self.env = None
+        self.checked_at = None
         self.skipped = None
         self.targets = []
         self.renewal_env = None
@@ -110,7 +132,7 @@ class Batch:
                 try:
                     route = network_policy.endpoint()
                     generation, origins, targets, reason = _evidence(route)
-                    self.targets = [{k: v for k, v in row.items() if k != "ip"} for row in targets]
+                    self.targets = _safe_targets(targets)
                     if reason:
                         guard_reason = "automatic_route_changed" if reason == "route_changed" else None
                         raise Skipped(reason, self.targets, guard_reason=guard_reason)
@@ -128,11 +150,13 @@ class Batch:
                                                    origins=origins if self.renewal_available else None)
                     with network_policy.using_route(route):
                         self.env = network_policy.child_environment(os.environ, scope=scope)
+                    self.checked_at = datetime.now(timezone.utc).isoformat()
                 except network_policy.NetworkPolicyError:
                     self.skipped = Skipped("unknown", self.targets)
                     raise self.skipped from None
                 except Skipped as exc:
                     self.skipped = exc
+                    self.targets = exc.details["targets"]
                     raise
             self.check()
             return dict(self.env)
@@ -192,7 +216,8 @@ class Batch:
                 raise self.skipped
             rejection = status.get("automatic_rejection")
             if rejection:
-                self.skipped = Skipped("route_changed", self.targets, guard_reason=rejection)
+                self.skipped = Skipped("route_changed", self.targets, guard_reason=rejection,
+                                       category=status.get("network_change"))
                 raise self.skipped
 
 

@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_monitor.accounts import upstream_controls
-from agent_monitor.quota import quota_applicability as evidence, quota_settings
+from agent_monitor.quota import egress_recheck, quota_applicability as evidence, quota_settings
 from parsers.accounts import quota_identity
 
 
@@ -178,10 +178,19 @@ def inspect_account(row, settings, now):
         reason = None
         unknown = True
         cycle = "no selected source"
+    # Independent from 'confirmed': successful admission alone is no evidence
+    # of a newer reading. Keep the existing anonymized binding for each source.
+    checks = []
+    for item in updates:
+        facts = egress_recheck.diagnostic(item)
+        if facts:
+            checks.append(dict(source=source_id(item), skip_checked_at=evidence.timestamp(item.get("skip_checked_at")),
+                               **facts))
     return dict(active=live, managed_interval=cycle, unknown=unknown, required_at=required_use,
                 coverage_after=after, pending=reason,
                 observed_at=observed, source=row.get("reading_from") if observed else None,
                 valid_at_observation=settled_use(row, observed, observed),
+                **({"egress_checks": checks} if checks else {}),
                 issues=issues, sources=sorted(source_id(item) for item in updates))
 
 

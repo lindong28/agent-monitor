@@ -144,6 +144,21 @@ class AutomaticEgressTests(unittest.TestCase):
             gate.Batch().environment()
         self.assertEqual(raised.exception.details['reason'], 'unknown')
 
+    def test_dispatch_evidence_is_local_to_one_reader_and_notification_is_bounded(self):
+        for key, category in (("dns", "dns"), ("private-value", "unknown"), (None, "unknown")):
+            with self.subTest(key=key), self.probe(("US", "US")):
+                self.status = {"generation": 4}
+                batch = gate.Batch()
+                batch.environment()
+                self.status.update(automatic_rejection="automatic_route_changed", network_change=key)
+                with self.assertRaises(gate.Skipped) as after:
+                    batch.check()
+                before = after.exception.before_dispatch()
+                self.assertEqual(before.details["network_change"], category)
+                self.assertEqual(before.details["dispatch"], "not_started")
+                self.assertNotIn("dispatch", batch.skipped.details)
+                self.assertNotIn("private-value", repr(before.details))
+
     def test_retry_after_does_not_extend_successful_region_evidence(self):
         clock = [0]
         countries = ["US", None]
@@ -210,7 +225,17 @@ class AutomaticTransportTests(unittest.TestCase):
         thread = threading.Thread(target=source.serve_forever, daemon=True); thread.start()
         self.addCleanup(source.server_close)
         self.addCleanup(source.shutdown)
-        script = "const {createBridge}=require('./proxy_runtime/bridge.cjs'); const b=createBridge(async()=> 'DIRECT','fixture'); b.server.listen(0,'127.0.0.1',()=>console.log(b.server.address().port)); process.stdin.resume(); process.stdin.on('end',()=>{b.close();}); setTimeout(()=>{b.close();process.exit(2)},20000).unref();"
+        script = """
+        const {createBridge}=require('./proxy_runtime/bridge.cjs');
+        const b=createBridge(async()=> 'DIRECT','fixture');
+        b.server.listen(0,'127.0.0.1',()=>console.log(b.server.address().port));
+        process.stdin.once('data',()=>{
+          b.router.invalidate(false,Promise.resolve(),'dns');
+          console.log(b.router.generation);
+        });
+        process.stdin.on('end',()=>{b.close();});
+        setTimeout(()=>{b.close();process.exit(2)},20000).unref();
+        """
         bridge = subprocess.Popen(['node', '-e', script], cwd=repo, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         def stop():
@@ -252,3 +277,63 @@ class AutomaticTransportTests(unittest.TestCase):
             self.assertFalse(gate.check_renewal_route(original))
             self.assertTrue(gate.check_renewal_route(strict))
             self.assertEqual(len(received), 2)
+
+            # Revoke the actual bridge scope between admission and the first
+            # reader. A later scheduler pass must obtain its own admission.
+            from datetime import datetime, timedelta
+            from types import SimpleNamespace
+            from agent_monitor import hub_config
+            from agent_monitor.quota import quota_settings
+            from agent_monitor.runtime import hub
+            from agent_monitor.snapshots import exporter
+            from parsers import accounts, claude_status, codex, codex_profiles
+
+            class PreviousTick(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) - timedelta(seconds=120)
+
+            admit = network_policy.admit_automatic
+            def revoke(*args, **kwargs):
+                admit(*args, **kwargs)
+                bridge.stdin.write('invalidate\n')
+                bridge.stdin.flush()
+                with selectors.DefaultSelector() as poll:
+                    poll.register(bridge.stdout, selectors.EVENT_READ)
+                    self.assertTrue(poll.select(3), 'bridge invalidation timed out')
+                    self.assertEqual(int(bridge.stdout.readline()), 1)
+
+            def probe(host, route):
+                generation = network_policy.observations(route)['generation']
+                return {'host': host, 'country_code': 'SG'}, {'route': 'DIRECT', 'generation': generation}
+
+            gate._cache = None
+            with (mock.patch.object(gate, '_observed_probe', side_effect=probe) as probes,
+                  mock.patch.object(exporter, 'ROOT', Path(tmp)), mock.patch.object(hub, 'ROOT', Path(tmp)),
+                  mock.patch.object(hub_config, 'configuration', return_value={'quota_interval_seconds': 3600}),
+                  mock.patch.object(accounts, 'claude_account', return_value=Account('fixture')),
+                  mock.patch.object(accounts, 'codex_account', return_value=None),
+                  mock.patch.object(claude_status, 'load_rate_limits', return_value=None),
+                  mock.patch.object(codex, 'load_rate_limits', return_value=None),
+                  mock.patch.object(codex_profiles, 'discover', return_value=[]),
+                  mock.patch.object(codex_profiles, 'session_links',
+                                    return_value=SimpleNamespace(errors=[], accepts_cached_quota=lambda _: True)),
+                  mock.patch.object(quota_settings, 'read', return_value={'accounts': []})):
+                def collect():
+                    return exporter._rate_limits(refresh=True, scheduled=True, automatic=True)['claude']
+                with mock.patch.object(gate, 'datetime', PreviousTick), \
+                        mock.patch.object(network_policy, 'admit_automatic', side_effect=revoke):
+                    stopped = collect()
+                self.assertEqual(stopped['refresh_skip']['dispatch'], 'not_started')
+                self.assertEqual(stopped['egress_recheck']['network_change'], 'dns')
+                self.assertEqual((len(received), probes.call_count), (2, 2))
+                with self.assertRaises(gate.Skipped):
+                    batch.environment()
+                self.assertTrue(hub.quota_due())
+                self.assertFalse(hub.regular_quota_due())
+                updated = collect()
+                self.assertEqual(updated['egress_recheck']['outcome'], 'admitted')
+                self.assertEqual(updated['five_hour_pct'], 12)
+                self.assertEqual((len(received), probes.call_count), (3, 4))
+                self.assertFalse(hub.quota_due())
+                self.assertNotIn('pause', Controls(Path(tmp) / 'state/upstream_controls').read('claude'))

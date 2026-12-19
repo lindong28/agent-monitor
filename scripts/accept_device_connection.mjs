@@ -852,12 +852,35 @@ try {
     assert.equal((await stats()).refreshes,0);
     const waiting=await visible('waiting');
     assert.match(waiting,/读数已超过采集周期/);
-    assert.match(waiting,/出口检查后已跳过/);
+    assert.match(waiting,/网络配置变更，待自动复查.*查看诊断/);
     assert.doesNotMatch(alpha,/读数已超过采集周期/);
-    await click(row('waiting')+' td > a.quota-history-note[href*="quota-source"]', "document.querySelector('#quota-source-details')?.innerText.includes('本轮出口检查已失效')");
+    await click(row('waiting')+' td > a.quota-history-note[href*="quota-source"]', "document.querySelector('#quota-source-details')?.innerText.includes('本机收到网络配置变更通知')");
     const waitingDetails=await read("document.querySelector('#quota-source-details').innerText");
     assert.match(waitingDetails,/有效读数已超过采集周期/);
     assert.match(waitingDetails,/同机查询间隔未到期/);
+    assert.match(waitingDetails,/DNS.*公网出口是否改变尚未核实/);
+    assert.match(waitingDetails,/未发出额度查询.*自动复查一次出口.*无需操作/);
+    await bt('open',url);
+    await until('native reading',()=>read("document.body.innerText.includes('native@example.test')"));
+    const native=row('native')+' .quota-observation-details';
+    await click(native+' > summary',`document.querySelector('${native}').open`);
+    await click(native+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('native@example.test')");
+    const nativeDetails=await read("document.querySelector('#quota-source-details').innerText");
+    assert.match(nativeDetails,/Claude.*DNS.*未发出额度查询.*自动复查一次出口/s);
+    assert.doesNotMatch(nativeDetails,/未核实提前复查的结果/);
+    await bt('open',url);
+    await until('unknown dispatch row',()=>read("document.body.innerText.includes('uncertain@example.test')"));
+    assert.match(await visible('uncertain'),/网络配置变更，本轮未更新/);
+    await click(row('uncertain')+' td > a.quota-history-note[href*="quota-source"]',
+      "document.querySelector('#quota-source-details')?.innerText.includes('无法确认该账号是否已发出查询，不提前重发')");
+    assert.doesNotMatch(await read("document.querySelector('#quota-source-details').innerText"),/待自动复查/);
+    await bt('open',url);
+    await until('recovered reading',()=>read("document.body.innerText.includes('recovered@example.test')"));
+    assert.doesNotMatch(await visible('recovered'),/待自动复查|查看诊断|超过采集周期/);
+    const recovered=row('recovered')+' .quota-observation-details';
+    await click(recovered+' > summary',`document.querySelector('${recovered}').open`);
+    await click(recovered+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('recovered@example.test')");
+    assert.match(await read("document.querySelector('#quota-source-details').innerText"),/代理设置.*出口复查通过.*已取得新额度读数/s);
     await bt('open',url);
     await until('original overview row',()=>read("document.body.innerText.includes('alpha@example.test')"));
     const sourceDetails=row('alpha')+' .quota-observation-details';
@@ -867,7 +890,8 @@ try {
     assert.doesNotMatch(source,/fixture-machine.*跳过/);
     await click(sourceDetails+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('采集详情')");
     assert.match(await read("document.querySelector('#quota-source-details').innerText"),/fixture-machine.*跳过/);
-    const skippedGroup='#quota-diagnostic-table .quota-auto-followup';
+    const skippedGroup='#quota-diagnostic-table .quota-auto-followup:not(:has(> div:nth-of-type(3)))';
+    const earlyGroup='#quota-diagnostic-table .quota-auto-followup:has(> div:nth-of-type(4))';
     await click('#quota-source-details .quota-source-actions button',
       `document.querySelector('${skippedGroup}')?.open && document.activeElement?.classList.contains('quota-event')`);
     assert.match(await read('document.activeElement.innerText'),/alpha@example.test/);
@@ -875,25 +899,37 @@ try {
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
     assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
     await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-diagnostic-table')");
-    await until('automatic skip disclosure',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('出口地区保护')"));
+    await until('automatic skip disclosure',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('检测到中国出口')"));
     await bt('snapshot','-i');
     assert(await read("document.querySelector('#quota-diagnostic-table .quota-failure-details').open"));
     assert.equal(await read(`document.querySelector('${skippedGroup}').open`),false);
-    const compact=await read("document.querySelector('#quota-diagnostic-table').innerText");
+    const compact=await read("Array.from(document.querySelectorAll('#quota-diagnostic-table .quota-auto-followup'),g=>g.innerText).join('\\n')");
     assert.match(compact,/fixture-machine.*2 条.*自动复查出口/);
+    assert.match(compact,/fixture-machine.*4 条.*按需提前自动复查出口一次/);
     assert.doesNotMatch(compact,/@example.test/);
     await click(skippedGroup+' > summary',`document.querySelector('${skippedGroup}').open`);
     for (let index=0; index<2; index++) {
       const selector=`${skippedGroup} > div:nth-of-type(${index+1}) .recovery-source > summary`;
       await click(selector,`document.querySelector('${selector}').parentElement.open`);
     }
-    const text=await read("document.querySelector('#quota-diagnostic-table').innerText");
+    let text=await read("document.querySelector('#quota-diagnostic-table').innerText");
     assert.match(text,/出口地区为中国/); assert.match(text,/无法确认模型服务出口地区/);
     assert.match(text,/出口检查时间/); assert.match(text,/不是额度观测时间/);
     assert.match(text,/下一个正常采集周期/); assert.doesNotMatch(text,/先处理前序机器/);
 
     assert.equal((await stats()).provider_requests,0);
     assert.deepEqual(await read("[...document.querySelectorAll('#quota-diagnostic-table button')].filter(b=>b.checkVisibility()).map(b=>b.innerText)"),['复制采集诊断','复制采集诊断'],'automatic skips allow copying diagnostics without a recovery action');
+    await click(earlyGroup+' > summary',`document.querySelector('${earlyGroup}').open`);
+    const entry=earlyGroup+' > div:nth-of-type(1) .recovery-source';
+    await click(entry+' > summary',`document.querySelector('${entry}').open`);
+    text=await read("document.querySelector('#quota-diagnostic-table').innerText");
+    assert.match(text,/本机收到网络配置变更通知（DNS）.*未发出额度查询.*提前自动复查一次出口/);
+    // Exercise the real handoff even in headless environments without clipboard access.
+    await bt('eval',"Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined})");
+    await click(entry+' > button',`document.activeElement === document.querySelector('${entry} textarea')`);
+    const selected=await read("document.activeElement.value.substring(document.activeElement.selectionStart,document.activeElement.selectionEnd)");
+    assert.match(selected,/fixture-machine.*采集诊断.*@example.test.*出口检查时间.*DNS.*未发出额度查询.*暂无复查结果/s);
+    assert.doesNotMatch(selected,/已取得新额度读数|检测到中国出口/);
     assert.equal(await read("document.querySelector('#quota-diagnostic-table').getBoundingClientRect().left >= document.querySelector('main').getBoundingClientRect().left"),true,'diagnostic prose remains within content');
     await bt('screenshot',path.join(root,'automatic-egress.png'));
     await bt('set','viewport','390','844');
@@ -904,7 +940,7 @@ try {
       await click('#quota-records > summary',"document.querySelector('#quota-records').open");
     }
     const shortcut=await read("document.querySelector('#quota-event-link').innerText");
-    assert.match(shortcut,/展开全部记录.*自动复查 2 条/);
+    assert.match(shortcut,/展开全部记录.*自动复查 7 条/);
     assert.doesNotMatch(shortcut,/全部异常/);
     await click('#quota-event-link',"document.activeElement === document.querySelector('#quota-diagnostics h2')");
     await until('quota heading clear of sticky navigation',()=>read(`(() => {
@@ -927,7 +963,7 @@ try {
       assert.equal((await stats()).refreshes,0);
     }
     fs.writeFileSync(path.join(root,'automatic-egress.txt'),text);
-    console.log('PASS: CN and unknown automatic skips, retained quota and local statistics, next-cycle guidance and independent check time; no provider execution.');
+    console.log('PASS: CN/unknown skips, four pending, uncertain dispatch, confirmed reading and diagnostic handoff with retained statistics. No provider execution.');
   } else if (args['quota-settings-only']) {
     const alphaRow='#quota-accounts tr[data-account-label*="alpha@example.test"]';
     const alphaDetails=alphaRow+' .quota-observation-details';

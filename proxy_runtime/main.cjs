@@ -42,7 +42,7 @@ input.once('line', async line => {
         if (event.op === 'invalidate') {
           // Reject old admissions and close affected sockets before async reload.
           configuration = configuration.then(() => resolver.forceReloadProxyConfig());
-          bridge.router.invalidate(event.debugOnly === true, configuration);
+          bridge.router.invalidate(event.debugOnly === true, configuration, event.category);
         }
       } catch { close(); }
     });

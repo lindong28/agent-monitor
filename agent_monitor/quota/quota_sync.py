@@ -87,17 +87,20 @@ def _merge_query_result(base, incoming, provider, record_at, published_at):
     """Keep a Codex check together even when both paths carry the same old reading."""
     from agent_monitor.quota.quota_service import check_timestamp, copy_check_outcome
     checked, candidate = check_timestamp(base), check_timestamp(incoming)
-    if provider == "codex" and checked and candidate:
+    if (provider == "codex" or base.get("egress_recheck") or incoming.get("egress_recheck")) and checked and candidate:
         # Publication time can break a tie (e.g. a released hold), never replace
         # the actual attempt or a later decision to skip an automatic batch.
         if (checked, published_at) > (candidate, record_at):
             return base.get("refresh_error")
+        from agent_monitor.quota import egress_recheck
+        prior = dict(base)
         copy_check_outcome(base, incoming)
+        egress_recheck.preserve_receipt(base, incoming, prior)
         base["signed_out"] = incoming.get("signed_out", False)
         return incoming.get("refresh_error")
 
     # Older exporters lack comparable check clocks. Preserve explicit failures.
-    for field in ("refresh_failure", "refresh_pause", "refresh_skip", "query_state"):
+    for field in ("refresh_failure", "refresh_pause", "refresh_skip", "egress_recheck", "query_state"):
         if field in incoming:
             base[field] = incoming[field]
     base["signed_out"] = incoming.get("signed_out", False)

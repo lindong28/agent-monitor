@@ -225,13 +225,15 @@ class Router {
       if (entry.confirmation.recovery_action) this.closeConfirmed(socket, reason);
     }
   }
-  invalidate(debugOnly = false, reload = Promise.resolve()) {
+  invalidate(debugOnly = false, reload = Promise.resolve(), category) {
     const previous = this.recoveryRoutes;
     const verify = debugOnly === true && previous !== null && this.recoveryCheck === null
       && ![...this.confirmedSockets.values()].some(({confirmation, target, route, client}) =>
         confirmation.recovery_action && (!client || previous[target.url.origin] !== route.key));
     this.bad.clear(); this.generation++;
     this.generationStarted = this.monotonic();
+    this.lastChange = ['dns', 'proxy', 'address', 'link', 'mdns_debug', 'other', 'mixed', 'routing', 'settings']
+      .includes(category) ? category : 'unknown';
     for (const scope of this.automatic.keys()) this.deny(scope, 'automatic_route_changed');
     if (!verify) this.revokeRecovery('confirmed_generation_changed');
     const paused = [];
@@ -362,6 +364,7 @@ class Router {
   deny(scope, reason) {
     const value = this.automatic.get(scope);
     if (value) {
+      if (!value.rejection && reason === 'automatic_route_changed') value.change = this.lastChange;
       value.rejection ||= reason;
       if (value.child) this.deny(value.child, reason);
       for (const child of value.quotaChildren || []) this.deny(child, reason);
@@ -569,6 +572,8 @@ function createBridge(resolve, token, options) {
         ...(router.recoveryGeneration === null ? {} : {recovery_generation: router.recoveryGeneration}),
         generation_age_seconds: Math.floor((router.monotonic() - router.generationStarted) / 1000),
         coverage: 'recent_connections_only', automatic_rejection: rejection,
+        network_change: rejection === 'automatic_route_changed'
+          ? router.automatic.get(router.transportReaders.get(scope)?.readerOf || scope)?.change : router.lastChange,
         transport_quota_only_observed: evidence && !rejection && !evidence.pending && evidence.connected && !evidence.disqualified,
         quota_connected: router.automatic.get(scope)?.quotaConnected, events})); return;
     }
