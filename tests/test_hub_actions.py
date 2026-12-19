@@ -51,6 +51,8 @@ class HubActionsTests(unittest.TestCase):
     def test_account_list_retains_the_owner_name_through_a_client(self):
         self.value = {"accounts": [], "management_machine": "mon-hub"}
         self.assertEqual(self.request("/api/codex-accounts", "GET"), (200, self.value))
+        self.assertEqual(self.request("/api/codex-accounts/observed", "GET"), (200, self.value))
+        self.assertEqual(self.request("/api/codex-accounts/observed", "POST", {})[0], 405)
 
     def close(self):
         for http in (self.facade, self.owner): http.shutdown(); http.server_close()

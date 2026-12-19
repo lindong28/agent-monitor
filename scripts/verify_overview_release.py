@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Verify two date ranges through a fresh browser on the local Agent Monitor."""
+"""Verify the trend or quota navigation in a private browser on the local Agent Monitor."""
 import argparse
+import hashlib
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -31,7 +32,9 @@ def local_origin(value):
             or url.username is not None or url.password is not None
             or url.path not in ("", "/") or url.query or url.fragment or not url.port):
         raise ValueError("supply a numeric loopback HTTP origin with an explicit port")
-    return f"http://{url.netloc}"
+    # location.origin drops leading zeroes and the default HTTP port.
+    host = "[::1]" if url.hostname == "::1" else url.hostname
+    return f"http://{host}" + (f":{url.port}" if url.port != 80 else "")
 
 
 def report_range(range_name, observed, first_day, last_day):
@@ -73,11 +76,58 @@ def reap_owned(pid, identity):
     raise CheckError("private browser process did not exit")
 
 
-def run_check(url, agent_browser, chrome, root, sockets):
+def quota_renderer():
+    source = (PROJECT / "web/quota.js").read_text()
+    start = source.find("function createQuota(dependencies)")
+    end = source.rfind("});")
+    if start < 0 or end <= start:
+        raise CheckError("cannot identify the installed quota renderer")
+    return hashlib.sha256(source[start:end + 1].encode()).hexdigest()
+
+
+def quota_check(command, read, deadline, renderer):
+    """Select inside the page. Only aggregate results cross the browser boundary."""
+    def step(name, provider=""):
+        budget = min(14000, int((deadline - time.monotonic()) * 1000))
+        if budget <= 0:
+            raise CheckError("quota navigation exceeded the check deadline")
+        result = read(f"window.releaseQuota?.('{name}', '{provider}', {budget})")
+        count = result.get("count") if isinstance(result, dict) else None
+        if type(count) is not int or count < (0 if name == "diagnostics" else 1):
+            reason = result.get("error") if isinstance(result, dict) else None
+            # Never echo page data or addresses, even from a redirected page.
+            if reason not in {"no visible member with machine detail", "observed endpoint unavailable",
+                              "overview member and detail link disagree", "wrong machine detail",
+                              "hidden or inconsistent source facts", "incomplete account directory",
+                              "hidden page", "account card identity or visibility mismatch",
+                              "page attempted a non-reader request", "loaded quota renderer differs from release",
+                              "account count does not match", "page script error", "page request failed",
+                              "missing, hidden or misdirected link", "unexpected quota page"}:
+                reason = "required content did not appear"
+            raise CheckError(f"{provider or 'quota'} {name}: {reason}")
+        if name != "accounts":
+            command("click", "[data-release-link]")
+        return count
+
+    sources = {}
+    for provider in ("claude", "codex"):
+        step("source", provider)
+        sources[provider] = step("detail", provider)
+    step("back")
+    records = step("diagnostics")
+    cards = step("accounts")
+    return {"status": "passed", "mode": "observed", "member_details": sources,
+            "diagnostic_rows": records, "account_cards": cards, "renderer_sha256": renderer}
+
+
+def run_check(url, agent_browser, chrome, root, sockets, *, quota=False):
     config = root / "config.json"
     config.write_text("{}")
     probe = root / "probe.js"
-    probe.write_text("(" + PROBE.read_text() + ")(" + json.dumps(url) + ");")
+    script = PROBE.with_name("quota_release_probe.js") if quota else PROBE
+    renderer = quota_renderer() if quota else None
+    arguments = [url, renderer] if quota else [url]
+    probe.write_text("(" + script.read_text() + ")(..." + json.dumps(arguments) + ");")
 
     # The public CLI owns the browser when domain restrictions are active.
     # Capture only the process started by this private launcher.
@@ -135,17 +185,31 @@ def run_check(url, agent_browser, chrome, root, sockets):
                 raise CheckError(f"{range_name}: {reason}")
             return result
 
-        command("get", "url")
         try:
+            command("get", "url")
+        finally:
+            # Even an interrupted startup can leave the first of the two processes.
+            capture_error = False
             for path in (browser_pid, pid_file):
-                pid = int(path.read_text().strip())
-                identity = process_identity(pid) if pid > 1 else None
-                if not identity:
-                    raise ValueError("missing process identity")
-                owned.append((pid, identity))
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise CheckError("private browser process identity unavailable") from exc
+                try:
+                    pid = int(path.read_text().strip())
+                    identity = process_identity(pid) if pid > 1 else None
+                    if not identity:
+                        raise ValueError("missing process identity")
+                    owned.append((pid, identity))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    capture_error = True
+            if capture_error and sys.exc_info()[1] is None:
+                raise CheckError("private browser process identity unavailable")
+        if quota:
+            # A static asset runs no dashboard bootstrap. Require the init script
+            # on a clean navigation before giving this browser any live page.
+            command("open", url + "/web/quota.js")
+            if read("window.releaseReadGuard?.()") is not True:
+                raise CheckError("quota read guard unavailable")
         command("open", url + "/?range=7d")
+        if quota:
+            return quota_check(command, read, started + 120, renderer)
         observe("7d")
         ranges = {}
         for selected in ("30d", "7d"):
@@ -185,6 +249,8 @@ def cancel(_signum, _frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", type=local_origin, default="http://127.0.0.1:39001")
+    parser.add_argument("--quota", action="store_true",
+                        help="check both providers’ source paths, diagnostics and account cards using saved data")
     parser.add_argument("--agent-browser", help="public agent-browser executable")
     parser.add_argument("--browser", help="Chrome or Chromium executable")
     args = parser.parse_args()
@@ -200,7 +266,7 @@ def main():
         # Disposable supervisor-owned state, including a fresh profile and socket namespace.
         with tempfile.TemporaryDirectory(prefix="am-overview-") as root, tempfile.TemporaryDirectory(
                 prefix="am-sock-", dir="/tmp") as sockets:
-            result = run_check(args.url, cli, chrome, Path(root), Path(sockets))
+            result = run_check(args.url, cli, chrome, Path(root), Path(sockets), quota=args.quota)
         print(json.dumps(result, separators=(",", ":")))
     except (CheckError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         # Raw tool responses can contain account data. Only expose our own checks.

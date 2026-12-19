@@ -24,6 +24,16 @@ On the machine that serves the reader's local dashboard, run `python3 scripts/ve
 
 The check selects 30 and 7 days, opens the trend table, and compares its token values and recorded dates with each overview response and the GMT+8 calendar window. A sparse installation can have fewer rows than days. An empty trend supplies no data for this acceptance. A successful run emits one JSON line on stdout with `status` equal to `passed` and the row count and first/last recorded dates for both ranges. A failure returns nonzero. This checks reading the deployed dashboard. Collection, provider availability and the deployed revision have separate checks.
 
+For a quota release, use the same launcher with the optional reader check.
+
+```sh
+python3 scripts/verify_overview_release.py --quota --url http://127.0.0.1:39001
+```
+
+Run from the release checkout with access to the existing local account management page. In a private browser the check loads the installed quota renderer, opens a visible Claude member and a Codex member, matches each machine detail to that member, returns to **自动刷新与诊断**, and compares **账号管理** cards and their labels to the response. The result reports counts and the loaded renderer function digest. Zero diagnostic rows require a visible empty result and no recorded failures. Missing members, ambiguous or unsettled profiles, empty account cards and hidden or incorrect details cannot establish a pass.
+
+This mode reads existing data. It directs the pages' overview, collection and account list reads to their respective `/observed` paths and recovery reads to the existing incident endpoint. The same Hub and account read permissions apply. Old installations with no such path must be updated first. The check cannot establish whether ordinary reads persist state, an upstream is reachable or a particular automatic recheck ran. For the latter, follow the [member incident procedure](#check-a-codex-quota-incident-by-member) when the event occurs naturally.
+
 ## Network diagnostic findings
 
 The `/network` page and `agent-monitor network` report describe the server machine's latest diagnostic observation, not a historical range, the browser device's IP or provider-account availability. A `range=30d` URL parameter does not change this page's data. Read the observation timestamp, cache receipt and missing-observation messages before acting on a risk label.

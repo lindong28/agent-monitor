@@ -99,8 +99,8 @@ def diagnostics_endpoint(_query):
     return diagnostics.monitor.snapshot()
 
 
-def overview(query, *, views):
-    return views.overview.read(query)
+def overview(query, *, views, observed=False):
+    return views.overview.read(query, observed=observed)
 
 
 def _pivot_window(query):
@@ -164,7 +164,7 @@ def sync_status_endpoint(_query):
     return COLLECTION.status()
 
 
-def collection_endpoint(query):
+def collection_endpoint(query, *, observed=False):
     """Read existing collection and quota observations without usage aggregation."""
     with COLLECTION.admission() as admission:
         if _first(query, "scope", "") == "codex-accounts":
@@ -174,7 +174,7 @@ def collection_endpoint(query):
             return {"accounts": codex["codex"]["accounts"]}
         status = COLLECTION.status(admission=admission)
         limits = QUOTA_VIEW.live_from_admission(admission, sync_status=status)
-        QUOTA_VIEW.apply_applicability(limits)
+        QUOTA_VIEW.apply_applicability(limits, persist=not observed)
         return {"sync": status, "rate_limits": limits}
 
 
@@ -304,10 +304,12 @@ ROUTES = {
     "/api/health": health,
     "/api/timezone": timezone_endpoint,
     "/api/overview": overview,
+    "/api/overview/observed": partial(overview, observed=True),
     "/api/pivot": pivot_endpoint,
     "/api/pivot-filters": pivot_filters_endpoint,
     "/api/sync-status": sync_status_endpoint,
     "/api/collection": collection_endpoint,
+    "/api/collection/observed": partial(collection_endpoint, observed=True),
     "/api/cost-diagnostics": cost_diagnostics_endpoint,
     "/api/sessions": sessions_endpoint,
     "/api/diagnostics": diagnostics_endpoint,
@@ -324,7 +326,7 @@ def create_views(*, usage_source=None, network=None):
 
 def create_routes(views):
     routes = dict(ROUTES)
-    for path in ("/api/overview", "/api/sessions", "/api/cost-diagnostics", "/api/network"):
+    for path in ("/api/overview", "/api/overview/observed", "/api/sessions", "/api/cost-diagnostics", "/api/network"):
         routes[path] = partial(routes[path], views=views)
     return routes
 
@@ -562,6 +564,10 @@ class Handler(BaseHTTPRequestHandler):
                 owner = hub.local_machine() or "self"
                 self._send_json({**manager.stored_receipts(owner), "management_machine": owner},
                                 send_body=send_body)
+                return
+            if not post and path == "/api/codex-accounts/observed":
+                self._send_json({**manager.observed(QUOTA_VIEW.action_catalog()),
+                                 "management_machine": hub.local_machine()}, send_body=send_body)
                 return
             if not post and path == "/api/codex-accounts":
                 ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
@@ -1138,7 +1144,7 @@ class Handler(BaseHTTPRequestHandler):
                 diagnostics.monitor.record_failure("admission", exc)
                 self._send_json({"error": f"未取得 {machine.name} 可核验的当前状态。请维护者检查该设备的连接和采集身份，再更新状态。此次读取未发出上游请求。"}, status=503, send_body=send_body)
             return
-        if parsed.path in ("/api/codex-accounts", "/api/codex-accounts/receipts"):
+        if parsed.path in ("/api/codex-accounts", "/api/codex-accounts/receipts", "/api/codex-accounts/observed"):
             self._handle_codex_accounts(parsed.path, send_body=send_body)
             return
         query = parse_qs(parsed.query)

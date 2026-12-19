@@ -33,6 +33,75 @@ selector.onchange = update; update();
 </script>'''.encode()
 
 
+QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
+<main></main><script>
+(async () => {
+  const output = document.querySelector("main");
+  const mode = MODE;
+  const read = async path => (await fetch("/api/" + path)).json();
+  const key = (p, a) => JSON.stringify([p, a.account_id, a.account_label, "known", null]);
+  if (location.pathname === "/") {
+    if (mode === "write") await fetch("/api/refresh", {method:"POST"}).catch(() => {});
+    if (mode === "force") await read("overview?force=1").catch(() => {});
+    if (mode === "hidden") Object.defineProperty(document, "hidden", {value:true});
+    const data = await read("overview");
+    const table = document.createElement("table");
+    table.id = "quota-accounts";
+    for (const provider of ["claude", "codex"]) {
+      const a = data.rate_limits[provider].accounts[0];
+      const row = table.insertRow();
+      Object.assign(row.dataset, {provider, accountId:a.account_id, accountLabel:JSON.stringify(a.account_label)});
+      const name = provider === "claude" ? "Claude" : "Codex";
+      row.insertCell().innerHTML = '<div class="quota-provider-cell"><span class="pill">'
+        + (mode === "provider" ? "Other" : name) + '</span></div>';
+      row.insertCell().innerHTML = '<span class="quota-account-label" ' + (mode === "invisible" ? "hidden" : "")
+        + '>' + (mode === "label" ? "different" : a.account_label) + '</span>';
+      row.insertCell().innerHTML = '<details class="quota-observation-details"><summary>更多</summary>'
+        + '<a class="quota-source-link">查看机器采集详情</a></details>';
+      row.querySelector("details").dataset.observationKey = key(provider, a);
+      const target = key(mode === "other" ? "codex" : provider, a);
+      row.querySelector("a").href = "/collection#quota-source=" + encodeURIComponent(target);
+    }
+    output.innerHTML = '<a data-collection-link href="/collection#quota-diagnostics">诊断</a>';
+    output.append(table);
+    if (mode === "redraw") {
+      const observer = new MutationObserver(() => {
+        if (!table.querySelector("[data-release-link]")) return;
+        observer.disconnect();
+        const copy = table.cloneNode(true);
+        copy.querySelector("[data-release-link]").removeAttribute("data-release-link");
+        copy.querySelectorAll("details").forEach(el => { el.open = false; });
+        table.replaceWith(copy);
+      });
+      observer.observe(table, {attributes:true, subtree:true, attributeFilter:["data-release-link"]});
+    }
+  } else if (location.pathname === "/collection") {
+    const data = await read("collection");
+    const requested = new URLSearchParams(location.hash.slice(1)).get("quota-source");
+    output.innerHTML = '<a id="collection-return" href="/">返回总览</a><a data-nav href="/accounts">账号</a>';
+    if (requested) {
+      const [p, id, label] = JSON.parse(requested);
+      const provider = p === "codex" ? "Codex" : "Claude";
+      const detail = document.createElement("section");
+      detail.id = "quota-source-details";
+      detail.dataset.request = requested;
+      detail.innerHTML = "<h3>" + provider + " · " + label + " · 机器采集详情</h3><p>时间 · 主动查询 · fixture</p>";
+      output.append(detail);
+    } else {
+      output.insertAdjacentHTML("beforeend", '<section id="quota-diagnostics"><table id="quota-diagnostic-table"><tr><td>采集记录</td></tr></table></section>');
+    }
+  } else {
+    const data = await read("codex-accounts");
+    output.innerHTML = '<span id="codex-account-count">1 / 1 启用</span><section id="codex-account-list"></section>';
+    const a = data.accounts[0];
+    if (a) document.querySelector("section").innerHTML = '<article class="codex-account-card" data-id="'
+      + (mode === "wrong" ? "stale" : a.id) + '"><span class="account-name">' + a.email
+      + '<span class="account-flags">状态</span></span><label class="codex-select-account"><input type=checkbox aria-label="选择 ' + a.email + '（workspace）"></label></article>';
+  }
+})();
+</script>'''
+
+
 class RangeTests(unittest.TestCase):
     def test_sparse_window_and_invalid_calendar(self):
         end = date(2026, 11, 27)
@@ -45,11 +114,39 @@ class RangeTests(unittest.TestCase):
 
     def test_only_numeric_loopback_dashboard_origin(self):
         self.assertEqual(verifier.local_origin("http://[::1]:39001/"), "http://[::1]:39001")
+        self.assertEqual(verifier.local_origin("http://127.0.0.1:039001"), "http://127.0.0.1:39001")
+        self.assertEqual(verifier.local_origin("http://[::1]:080"), "http://[::1]")
+        self.assertEqual(verifier.local_origin("http://127.0.0.1:80"), "http://127.0.0.1")
         for invalid in ("http://device:39001", "http://127.0.0.1", "http://127.0.0.1:39001/api/refresh",
                         "http://user@127.0.0.1:39001", "http://127.0.0.1:39001/?force=1"):
             with self.subTest(url=invalid), self.assertRaises(ValueError):
                 verifier.local_origin(invalid)
 
+
+    def test_receipt_uses_digest_checked_by_browser(self):
+        with patch.object(verifier, "quota_renderer", return_value="after-check"):
+            result = verifier.quota_check(lambda *args: None, lambda expr: {"count": 1},
+                                          float(10**11), "loaded")
+        self.assertEqual(result["renderer_sha256"], "loaded")
+
+    def test_do_not_stop_a_reused_pid(self):
+        with patch.object(verifier, "process_identity", return_value=b"other process"), \
+                patch.object(os, "kill") as kill:
+            verifier.reap_owned(4567, b"our process")
+            kill.assert_not_called()
+
+    def test_cancel_during_start_still_accounts_for_the_launcher(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def interrupt(*args, **kwargs):
+                (root / "chrome.pid").write_text("4567")
+                verifier.cancel(None, None)
+            with patch.object(verifier, "process_identity", return_value=b"start chrome"), \
+                    patch.object(subprocess, "run", side_effect=interrupt), \
+                    patch.object(verifier, "reap_owned") as reap, \
+                    self.assertRaisesRegex(verifier.CheckError, "cancelled"):
+                verifier.run_check("http://127.0.0.1:39001", "agent-browser", "chrome", root, root, quota=True)
+            reap.assert_called_once_with(4567, b"start chrome")
 
     def test_invalid_daemon_pid_still_reaps_private_chrome(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -73,8 +170,9 @@ class RangeTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("AGENT_MONITOR_TEST_RELEASE_BROWSER") == "1",
                      "explicit isolated browser acceptance")
 class BrowserTests(unittest.TestCase):
-    def run_dashboard(self, mode):
+    def run_dashboard(self, mode, *, quota=False):
         requests = []
+        ready = threading.Event()
 
         class Fixture(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -87,12 +185,36 @@ class BrowserTests(unittest.TestCase):
             def do_GET(self):
                 requests.append(("GET", self.path))
                 url = urlsplit(self.path)
-                if url.path == "/" and mode == "redirect":
+                if quota and url.path == "/api/overview/observed":
+                    ready.set()
+                if mode == "foreign" and url.path == "/" and self.server is server:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{other.server_port}/")
+                    self.end_headers()
+                    return
+                if quota and url.path in ("/", "/collection", "/accounts"):
+                    body, kind = QUOTA_PAGE.replace("MODE", json.dumps(mode)).encode(), "text/html"
+                elif quota and url.path == "/web/quota.js":
+                    body, kind = (verifier.PROJECT / "web/quota.js").read_bytes(), "text/javascript"
+                elif quota and url.path in ("/api/overview/observed", "/api/collection/observed"):
+                    if mode == "old":
+                        self.send_error(404)
+                        return
+                    row = dict(account_id="workspace", account_label="fixture@example.test",
+                               account_state="known", quota_observation={"source": "active_query"},
+                               reading_from="fixture")
+                    limits = {p: {"accounts": [row]} for p in ("codex", "claude")}
+                    body, kind = json.dumps({"rate_limits": limits}).encode(), "application/json"
+                elif quota and url.path == "/api/codex-accounts/observed":
+                    card = dict(id="fixture", email="fixture@example.test", account_id="workspace")
+                    body = json.dumps({"accounts": [] if mode == "empty" else [card]}).encode()
+                    kind = "application/json"
+                elif url.path == "/" and mode == "redirect":
                     self.send_response(302)
                     self.send_header("Location", "/other?range=7d")
                     self.end_headers()
                     return
-                if url.path in ("/", "/other"):
+                elif url.path in ("/", "/other"):
                     body, kind = PAGE, "text/html"
                     if url.path == "/other":
                         body = body.replace(b"'/?range='", b"'/other?range='")
@@ -121,15 +243,77 @@ class BrowserTests(unittest.TestCase):
             thread.start()
             try:
                 url = f"http://127.0.0.1:{server.server_port}"
-                result = subprocess.run([sys.executable, verifier.__file__, "--url", url],
-                                        capture_output=True, text=True, timeout=145)
+                if mode == "foreign":
+                    other = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+                    foreign = threading.Thread(target=other.serve_forever)
+                    foreign.start()
+                if mode == "redraw":
+                    url = f"http://127.0.0.1:0{server.server_port}"
+                args = [sys.executable, verifier.__file__, "--url", url, *(["--quota"] if quota else [])]
+                if mode == "cancel":
+                    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+                        try:
+                            self.assertTrue(ready.wait(45))
+                            child.terminate()
+                            stdout, stderr = child.communicate(timeout=55)
+                            result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                                child.wait(timeout=5)
+                else:
+                    result = subprocess.run(args, capture_output=True, text=True, timeout=145)
             finally:
+                if mode == "foreign":
+                    other.shutdown()
+                    foreign.join()
+                    other.server_close()
                 server.shutdown()
                 thread.join()
         self.assertFalse(any(method == "POST" for method, _ in requests), requests)
-        if mode != "redirect":
+        if quota:
+            for _, path in requests:
+                self.assertNotIn("force=", path)
+                if path.startswith("/api/"):
+                    self.assertTrue(urlsplit(path).path.endswith("/observed"), path)
+        elif mode != "redirect":
             self.assertTrue(any("range=30d" in path for _, path in requests), result.stderr)
         return result
+
+    def test_quota_reader(self):
+        result = self.run_dashboard("normal", quota=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["member_details"], {"claude": 1, "codex": 1})
+        self.assertEqual(data["account_cards"], 1)
+        self.assertNotIn("fixture@", result.stdout)
+
+    def test_quota_reader_after_table_replacement(self):
+        result = self.run_dashboard("redraw", quota=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["renderer_sha256"], verifier.quota_renderer())
+
+    def test_quota_visible_member_must_match(self):
+        for mode in ("label", "invisible", "provider"):
+            with self.subTest(mode=mode):
+                result = self.run_dashboard(mode, quota=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("disagree", result.stderr)
+
+    def test_quota_reader_handles_interruption(self):
+        result = self.run_dashboard("cancel", quota=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr)["reason"], "verification cancelled")
+
+    def test_quota_reader_rejects_incomplete_or_unsafe_results(self):
+        for mode, why in (("other", "disagree"), ("empty", "incomplete"), ("wrong", "mismatch"),
+                          ("hidden", "hidden"), ("write", "request"), ("force", "request"),
+                          ("old", "unavailable"), ("foreign", "unexpected quota page")):
+            with self.subTest(mode=mode):
+                result = self.run_dashboard(mode, quota=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(why, result.stderr)
+                self.assertNotIn("fixture@", result.stderr)
 
     def test_sparse_success(self):
         result = self.run_dashboard("normal")

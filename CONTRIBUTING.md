@@ -49,6 +49,7 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 | One affected Python test module | `.venv/bin/python -m unittest discover -s tests -p 'test_machine_config.py'` | Replace the pattern with the affected module from the map |
 | Shared models and import boundaries | `.venv/bin/python -m unittest discover -s tests -p 'test_shared_contracts.py'` | Model compatibility, metadata isolation and dependency-light generation imports |
 | Frontend factories and navigation | `node tests/web_modules.cjs && node tests/web_routes.cjs` | Node fixtures using normal module/route interfaces; real browser loading remains separate |
+| Check the quota pages after a release | [Read the deployed dashboard](docs/operations/services.md#read-only-post-release-overview-check) with --quota | Follow one visible member per provider to the source, return to diagnostics and compare the account cards against the saved directory |
 | Read-only Codex incident check | [Compare quota by member](docs/operations/services.md#check-a-codex-quota-incident-by-member) | Check use after exit, known resets and original outstanding members separately from the next interval and source recovery |
 | Acceptance runner's failure/cleanup regression | `node --test scripts/accept_device_connection.test.mjs` | Separate Node test, not included by unittest discovery; uses synthetic browser-tool failures |
 | First-use browser check | [README sample](README.md#try-the-included-sample-without-your-accounts) | Real parser/dashboard with fabricated logs; inspect 1,800 tokens and two records |
@@ -56,6 +57,10 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 | Backend and background measurements | [Isolated benchmark commands](docs/operations/services.md#isolated-backend-investigation) | Synthetic snapshots/history, not production latency or live provider evidence |
 
 ## Quota comparison and notices
+
+Start with the smallest check below that could change the implementation. Run it as soon as the affected path works, before waiting for an expensive suite that would have to be repeated. If only an integration run can expose the issue, start there. For interrupted collection, change one eligibility condition during the last blocking call and count actual dispatches. Follow the saved result into the next ordinary cycle. An unchanged seven-member batch can pass even when a withdrawn selection or a late update from a peer would be ignored. A wording change to the post-use wait needs the notice and its display context. It does not reopen the admission policy.
+
+When handing off, identify the candidate and which results still cover it. Repeat checks affected by later edits and keep the final full suite, review and applicable browser and release checks. See the [reason for the ordering](docs/adr/20261219-b034-quota-release-check.md).
 
 Before publishing a change to quota messages, ordering or merged readings, run the `quota` task from the table. It uses synthetic data and runs the following checks together.
 

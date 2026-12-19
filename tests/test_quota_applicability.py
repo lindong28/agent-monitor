@@ -50,6 +50,33 @@ class QuotaApplicabilityTests(unittest.TestCase):
         server.QUOTA_VIEW.apply_applicability(data)
         return entry
 
+    def test_observed_overview_and_collection_apply_newer_confirmation_without_persisting(self):
+        import contextlib
+        note = dict(state="no_subscription", source="user_confirmed", confirmed_at=self.confirmed)
+        def limits(*args, **kwargs):
+            return {"claude": {"accounts": [self.entry(subscription_confirmation=note)], "refresh_errors": []}}
+        def files():
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob("*") if p.is_file()}
+        view = server.QUOTA_VIEW
+        with mock.patch.object(view, "live_from_admission", side_effect=limits), \
+                mock.patch.object(server.COLLECTION, "admission", side_effect=lambda: contextlib.nullcontext(None)), \
+                mock.patch.object(server.COLLECTION, "status", return_value={}):
+            for prior in (False, True):
+                if prior:
+                    self.store.confirm("claude", self.account.account_id, (self.now - timedelta(days=1)).isoformat())
+                start = files()
+                diagnostic = server.ROUTES["/api/collection/observed"]({})["rate_limits"]
+                for data in (view.observed(None), diagnostic):
+                    account = data["claude"]["accounts"][0]
+                    self.assertEqual(account["quota_status"], "no_subscription")
+                    self.assertEqual(account["subscription_confirmation"]["confirmed_at"], self.confirmed)
+                    self.assertIsNone(account["five_hour_used_pct"])
+                self.assertEqual(files(), start)
+            server.ROUTES["/api/collection"]({})
+            self.assertEqual(self.store.get("claude", self.account.account_id)["confirmed_at"], self.confirmed)
+            self.assertNotEqual(files(), start)
+
+
     def test_confirmed_no_subscription_survives_reload_and_passive_new_reading(self):
         self.store.confirm("claude", self.account.account_id, self.confirmed)
         self.assertIsNotNone(qa.Store(self.root / "state").get("claude", self.account.account_id))

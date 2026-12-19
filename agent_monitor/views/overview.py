@@ -12,13 +12,13 @@ class OverviewView:
         self.rollups = rollups
         self.clock = clock or (lambda: datetime.now().astimezone())
 
-    def read(self, query):
+    def read(self, query, *, observed=False):
         completed_before = self.collection.snapshot()["completed_at"]
-        sync_started = self.collection.request(query)
+        sync_started = False if observed else self.collection.request(query)
         with self.collection.admission() as admission:
             with self.rollups.use_admitted_generations(admission.admitted):
                 return self.render(query, admission, completed_before=completed_before,
-                                   sync_started=sync_started)
+                                   sync_started=sync_started, observed=observed)
 
     def render(self,
         query,
@@ -26,6 +26,7 @@ class OverviewView:
         *,
         completed_before,
         sync_started,
+        observed=False,
     ):
         now = self.clock()
         range_value = first(query, "range", "30d")
@@ -50,8 +51,9 @@ class OverviewView:
             or sync_status["syncing"]
             or sync_status.get("completed_at") != completed_before
         )
+        read_quotas = self.quota_view.observed if observed else self.quota_view.rate_limits
         result = {
-            "rate_limits": self.quota_view.rate_limits(
+            "rate_limits": read_quotas(
                 admission=admission,
                 sync_status=sync_status,
             ),

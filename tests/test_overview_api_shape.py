@@ -73,6 +73,17 @@ class OverviewApiShapeTests(unittest.TestCase):
         self.admission_patcher.start()
         self.addCleanup(self.admission_patcher.stop)
 
+    def test_observed_route_uses_the_admitted_snapshot_without_collection_or_memory_writes(self):
+        views = server.create_views()
+        with mock.patch.object(server.QUOTA_VIEW.memory, "upsert_epoch", side_effect=AssertionError), \
+                mock.patch.object(server.QUOTA_VIEW, "remember", side_effect=AssertionError):
+            result = server.create_routes(views)["/api/overview/observed"]({"sync": ["1"]})
+        self.sync_trigger.assert_not_called()
+        self.assertFalse(server.ACCOUNT_MEMORY.path.exists())
+        self.assertIn("codex", result["rate_limits"])
+        self.assertIn("claude", result["rate_limits"])
+        self.assertIn("tokens_over_time", result)
+
     def test_rate_limits_are_grouped_by_account_under_each_provider(self):
         claude_limits = RateLimits(
             five_hour_pct=12.5,

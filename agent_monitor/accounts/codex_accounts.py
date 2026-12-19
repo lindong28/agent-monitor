@@ -803,11 +803,15 @@ class Manager:
         self.prepare_saved_record(record)
         write_record(directory / "profile.json", record)
 
-    def add(self, email, account_id=None):
+    @staticmethod
+    def _validate_identity(email, account_id):
         if not isinstance(email, str) or len(email) > 254 or email != email.strip() or "@" not in email or any(c.isspace() for c in email):
             raise ActionError("请输入有效的账号邮箱。")
         if account_id is not None and (not isinstance(account_id, str) or not account_id or len(account_id) > 256):
             raise ActionError("工作区标识无效。")
+
+    def add(self, email, account_id=None):
+        self._validate_identity(email, account_id)
         with self.guard:
             private_dir(self.root)
             with lock_file(self.root / ".catalog.lock"):
@@ -850,7 +854,9 @@ class Manager:
 
     def view(self, directory):
         record = self.current_record(directory)
-        job = self.jobs.get(record["id"])
+        return self._account_view(directory, record, self.jobs.get(record["id"]))
+
+    def _account_view(self, directory, record, job):
         if job and job.get("staged_record"):
             record = job["staged_record"]
         operation = record.get("operation")
@@ -888,6 +894,10 @@ class Manager:
 
     def discover(self, entries):
         """Materialize private profiles from metadata, without authorizing or sending."""
+        return self._eligible(entries, self.add)
+
+    @staticmethod
+    def _eligible(entries, resolve):
         ids, unavailable = set(), []
         for entry in entries:
             if entry.get("account_state") != "known":
@@ -896,7 +906,7 @@ class Manager:
             if not account_id:
                 continue
             try:
-                account = self.add(email, account_id)
+                account = resolve(email, account_id)
             except ActionError as exc:
                 if exc.status != 400:
                     raise
@@ -906,24 +916,57 @@ class Manager:
             ids.add(account["id"])
         return ids, unavailable
 
+    def observed(self, entries):
+        """Return cards only when the normal directory needs no repair, discovery or settlement."""
+        with self.guard:
+            state = self.controls.read("codex")
+            if state.get("active") or self.controls._can_reassess("codex", state):
+                raise ActionError("账号操作尚未结算，未更改控制记录。", 409)
+            cards = []
+            for path in sorted(self.root.glob("*/profile.json")):
+                if path.is_symlink() or path.parent.is_symlink():
+                    raise ActionError("无法核对原账号。", 409)
+                record = self._stored_record(path.parent)
+                op = record.get("operation") or {}
+                if (self.directory(record["id"]) != path.parent or self.jobs.get(record["id"])
+                        or op.get("stage") in ACTIVE or op.get("candidate_quota")):
+                    raise ActionError("账号档案或操作状态尚未核实，未更改记录。", 409)
+                cards.append(self._account_view(path.parent, record, None))
+
+            def existing(email, account_id):
+                self._validate_identity(email, account_id)
+                matches = [a for a in cards if a["email"].casefold() == email.casefold()
+                           and a.get("account_id") in (None, account_id)]
+                if len(matches) != 1 or matches[0].get("account_id") != account_id:
+                    raise ActionError("登录目录与现有档案不能一一对应，未创建或修改账号。", 409)
+                return matches[0]
+
+            ids, unavailable = self._eligible(entries, existing)
+            return {**self._cards(cards, ids, time.time(), observed_state=state),
+                    "unavailable_accounts": unavailable}
+
     def list(self, eligible_ids=None):
         with self.guard:
             operator_checked_at = time.time()
             accounts = [self.view(path.parent) for path in sorted(self.root.glob("*/profile.json"))]
-            batch = self.read_batch()
-            if batch:
-                by_id = {account["id"]: account for account in accounts}
-                batch["items"] = [{"profile_id": pid, "operation": self.batch_operation(by_id[pid], batch["id"])}
-                                  for pid in batch.pop("profile_ids")]
-            if eligible_ids is not None:
-                retained = {item["profile_id"] for item in batch["items"]} if batch else set()
-                accounts = [account for account in accounts
-                            if account["id"] in eligible_ids | retained or account["busy"]]
-                for account in accounts:
-                    account["eligible"] = account["id"] in eligible_ids
-            return {"accounts": accounts, "operator_checked_at": operator_checked_at, "message": MESSAGE, "batch": batch,
-                    "quota_batch": self.quota_batch_view(),
-                    "upstream_pause": self.controls.current("codex").get("pause")}
+            return self._cards(accounts, eligible_ids, operator_checked_at)
+
+    def _cards(self, accounts, eligible_ids, operator_checked_at, *, observed_state=None):
+        saved = {account["id"]: account for account in accounts} if observed_state is not None else None
+        batch = self.read_batch()
+        if batch:
+            by_id = {account["id"]: account for account in accounts}
+            batch["items"] = [{"profile_id": pid, "operation": self.batch_operation(by_id[pid], batch["id"])}
+                              for pid in batch.pop("profile_ids")]
+        if eligible_ids is not None:
+            retained = {item["profile_id"] for item in batch["items"]} if batch else set()
+            accounts = [account for account in accounts
+                        if account["id"] in eligible_ids | retained or account["busy"]]
+            for account in accounts:
+                account["eligible"] = account["id"] in eligible_ids
+        return {"accounts": accounts, "operator_checked_at": operator_checked_at, "message": MESSAGE, "batch": batch,
+                "quota_batch": self.quota_batch_view(saved),
+                "upstream_pause": (observed_state if saved is not None else self.controls.current("codex")).get("pause")}
 
     def read_quota_batch(self):
         try:
@@ -933,13 +976,13 @@ class Manager:
         except (OSError, ValueError):
             raise ActionError("配额批次记录无法读取，请检查服务主机状态。", 500) from None
 
-    def quota_batch_view(self):
+    def quota_batch_view(self, saved=None):
         batch = self.read_quota_batch()
         if batch is None:
             return None
         items = []
         for pid in batch.pop("profile_ids"):
-            account = self.view(self.directory(pid))
+            account = self.view(self.directory(pid)) if saved is None else saved[pid]
             op = account.get("quota_batch_result")
             if not op or op.get("quota_batch_id") != batch["id"]:
                 op = None

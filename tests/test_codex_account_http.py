@@ -61,6 +61,44 @@ class AccountHttpTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_observed_cards_use_current_membership_without_materializing_or_reconciling(self):
+        manager = self.manager
+        wanted = manager.add("a@example.test", "alpha")
+        removed = manager.add("b@example.test", "beta")
+        retained = manager.add("c@example.test", "gamma")
+        row = dict(account_state="known", account_id="alpha", account_label="A@example.test")
+        (manager.root / "batch.json").write_text(json.dumps({"id": "batch", "profile_ids": [retained["id"]]}))
+        (manager.root / "quota-batch.json").write_text(json.dumps({"id": "q", "profile_ids": [wanted["id"]]}))
+        def files():
+            return {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in manager.root.parent.rglob("*") if p.is_file()}
+        with mock.patch.object(server.QUOTA_VIEW, "action_catalog", return_value=[row]) as catalog, \
+                mock.patch.object(server.hub_reads, "origin", return_value=None), \
+                mock.patch.object(manager, "add", side_effect=AssertionError), \
+                mock.patch.object(manager, "read", side_effect=AssertionError), \
+                mock.patch.object(manager.controls, "current", side_effect=AssertionError):
+            start = files()
+            self.assertEqual(self.request("/observed", headers={"X-Agent-Monitor": None})[0], 403)
+            status, data = self.request("/observed")
+            self.assertEqual(status, 200)
+            self.assertEqual({a["id"]: a["eligible"] for a in data["accounts"]},
+                             {wanted["id"]: True, retained["id"]: False})
+            self.assertNotIn(removed["id"], json.dumps(data))
+            self.assertEqual(data["quota_batch"]["items"][0]["profile_id"], wanted["id"])
+            for change in (dict(account_id="other"), dict(account_label="another@example.test")):
+                catalog.return_value = [{**row, **change}]
+                self.assertEqual(self.request("/observed")[0], 409)
+            self.assertEqual(files(), start)
+
+            catalog.return_value = [row]
+            directory = manager.directory(wanted["id"])
+            record = manager._stored_record(directory)
+            record["operation"] = {"id": "incomplete", "stage": "sending"}
+            manager.save(directory, record)
+            start = files()
+            self.assertEqual(self.request("/observed")[0], 409)
+            self.assertEqual(files(), start)
+
+
     def test_account_list_identifies_the_installed_management_machine(self):
         for owner in ("mon-hub", None):
             with self.subTest(owner=owner), mock.patch.object(server.hub, "local_machine", return_value=owner), \

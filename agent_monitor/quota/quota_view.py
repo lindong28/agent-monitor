@@ -308,6 +308,13 @@ class QuotaView:
         )
 
 
+    def observed(self, admission, sync_status=None):
+        """Project current observations without updating the identity directory or confirmations."""
+        result = self.live_from_admission(admission, sync_status=sync_status)
+        self.merge_remembered(result)
+        self.apply_applicability(result, sync_status=sync_status, persist=False)
+        return result
+
     def from_admission(self,
         admission, sync_status=None, *, expected_delete_epoch=None
     ):
@@ -667,7 +674,7 @@ class QuotaView:
             )
 
 
-    def apply_applicability(self, rate_limits, sync_status=None):
+    def apply_applicability(self, rate_limits, sync_status=None, *, persist=True):
         """Separate current quota from retained facts after whole-reading selection."""
         codex = rate_limits.get("codex") or {}
         members = [row for row in codex.get("accounts", ()) if row.get("account_state") == "known"
@@ -725,7 +732,14 @@ class QuotaView:
                 # Only the explicit recovery path produces restored_at. A normal
                 # request already in flight when the user confirms cannot retire it.
                 try:
-                    note = applicability_store.adopt("claude", account["account_id"], note)
+                    if persist:
+                        note = applicability_store.adopt("claude", account["account_id"], note)
+                    else:
+                        # Same tie break as Store.adopt: retain the saved confirmation.
+                        key = applicability_store.key("claude", account["account_id"])
+                        current = notes.get(key)
+                        if current and quota_applicability.confirmation_time(current) >= quota_applicability.confirmation_time(note):
+                            note = current
                     notes["claude:" + account["account_id"]] = note
                 except (OSError, ValueError):
                     state_error = True
