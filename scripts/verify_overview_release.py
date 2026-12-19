@@ -93,12 +93,15 @@ def quota_check(command, read, deadline, renderer):
             raise CheckError("quota navigation exceeded the check deadline")
         result = read(f"window.releaseQuota?.('{name}', '{provider}', {budget})")
         count = result.get("count") if isinstance(result, dict) else None
+        if name == "source" and type(count) is int and count == 0 and result.get("history") is True:
+            return 0
         if type(count) is not int or count < (0 if name == "diagnostics" else 1):
             reason = result.get("error") if isinstance(result, dict) else None
             # Never echo page data or addresses, even from a redirected page.
             if reason not in {"no visible member with machine detail", "observed endpoint unavailable",
                               "overview member and detail link disagree", "wrong machine detail",
                               "hidden or inconsistent source facts", "incomplete account directory",
+                              "saved account history does not match",
                               "hidden page", "account card identity or visibility mismatch",
                               "page attempted a non-reader request", "loaded quota renderer differs from release",
                               "account count does not match", "page script error", "page request failed",
@@ -110,14 +113,20 @@ def quota_check(command, read, deadline, renderer):
         return count
 
     sources = {}
+    history = []
     for provider in ("claude", "codex"):
-        step("source", provider)
-        sources[provider] = step("detail", provider)
+        if step("source", provider):
+            sources[provider] = step("detail", provider)
+        else:
+            history.append(provider)
+            sources[provider] = 0
+    if not any(sources.values()):
+        raise CheckError("no current machine detail to verify")
     step("back")
     records = step("diagnostics")
     cards = step("accounts")
     return {"status": "passed", "mode": "observed", "member_details": sources,
-            "diagnostic_rows": records, "account_cards": cards, "renderer_sha256": renderer}
+            "history_only": history, "diagnostic_rows": records, "account_cards": cards, "renderer_sha256": renderer}
 
 
 def run_check(url, agent_browser, chrome, root, sockets, *, quota=False):
@@ -250,7 +259,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", type=local_origin, default="http://127.0.0.1:39001")
     parser.add_argument("--quota", action="store_true",
-                        help="check both providers’ source paths, diagnostics and account cards using saved data")
+                        help="check current machine details, history-only providers, diagnostics and account cards")
     parser.add_argument("--agent-browser", help="public agent-browser executable")
     parser.add_argument("--browser", help="Chrome or Chromium executable")
     args = parser.parse_args()

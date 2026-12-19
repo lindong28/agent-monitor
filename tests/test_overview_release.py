@@ -33,7 +33,10 @@ selector.onchange = update; update();
 </script>'''.encode()
 
 
+# Keep the source target a block like web/styles.css. An inline label wrapped
+# around a line break can put the click point outside either part of the link.
 QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
+<style>.quota-history-note {display: block}</style>
 <main></main><script>
 (async () => {
   const output = document.querySelector("main");
@@ -47,8 +50,13 @@ QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
     const data = await read("overview");
     const table = document.createElement("table");
     table.id = "quota-accounts";
+    const history = [];
     for (const provider of ["claude", "codex"]) {
       const a = data.rate_limits[provider].accounts[0];
+      if (a.presence === "remembered" || a.operator_disabled) {
+        history.push({provider, account:a});
+        continue;
+      }
       const row = table.insertRow();
       Object.assign(row.dataset, {provider, accountId:a.account_id, accountLabel:JSON.stringify(a.account_label)});
       const name = provider === "claude" ? "Claude" : "Codex";
@@ -57,13 +65,39 @@ QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
       row.insertCell().innerHTML = '<span class="quota-account-label" ' + (mode === "invisible" ? "hidden" : "")
         + '>' + (mode === "label" ? "different" : a.account_label) + '</span>';
       row.insertCell().innerHTML = '<details class="quota-observation-details"><summary>更多</summary>'
-        + '<a class="quota-source-link">查看机器采集详情</a></details>';
+        + '<a class="quota-history-note quota-source-link">查看机器采集详情</a></details>';
       row.querySelector("details").dataset.observationKey = key(provider, a);
       const target = key(mode === "other" ? "codex" : provider, a);
       row.querySelector("a").href = "/collection#quota-source=" + encodeURIComponent(target);
     }
     output.innerHTML = '<a data-collection-link href="/collection#quota-diagnostics">诊断</a>';
     output.append(table);
+    const ui = window.AgentMonitor = window.AgentMonitorModules.quota({
+      platform:{window,document}, qs:s=>document.querySelector(s), formatDate:t=>t,
+      collectionUrl:hash=>"/collection"+hash, updateSyncOverviewLink:()=>{}
+    });
+    const profiles = read("codex-accounts");
+    if (mode !== "late-action") ui.updateCodexQuotaReadings((await profiles).accounts);
+    if (history.length) {
+      for (const entry of history) entry.provider = ui.QUOTA_PROVIDERS.find(p=>p.key === entry.provider);
+      ui.appendRememberedAccounts(table, history, false);
+      const first = table.querySelector("#quota-past-accounts .quota-observation-details span");
+      if (mode === "wrong-kind") first.textContent = first.textContent.replace("状态栏", "主动查询");
+      if (mode === "no-kind") first.textContent = "未取得观测时间";
+      if (mode === "late-action") {
+        const saved = await profiles;
+        // Show the old history before the page consumes the account response.
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        ui.updateCodexQuotaReadings(saved.accounts);
+        table.querySelector(".quota-past-summary").remove();
+        table.querySelector("#quota-past-accounts").remove();
+        ui.appendRememberedAccounts(table, history, false);
+        table.querySelector("#quota-past-accounts .quota-observation-details span").textContent = "错源";
+      }
+      if (mode === "wrong-source")
+        table.querySelector(".quota-observation-details span").textContent = "来源机器：wrong";
+      if (mode === "hidden-history") table.querySelector(".quota-past-toggle").hidden = true;
+    }
     if (mode === "redraw") {
       const observer = new MutationObserver(() => {
         if (!table.querySelector("[data-release-link]")) return;
@@ -204,9 +238,28 @@ class BrowserTests(unittest.TestCase):
                                account_state="known", quota_observation={"source": "active_query"},
                                reading_from="fixture")
                     limits = {p: {"accounts": [row]} for p in ("codex", "claude")}
+                    if mode in ("history", "retained", "wrong-source", "action", "mixed", "hidden-history",
+                                "all-history", "disabled", "expanded-disabled", "wrong-kind", "no-kind", "late-action"):
+                        saved = dict(row, machines=[], presence="remembered",
+                                     reading_from="fixture" if mode in ("retained", "wrong-source", "wrong-kind") else None)
+                        if mode in ("wrong-kind", "no-kind"):
+                            saved["quota_observation"] = {"source": "claude_statusline"}
+                        if mode not in ("action", "late-action", "disabled"):
+                            limits["claude"]["accounts"] = [saved]
+                        if mode in ("action", "late-action", "all-history"):
+                            limits["codex"]["accounts"] = [saved]
+                        if mode in ("disabled", "expanded-disabled"):
+                            limits["codex"]["accounts"] = [dict(row, presence="in_use", machines=["fixture"],
+                                                                 operator_disabled=True)]
+                        if mode == "mixed":
+                            limits["claude"]["accounts"].append(dict(account_state="unknown"))
                     body, kind = json.dumps({"rate_limits": limits}).encode(), "application/json"
                 elif quota and url.path == "/api/codex-accounts/observed":
                     card = dict(id="fixture", email="fixture@example.test", account_id="workspace")
+                    if mode in ("disabled", "expanded-disabled"):
+                        card["disabled"] = True
+                    if mode in ("action", "late-action"):
+                        card["last_quota"] = {"observed_at": "2026-10-08T10:00:00Z"}
                     body = json.dumps({"accounts": [] if mode == "empty" else [card]}).encode()
                     kind = "application/json"
                 elif url.path == "/" and mode == "redirect":
@@ -285,8 +338,39 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         data = json.loads(result.stdout)
         self.assertEqual(data["member_details"], {"claude": 1, "codex": 1})
+        self.assertEqual(data["history_only"], [])
         self.assertEqual(data["account_cards"], 1)
         self.assertNotIn("fixture@", result.stdout)
+
+    def test_history_is_not_a_machine_detail(self):
+        for mode, saved in (("history", "claude"), ("retained", "claude"), ("action", "codex")):
+            with self.subTest(mode=mode):
+                result = self.run_dashboard(mode, quota=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["history_only"], [saved])
+                self.assertEqual(data["member_details"][saved], 0)
+                self.assertEqual(sum(data["member_details"].values()), 1)
+                self.assertEqual(data["account_cards"], 1)
+                self.assertNotIn("fixture", result.stdout)
+
+    def test_history_cannot_cover_a_missing_detail(self):
+        for mode, reason in (("wrong-source", "saved account history"), ("mixed", "no visible member"),
+                             ("hidden-history", "saved account history"), ("all-history", "no current machine"),
+                             ("disabled", "no visible member")):
+            with self.subTest(mode=mode):
+                result = self.run_dashboard(mode, quota=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("fixture", result.stderr)
+                self.assertIn(reason, json.loads(result.stderr)["reason"])
+
+    def test_history_uses_the_displayed_source_after_profile_merge(self):
+        for mode, reason in (("wrong-kind", "saved account history"), ("no-kind", "saved account history"),
+                             ("late-action", "saved account history"), ("expanded-disabled", "no visible member")):
+            with self.subTest(mode=mode):
+                result = self.run_dashboard(mode, quota=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, json.loads(result.stderr)["reason"])
 
     def test_quota_reader_after_table_replacement(self):
         result = self.run_dashboard("redraw", quota=True)

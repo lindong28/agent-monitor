@@ -21,6 +21,25 @@ function installReleaseQuota(origin, expectedFactory) {
   const pages = new Set(['/', '/collection', '/accounts']);
   const data = new Map();
   const send = window.fetch.bind(window);
+  // The overview and account requests run concurrently. Observe the
+  // directory actually consumed by this page, even when the response
+  // arrives well before the renderer applies it.
+  let directory, applied;
+  const watched = new WeakSet();
+  function observeDirectory(ui) {
+    if (ui && !watched.has(ui)) {
+      const update = ui.updateCodexQuotaReadings;
+      ui.updateCodexQuotaReadings = function (accounts, ...args) {
+        const result = update.call(this, accounts, ...args);
+        applied = accounts;
+        return result;
+      };
+      watched.add(ui);
+    }
+    directory = {};
+    return directory;
+  }
+  const ready = () => Array.isArray(applied) && directory?.accounts === applied;
   let preflight = false;
   window.fetch = async (input, options) => {
     const request = new Request(input, options);
@@ -43,11 +62,20 @@ function installReleaseQuota(origin, expectedFactory) {
       url.pathname += '/incident';
       url.searchParams.delete('summary');
     }
+    const merge = path === '/api/codex-accounts' && location.pathname === '/' && !url.searchParams.has('scope')
+      ? observeDirectory(window.AgentMonitor) : null;
     const response = await send(url, {method: 'GET', headers: request.headers,
       credentials: request.credentials, signal: request.signal, cache: 'no-store', redirect: 'error'});
     if (inspect && !url.searchParams.has('scope')) {
       if (!response.ok) fail('observed endpoint unavailable');
-      else data.set(path, await response.clone().json());
+      else if (merge) {
+        const read = response.json.bind(response);
+        response.json = async () => {
+          const value = await read();
+          merge.accounts = value.accounts;
+          return value;
+        };
+      } else data.set(path, await response.clone().json());
     }
     return response;
   };
@@ -73,14 +101,24 @@ function installReleaseQuota(origin, expectedFactory) {
     return {count};
   }
   const providerName = provider => provider === 'codex' ? 'Codex' : 'Claude';
-  function bindSource(row, provider, account, expected, count) {
-    const link = row?.querySelector('.quota-source-link');
+  const matches = (provider, a) => row => row.dataset.provider === provider
+    && a.account_id === row.dataset.accountId && JSON.stringify(a.account_label ?? null) === row.dataset.accountLabel;
+  function memberVisible(row, provider, account) {
     const label = row?.querySelector('.quota-account-label');
     const pill = row?.querySelector('.quota-provider-cell .pill');
-    if (!visible(row) || !visible(label) || label.innerText !== title(account)
-        || !visible(pill) || pill.innerText !== providerName(provider)
+    return visible(row) && visible(label) && label.innerText === title(account)
+      && visible(pill) && pill.innerText === providerName(provider)
+      && row.querySelector('.quota-observation-details')?.dataset.observationKey === key(provider, account);
+  }
+  const current = row => row && !row.closest('#quota-past-accounts') && row.dataset.disabled !== 'true'
+    && row.dataset.presence !== 'remembered';
+  const sourceName = a => a.quota_source === 'account_action' ? '账号操作中的配额查询'
+    : ({codex_session: '会话日志', active_query: '主动查询', claude_statusline: '状态栏'})[a.quota_observation?.source]
+      || '旧记录未注明';
+  function bindSource(row, provider, account, expected, count) {
+    const link = row?.querySelector('.quota-source-link');
+    if (!current(row) || (provider === 'codex' && !ready()) || !memberVisible(row, provider, account)
         || row.querySelectorAll('.quota-source-link').length !== 1
-        || row.querySelector('.quota-observation-details')?.dataset.observationKey !== expected
         || new URLSearchParams(link.hash.slice(1)).get('quota-source') !== expected)
       return failure('overview member and detail link disagree');
     const details = link.closest('details');
@@ -90,16 +128,62 @@ function installReleaseQuota(origin, expectedFactory) {
     }
     return target(link, '/collection', count);
   }
+  function history(provider, members) {
+    const group = select('#quota-past-accounts');
+    const toggle = select('#quota-accounts button[aria-controls="quota-past-accounts"]');
+    const bad = failure('saved account history does not match');
+    if (!group || !visible(toggle) || toggle.disabled) return bad;
+    if (group.hidden) toggle.click();
+    if (!visible(group) || toggle.getAttribute('aria-expanded') !== 'true') return bad;
+    const a = members[0];
+    const found = rows().filter(matches(provider, a));
+    const row = found[0];
+    if (found.length !== 1 || members.filter(other => key(provider, other) === key(provider, a)).length !== 1
+        || !group.contains(row) || row.dataset.presence !== 'remembered' || !memberVisible(row, provider, a)
+        || row.querySelector('.quota-source-link')) return bad;
+    const details = row.querySelector('.quota-observation-details');
+    const summary = details.querySelector('summary');
+    if (!visible(summary)) return bad;
+    if (!details.open) summary.click();
+    const notes = [...details.querySelectorAll(':scope > .quota-history-note')];
+    if (!details.open || !visible(notes[0])
+        || !notes.some(n => visible(n) && n.innerText.startsWith('当前未在已纳入的机器上使用'))) return bad;
+    // A saved account can retain a machine attribution or show a later
+    // account action. Neither turns it into a current machine detail.
+    const display = window.AgentMonitor.quotaDisplayReading({key: provider}, a, members);
+    const exact = notes[0].innerText;
+    const action = display.quota_source === 'account_action';
+    const missing = notes.some(n => visible(n) && n.innerText === '历史保存未保留来源机器');
+    if (missing !== (!action && !a.reading_from)) return bad;
+    if (action) {
+      const profiles = applied?.filter(p => p.account_id === a.account_id
+        && p.email?.toLowerCase() === a.account_label?.toLowerCase());
+      if (provider !== 'codex' || profiles?.length !== 1 || !window.AgentMonitor.latestCodexQuotaReading(profiles[0])
+          || !exact.endsWith('；读数来源：账号操作中的配额查询')) return bad;
+    } else {
+      const origin = a.reading_from ? '；来源机器：' + a.reading_from : '';
+      if (display.unverified_session) {
+        const status = a.quota_observation?.source === 'codex_session'
+          ? '会话日志的账号归属未核实' : '旧记录未注明可核实的账号来源';
+        if (!exact.startsWith(status) || (origin ? !exact.endsWith(origin) : exact.includes('；来源机器：'))) return bad;
+      } else if (!exact.endsWith('；读数来源：' + sourceName(a) + origin)) return bad;
+    }
+    return {count: 0, history: true};
+  }
   async function source(provider) {
     const limits = data.get('/api/overview')?.rate_limits;
-    if (!limits || !rows().length) return;
+    if (!limits || !rows().length || (provider === 'codex' && !ready())) return;
+    const members = limits[provider]?.accounts;
+    if (members?.length && members.every(a => a.account_state === 'known' && a.account_id?.trim()
+        && Object.hasOwn(a, 'reading_from')
+        && a.presence === 'remembered' && Array.isArray(a.machines) && !a.machines.length))
+      return history(provider, members);
     const candidates = rows().filter(row => row.dataset.provider === provider && visible(row)
-      && row.querySelector('.quota-source-link'));
+      && current(row) && row.querySelector('.quota-source-link'));
     const row = candidates.find(r => r.querySelector('.quota-source-link').innerText.includes('查看诊断')) || candidates[0];
     if (!row) return failure('no visible member with machine detail');
-    const matches = a => r => r.dataset.provider === provider && a.account_id === r.dataset.accountId
-      && JSON.stringify(a.account_label ?? null) === r.dataset.accountLabel;
-    const accounts = known(limits, provider).filter(a => matches(a)(row));
+    const accounts = known(limits, provider).filter(a => (a.presence ?? 'in_use') === 'in_use'
+      && matches(provider, a)(row));
     if (accounts.length !== 1) return failure('overview member and detail link disagree');
     const account = accounts[0];
     const expected = key(provider, account);
@@ -107,7 +191,7 @@ function installReleaseQuota(origin, expectedFactory) {
     // Late account or machine data can rebuild the tbody between the read
     // and the native click. Follow only the exact member already selected.
     const bind = () => {
-      const found = rows().filter(matches(account));
+      const found = rows().filter(matches(provider, account));
       return bindSource(found.length === 1 ? found[0] : null, provider, account, expected, candidates.length);
     };
     const watch = new MutationObserver(() => {
@@ -139,9 +223,7 @@ function installReleaseQuota(origin, expectedFactory) {
     const header = panel.querySelector('h3');
     const label = providerName(provider);
     const facts = [...panel.children].filter(el => el.tagName === 'P' && visible(el));
-    const from = {codex_session: '会话日志', active_query: '主动查询', claude_statusline: '状态栏'};
-    const expected = a.quota_source === 'account_action' ? '账号操作中的配额查询'
-      : from[a.quota_observation?.source] || '旧记录未注明';
+    const expected = sourceName(a);
     if (!visible(header) || header.innerText !== [label, title(a), '机器采集详情'].join(' · ')
         || !facts.some(el => el.innerText.includes(' · ' + expected) &&
           (!a.reading_from || el.innerText.endsWith(' · ' + a.reading_from))))
