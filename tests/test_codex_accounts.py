@@ -468,6 +468,27 @@ class AccountActionsTests(unittest.TestCase):
         result = self.run_case("failed_turn")
         self.assertEqual(result["operation"]["message_status"], "failed")
 
+    def test_send_provider_requires_matching_effective_route(self):
+        key = "agent-monitor-http"
+        spec = {"name": "OpenAI", "wire_api": "responses", "requires_openai_auth": True, "base_url": None}
+        config = {"model_provider": key, "chatgpt_base_url": ca.codex_quota.OFFICIAL_BACKEND,
+                  "model_providers": {key: spec}}
+
+        def provider(actual=key, **changes):
+            return ca.send_provider({"config": {**config, **changes}}, actual)
+
+        self.assertEqual(provider(), "openai")
+        self.assertEqual(provider("openai", model_provider="openai"), "openai")
+        self.assertIsNone(provider("openai"))
+        self.assertIsNone(provider("private", model_provider="private", model_providers={"private": spec}))
+        self.assertIsNone(provider(chatgpt_base_url="https://example.test/"))
+        self.assertIsNone(provider(openai_base_url="https://example.test/"))
+        self.assertIsNone(provider(model_providers=None))
+        for change in ({"base_url": "https://example.test/"}, {"requires_openai_auth": False},
+                       {"name": "private"}, {"wire_api": "other"}, {"gateway_oauth": {}}):
+            with self.subTest(change=change):
+                self.assertIsNone(provider(model_providers={key: {**spec, **change}}))
+
     def test_missing_completion_keeps_safe_error_without_claiming_a_failed_turn(self):
         for scenario, evidence in (("notify_stream", "503"), ("disconnect", "进程"),
                                    ("notify_other_thread", "进程"), ("turn_start_error", "内部错误")):
@@ -478,6 +499,8 @@ class AccountActionsTests(unittest.TestCase):
                 self.assertIn("unknown", result["restrictions"])
                 self.assertNotIn("authentication", result["restrictions"])
                 self.assertIn(evidence, op["failure"]["summary"])
+                if scenario in ("notify_stream", "turn_start_error"):
+                    self.assertIn("OpenAI", op["failure"]["summary"])
                 self.assertIn("未确认", op["failure"]["summary"])
                 self.assertNotIn("SECRET_FIXTURE_TOKEN", json.dumps(result))
                 self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls(result)), 1)

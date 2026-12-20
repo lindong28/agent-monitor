@@ -99,12 +99,12 @@ def terminal_evidence(pending, thread_id, turn_id):
         return matched[0]
 
 
-def completed_failure(turn, thread, pending):
+def completed_failure(turn, thread_id, pending, provider):
     status = turn.get("status")
     result = turn_failure(turn.get("error"))
     source = "turn/completed"
     if status == "failed" and result["category"] == "unknown" and not result.get("upstream_code"):
-        matched = terminal_evidence(pending, thread["thread"]["id"], turn["id"])
+        matched = terminal_evidence(pending, thread_id, turn["id"])
         if matched:
             result, source = matched, "error"
     result.update(turn_status=status if status in ("failed", "interrupted") else "unknown", source=source)
@@ -112,7 +112,7 @@ def completed_failure(turn, thread, pending):
         result["summary"] = ("Codex 回合被中断，发送结果未确认。" if status == "interrupted"
                              else "Codex 未返回有效的回合结束状态，发送结果未确认。")
         return result
-    if thread.get("modelProvider") == "openai":
+    if provider == "openai":
         result["provider"] = "openai"
     result["summary"] = describe(result) or "Codex 未完成这次消息，未取得可安全识别的错误原因。"
     return result

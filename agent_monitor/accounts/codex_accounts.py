@@ -250,6 +250,29 @@ def restricted_thread_options(response):
     return options, profile
 
 
+ACCOUNT_PROVIDER = "agent-monitor-http"
+
+
+def send_provider(configuration, selected):
+    """Identify the configured service for diagnostics, never for dispatch."""
+    if not codex_quota.transport_config_ready(configuration, pinned=False):
+        return None
+    config = configuration["config"]
+    if config.get("model_provider") != selected or config.get("openai_base_url") is not None:
+        return None
+    if selected == "openai":
+        return "openai"
+    providers = config.get("model_providers")
+    if selected != ACCOUNT_PROVIDER or not isinstance(providers, dict):
+        return None
+    entry = providers.get(ACCOUNT_PROVIDER)
+    if (isinstance(entry, dict) and entry.get("name") == "OpenAI" and entry.get("wire_api") == "responses"
+            and entry.get("requires_openai_auth") is True
+            and all(entry.get(k) is None for k in ("base_url", "gateway_oauth", "aws", "auth"))):
+        return "openai"
+    return None
+
+
 def verify_restricted_thread(response, profile):
     if (not isinstance(response.get("sandbox"), dict) or response["sandbox"].get("type") != "readOnly"
             or profile and (response.get("activePermissionProfile") or {}).get("id") != profile):
@@ -325,17 +348,18 @@ class Rpc:
         executable = str(shim) if shim.is_file() else shutil.which("codex", path=env["PATH"])
         if not executable:
             raise ActionError("服务所在机器未找到 Codex CLI，请安装后重试。", 503, "missingCli")
+        transport = f"model_providers.{ACCOUNT_PROVIDER}."
         config = {
             "cli_auth_credentials_store": '"file"', "forced_login_method": '"chatgpt"',
-            "model_provider": '"agent-monitor-http"', "web_search": '"disabled"',
+            "model_provider": json.dumps(ACCOUNT_PROVIDER), "web_search": '"disabled"',
             # Built-in provider IDs cannot be overridden. The OpenAI name and
             # first-party auth retain ChatGPT routing; only this child uses HTTP.
-            "model_providers.agent-monitor-http.name": '"OpenAI"',
-            "model_providers.agent-monitor-http.wire_api": '"responses"',
-            "model_providers.agent-monitor-http.requires_openai_auth": "true",
-            "model_providers.agent-monitor-http.supports_websockets": "false",
-            "model_providers.agent-monitor-http.request_max_retries": "0",
-            "model_providers.agent-monitor-http.stream_max_retries": "0",
+            transport + "name": '"OpenAI"',
+            transport + "wire_api": '"responses"',
+            transport + "requires_openai_auth": "true",
+            transport + "supports_websockets": "false",
+            transport + "request_max_retries": "0",
+            transport + "stream_max_retries": "0",
             "features.shell_tool": "false", "features.code_mode": "false",
             "features.respect_system_proxy": "false",
             "features.code_mode_host": "false", "features.multi_agent": "false",
@@ -2425,7 +2449,7 @@ class Manager:
                                  "baseInstructions": "Respond briefly to the user's message.",
                                  "developerInstructions": "This is a connectivity check. Reply with OK."}, deadline)
             verify_restricted_thread(thread, profile)
-            provider = thread.get("modelProvider")
+            provider = send_provider(configuration, thread.get("modelProvider"))
             thread_id = thread["thread"]["id"]
             identifiers = {"thread_id": safe_protocol_id(thread_id)} if safe_protocol_id(thread_id) else {}
             # The pre-send quota check and thread setup can outlive the
@@ -2449,7 +2473,7 @@ class Manager:
                 self.update(directory, record, diagnostics=dict(identifiers))
             completed = rpc.event("turn/completed", lambda p: p.get("threadId") == thread_id and p.get("turn", {}).get("id") == turn_id, deadline)
             if completed["turn"].get("status") != "completed":
-                failure = send_failure.completed_failure(completed["turn"], thread, getattr(rpc, "pending", ()))
+                failure = send_failure.completed_failure(completed["turn"], thread_id, getattr(rpc, "pending", ()), provider)
                 status = "failed" if failure["turn_status"] == "failed" else "unknown"
                 self.update(directory, record, message_status=status, failure=failure)
                 raise ActionError(failure["summary"], 502)
