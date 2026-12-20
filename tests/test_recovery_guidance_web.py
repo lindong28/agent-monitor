@@ -425,8 +425,12 @@ async function render(changes={}, error=false) {
   p=await render({pause:{id:'new-pause'},last_recovery:{ok:false,request:{pause_id:'old-pause',machine:'fixture-host',account_id:'fixture-id'},failure:{upstream_code:'token_revoked',http_status:401}}});
   assert.doesNotMatch(visibleText(p),/上游认证响应需要核对/);
   assert.match(visibleText(p),/Codex 请求已暂停/);
-  p=await render({pause:{...base.pause,source:{action:'send'},failure:{stage:'sending',kind:'rpc_error'}}});
-  assert.match(visibleText(p),/消息发送阶段失败/);
+  p=await render({pause:{...base.pause,source:{action:'send'},failure:{stage:'sending',kind:'rpc_error'}},
+    last_recovery:{ok:true,observed_at:'2025-01-01T00:00:00Z',request:{pause_id:'old-pause',machine:'previous',account_label:'old'}}});
+  assert.match(visibleText(p),/消息发送阶段异常/);
+  assert.match(visibleText(p),/解除本次暂停/);
+  assert.doesNotMatch(visibleText(p),/当次成功|previous|最近检查/);
+  assert.ok(all(p).some(n=>n.tag==='details' && !n.open && n.children[0]?.textContent.includes('历史恢复检查')));
   assert.equal(all(p).find(n=>n.attrs?.['data-recovery-action']==='probe').hidden,true);
   assert.equal(all(p).find(n=>n.attrs?.['data-recovery-action']==='help').hidden,false);
   const failedRecovery = {ok:false,pause_id:'result-pause',

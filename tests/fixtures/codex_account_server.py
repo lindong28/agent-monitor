@@ -8,6 +8,9 @@ import time
 
 home = Path(os.environ["CODEX_HOME"])
 scenario = os.environ.get("FAKE_SCENARIO", "success")
+allow_preflight = scenario.startswith("allowed_")
+if allow_preflight:
+    scenario = scenario.removeprefix("allowed_")
 email = os.environ.get("FAKE_EMAIL", "one@example.com")
 account_id = os.environ.get("FAKE_ACCOUNT", "workspace-one")
 calls = home.parent / "calls.jsonl"
@@ -136,8 +139,8 @@ for line in sys.stdin:
             continue
         result = {"accountId": account_id, "rateLimits": {"secondary": {"windowDurationMins": 10080, "usedPercent": 0,
                   "resetsAt": None if scenario == "no_reset" else 1900000000 + quota_reads}}}
-        if scenario in ("quota_denied", "quota_allowed"):
-            result["ordinaryUsageAllowed"] = scenario == "quota_allowed"
+        if scenario in ("quota_denied", "quota_allowed") or allow_preflight:
+            result["ordinaryUsageAllowed"] = scenario == "quota_allowed" or allow_preflight
         if scenario == "spend_denied":
             result["rateLimits"]["spendControlReached"] = True
         if scenario == "reached_limit":
@@ -158,16 +161,43 @@ for line in sys.stdin:
     elif method == "thread/start":
         assert message["params"]["environments"] == []
         assert message["params"]["ephemeral"] is True
-        result = {"thread": {"id": "11111111-1111-4111-8111-111111111111"}, "sandbox": {"type": "workspaceWrite" if scenario == "unsafe_sandbox" else "readOnly"}}
+        result = {"thread": {"id": "11111111-1111-4111-8111-111111111111"}, "modelProvider": "openai",
+                  "sandbox": {"type": "workspaceWrite" if scenario == "unsafe_sandbox" else "readOnly"}}
         if scenario in ("custom_profile", "wrong_profile"):
             assert message["params"]["permissions"] == "managed-fixture"
             assert "sandbox" not in message["params"]
             result["activePermissionProfile"] = {"id": "other" if scenario == "wrong_profile" else "managed-fixture"}
     elif method == "turn/start":
         assert message["params"]["environments"] == []
+        if scenario == "turn_start_error":
+            emit({"id": message["id"], "error": {"code": -32603, "message":
+                  json.dumps({"error": {"code": "server_error", "detail": "SECRET_FIXTURE_TOKEN"}})}})
+            continue
+        if scenario.startswith("terminal_"):
+            tid = message["params"]["threadId"]
+            emit({"id": message["id"], "result": {"turn": {"id": "1"}}})
+            for thread, turn, retry, info in [
+                (tid, "1", False, {"responseStreamDisconnected": {"httpStatusCode": 503}}
+                 if scenario == "terminal_stream" else "other"),
+                (tid, "2", False, "unauthorized"), ("different", "1", False, "usageLimitExceeded"),
+                (tid, "1", True, "rateLimitExceeded"),
+            ]:
+                emit({"method": "error", "params": {"threadId": thread, "turnId": turn, "willRetry": retry,
+                      "error": {"codexErrorInfo": info, "message": "SECRET_FIXTURE_TOKEN"}}})
+            error = {"message": "SECRET_FIXTURE_TOKEN", "additionalDetails": "SECRET_FIXTURE_TOKEN"}
+            if scenario == "terminal_model":
+                error["codexErrorInfo"] = "modelNotFound"
+            if scenario == "terminal_body":
+                error["additionalDetails"] = json.dumps({"error": {"code": "rate_limit_exceeded",
+                    "message": "SECRET_FIXTURE_TOKEN", "request_id": "SECRET_FIXTURE_TOKEN"}})
+            status = {"terminal_interrupt": "interrupted", "terminal_invalid": "inProgress"}.get(scenario, "failed")
+            emit({"method": "turn/completed", "params": {"threadId": tid,
+                  "turn": {"id": "1", "status": status, "error": error}}})
+            continue
         if scenario.startswith("notify_"):
             info = {"notify_unauthorized": "unauthorized", "notify_usage_limit": "usageLimitExceeded",
                     "notify_http_429": {"responseStreamDisconnected": {"httpStatusCode": 429}},
+                    "notify_stream": {"responseStreamDisconnected": {"httpStatusCode": 503}},
                     "notify_other_thread": "unauthorized"}[scenario]
             emit({"id": message["id"], "result": {"turn": {"id": "1"}}})
             emit({"method": "error", "params": {"threadId": "other-thread" if scenario == "notify_other_thread" else "11111111-1111-4111-8111-111111111111",

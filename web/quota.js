@@ -1133,7 +1133,7 @@
     const reason = String(failure?.reason || "");
     if (detail.stage === "sending") {
       return {key: "sending", label: "消息发送阶段失败", summary: "发送后的配额未读取",
-        action: "在原账号查看发送记录，并将这次失败的诊断交给该机器的维护者。"};
+        action: "请在账号页打开原账号核对结果。若有「解除本次暂停」，可在那里处理。发送结果未知时请勿重发。"};
     }
     if (detail.kind === "account_mismatch" || reason.includes("登录账号已变化")) {
       return {
@@ -1569,7 +1569,7 @@
         "unknown-outcome": ["本次检查结果尚未确认", "先更新状态核对本次检查的结果，暂不再次提交，避免重复检查。"],
         active: ["已有操作正在进行", "等待当前操作结束后更新状态。已有发送结果和账号选择保留，请勿重复提交。"],
         ready: ["当前没有通道暂停", returnToQuotaList ? "回到配额列表核对原账号的读数，需要时可再刷新。" : onContinue ? "可以返回账号操作，核对待完成的查询或发送。已有结果和选择保留，不会自动发起请求。" : "该机器的通道暂停已解除或当前不存在；其他机器和账号的可用性需分别查看。不会自动发送消息。"],
-        "send-failed": ["消息发送阶段失败，通道已暂停", "请在原账号查看该次发送记录。展开排查步骤，可将这次通道暂停交给维护者处理。"],
+        "send-failed": ["消息发送阶段异常，通道已暂停", "请在账号页核对原账号的发送结果。若有「解除本次暂停」，可在那里处理。发送结果未知时请勿重发。"],
         "account-blocked": ["此账号有本地限制，不执行恢复查询", a.blocked_reason || "请在账号卡片核对状态；已停用账号不应作为其他账号继续查询的前置条件。"],
         unreadable: ["暂停记录无法读取", "发送仍暂停。先按排查步骤修复状态记录，再更新状态；不能直接清除暂停。"],
         "account-settled": ["账号配额已复验，机器自动查询仍暂停", `${a.account_label} 的原配额任务已完成。其他账号的自动查询和批量任务仍受 ${value?.machine} 的共享暂停保护。`],
@@ -1599,10 +1599,11 @@
       const postSend = isPostSendPause(pause) && !preSend;
       if (preSend && ["read-error", "failed", "paused"].includes(mode)) {
         const device = value.network_context?.device?.label;
-        title.textContent = "原批次未发送，发送前配额检查失败";
+        title.textContent = value.single_retry_pending ? "单号重试未发送，发送前配额检查失败" : "原批次未发送，发送前配额检查失败";
         guidance.textContent = (device ? `请在原出站设备 ${device} 上重新确认出口。` : "请核对原设备出口。")
           + (quotaPauseRouteNote?.(pause) || "")
-          + "检查只读取这个账号的配额。完成后返回原批次，另行确认发送。";
+          + "检查只读取这个账号的配额。"
+          + (value.single_retry_pending ? "完成后返回账号卡片，另行确认「仅重试此账号」。" : "完成后返回原批次，另行确认发送。");
       }
       if (postSend && ["read-error", "failed", "paused"].includes(mode)) {
         const context = value.network_context;
@@ -1695,6 +1696,9 @@
           : " 该次认证刷新已取得同账号的新凭据，配额读数已保存。";
       }
       if (last && pause?.at && Date.parse(last.observed_at) < pause.at * 1000) result.textContent += " 该检查早于本次暂停，不能证明本次故障已恢复。";
+      if (mode === "send-failed" && last && !lastMatchesPause) {
+        result.textContent = `本次暂停：${when(pause.at ? pause.at * 1000 : null)}。`;
+      }
       if (value && !pause && !last) result.textContent = `状态更新：${when(value.observed_at)}。`;
       if (value && unrecordedRequest) result.textContent = "最近检查：未取得该次结果记录。当前是否暂停以上方状态为准。";
       if (value?.last_recovery_refusal) {
@@ -1763,8 +1767,8 @@
           : "通道暂停标识无法核实，先修复状态记录；不能直接解除保护。",
         "处理后点击“更新状态”，按此卡片显示的下一步继续原配额查询。需要重新登录时，使用卡片提供的官方授权入口。"
       ] : mode === "send-failed" ? [
-        "先在原账号核对消息结果，保留已有的发送前配额读数。重复发送可能再次消耗额度。",
-        "展开技术详情，复制诊断给这台机器的维护者，请其核对原发送记录和出站设备。",
+        "核对原账号、工作区和本次发送结果。只有已确认失败并匹配暂停的账号才能在账号页解除本次暂停。",
+        "解除暂停不会重发。需要时另点「仅重试此账号」，确认设备和出口。没有对应入口时，可复制诊断给维护者核对。",
         sharedResumeCommand ? `维护者确认通道可以恢复后，在 ${host} 运行 ${sharedResumeCommand}，再点“更新状态”查看结果。` : "维护者核实暂停标识后，再决定是否恢复该通道。"
       ] : mode === "local-commit" ? [
         "本次配额复验已有候选结果，但本地核验、保存或正常配额页发布尚未结清，暂停仍保留。",
@@ -1848,8 +1852,9 @@
         details.appendChild(diagnostic);
       }
       if (last) {
-        const diagnostic = recoveryDiagnostics(last, null, "最近一次恢复检查的诊断");
-        diagnostic.open = true;
+        const past = pause && !lastMatchesPause;
+        const diagnostic = recoveryDiagnostics(last, null, past ? "历史恢复检查（与本次暂停分开）" : "最近一次恢复检查的诊断");
+        diagnostic.open = !past;
         details.appendChild(diagnostic);
       }
       if (!last && !pause?.failure) details.appendChild(make("p", "尚无已保存的检查诊断。"));
@@ -2178,7 +2183,8 @@
     }
     if (account.replacement_credential_available || account.credential_recovery) return manual("请核对原账号的新凭据和恢复选项");
     if (value.pause.probe_attempt) return manual("本次复查机会已使用，请核对结果");
-    if (value.send_preflight_pending) return manual("发送前配额检查失败，请在原设备确认出口后检查，再返回原批次续发");
+    if (value.send_preflight_pending) return manual("发送前配额检查失败，请在原设备确认出口后检查，"
+      + (value.single_retry_pending ? "再返回卡片仅重试此账号" : "再返回原批次续发"));
     if (isPostSendPause(value.pause)) return manual("消息已发送，请确认原设备出口后补读配额，定时复查不接续这笔发送");
     if (!policy) return manual("请核对当前状态和复查条件");
     if (!["enabled", "disabled"].includes(policy.grant)) return manual("定时复查授权未核实，请在原机核对");

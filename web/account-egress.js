@@ -14,12 +14,12 @@ export function countryName(code) {
 
 export async function previewEgress(request, targets, signal, payload = {}) {
   if (signal.aborted) return null;
-  const sending = Array.isArray(targets) && ["batch-start", "batch-retry"].includes(payload.approval_action);
+  const sending = Array.isArray(targets) && ["batch-start", "batch-retry", "retry-send"].includes(payload.approval_action);
   const needsApproval = Boolean(payload.approval_action);
   const hasRenewals = payload.approval_action === "quota-settings" && targets?.some(account => account.renewal);
   const followUsed = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-used");
   const followRunning = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-running");
-  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : followUsed || followRunning ? "保存自动查询设置" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
+  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","retry-send":"单号重试","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : followUsed || followRunning ? "保存自动查询设置" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
   const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
   let receipt = null, deadline = null, expiryTimer, retryTimer;
   let retryAt = 0;
@@ -57,7 +57,10 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     dialog.append(node("p", `将为以下 ${targets.length} 个账号各随机抽取并发送一条日常短消息（可能重复）：`));
     const identities = node("ul", undefined, "account-egress-identities");
     for (const account of targets) identities.append(node("li", `${account.email}（${account.account_id}）`));
-    const scope = payload.approval_action === "batch-retry"
+    const scope = payload.approval_action === "retry-send"
+      ? (payload.approval_expected?.unconfirmed_turn ? "原回合未确认成功，可能已消耗额度。" : "")
+        + "仅对这个账号重新检查配额，明确允许后再发一条新消息。原批次仍保留失败记录，不会续发其他账号。"
+      : payload.approval_action === "batch-retry"
       ? "只继续本批未发送的账号；已发送、结果未知或发送失败的账号不会重发。"
       : "这是新一轮，之前已发送的所选账号也会再次发送。";
     dialog.append(identities, node("p", `${scope}发送会使用账号额度，暂停中的账号不会发送；发送不保证固定或重置额度窗口。`, "quota-scope"));

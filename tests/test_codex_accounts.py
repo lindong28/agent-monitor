@@ -457,9 +457,64 @@ class AccountActionsTests(unittest.TestCase):
         self.assertEqual(result["operation"]["message_status"], "unknown")
         self.assertEqual([c.get("method") for c in self.calls(result)].count("turn/start"), 1)
 
+    def test_invalid_error_shapes_cannot_classify_as_account_only(self):
+        for info in ({"unauthorized": {}}, {"usageLimitExceeded": {"httpStatusCode": 503}},
+                     {"responseStreamDisconnected": None}, {"serverOverloaded": {}, "usageLimitExceeded": {}},
+                     "responseStreamDisconnected", ["usageLimitExceeded"]):
+            with self.subTest(info=info):
+                self.assertEqual(ca.send_failure.turn_failure({"codexErrorInfo": info})["category"], "unknown")
+
     def test_failed_turn_is_not_success(self):
         result = self.run_case("failed_turn")
         self.assertEqual(result["operation"]["message_status"], "failed")
+
+    def test_missing_completion_keeps_safe_error_without_claiming_a_failed_turn(self):
+        for scenario, evidence in (("notify_stream", "503"), ("disconnect", "进程"),
+                                   ("notify_other_thread", "进程"), ("turn_start_error", "内部错误")):
+            with self.subTest(scenario=scenario):
+                result = self.run_case(scenario)
+                op = result["operation"]
+                self.assertEqual(op["message_status"], "unknown")
+                self.assertIn("unknown", result["restrictions"])
+                self.assertNotIn("authentication", result["restrictions"])
+                self.assertIn(evidence, op["failure"]["summary"])
+                self.assertIn("未确认", op["failure"]["summary"])
+                self.assertNotIn("SECRET_FIXTURE_TOKEN", json.dumps(result))
+                self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls(result)), 1)
+
+    def test_terminal_send_evidence_stays_with_its_turn_and_out_of_credentials(self):
+        for case, category, text in (("stream", "responseStreamDisconnected", "503"),
+                                     ("model", "modelNotFound", "模型"),
+                                     ("body", "unknown", "限流"),
+                                     ("missing", "unknown", "原因")):
+            with self.subTest(case=case):
+                account = self.run_case("terminal_" + case)
+                op = account["operation"]
+                failure = op["failure"]
+                pause = self.manager.controls.read("codex")["pause"]
+                self.assertEqual(failure["category"], category)
+                self.assertEqual(failure["turn_status"], "failed")
+                self.assertIn(text, failure["summary"])
+                self.assertEqual(pause["source"]["operation_id"], op["id"])
+                self.assertEqual(pause["failure"]["detail"], failure["summary"])
+                self.assertFalse(account.get("restrictions"))
+                self.assertNotIn("SECRET_FIXTURE_TOKEN", json.dumps([pause, account]))
+                self.assertNotIn("rateLimitExceeded", json.dumps(op["diagnostics"]))
+                if case == "stream":
+                    self.assertIn("OpenAI", failure["summary"])
+                    self.assertEqual(failure["source"], "error")
+                    self.assertEqual(pause["failure"]["http_status"], 503)
+                if case == "body":
+                    self.assertEqual(failure["upstream_code"], "rate_limit_exceeded")
+
+    def test_interrupted_or_inconsistent_terminal_is_not_a_confirmed_failure(self):
+        for case in ("interrupt", "invalid"):
+            with self.subTest(case=case):
+                account = self.run_case("terminal_" + case)
+                self.assertEqual(account["operation"]["message_status"], "unknown")
+                self.assertIn("unknown", account["restrictions"])
+                self.assertNotIn("SECRET_FIXTURE_TOKEN", json.dumps(account))
+                self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls(account)), 1)
 
     def test_failed_send_retains_before_without_recovery_or_replay(self):
         for scenario, status in (("failed_turn", "failed"), ("disconnect", "unknown")):

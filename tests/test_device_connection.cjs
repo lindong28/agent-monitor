@@ -98,7 +98,7 @@ function fixture({failReadback = false, blocked = false, statusError = false, ho
         confirmation: 'receipt', checked_host: 'fixture-device',
         targets: [{host: 'chatgpt.com', ip: '192.0.2.1', country_code: 'US', observed_at: 1, retry_after_seconds: 0}],
       };
-      else if (action === 'batch-start' || action === 'batch-retry' || action === 'refresh-selected') data = {};
+      else if (action === 'batch-start' || action === 'batch-retry' || action === 'retry-send' || action === 'refresh-selected') data = {};
       else assert.fail('unexpected action: ' + action);
     }
     return {ok: true, json: async () => data};
@@ -127,7 +127,7 @@ function fixture({failReadback = false, blocked = false, statusError = false, ho
     return dialog;
   }
   function cleanup() {active = false; for (const dispose of cleanups) dispose();}
-  return {node, calls, popups, timers, intervals, listeners, message, select, preview, cleanup,
+  return {node, load: controller.load, calls, popups, timers, intervals, listeners, message, select, preview, cleanup,
     connect: () => node('#codex-device-connect').emit('click'),
     batchStart: () => node('#codex-batch-start').emit('click'),
     retry: () => node('#codex-batch-retry').emit('click'),
@@ -137,6 +137,93 @@ function fixture({failReadback = false, blocked = false, statusError = false, ho
   };
 }
 const account = id => ({id, email: id + '@example.test', account_id: 'workspace-' + id, has_credentials: true});
+
+function elements(root) { return [root, ...root.children.flatMap(elements)]; }
+
+test('a failed turn shows one warning and the server-scoped action on its row', async () => {
+  for (const summary of [null, 'Codex（OpenAI）报告响应流在传输途中断开（HTTP 503）。']) {
+    const op = {id:'failed', stage:'failed', message_status:'failed', failure:{stage:'sending',category:'unknown',summary},
+      detail:'未能完成。可能已消耗额度。', diagnostics:{thread_id:'thread', turn_id:'turn'}};
+    const binding = {id:'a', action:'release-send-pause', operation_id:op.id, batch_id:'b', pause_id:'p'};
+    const f = fixture({accounts:[{...account('a'),operation:op,send_recovery:binding}, account('peer')],
+        batch:{id:'b', items:[{profile_id:'a',operation:op},{profile_id:'peer',operation:{message_status:'not_sent'}}]},
+        upstream_pause:{id:'p',source:{profile_id:'a', operation_id:'failed', action:'send'}}});
+    const children = elements(f.node('#codex-account-list').children[0]);
+    const explanation = children.find(n => n.className?.includes('account-send-guidance'));
+    assert.ok(explanation?.textContent.includes(summary || '原记录缺少具体错误原因'));
+    assert.match(explanation.textContent, /1 个账号尚未发送/);
+    assert.equal(children.filter(n => n.textContent.includes('可能已消耗额度')).length, 1);
+    let confirmation;
+    window.confirm = value => { confirmation = value; return false; };
+    await children.find(n => n.textContent === '解除本次暂停').emit('click');
+    assert.match(confirmation, /共享.*自动查询/s);
+    assert.match(confirmation, /不.*发送/);
+    assert.equal(f.calls.length, 0);
+    f.cleanup();
+  }
+});
+
+test('a partial retry reports the message separately from a missing quota or reset', () => {
+  const initial = {id:'failed',stage:'failed',message_status:'failed',failure:{stage:'sending',category:'unknown'}};
+  for (const quota of ['failed','observed']) {
+    const op = {id:'retry',stage:'partial',message_status:'succeeded',quota_status:quota};
+    const f = fixture({accounts:[{...account('a'),operation:op,send_retry_result:op}],
+      batch:{id:'b',items:[{profile_id:'a',operation:initial}]}});
+    const children = elements(f.node('#codex-account-list').children[0]);
+    assert.ok(!children.some(n=>n.textContent==='重试成功' || n.textContent==='仅重试此账号'));
+    const message = children.find(n=>n.className?.includes('account-send-guidance')).textContent;
+    assert.match(message,quota==='failed' ? /已发送，配额待补读，请勿重发/ : /已发送，未取得重置时间/);
+    f.cleanup();
+  }
+});
+
+test('a shared quota check keeps the retry button disabled until a fresh owner read', async () => {
+  const op = {id:'failed',stage:'failed',message_status:'failed',failure:{stage:'sending',turn_status:'failed'}};
+  const a = {...account('a'),operation:op,send_retry_waiting:true};
+  const f = fixture({accounts:[a],batch:{id:'b',items:[{profile_id:'a',operation:op}]}});
+  await f.load(false);
+  const row = () => elements(f.node('#codex-account-list').children[0]);
+  const send = () => row().find(n=>n.dataset?.readerState==='codex-account:a:send');
+  assert.equal(send()?.textContent,'仅重试此账号');
+  assert.ok(send().disabled);
+  assert.ok(row().some(n=>n.textContent.includes('通道正忙')));
+  assert.ok(f.timers.size);
+  delete a.send_retry_waiting;
+  a.send_recovery = {id:'a',action:'retry-send',operation_id:op.id,batch_id:'b',pause_id:'p',revision:'two'};
+  for (const tick of [...f.timers.values()]) await tick();
+  assert.equal(send()?.textContent,'仅重试此账号');
+  assert.equal(send().disabled,false);
+  const pending = send().emit('click');
+  f.message();
+  await f.preview(true);
+  await pending;
+  assert.deepEqual(f.calls.map(c=>c.action),['network-status','egress-preview','retry-send']);
+  f.cleanup();
+});
+
+test('retry uses the failed account and its own one-use preview, independent of selection', async () => {
+  const op = {id:'failed', stage:'failed', message_status:'failed', failure:{stage:'sending',category:'unknown'}};
+  const binding = {id:'a', action:'retry-send', operation_id:op.id, batch_id:'b', pause_id:'p', revision:'one'};
+  const f = fixture({accounts:[{...account('a'),operation:op,send_recovery:binding}, account('peer')],
+    batch:{id:'b',items:[{profile_id:'a',operation:op},{profile_id:'peer',operation:{message_status:'not_sent'}}]}});
+  f.select(['peer']);
+  const button = elements(f.node('#codex-account-list')).find(n => n.textContent === '仅重试此账号');
+  assert.ok(button && !button.disabled);
+  const pending = button.emit('click');
+  f.message();
+  const dialog = await f.preview(true);
+  assert.ok(elements(dialog).some(n => n.textContent.includes('原批次') && n.textContent.includes('不会')));
+  await pending;
+  assert.deepEqual(f.calls.map(c => c.action), ['network-status','egress-preview','retry-send']);
+  for (const {payload} of f.calls.slice(1)) {
+    assert.equal(payload.approval_action, 'retry-send');
+    assert.deepEqual(payload.approval_expected, binding);
+    assert.deepEqual(payload.profile_ids, ['a']);
+  }
+  assert.equal(f.calls.at(-1).payload.id, 'a');
+  assert.equal(f.calls.at(-1).payload.confirmation, 'receipt');
+  f.cleanup();
+});
 
 test('account management identifies the server handling actions, independent of the browser host', () => {
   for (const management_machine of [undefined, null, 'mon-hub']) {

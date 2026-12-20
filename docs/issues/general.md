@@ -36,7 +36,7 @@ Status: open. Owner: agent-monitor backend maintenance. Priority: review before 
 
 At baseline 82b8219, `http_server.py` forwards optional `pause_id` on `/api/codex-accounts/resume`; `accounts/codex_accounts.py:Manager.resume` calls `Controls.resume`. `tests/test_codex_account_http.py` explicitly expects the shared pause to be cleared without an RPC. The current UI omits that field. Consequently the quota recovery endpoint's valid-reading condition is not a universal invariant over every administrative API.
 
-Follow-up: inventory legitimate resume callers and decide the compatibility policy, then change admission and tests together if required. This is not a new UI regression and this task does not silently remove the existing operator API. No live bypass was executed.
+The [single-test change](../adr/20261220-76d9-send-recovery.md) rejects a different source profile or operation and keeps confirmed failures in a batch or linked test out of the combined action. The account page uses a dedicated release that leaves other restrictions intact. The legacy administrative API still accepts matching older pauses without a source and direct operations outside a batch. Tests in `test_codex_account_http.py`, `test_codex_request_controls.py` and `test_codex_batches.py` cover the compatibility boundary. The open follow-up is to decide whether to retire combined acknowledgement for older clients. No live bypass was executed.
 
 ## ISSUE-DIAGNOSTICS-20261028-b731 — Post-send quota failure loses detailed cause
 

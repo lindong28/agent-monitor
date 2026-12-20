@@ -283,6 +283,40 @@ def inspect(overview, machines, baseline=None, checkpoints=()):
                 outstanding=sorted(outstanding), unassigned=sorted(unassigned))
 
 
+def single_send_progress(previous, current, by_member):
+    """Keep a separate result for a new test of the original failed member."""
+    old = previous["origin"]
+    member = old.get("member")
+    row = by_member.get(member) or {}
+    proof = row.get("send_recovery") or {}
+    operation = old.get("operation")
+    original = dict(member=member, operation=operation, pause=previous["pause"], batch=previous["batch"])
+    result = {**original, "state": "unverified"}
+    if (not all(original.values()) or previous["management_machine"] != current["management_machine"]
+            or previous["batch"] != current["batch"] or previous["operation"] != operation
+            or old.get("stage") != "failed" or current["pause"] == previous["pause"]
+            or len(current["items"]) != len(by_member) or None in by_member
+            or sorted(item["member"] for item in previous["items"]) != sorted(by_member)
+            or not any(item["member"] == member and item["operation"] == operation and item["message"] == "failed"
+                       for item in previous["items"])
+            or row.get("operation") != operation or row.get("message") != "failed" or row.get("stage") != "failed"
+            or any(proof.get(key) != value for key, value in original.items())):
+        return result
+    retry = proof.get("retry")
+    if not retry:
+        return {**result, "state": "released"}
+    if (retry.get("member") != member or not retry.get("operation")
+            or any(retry["operation"] == item["operation"] for item in previous["items"] + current["items"])
+            or type(proof.get("attempts")) is not int or proof["attempts"] < 1):
+        return result
+    message = retry.get("message")
+    state = message if message in ("failed", "not_sent", "unknown") else "unverified"
+    if message == "succeeded" and retry.get("stage") in ("succeeded", "partial"):
+        quota = retry.get("quota") == "observed" and retry.get("observed_at")
+        state = "succeeded" if quota and retry["stage"] == "succeeded" else "sent_quota_unverified"
+    return {**result, "state": state, "retry": retry["operation"], "attempts": proof["attempts"]}
+
+
 def incident_findings(current, report, previous=None):
     """Compare the action owner's saved receipts separately from quota freshness."""
     owner, items = current["management_machine"], current["items"]
@@ -363,6 +397,9 @@ def incident_findings(current, report, previous=None):
                            and old.get("member") and old["member"] == item.get("member")
                            and item.get("operation") == old["operation"] and item.get("quota") == "observed"
                            and item.get("recovered") == previous["pause"] and item.get("observed_at") and outcome)
+            if previous["action"] == "send" and old.get("message") == "failed":
+                report["send_recovery"] = single_send_progress(previous, current, by_member)
+                matched = report["send_recovery"]["state"] == "succeeded"
             if not matched:
                 flag("original_recovery_unverified", old)
     return findings
@@ -795,6 +832,18 @@ def main():
             items = incident["items"]
             sent = sum(r["message"] == "succeeded" for r in items)
             print(incident["management_machine"], f"latest batch: {sent}/{len(items)} sent." if items else "No saved send batch.")
+            if report.get("send_recovery"):
+                progress = report["send_recovery"]
+                explanation = {
+                    "released": "Pause released. No separate test recorded.",
+                    "succeeded": "Separate test sent and quota observed. The original batch still records the failure.",
+                    "sent_quota_unverified": "Separate test sent. Verify the quota reading without resending.",
+                    "failed": "Separate test failed. Check the new failure in Accounts.",
+                    "unknown": "Send outcome unknown. Check the original receipt before any further action.",
+                    "not_sent": "No new send confirmed. Check the test status in Accounts.",
+                    "unverified": "Recovery not verified. Check the original account, operation, pause and batch.",
+                }
+                print((progress["member"] or "unknown")[:12], explanation[progress["state"]])
             if not args.source_machine:
                 print("Hub receipts only. Add --source-machine NAME before recovery to record a separate device pause.")
             else:

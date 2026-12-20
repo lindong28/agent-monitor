@@ -25,7 +25,7 @@ _STAGES = {"unknown", "account_api", "admission", "child_start", "child_result",
            "quota_parse", "cleanup", "remote_prepare", "remote_export", "transfer",
            "network_start", "quota_worker", "pause_save", "recovery_commit", "device_login", "browser_login", "sending",
            "snapshot_sync", "local_export", "snapshot_admission"}
-_KINDS = {"collector_busy", "exception", "rpc_error", "http_error", "timeout", "process_exit",
+_KINDS = {"collector_busy", "exception", "rpc_error", "turn_result", "http_error", "timeout", "process_exit",
           "invalid_result", "account_missing", "account_mismatch", "missing_windows"}
 _TRANSPORT_BLOCKS = frozenset({
     "grant_unverified", "grant_inactive", "identity_unverified", "file_unverified", "source_mismatch",
@@ -40,6 +40,7 @@ _ERROR_TYPES = {"Exception", "RuntimeError", "GenerationError", "RefreshError", 
                 "ExportError", "SyncError", "TransferValidationError"}
 _SOURCE_PATHS = {PROJECT_ROOT / relative for relative in (
     "agent_monitor/http_server.py", "agent_monitor/accounts/codex_accounts.py",
+    "agent_monitor/accounts/send_failure.py", "agent_monitor/accounts/send_recovery.py",
     "agent_monitor/accounts/upstream_controls.py", "agent_monitor/quota/quota_refresh.py",
     "agent_monitor/quota/quota_sync.py", "agent_monitor/snapshots/sync.py",
     "agent_monitor/diagnostics.py", "agent_monitor/quota/account_memory.py",

@@ -12,6 +12,7 @@ from agent_monitor.accounts import codex_accounts
 from agent_monitor import http_server as server
 from agent_monitor import diagnostics
 from agent_monitor.network import client_network
+from tests.test_codex_accounts import seed_auth
 
 
 class AccountHttpTests(unittest.TestCase):
@@ -382,6 +383,68 @@ class AccountHttpTests(unittest.TestCase):
                                                              "confirmation": self.route.issue(ids, batch_id, "batch-retry")})[0], 200)
             self.manager.close()
         self.assertEqual(self.request("/batch-start", {"expected_batch_id": batch_id}, {"Origin": "https://other.example"})[0], 403)
+
+    def test_release_and_retry_use_the_owners_exact_failed_turn_and_one_confirmation(self):
+        m = self.manager
+        account = m.add("member@example.com", "workspace")
+        pid = account["id"]
+        seed_auth(m, account)
+        account = m.read(m.directory(pid))
+        account["operation"] = {"id": "ef1ee550-3daa-438b-92c3-f3418335258c", "stage": "failed",
+            "batch_id": "original", "refresh_only": False, "message_status": "failed", "quota_status": "not_read",
+            "failure": {"stage": "sending", "category": "unknown", "turn_status": "failed"}}
+        directory = m.directory(pid)
+        m.save(directory, account)
+        codex_accounts.write_record(m.root / "batch.json", {"id": "original", "profile_ids": [pid],
+                                    "network_device": {"id": self.route.id}})
+        lease = m.controls.acquire("codex")
+        lease.pause("operationFailed", failure={"stage": "sending", "account_profile": "monitor-" + pid,
+                    "account_fingerprint": m.receipt_result(account, None)["member"]},
+                    source={"profile_id": pid, "operation_id": account["operation"]["id"], "action": "send"})
+        lease.close()
+        release = self.request()[1]["accounts"][0]["send_recovery"]
+        body = {"id": pid, "binding": release}
+        with mock.patch.object(m, "open_rpc") as rpc:
+            self.assertEqual(self.request("/release-send-pause", body, {"Origin": "https://other.example"})[0], 403)
+            self.assertEqual(self.request("/release-send-pause", body)[0], 200)
+            self.assertEqual(self.request("/release-send-pause", body)[0], 409)
+            rpc.assert_not_called()
+        binding = self.request()[1]["accounts"][0]["send_recovery"]
+        self.assertEqual(binding["action"], "retry-send")
+        payload = {"id": pid, "connection": self.connection, "approval_expected": binding}
+        preview = {"profile_ids": [pid], "connection": self.connection, "approval_expected": binding,
+                   "approval_action": "retry-send"}
+        facts = {"generation": 1, "routes": {host: "DIRECT" for host in client_network.PREVIEW_ORIGINS}}
+        with mock.patch.object(server.account_egress, "preview", return_value=facts) as observe, \
+                mock.patch.object(self.route, "observe", return_value=facts), \
+                mock.patch.object(m, "launch", side_effect=lambda item: item[-1].close()) as launch:
+            self.assertEqual(self.request("/egress-preview", {**preview, "profile_ids": [pid, pid]})[0], 409)
+            self.assertEqual(self.request("/egress-preview", {**preview, "approval_expected": release})[0], 409)
+            observe.assert_not_called()
+            self.assertEqual(self.request("/retry-send", payload)[0], 409)
+            token = self.route.issue([pid], binding, "batch-start", preview=facts)
+            self.assertEqual(self.request("/retry-send", {**payload, "confirmation": token})[0], 409)
+            def confirmed():
+                status, value = self.request("/egress-preview", preview)
+                self.assertEqual(status, 200, value)
+                return {**payload, "confirmation": value["confirmation"]}
+            expired = confirmed()
+            with mock.patch.object(client_network, "APPROVAL_TTL_SECONDS", -1):
+                self.assertEqual(self.request("/retry-send", confirmed())[0], 409)
+            self.assertEqual(self.request("/retry-send", {**expired, "approval_expected": release})[0], 409)
+            self.assertEqual(self.request("/retry-send", expired)[0], 409)
+            # Two open dialogs for the same failure still permit only one launch.
+            first, second = confirmed(), confirmed()
+            self.assertEqual(self.request("/retry-send", {**confirmed(), "id": "other"})[0], 409)
+            self.assertEqual(self.request("/retry-send", {**confirmed(), "profile_ids": [pid, "other"]})[0], 409)
+            launch.assert_not_called()
+            self.assertEqual(self.request("/retry-send", first)[0], 200)
+            self.assertEqual(self.request("/retry-send", first)[0], 409)
+            self.assertEqual(self.request("/retry-send", second)[0], 409)
+            launch.assert_called_once()
+            stored = m.read(directory)
+            self.assertEqual(stored["batch_result"], account["operation"])
+            self.assertEqual(stored["operation"]["retry_of"]["operation_id"], release["operation_id"])
 
     def test_confirmation_is_required_bound_and_single_use(self):
         account = self.request("/add", {"email": "one@example.test", "account_id": "workspace-one"})[1]

@@ -6,7 +6,8 @@ from agent_monitor.network import network_policy
 
 logger = logging.getLogger(__name__)
 ACCOUNT_ACTIONS = frozenset(('egress-preview', 'network-status', 'add', 'batch-start',
-                            'batch-retry', 'refresh', 'refresh-all', 'refresh-selected', 'refresh-retry',
+                            'batch-retry', 'release-send-pause', 'retry-send',
+                            'refresh', 'refresh-all', 'refresh-selected', 'refresh-retry',
                             'set-disabled', 'attribute-account-pause', 'login', 'resume', 'cancel',
                             'forget-login', 'clear-quota-hold', 'release-rate-limit', 'review-shared-pause', 'commit-recovery', 'confirm-browser-callback'))
 POST_PATHS = frozenset('/api/codex-accounts/' + name for name in ACCOUNT_ACTIONS) | {

@@ -25,6 +25,8 @@ from parsers.accounts import codex_account
 from parsers.codex import select_codex_rate_limit
 from agent_monitor.accounts.upstream_controls import Controls; from agent_monitor.accounts.upstream_controls import Paused; from agent_monitor.accounts.upstream_controls import Busy
 from agent_monitor.accounts.codex_messages import MESSAGES
+from agent_monitor.accounts import send_failure, send_recovery
+from agent_monitor.accounts.send_recovery import digest as receipt_digest
 from agent_monitor.network import network_policy
 from agent_monitor.network import client_network
 from agent_monitor.quota import codex_quota
@@ -91,22 +93,6 @@ ACCOUNT_READ_ERRORS = {
 }
 
 
-# Only structured protocol discriminants enter public/persisted failure data.
-TURN_FAILURES = {
-    "usageLimitExceeded": "账号额度已用尽。",
-    "rateLimitExceeded": "服务端限流。",
-    "unauthorized": "服务端拒绝了账号认证。",
-    "serverOverloaded": "服务端繁忙。",
-    "internalServerError": "服务端内部错误。",
-    "httpConnectionFailed": "HTTP 连接失败。",
-    "responseStreamConnectionFailed": "响应流连接失败。",
-    "responseStreamDisconnected": "响应流中断。",
-    "responseTooManyFailedAttempts": "响应重试次数已耗尽。",
-    "contextWindowExceeded": "请求超过上下文窗口。",
-    "sessionBudgetExceeded": "会话预算已耗尽。",
-    "badRequest": "服务端拒绝了请求参数。",
-}
-
 RESTRICTION_DETAILS = {
     "authentication": "认证被拒绝，已暂停此账号操作。请先核对账号状态；清除登录态不会解除暂停。",
     "unknown": "上次操作结果未能安全确认，已暂停此账号。请核对原始结果后明确解除本地暂停；不会自动重发。",
@@ -153,10 +139,6 @@ def expired_quota_hold(record):
         return False
 
 
-def receipt_digest(value):
-    return hashlib.sha256(value.encode()).hexdigest() if value else None
-
-
 def quota_hold_revision(record):
     hold = (record.get("restrictions") or {}).get("quota")
     if not hold:
@@ -187,18 +169,6 @@ def safe_protocol_id(value):
         return str(uuid.UUID(value)) if str(uuid.UUID(value)) == value else None
     except ValueError:
         return None
-
-
-def turn_failure(error):
-    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
-    category = info if isinstance(info, str) else next(iter(info), None) if isinstance(info, dict) and len(info) == 1 else None
-    result = {"stage": "sending", "category": category if category in TURN_FAILURES else "unknown"}
-    if isinstance(info, dict) and category in TURN_FAILURES:
-        data = info[category]
-        status = data.get("httpStatusCode") if isinstance(data, dict) else None
-        if type(status) is int and 100 <= status <= 599:
-            result["http_status"] = status
-    return result
 
 
 # Codex rust-v0.162.1 temporary_structured_request.rs plus the independent
@@ -413,8 +383,6 @@ class Rpc:
                 if method in {"turn/started", "turn/completed", "item/started", "item/completed",
                               "item/agentMessage/delta", "error"}:
                     self.diagnostics.update(last_event=method, last_event_at=now())
-                    if method == "error":
-                        self.diagnostics["last_error"] = turn_failure((value.get("params") or {}).get("error"))
                 return value
             if len(self.buffer) > 4 * 1024 * 1024:
                 raise ActionError("Codex 响应超过限制，操作已停止。", 502)
@@ -457,6 +425,8 @@ class Rpc:
                     code = error.get("code") if isinstance(error, dict) else None
                     if type(code) is int:
                         self.diagnostics["rpc_error_code"] = code
+                    if method == "turn/start":
+                        self.diagnostics["turn_start_error"] = send_failure.turn_failure(error)
                     if method == "account/rateLimits/read":
                         detail = ("当前 Codex 不支持配额查询接口，请核对 CLI 版本。" if code == -32601 else
                                   "Codex 配额查询失败，本次未取得新读数；请查看技术详情中的错误摘要。")
@@ -499,16 +469,8 @@ class Rpc:
 
     def rejections(self, thread_id, turn_id):
         """Keep terminal refusal evidence even when turn/completed never arrives."""
-        if not thread_id or not turn_id:
-            return []
         failures = {}
-        for value in self.pending:
-            params = value.get("params")
-            if (value.get("method") != "error" or not isinstance(params, dict)
-                    or params.get("threadId") != thread_id or params.get("turnId") != turn_id
-                    or params.get("willRetry") is not False):
-                continue
-            failure = turn_failure(params.get("error"))
+        for failure in send_failure.terminal_errors(self.pending, thread_id, turn_id):
             key = restriction_key(failure)
             if key:
                 failures[key] = failure
@@ -580,7 +542,8 @@ def pre_send_quota_pending(record, pause):
     op = record.get("operation") or {}
     source = (pause or {}).get("source") or {}
     diag = op.get("diagnostics") or {}
-    return bool(op.get("id") and op.get("batch_id") and op.get("refresh_only") is False
+    in_scope = op.get("batch_id") or (op.get("retry_of") and send_recovery.latest(record, record.get("batch_result")) is op)
+    return bool(op.get("id") and in_scope and op.get("refresh_only") is False
                 and not op.get("login_only") and op.get("stage") == "failed"
                 and op.get("message_status") == "not_sent" and op.get("quota_status") == "not_read"
                 and (op.get("failure") or {}).get("stage") == "checking"
@@ -861,6 +824,16 @@ class Manager:
             record = job["staged_record"]
         operation = record.get("operation")
         result = copy.deepcopy(record)
+        # Upgrade the display only. Do not rewrite a historical operation or
+        # infer a provider from a legacy category or HTTP status.
+        for key in ("operation", "batch_result", "last_send_retry"):
+            saved = result.get(key) or {}
+            failure = saved.get("failure") or {}
+            category = failure.get("category")
+            if (saved.get("message_status") == "failed" and failure.get("stage") == "sending"
+                    and not failure.get("summary") and isinstance(category, str)
+                    and category in send_failure.TURN_FAILURES):
+                failure["summary"] = send_failure.describe(failure)
         result["restriction_messages"] = {key: text for key, text in RESTRICTION_DETAILS.items()
                                           if key in record.get("restrictions", {})}
         result["restriction_details"] = list(result["restriction_messages"].values())
@@ -953,6 +926,7 @@ class Manager:
 
     def _cards(self, accounts, eligible_ids, operator_checked_at, *, observed_state=None):
         saved = {account["id"]: account for account in accounts} if observed_state is not None else None
+        shared = observed_state if saved is not None else self.controls.current("codex")
         batch = self.read_batch()
         if batch:
             by_id = {account["id"]: account for account in accounts}
@@ -964,9 +938,26 @@ class Manager:
                         if account["id"] in eligible_ids | retained or account["busy"]]
             for account in accounts:
                 account["eligible"] = account["id"] in eligible_ids
+        for item in (batch or {}).get("items", []):
+            account, original = by_id[item["profile_id"]], item["operation"]
+            retry = send_recovery.latest(account, original)
+            if retry:
+                account["send_retry_result"] = retry
+            binding = self._send_action(account, batch, original, shared)
+            if binding:
+                account["send_recovery"] = binding
+            elif shared.get("active") and not shared.get("pause") and send_recovery.reviewable(original):
+                # An automatic query can briefly own the shared channel.
+                # Withhold authority until a fresh read observes an idle owner.
+                if self._send_action(account, batch, original, {**shared, "active": None}):
+                    account["send_retry_waiting"] = True
         return {"accounts": accounts, "operator_checked_at": operator_checked_at, "message": MESSAGE, "batch": batch,
-                "quota_batch": self.quota_batch_view(saved),
-                "upstream_pause": (observed_state if saved is not None else self.controls.current("codex")).get("pause")}
+                "quota_batch": self.quota_batch_view(saved), "upstream_pause": shared.get("pause")}
+
+    @staticmethod
+    def _send_action(card, batch, original, shared):
+        blocked = "quota" in (card.get("restrictions") or {}) and not expired_quota_hold(card)
+        return send_recovery.action(card, batch, original, shared, quota_blocked=blocked)
 
     def read_quota_batch(self):
         try:
@@ -1076,13 +1067,9 @@ class Manager:
 
     @staticmethod
     def receipt_result(rec, op):
-        from parsers.accounts import quota_identity
-
-        member = (quota_identity("codex", rec["account_id"], rec["email"])
-                  if rec.get("account_id") and rec.get("email") else None)
         op = op or {}
         reading = op.get("after") or {}
-        return dict(member=receipt_digest(member), operation=receipt_digest(op.get("id")),
+        return dict(member=send_recovery.member(rec), operation=receipt_digest(op.get("id")),
                     message=op.get("message_status"), quota=op.get("quota_status"),
                     stage=op.get("stage"), recovered=receipt_digest(op.get("recovery_pause_id")),
                     observed_at=reading.get("observed_at"),
@@ -1115,6 +1102,20 @@ class Manager:
 
             result = self.receipt_result
             items = [result(records[pid], self.batch_operation(records[pid], batch["id"])) for pid in profiles]
+            for pid, item in zip(profiles, items):
+                rec = records[pid]
+                original = self.batch_operation(rec, batch["id"])
+                if not send_recovery.reviewable(original):
+                    continue
+                retry = send_recovery.latest(rec, original)
+                link = (retry or {}).get("retry_of") or {}
+                released = link.get("original_pause_id") or send_recovery.acknowledged(rec, original, state)
+                if released or retry:
+                    proof = dict(member=item["member"], operation=item["operation"], batch=receipt_digest(batch["id"]),
+                                 pause=receipt_digest(released))
+                    if retry:
+                        proof.update(retry=result(rec, retry), attempts=link["attempt"])
+                    item["send_recovery"] = proof
             origin = None
             pid = source.get("profile_id")
             if pid and source.get("operation_id"):
@@ -1223,6 +1224,8 @@ class Manager:
                 record.setdefault("last_failure", copy.deepcopy(previous))
             if previous and published_id and previous.get("batch_id") == published_id:
                 record["batch_result"] = previous
+            if previous and previous.get("retry_of"):
+                record["last_send_retry"] = previous
             record["operation"] = {"id": str(uuid.uuid4()), "stage": "queued", "started_at": now(),
                                    "refresh_only": refresh_only, "login_only": login_only, "message_status": "not_sent",
                                    "quota_status": "not_read", "detail": "已排队，等待处理。"}
@@ -1716,7 +1719,19 @@ class Manager:
                     raise ActionError("账号结果已变化，请刷新并重新核对。", 409)
                 try:
                     if pause_id is not None:
-                        self.controls.resume("codex", pause_id)
+                        with self.controls._lock("codex", threading.Event(), 0):
+                            state = self.controls.read("codex")
+                            pause = state.get("pause") or {}
+                            source = pause.get("source") or {}
+                            operation = record.get("operation") or {}
+                            if (not pause_id or pause_id == "unreadable" or pause.get("id") != pause_id
+                                    or state.get("active") or pause.get("probe_attempt")
+                                    or (source and (source.get("profile_id") != profile_id
+                                        or source.get("operation_id") != operation_id))
+                                    or (source.get("action") == "send" and operation.get("message_status") == "failed"
+                                        and (operation.get("batch_id") or operation.get("retry_of")))):
+                                raise Paused("请更新账号状态，从对应的失败记录核对并解除本次暂停。")
+                            self.controls.acknowledge_locked("codex", state)
                 except (Paused, Busy) as exc:
                     raise ActionError(str(exc), 409, "locallyPaused") from None
                 for key in ("authentication", "unknown", "rate_limit", "login_rate_limit"):
@@ -1726,6 +1741,88 @@ class Manager:
                 record["reviewed_operation_id"] = operation_id
                 self.save(directory, record)
                 return self.view(directory)
+
+    def _check_send_action(self, directory, record, batch, state, binding, catalog, *, route=None):
+        """Validate owner evidence again at commit. The browser supplies no authority."""
+        pid = directory.name
+        if (not batch or batch.get("profile_ids", []).count(pid) != 1 or record.get("id") != pid
+                or (directory / "profile.json").is_symlink() or pid in self.jobs
+                or not any(row.get("account_state") == "known" and row.get("account_id") == record.get("account_id")
+                           and (row.get("account_label") or "").casefold() == record["email"].casefold()
+                           for row in catalog)):
+            raise ActionError("原批次或账号已变化，请更新账号状态后重新核对。", 409)
+        card = self._account_view(directory, record, None)
+        original = self.batch_operation(record, batch["id"])
+        expected = self._send_action(card, batch, original, state)
+        name = "retry-send" if route is not None else "release-send-pause"
+        if (not expected or expected["action"] != name or expected != binding
+                or expected.get("unconfirmed_turn") is not binding.get("unconfirmed_turn")):
+            raise ActionError("发送记录、暂停或账号限制已变化，请更新账号状态后重新核对。", 409)
+        if route is not None:
+            if not same_send_device(self.send_batch_device(batch), route):
+                raise ActionError("请在原批次的设备重新连接并确认当前出口。", 409)
+            route.require()
+            try:
+                codex_quota.check_identity(directory / "codex/auth.json", record["account_id"], record["email"])
+            except ValueError:
+                raise ActionError("已保存的登录身份与原账号不符，请先核对工作区。", 409) from None
+        return original, expected
+
+    def release_send_pause(self, profile_id, binding, catalog, *, reviewed_unconfirmed=False):
+        """Release just this shared pause. Do not edit the profile or launch work."""
+        with self.guard:
+            directory = self.directory(profile_id)
+            try:
+                with (lock_file(self.root / ".catalog.lock"), lock_file(directory / ".lock"),
+                      self.controls._lock("codex", threading.Event(), 0)):
+                    state = self.controls.read("codex")
+                    _, expected = self._check_send_action(directory, self._stored_record(directory), self.read_batch(),
+                                                          state, binding, catalog)
+                    uncertain = expected.get("unconfirmed_turn") is True
+                    if uncertain and reviewed_unconfirmed is not True:
+                        raise ActionError("旧记录无法区分失败与中断，请先核对这次消息和重复消耗风险。", 409)
+                    self.controls.acknowledge_locked("codex", state, reviewed_unconfirmed=uncertain)
+            except Busy as exc:
+                raise ActionError(str(exc), 409) from None
+        return {"released": True}
+
+    def preview_send_retry(self, profile_id, binding, catalog, route):
+        with self.guard:
+            directory = self.directory(profile_id)
+            self._check_send_action(directory, self._stored_record(directory), self.read_batch(),
+                                    self.controls.read("codex"), binding, catalog, route=route)
+
+    def retry_send(self, profile_id, binding, catalog, *, network_route):
+        """Queue a new, confirmed single test. Never publish or advance a batch."""
+        if not isinstance(network_route, client_network.ConfirmedRoute):
+            raise ActionError("请在原设备重新查看出口并确认单号重试。", 409)
+        with self.guard, lock_file(self.root / ".catalog.lock"):
+            batch = self.read_batch()
+            if not batch:
+                raise ActionError("原批次已变化，请更新账号状态。", 409)
+            prepared = self.prepare(profile_id, published_id=batch["id"], defer_recovery=True)
+            directory, record, job, lock = prepared
+            try:
+                with self.controls._lock("codex", threading.Event(), 0):
+                    state = self.controls.read("codex")
+                    old = job["original_record"]
+                    original, expected = self._check_send_action(directory, old, batch, state, binding, catalog,
+                                                                 route=network_route)
+                    job.update(network_route=network_route, require_explicit_quota=True,
+                               retry_last_pause=(state.get("last_pause") or {}).get("id"))
+                    op = record["operation"]
+                    op["retry_of"] = send_recovery.link(old, original, expected)
+                    record.pop("last_send_retry", None)
+                    op["network_context"] = self.selected_network(network_route, op)
+                    self.save(directory, record)
+            except Busy as exc:
+                lock.close()
+                raise ActionError(str(exc), 409) from None
+            except BaseException:
+                lock.close()
+                raise
+            self.launch(prepared)
+            return {"operation_id": op["id"]}
 
     def review_shared_pause(self, profile_id, operation_id, pause_id, shared_pause_id):
         """Acknowledge only the named historical shared risk. Never start provider work."""
@@ -1880,6 +1977,8 @@ class Manager:
                     pre_send = pre_send_quota_pending(record, state["pause"])
                     if pre_send:
                         stage, detail = "interrupted", "已补查发送前配额；原消息未发送，可从原批次重新确认后续发。"
+                        if operation.get("retry_of"):
+                            detail = "已补查发送前配额。单号消息未发送，可回到「仅重试此账号」另行确认。"
                     elif post_send:
                         stage = "succeeded" if reading.get("seven_day_resets_at") is not None else "partial"
                         detail = ("消息已完成，恢复检查已补齐发送后的配额和七天重置时间。" if stage == "succeeded"
@@ -1948,6 +2047,11 @@ class Manager:
             "kind": "rpc_error", **facts.get("rpc_failure", {})}
         if op["stage"] == "sending":
             failure["stage"] = "sending"
+            evidence = op.get("failure") or {}
+            if evidence.get("turn_status"):
+                failure.update(kind="turn_result", detail=evidence["summary"],
+                               upstream_code=evidence.get("upstream_code") or evidence["category"],
+                               http_status=evidence.get("http_status"))
         if op["stage"] == "login" and (facts.get("login_completion") or {}).get("success") is False:
             failure = {"stage": "browser_login" if op.get("login_method") == "browser" else "device_login", "kind": "invalid_result"}
         lease.pause(reason, failure={**failure,
@@ -1971,6 +2075,7 @@ class Manager:
             pending_windows.clear()
 
         thread_id = turn_id = None
+        provider = None
         slot = False
         login_slot = browser_slot = False
         def acquire_slot():
@@ -2104,6 +2209,11 @@ class Manager:
                 slot = True
             try:
                 options = {"probe_pause_id": job["login_recovery"]["pause_id"]} if job.get("login_recovery") else {}
+                if "retry_last_pause" in job:
+                    def verify_send_release(state):
+                        if (state.get("last_pause") or {}).get("id") != job["retry_last_pause"]:
+                            raise Paused("共享暂停已变化，请更新状态并重新确认单号重试。")
+                    options["before_ordinary"] = verify_send_release
                 selected = job.get("network_route")
                 def check_route_before_start():
                     if browser and codex_quota.credential_digest(directory / "codex/auth.json") != job["browser_original_digest"]:
@@ -2315,8 +2425,18 @@ class Manager:
                                  "baseInstructions": "Respond briefly to the user's message.",
                                  "developerInstructions": "This is a connectivity check. Reply with OK."}, deadline)
             verify_restricted_thread(thread, profile)
+            provider = thread.get("modelProvider")
             thread_id = thread["thread"]["id"]
             identifiers = {"thread_id": safe_protocol_id(thread_id)} if safe_protocol_id(thread_id) else {}
+            # The pre-send quota check and thread setup can outlive the
+            # confirmed route. A local refusal here still proves no turn ran.
+            if isinstance(selected, client_network.ConfirmedRoute):
+                try:
+                    check_route_before_start()
+                except client_network.NetworkError as exc:
+                    if job.get("batch_stopped") is not None:
+                        job["batch_stopped"].set()
+                    raise ActionError("无法确认设备仍使用原出口。已查询配额，未发送消息。请检查设备连接并重新确认出口。", 409, "locallyPaused") from exc
             # Commit unknown before transmission: lost acknowledgement is not proof of no usage.
             self.update(directory, record, stage="sending", message_status="unknown", diagnostics=identifiers,
                         message=secrets.choice(MESSAGES),
@@ -2329,12 +2449,10 @@ class Manager:
                 self.update(directory, record, diagnostics=dict(identifiers))
             completed = rpc.event("turn/completed", lambda p: p.get("threadId") == thread_id and p.get("turn", {}).get("id") == turn_id, deadline)
             if completed["turn"].get("status") != "completed":
-                failure = turn_failure(completed["turn"].get("error"))
-                self.update(directory, record, message_status="failed", failure=failure)
-                reason = TURN_FAILURES.get(failure["category"], "服务端未提供可识别的错误类别。")
-                if "http_status" in failure:
-                    reason += " HTTP %s。" % failure["http_status"]
-                raise ActionError("消息发送阶段：" + reason + "可能已消耗额度；不会自动重发。", 502)
+                failure = send_failure.completed_failure(completed["turn"], thread, getattr(rpc, "pending", ()))
+                status = "failed" if failure["turn_status"] == "failed" else "unknown"
+                self.update(directory, record, message_status=status, failure=failure)
+                raise ActionError(failure["summary"], 502)
             self.update(directory, record, stage="reading", message_status="succeeded", detail="消息已完成，正在查询服务端配额。")
             quota_deadline = time.monotonic() + 20
             def check_reread_context():
@@ -2436,6 +2554,10 @@ class Manager:
             }
             # Preserve the exact structured upstream fact as an actionable
             # account state; generic 401s remain unclassified.
+            if (record["operation"]["message_status"] == "unknown" and failure["stage"] == "sending"
+                    and not failure.get("turn_status")):
+                failure = send_failure.unconfirmed(failure, rpc, thread_id, turn_id, provider)
+                record["operation"]["failure"] = failure
             rpc_failure = (getattr(rpc, "diagnostics", {}) or {}).get("rpc_failure")
             if codex_quota.authentication_quota_failure(rpc_failure):
                 failure["category"] = "needsReauth"
@@ -2507,8 +2629,8 @@ class Manager:
             for rejection in rejections:
                 self.restrict(directory, record, rejection)
                 if restriction_key(rejection) != "quota" and rejection.get("category") != "unauthorized":
-                    if lease:
-                        lease.pause("upstreamRejected")
+                    if lease and not lease.state.get("pause"):
+                        self.pause_operation(lease, record, rpc, "upstreamRejected")
                     if job.get("batch_stopped") is not None:
                         job["batch_stopped"].set()
             if rejections:

@@ -27,6 +27,8 @@ def main():
     parser.add_argument("--post-send", action="store_true")
     parser.add_argument("--send-recovery", action="store_true",
                         help="Start with an interrupted send batch, its original device disconnected, and a separate quota hold.")
+    parser.add_argument("--failed-send", choices=("legacy", "stream", "preflight"),
+                        help="Start with two successes, one failed turn, six unsent members and one disabled profile.")
     parser.add_argument("--facade", action="store_true", help="Open the browser on a client that forwards actions to the owner.")
     args = parser.parse_args()
     from recovery_network_ui import account_page, loopback_only  # also installs the provider-root guard
@@ -45,11 +47,13 @@ def main():
 
         def factory(directory, cancelled):
             record = manager.read(directory)
-            if (args.post_send or args.send_recovery) and not ca.network_policy._selected_route.get():
+            if (args.post_send or args.send_recovery or args.failed_send) and not ca.network_policy._selected_route.get():
                 raise AssertionError("fixture expected the confirmed device bridge")
             def spawn(_command, **kwargs):
                 kwargs["env"].update(FAKE_EMAIL=record["email"], FAKE_ACCOUNT=record["account_id"],
                                      FAKE_SCENARIO=scenarios.get(record["email"], "quota_allowed"))
+                if args.failed_send == "preflight" and record["operation"].get("retry_of"):
+                    scenarios.pop(record["email"], None)
                 return real_popen([sys.executable, str(ROOT / "tests/fixtures/codex_account_server.py")], **kwargs)
             with mock.patch.object(ca.subprocess, "Popen", side_effect=spawn),\
                     mock.patch.object(ca.shutil, "which", return_value=sys.executable):
@@ -58,9 +62,9 @@ def main():
 
         root = Path(temporary)
         manager = ca.Manager(root / "state/codex-accounts", rpc_factory=factory)
-        for name, reason, category in (("healthy", None, None), ("quota", "quota", "usageLimitExceeded"),
-                                        ("rate", "rate_limit", "rateLimitExceeded"),
-                                        ("auth", "authentication", "unauthorized")):
+        defaults = (("healthy", None, None), ("quota", "quota", "usageLimitExceeded"),
+                    ("rate", "rate_limit", "rateLimitExceeded"), ("auth", "authentication", "unauthorized"))
+        for name, reason, category in (() if args.failed_send else defaults):
             account = manager.add(name + "@example.test", "workspace-" + name)
             directory = manager.directory(account["id"])
             ca.private_dir(directory / "codex")
@@ -77,7 +81,8 @@ def main():
                 manager.save(directory, record)
 
         # An uncredentialed synthetic profile exercises the separate login UI.
-        manager.add("unsigned@example.test", "workspace-unsigned")
+        if not args.failed_send:
+            manager.add("unsigned@example.test", "workspace-unsigned")
 
         def methods(profile_id):
             path = manager.directory(profile_id) / "calls.jsonl"
@@ -94,17 +99,22 @@ def main():
                 seed_fresh(manager.directory(row["id"]) / "codex/auth.json")
                 scenarios[row["email"]] = "post_bounded_once"
 
-        device_key = "a" * 64 if args.send_recovery else None
+        device_key = "a" * 64 if args.send_recovery or args.failed_send else None
         route = client_network.hub.register("fixture-device", recovery_device_key=device_key)
         fixture_network = {"stable": True, "generation": 1}
         recovery_reads = []
-        if args.send_recovery:
+        if args.send_recovery or args.failed_send:
             from tests.test_codex_accounts import seed_auth
             manager.start_interval = 0
-            for index in range(8):
+            for index in range(9 if args.failed_send else 8):
                 member = manager.add(f"member{index}@example.test", f"member-{index}")
                 profiles[f"member{index}"] = member["id"]
                 seed_auth(manager, member)
+            if args.failed_send:
+                disabled = manager.add("disabled@example.test", "disabled")
+                seed_auth(manager, disabled)
+                manager.set_disabled(disabled["id"], True, None)
+        if args.send_recovery:
             directory = next(path.parent for path in manager.root.glob("*/profile.json")
                              if manager.read(path.parent)["email"] == "quota@example.test")
             held = manager.read(directory)
@@ -138,7 +148,7 @@ def main():
         hub.enabled = lambda: False
         hub.is_hub = hub_config.is_hub = lambda: True
 
-        if args.send_recovery:
+        if args.send_recovery or args.failed_send:
             server.QUOTA_REFRESH = quota_sync.Manager(root / "state/machine_quota.json")
             server.QUOTA_REFRESH.merge = lambda *a, **kw: {"claude": {}, "codex": {}}
             from parsers import codex_profiles
@@ -158,7 +168,10 @@ def main():
                 reply = json.dumps({"reading": dataclasses.asdict(reading)})
                 return [sys.executable, "-c", "import sys; sys.stdin.read(); print(" + repr(reply) + ")"]
             quota_refresh.module_command = command
-            scenarios["member0@example.test"] = "prequota_transport"
+            if args.failed_send:
+                scenarios["member2@example.test"] = "failed_turn" if args.failed_send == "legacy" else "terminal_stream"
+            else:
+                scenarios["member0@example.test"] = "prequota_transport"
             prior = client_network.ConfirmedRoute(route, account_egress.preview(route), action="batch-start")
             manager.start_batch(None, set(profiles.values()), network_route=prior)
             deadline = time.monotonic() + 20
@@ -167,6 +180,21 @@ def main():
                     raise TimeoutError("initial synthetic send did not stop")
                 time.sleep(.05)
             assert manager.controls.read("codex")["pause"]["source"]["action"] == "send"
+            if args.failed_send == "legacy":
+                # Reproduce the pre-upgrade failure where no external cause survived.
+                directory = manager.directory(profiles["member2"])
+                record = manager.read(directory)
+                operation = record["operation"]
+                assert operation["message_status"] == "failed"
+                operation["failure"] = {"category": "unknown", "stage": "sending"}
+                operation["detail"] = "消息发送失败，可能已消耗额度。"
+                record["last_failure"] = dict(operation)
+                manager.save(directory, record)
+                state = manager.controls.read("codex")
+                failure = state["pause"]["failure"]
+                state["pause"]["failure"] = {k: failure[k] for k in ("account_profile", "account_fingerprint", "stage")}
+                state["pause"]["failure"]["kind"] = "rpc_error"
+                manager.controls._save("codex", state)
             # Upgrade shape: pairing only in the manifest, stable device proof
             # retained on its members. Reconnect through the same device key.
             saved = manager.read_batch()
@@ -175,8 +203,10 @@ def main():
             route.close()
             route = client_network.hub.register("fixture-device", recovery_device_key=device_key)
             route.observe = observe
-            fixture_network["stable"] = False
-            scenarios["member0@example.test"] = "quota_allowed"
+            fixture_network["stable"] = not args.send_recovery
+            scenarios.clear()
+            if args.failed_send == "preflight":
+                scenarios["member2@example.test"] = "prequota_transport"
         ca.manager = manager
         server.QUOTA_VIEW.action_catalog = lambda: [{"account_state": "known", "account_label": a["email"],
             "account_id": a["account_id"]} for a in manager.list()["accounts"]]
@@ -195,7 +225,7 @@ def main():
                     body, content_type = html.encode(), "text/html; charset=utf-8"
                 elif self.path.startswith("/api/overview?"):
                     rows = [{"account_id": a["account_id"], "account_label": a["email"],
-                             "presence": "remembered", "operator_disabled": False} for a in manager.list()["accounts"]]
+                             "presence": "remembered", "operator_disabled": bool(a.get("disabled"))} for a in manager.list()["accounts"]]
                     return self._send_json({"rate_limits": {"codex": {"accounts": rows}}})
                 elif self.path == "/fixture/connection":
                     return self._send_json({"id": route.id, "capability": route.browser, "label": route.label})
@@ -216,7 +246,7 @@ def main():
                                      "stable": fixture_network["stable"], "recovery_reads": len(recovery_reads),
                                      "forwarded": dict(forwarded)})
                     return
-                elif self.path.startswith(("/api/codex-accounts", "/api/quota-recovery?")):
+                elif self.path.startswith(("/api/codex-accounts", "/api/quota-recovery?", "/api/runtime-context")):
                     return super().do_GET()
                 else:
                     self.send_error(404)
@@ -235,7 +265,7 @@ def main():
                 if self.path == "/fixture/stop":
                     self._send_json({"stopping": True})
                     threading.Thread(target=http.shutdown, daemon=True).start()
-                elif self.path.startswith("/api/codex-accounts/") or (args.send_recovery and self.path.startswith("/api/quota-recovery")):
+                elif self.path.startswith("/api/codex-accounts/") or ((args.send_recovery or args.failed_send == "preflight") and self.path.startswith("/api/quota-recovery")):
                     super().do_POST()
                 else:
                     self.send_error(404)

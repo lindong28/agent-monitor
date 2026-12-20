@@ -142,6 +142,59 @@ function pendingSend(item, account) {
     && (!item.operation || item.operation.message_status === "not_sent"));
 }
 
+function failedSendAccount(accounts, pause) {
+  const source = pause?.source;
+  return source?.action === "send" && accounts.find(account => account.id === source.profile_id
+    && account.send_recovery?.action === "release-send-pause"
+    && account.send_recovery.operation_id === source.operation_id && account.send_recovery.pause_id === pause.id);
+}
+
+function sendGuidance(account, last, pause, unsent) {
+  if (!last || account.busy || account.disabled) return "";
+  const retry = account.send_retry_result;
+  const action = account.send_recovery;
+  const pending = unsent ? `另有 ${unsent} 个账号尚未发送。` : "";
+  const wait = account.send_retry_waiting ? "共享通道正忙，空闲后可单独重试。" : "";
+  if (retry?.message_status === "succeeded") {
+    const message = retry.quota_status !== "observed" ? "单号消息已发送，配额待补读，请勿重发。"
+      : retry.stage === "partial" ? "单号消息已发送，未取得重置时间。"
+      : "最近单号测试成功。";
+    return `${message}原批次仍保留这次失败记录。${pending}`;
+  }
+  if (last.message_status === "unknown") {
+    return (last.failure?.summary || "Codex 未确认这次消息的结果。") + "可能已消耗额度，请先核对原始记录，不要重复发送。" + pending;
+  }
+  if (retry?.message_status === "not_sent") {
+    const check = pause?.source?.operation_id === retry.id && retry.failure?.stage === "checking"
+      ? "请先在通道暂停处检查配额，再回到此账号。" : "";
+    return "最近单号测试未发出消息。原批次的失败记录保留。" + check + wait + pending;
+  }
+  if (last.message_status !== "failed") return "";
+  const legacy = action?.unconfirmed_turn || (last.failure?.stage === "sending" && !last.failure.turn_status
+    && last.diagnostics?.last_event === "turn/completed");
+  const cause = (legacy ? "旧版只记录了回合结束，无法区分失败与中断。" : "")
+    + (last.failure?.summary || (last.failure?.http_status
+    ? `Codex 未完成这次消息（HTTP ${last.failure.http_status}）。`
+    : legacy ? "原记录缺少具体错误原因。" : "Codex 未能完成这次消息。原记录缺少具体错误原因。"));
+  const effect = action?.action === "release-send-pause" ? "共享通道已暂停。"
+    : action?.action === "retry-send" && action.pause_id ? "已解除本次暂停，原失败记录保留。"
+    : pause ? "通道仍有暂停，请核对当前保护状态。" : "";
+  return `${retry ? "最近单号测试失败。" : ""}${cause}本次可能已消耗额度。${effect}${wait}${pending}`;
+}
+
+function appendTurnDetails(section, op) {
+  const failure = op?.failure;
+  if (failure?.stage !== "sending") return;
+  const info = [`发送操作 ${op.id}`, timestamp(op.started_at), failure.turn_status && `回合 ${failure.turn_status}`,
+    failure.source, failure.upstream_code, failure.summary].filter(Boolean);
+  section.append(element("p", info.join(" · "), "quota-scope"));
+  const network = op.diagnostics?.network_at_failure ?? op.diagnostics?.network;
+  if (network?.coverage === "recent_connections_only" && network.events?.length) {
+    const results = [...new Set(network.events.map(event => event.result).filter(Boolean))];
+    section.append(element("p", `路由桥近期连接记录 · ${results.join("、")}。连接建立不证明消息完成。`, "quota-scope"));
+  }
+}
+
 function queryResult(item) {
   const op = item.operation;
   if (op?.stage === "succeeded") return "succeeded";
@@ -348,7 +401,9 @@ export function init({ autoLoad = true } = {}) {
 
   function schedule() {
     clearTimeout(timer);
-    if (current() && accounts.some((account) => account.busy)) timer = setTimeout(() => load(false), 1000);
+    if (current() && accounts.some(account => account.busy || account.send_retry_waiting)) {
+      timer = setTimeout(() => load(false), 1000);
+    }
   }
 
   function update(data) {
@@ -653,6 +708,11 @@ export function init({ autoLoad = true } = {}) {
     if (action === "resume" && !window.confirm("我已核对此账号已记录的失败信息、账号状态及服务端要求，确认解除此账号的本地限制。\n\n这不证明上游已恢复；不会自动登录、查询或发送。额度限制和账号管理通道暂停仍保留。")) return;
     if (action === "release-rate-limit" && !window.confirm("仅解除此账号在本页的限流暂停，不会发送消息或查询配额。\n\n这不证明服务端限流已解除；请按服务端指引等待后再尝试。认证和额度限制仍会保留。")) return;
     if (action === "clear-quota-hold" && !window.confirm(`清除 ${rosterName(account)} 的本地额度限制标记？原拒绝记录会保留，当前额度仍未知。此操作不会查询配额或发送消息。`)) return;
+    const release = action === "release-send-pause";
+    const review = account?.send_recovery?.unconfirmed_turn === true;
+    const warning = review ? "旧版无法区分失败与中断。请先核对原消息，确认已了解再次测试可能重复消耗额度。\n\n" : "";
+    if (release && (account?.send_recovery?.action !== action
+      || !window.confirm(`解除 ${rosterName(account)} 这次发送引起的共享暂停？\n\n${warning}${managementMachine || "账号管理服务"} 上其他账号的正常操作和符合条件的自动查询也可能恢复。\n\n本次操作不会发送消息、查询配额或续发批次。原失败记录、登录态和其他限制保留。重试需另行确认。`))) return;
     const upstream = ["refresh", "login"].includes(action);
     let approval = null;
     if (upstream) {
@@ -688,6 +748,7 @@ export function init({ autoLoad = true } = {}) {
       const receipt = await request(action, { id, ...(["resume", "set-disabled", "attribute-account-pause"].includes(action) ? {operation_id: account?.operation?.id} : {}),
         ...(action === "set-disabled" ? {disabled: !account?.disabled} : {}),
         ...(action === "clear-quota-hold" ? {revision: account.quota_hold_revision} : {}),
+        ...(release ? {binding: account.send_recovery, reviewed_unconfirmed: review} : {}),
         ...(action === "attribute-account-pause" ? {pause_id: upstreamPause?.id} : {}) });
       if (!current()) return;
       notice.textContent = action === "cancel" ? "正在取消；已发出的消息无法撤回。" : "";
@@ -711,6 +772,14 @@ export function init({ autoLoad = true } = {}) {
         return;
       }
       if (action === "clear-quota-hold") notice.textContent = "已清除本地额度标记。原拒绝记录已保留，当前额度未知。需要时请另行刷新配额或确认发送。";
+      if (release) {
+        const updated = accounts.find(value => identity(value) === identity(account));
+        notice.textContent = receipt?.released && !upstreamPause && updated?.send_recovery?.action === "retry-send"
+          && updated.send_recovery.pause_id === account.send_recovery.pause_id
+          ? "已解除本次暂停，原失败记录保留。尚未重试。"
+          : "状态已更新，请核对当前账号限制和通道状态。";
+        openAccount(id, true);
+      }
       if (action === "resume") notice.textContent = "此账号的本地限制已解除，未发出上游请求。账号管理通道暂停和已记录的失败信息保留；后续操作需重新点击。";
       if (action === "set-disabled") {
         const updated = accounts.find(value => identity(value) === identity(account));
@@ -718,6 +787,7 @@ export function init({ autoLoad = true } = {}) {
           ? accountToggleNotice(updated) : "账号或启停状态已变化，请核对当前列表。";
       }
     } catch (error) {
+      if (current() && release) await load();
       if (current() && error.name !== "AbortError") notice.textContent = error.message;
     } finally {
       if (current()) button.disabled = false;
@@ -855,6 +925,16 @@ export function init({ autoLoad = true } = {}) {
         }
         if (send) {
           const item = batch?.items.find(row => row.profile_id === send.profile);
+          const account = accounts.find(row => row.id === send.profile);
+          const single = account?.send_retry_result;
+          if (send.batchId && batch?.id === send.batchId && send.operation && single?.id === send.operation
+              && single.retry_of?.operation_id === item?.operation?.id && single.retry_of?.batch_id === send.batchId) {
+            if (single.quota_status !== "observed" || !["succeeded", "not_sent"].includes(single.message_status)) {
+              return "单号测试的配额还未核实，请查看这个账号的详情。";
+            }
+            if (openAccount(account.id, true)) return;
+            return "请在账号列表核对原单号测试记录。";
+          }
           if (!send.batchId || batch?.id !== send.batchId || !send.operation || item?.operation?.id !== send.operation) {
             return "请在账号详情核对原发送结果，当前批次不能确认这次操作。";
           }
@@ -895,6 +975,8 @@ export function init({ autoLoad = true } = {}) {
     if (scroll) panel?.scrollIntoView({block: "nearest"});
   }
   pauseControls.pauseRecovery?.addEventListener("click", () => {
+    const failed = failedSendAccount(accounts, upstreamPause);
+    if (failed && openAccount(failed.id, true)) { saveDraft(); return; }
     // A shared check can involve another profile. Remember where to return,
     // without changing the target the server resolves for the shared pause.
     const open = Array.from(list.children).filter(card => !card.hidden && card.querySelector("details")?.open);
@@ -1072,6 +1154,7 @@ export function init({ autoLoad = true } = {}) {
     }
     const priority = (account) => account.operation?.stage === "login" ? 0 : account.busy ? 1 : 2;
     const ordered = [...accounts].sort((a, b) => priority(a) - priority(b));
+    const unsent = batch?.items.filter(item => !item.operation || item.operation.message_status === "not_sent").length || 0;
     for (const [index, account] of ordered.entries()) {
       const workspaceLabel = workspaces.get(account.account_id) || "工作区未知";
       const batchItem = batch?.items.find((item) => item.profile_id === account.id);
@@ -1087,7 +1170,8 @@ export function init({ autoLoad = true } = {}) {
       const currentWindow = [latestReading?.five_hour_resets_at, latestReading?.seven_day_resets_at]
         .some(reset => window.AgentMonitor.quotaResetState(reset, Date.now()) === "future");
       const signature = JSON.stringify([account, workspaceLabel, batch?.id, batchItem, display, resetLabel, fiveHourReset, expired,
-        expiredQuotaHold(account), actions.busy, upstreamPause, accounts.some(a => a.busy)]);
+        expiredQuotaHold(account), actions.busy, upstreamPause, accounts.some(a => a.busy),
+        batchItem?.operation?.message_status === "failed" || batchItem?.operation?.message_status === "unknown" ? unsent : null]);
       const old = existing.get(account.id);
       existing.delete(account.id);
       if (old?.dataset.signature === signature) {
@@ -1165,7 +1249,7 @@ export function init({ autoLoad = true } = {}) {
       } else if (!account.busy && loginRequired) {
         flags.append(element("span", account.has_credentials ? "需要重新登录" : "需要登录", "status-pill warn"));
       } else if (account.restrictions?.authentication || op?.failure?.category === "needsReauth") {
-        flags.append(element("span", "配额认证被拒绝", "status-pill warn"));
+        flags.append(element("span", op?.failure?.stage === "sending" ? "发送认证被拒绝" : "配额认证被拒绝", "status-pill warn"));
       } else if ((account.quota_query_allowed === false && !account.disabled) || Object.keys(account.restrictions || {}).some(k => k !== "quota")) {
         flags.append(element("span", "账号有限制", "status-pill warn"));
       }
@@ -1196,7 +1280,10 @@ export function init({ autoLoad = true } = {}) {
       }
       // A quota read can replace the current operation. Only the latest send
       // manifest identifies members that can continue from this batch.
-      const last = batchItem ? batchItem.operation : op && !op.refresh_only && !op.login_only ? op : account.batch_result;
+      const retry = account.send_retry_result;
+      const last = retry || (batchItem ? batchItem.operation : op && !op.refresh_only && !op.login_only ? op : account.batch_result);
+      const guidance = (!batch || batchItem) && sendGuidance(account, last, upstreamPause, unsent);
+      if (guidance) currentDetail.prepend(element("p", guidance, "account-send-guidance"));
       const sending = account.busy && op && !op.refresh_only && !op.login_only;
       if (batchItem || last) {
         const status = last ? last.message_status || "unknown" : "not_sent";
@@ -1206,12 +1293,20 @@ export function init({ autoLoad = true } = {}) {
         const historical = batch && !batchItem;
         if (outcome && !(account.disabled && status === "not_sent")) {
           const earlier = status === "succeeded" ? "此前已发" : `此前 · ${outcome}`;
-          result.append(element("span", historical ? earlier : outcome, "account-outcome"));
+          const currentLabel = retry && status === "succeeded" && retry.stage === "succeeded" ? "重试成功"
+            : retry && status === "failed" ? "重试失败" : outcome;
+          result.append(element("span", historical ? earlier : currentLabel, "account-outcome"));
         }
         result.dataset.outcome = historical && status === "succeeded" ? "earlier" : status;
         if (last) {
-          const title = batchItem ? "上批发送" : "最近发送";
-          historyDetail.append(element("p", `${title} · ${MESSAGE_STATUS[status] || "结果未知"} · 开始于 ${timestamp(last.started_at)}`, "quota-scope"));
+          const title = retry ? "最近单号测试" : batchItem ? "上批发送" : "最近发送";
+          const label = status === "failed" ? "发送失败" : status === "unknown" ? "结果未知" : MESSAGE_STATUS[status];
+          historyDetail.append(element("p", `${title} · ${label || "结果未知"} · 开始于 ${timestamp(last.started_at)}`, "quota-scope"));
+          if (retry && batchItem?.operation) {
+            historyDetail.append(element("p", `原批次 · 发送失败 · 开始于 ${timestamp(batchItem.operation.started_at)}`, "quota-scope"));
+            appendTurnDetails(historyDetail, batchItem.operation);
+          }
+          if (last.id !== op?.id) appendTurnDetails(technicalDetail, last);
         }
       }
       if ((op?.refresh_only || op?.login_only) && op.stage === "succeeded") {
@@ -1229,9 +1324,11 @@ export function init({ autoLoad = true } = {}) {
       if (op) {
         const operationDetail = op.stage === "succeeded" ? historyDetail : currentDetail;
         if (op.stage === "succeeded" && !op.refresh_only && op.detail) historyDetail.append(element("p", op.detail, "quota-scope"));
-        if (op.stage !== "succeeded" && !(account.restriction_details || []).includes(op.detail)) currentDetail.append(element("p", `最近${op.login_only ? "登录" : op.refresh_only ? "配额查询" : "发送操作"} · 开始于 ${timestamp(op.started_at)} · ${op.detail || sendResultLabel(op)}`));
-        if (!op.refresh_only && !op.login_only && !sending && op.stage !== "succeeded") operationDetail.append(element("p", `消息结果：${MESSAGE_STATUS[op.message_status] || "结果未知"}`, "quota-scope"));
-        if (op.message) operationDetail.append(element("p", `本次抽取的消息：${op.message}`, "quota-scope"));
+        const explained = guidance && last?.id === op.id && ["failed", "unknown"].includes(op.message_status);
+        if (!explained && op.stage !== "succeeded" && !(account.restriction_details || []).includes(op.detail)) currentDetail.append(element("p", `最近${op.login_only ? "登录" : op.refresh_only ? "配额查询" : "发送操作"} · 开始于 ${timestamp(op.started_at)} · ${op.detail || sendResultLabel(op)}`));
+        if (!explained && !op.refresh_only && !op.login_only && !sending && op.stage !== "succeeded") operationDetail.append(element("p", `消息结果：${MESSAGE_STATUS[op.message_status] || "结果未知"}`, "quota-scope"));
+        if (op.message) (explained ? historyDetail : operationDetail).append(element("p", `本次抽取的消息：${op.message}`, "quota-scope"));
+        appendTurnDetails(technicalDetail, op);
         if (op.failure) technicalDetail.append(element("p", `停止阶段：${STAGES[op.failure.stage] || op.failure.stage} · 错误类别：${op.failure.category}${op.failure.http_status ? " · HTTP " + op.failure.http_status : ""}`, "quota-scope"));
         const diag = op.recovery_pause_id && op.stage === "succeeded" ? null : op.diagnostics;
         appendRpcFailure(technicalDetail, diag);
@@ -1285,12 +1382,20 @@ export function init({ autoLoad = true } = {}) {
         repair.disabled = false;
         controls.append(repair);
       }
-      if (account.eligible !== false) {
-        const send = element("button", "发送一条消息", "btn");
+      if (account.send_recovery?.action === "release-send-pause") {
+        controls.append(button("解除本次暂停", "release-send-pause", account));
+      } else if (account.eligible !== false) {
+        // A temporary check or independent restriction must never turn a
+        // retry into the ordinary single-card action that replaces the batch.
+        const retryReady = account.send_recovery?.action === "retry-send";
+        const retryOne = retryReady || (batchItem?.operation?.message_status === "failed"
+          && retry?.message_status !== "succeeded");
+        const send = element("button", retryOne ? "仅重试此账号" : "发送一条消息", "btn");
         send.type = "button";
         send.dataset.readerState = `codex-account:${account.id}:send`;
-        send.disabled = actions.busy || accounts.some(a => a.busy) || Boolean(upstreamPause) || accountSendBlocked(account);
-        send.addEventListener("click", () => actions.performBatch("batch-start", [account.id]));
+        send.disabled = (retryOne && !retryReady) || actions.busy || accounts.some(a => a.busy)
+          || Boolean(upstreamPause) || accountSendBlocked(account);
+        send.addEventListener("click", () => actions.performBatch(retryOne ? "retry-send" : "batch-start", [account.id]));
         controls.append(send);
       }
       const refresh = button("刷新配额", "refresh", account);
@@ -1420,11 +1525,19 @@ export function createAccountActions(dependencies) {
   async function performBatch(action, ids) {
     if (submittingBatch) return;
     // Confirmation and submission must refer to the same members and CAS.
+    const retryOne = action === "retry-send";
+    const single = retryOne && ids?.length === 1 && getAccounts().find(account => account.id === ids[0]);
+    if (retryOne && single?.send_recovery?.action !== action) {
+      notice.textContent = "账号状态已变化，请更新后重新核对失败记录。";
+      return;
+    }
     const expected = getBatch()?.id ?? null;
-    const payload = action === "batch-start"
+    const payload = retryOne
+      ? { id: single.id, approval_action: action, approval_expected: single.send_recovery }
+      : action === "batch-start"
       ? { expected_batch_id: expected, profile_ids: ids || [...getSelectedIds()], approval_action: action, approval_expected: expected }
       : { batch_id: expected, approval_action: action, approval_expected: expected };
-    const targets = action === "batch-start"
+    const targets = retryOne ? [single] : action === "batch-start"
       ? getAccounts().filter(a => payload.profile_ids.includes(a.id))
       : getAccounts().filter(a => {
         const item = getBatch()?.items?.find(row => row.profile_id === a.id);
@@ -1441,7 +1554,7 @@ export function createAccountActions(dependencies) {
     let cancelled = false;
     try {
       payload.connection = await requireDevice();
-      if (action === "batch-start" || action === "batch-retry") {
+      if (action === "batch-start" || action === "batch-retry" || retryOne) {
         payload.profile_ids = targets.map(account => account.id);
         payload.confirmation = await previewEgress(request, targets, controller.signal, payload);
         if (!payload.confirmation) {
@@ -1450,12 +1563,14 @@ export function createAccountActions(dependencies) {
         }
       }
       if (!current()) return;
-      notice.textContent = "正在提交批次…";
+      notice.textContent = retryOne ? "正在提交单号重试…" : "正在提交批次…";
       submitted = true;
       await request(action, payload);
       if (current()) notice.textContent = "";
     } catch (error) {
-      if (current() && error.name !== "AbortError") failure = error.message + (submitted ? " 刷新会保留已接收的批次，请先查看结果。" : "");
+      if (current() && error.name !== "AbortError") failure = error.message + (submitted
+        ? retryOne ? " 请核对该账号最近一次测试结果，不要重复提交。" : " 刷新会保留已接收的批次，请先查看结果。"
+        : "");
     } finally {
       submittingBatch = false;
       if (current()) await load();
@@ -1507,6 +1622,14 @@ export function renderAccountPause(pause, target, controls, machine, accounts = 
   if (!pausePanel) return;
   pausePanel.hidden = !pause;
   if (!pause) return;
+  const failed = failedSendAccount(accounts, pause);
+  if (failed) {
+    pauseSummary.textContent = "Codex 查询与发送已暂停";
+    pauseDetail.textContent = `${failed.email} 发送失败。核对该账号的结果后，可手动解除本次共享暂停。`;
+    pauseRecovery.disabled = false;
+    pauseRecovery.textContent = "查看失败账号";
+    return;
+  }
   const matches = machine && target?.machine === machine && pause.id && pause.id !== "unreadable"
     && target.pause?.id === pause.id && !target.pause_scope;
   const owner = matches && target.account;

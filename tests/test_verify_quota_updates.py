@@ -28,6 +28,41 @@ def check(*rows, machines=None, baseline=None):
 
 
 class QuotaResultsTests(unittest.TestCase):
+    def test_single_test_requires_the_original_failed_member_event_and_a_new_send(self):
+        original = dict(member="target", operation="failed", message="failed", quota="not_read",
+                        stage="failed", observed_at=None, recovered=None, quota_limited=False)
+        pending = dict(original, member="peer", operation="waiting", message="not_sent")
+        before = dict(pause="event", origin=original, action="send", operation="failed",
+                      management_machine="owner", active=False, batch="batch", items=[original, pending])
+        proof = dict(pause="event", operation="failed", batch="batch", member="target")
+        after = dict(before, pause=None, origin=None, action=None, operation=None, recovery=None)
+        success = dict(original, operation="new", message="succeeded", quota="observed",
+                       stage="succeeded", observed_at=stamp(5))
+        def check(evidence, **changes):
+            current = dict(after, items=[pending, dict(original, send_recovery=evidence)])
+            current.update(changes)
+            report = {"accounts": {"target": {}}}
+            findings = verify.incident_findings(current, report, before)
+            self.assertIn({"reason": "not_sent", "member": "peer"}, findings)
+            self.assertIn({"reason": "send_not_confirmed", "member": "target"}, findings)
+            return report["send_recovery"]["state"], {f["reason"] for f in findings}
+        self.assertEqual(check(proof)[0], "released")
+        verified = dict(proof, retry=success, attempts=1)
+        self.assertEqual(check(verified), ("succeeded", {"not_sent", "send_not_confirmed"}))
+        self.assertEqual(check(dict(verified, retry=dict(success, stage="partial", quota="failed",
+                                                        observed_at=None)))[0], "sent_quota_unverified")
+        self.assertEqual(check(dict(verified, retry=dict(success, message="unknown", stage="failed")))[0], "unknown")
+        for wrong in (dict(verified, operation="other"), dict(verified, member="peer"),
+                      dict(verified, batch="other"), dict(verified, pause="other"),
+                      dict(verified, retry=dict(success, operation="failed")),
+                      dict(verified, retry=dict(success, member="peer")),
+                      dict(verified, retry=dict(success, message="not_sent"))):
+            state, reasons = check(wrong)
+            self.assertNotEqual(state, "succeeded")
+            self.assertIn("original_recovery_unverified", reasons)
+        for change in ({"management_machine": "other"}, {"batch": "new"}):
+            self.assertEqual(check(verified, **change)[0], "unverified")
+
     def test_post_send_incident_survives_good_peer_reading_and_missing_source_error(self):
         row = account("original@example.test", 30, 360)
         member = verify.key(row)

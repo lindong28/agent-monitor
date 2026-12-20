@@ -667,12 +667,17 @@ class Handler(BaseHTTPRequestHandler):
                         if len(selected) != 1:
                             raise codex_accounts.ActionError("请选择原浏览器授权的账号。", 409)
                         manager.browser_confirmation(selected[0], payload.get("approval_expected"), route)
+                    if approval_action == "retry-send":
+                        if len(selected) != 1:
+                            raise codex_accounts.ActionError("单号重试只允许选择原失败账号。", 409)
+                        manager.preview_send_retry(selected[0], payload.get("approval_expected"),
+                                                   QUOTA_VIEW.action_catalog(), route)
                     result = account_egress.preview(route)
                     if approval_action:
-                        if approval_action not in {"batch-start", "batch-retry", "refresh", "refresh-all", "refresh-selected", "refresh-retry", "login", "quota-browser-callback"}:
+                        if approval_action not in {"batch-start", "batch-retry", "retry-send", "refresh", "refresh-all", "refresh-selected", "refresh-retry", "login", "quota-browser-callback"}:
                             raise codex_accounts.ActionError("预览操作类型无效。")
                         preview = dict(result)
-                        if approval_action in {"batch-start", "batch-retry"}:
+                        if approval_action in {"batch-start", "batch-retry", "retry-send"}:
                             preview["post_send_reread"] = payload.get("post_send_reread") is True
                         result["confirmation"] = route.issue(selected, payload.get("approval_expected"), approval_action, preview=preview)
                         result["approval_action"] = approval_action
@@ -731,6 +736,16 @@ class Handler(BaseHTTPRequestHandler):
                 ids, unavailable = manager.discover(QUOTA_VIEW.action_catalog())
                 manager.retry_batch(payload.get("batch_id"), ids, network_route=route, confirmed_ids=pending)
                 result = {**manager.list(ids), "unavailable_accounts": unavailable}
+            elif path == "/api/codex-accounts/release-send-pause":
+                result = manager.release_send_pause(payload.get("id"), payload.get("binding"), QUOTA_VIEW.action_catalog(),
+                                                    reviewed_unconfirmed=payload.get("reviewed_unconfirmed"))
+            elif path == "/api/codex-accounts/retry-send":
+                pid, binding = payload.get("id"), payload.get("approval_expected")
+                if not isinstance(pid, str) or payload.get("profile_ids", [pid]) != [pid]:
+                    raise codex_accounts.ActionError("单号重试只允许选择原失败账号。", 409)
+                route = client_network.hub.browser_route(payload.get("connection"))
+                route = route.consume(payload.get("confirmation"), [pid], binding, "retry-send")
+                result = manager.retry_send(pid, binding, QUOTA_VIEW.action_catalog(), network_route=route)
             elif path == "/api/codex-accounts/start":
                 manager.directory(payload.get("id"))
                 raise codex_accounts.ActionError("请通过开始新一轮查看设备出口并确认后发送。", 409)

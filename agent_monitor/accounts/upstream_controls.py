@@ -230,7 +230,7 @@ class Controls:
         finally:
             handle.close()
 
-    def acknowledge_locked(self, provider, state):
+    def acknowledge_locked(self, provider, state, *, reviewed_unconfirmed=False):
         pause = state["pause"]
         # Preserve a legacy explicitly released source before another
         # account replaces the compatibility last_pause slot.
@@ -238,6 +238,8 @@ class Controls:
         if ((legacy.get("source") or {}).get("profile_id") not in state.get("acknowledgements", {})):
             _remember_acknowledgement(state, legacy)
         _remember_acknowledgement(state, pause)
+        if reviewed_unconfirmed:
+            state["acknowledgements"][pause["source"]["profile_id"]]["reviewed_unconfirmed"] = True
         state["last_pause"] = pause
         state.pop("pause", None)
         state.pop("active", None)
@@ -267,8 +269,11 @@ class Controls:
 def _remember_acknowledgement(state, pause):
     source = (pause or {}).get("source") or {}
     if source.get("profile_id") and source.get("operation_id"):
-        state.setdefault("acknowledgements", {})[source["profile_id"]] = {
-            "id": pause["id"], "reason": pause.get("reason"), "source": dict(source)}
+        receipt = {"id": pause["id"], "reason": pause.get("reason"), "source": dict(source)}
+        if source.get("action") == "send":
+            facts = pause.get("failure") or {}
+            receipt["failure"] = {key: facts.get(key) for key in ("stage", "account_profile", "account_fingerprint")}
+        state.setdefault("acknowledgements", {})[source["profile_id"]] = receipt
 
 
 def _pause_snapshot(pause):

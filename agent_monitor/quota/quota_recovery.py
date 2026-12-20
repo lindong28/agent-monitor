@@ -479,6 +479,8 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
             context["network_context"] = manager.recovery_network_context(profile[8:])
             if record and codex_accounts.pre_send_quota_pending(record, state.get("pause")):
                 context["send_preflight_pending"] = True
+                if record["operation"].get("retry_of"):
+                    context["single_retry_pending"] = True
             with manager.guard:
                 job = manager.jobs.get(profile[8:]) if manager.root == home.parent.parent else None
                 if (job and job.get("browser_staging") and job["login_recovery"]["pause_id"] == (state.get("pause") or {}).get("id")):

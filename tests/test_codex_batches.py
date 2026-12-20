@@ -67,6 +67,316 @@ class BatchTests(unittest.TestCase):
         path = self.manager.directory(pid) / "calls.jsonl"
         return sum(json.loads(line).get("method") == method for line in path.read_text().splitlines()) if path.exists() else 0
 
+    def confirmed_route(self, pairing="original", fingerprint="a"):
+        preview = {"generation": 1, "routes": {name: "DIRECT" for name in ca.client_network.PREVIEW_ORIGINS}}
+        bridge = mock.Mock(id=pairing, label="device", secret="fixture-secret",
+                           recovery_device_fingerprint=fingerprint * 64)
+        bridge.server.server_port = 9
+        bridge.observe.return_value = preview
+        return ca.client_network.ConfirmedRoute(bridge, preview)
+
+    def failed_batch(self, scenario="failed_turn", size=9):
+        ids = [self.add(i, scenario if i == 2 else "success") for i in range(size)]
+        self.manager.start_batch(None, ids, network_route=self.confirmed_route())
+        view = self.wait()
+        catalog = [dict(account_state="known", account_id=a["account_id"], account_label=a["email"])
+                   for a in view["accounts"]]
+        return ids, catalog, view
+
+    def test_failed_send_has_separate_retry_while_original_batch_can_continue(self):
+        ids, catalog, original = self.failed_batch()
+        pid = ids[2]
+        def target(view):
+            return next(row for row in view["accounts"] if row["id"] == pid)
+        batch = original["batch"]
+        self.assertEqual([item["operation"]["message_status"] for item in batch["items"]],
+                         ["succeeded"] * 2 + ["failed"] + ["not_sent"] * 6)
+        release = target(original)["send_recovery"]
+        self.assertEqual(release["action"], "release-send-pause")
+        self.assertEqual(release["pause_id"], original["upstream_pause"]["id"])
+        self.assertEqual(release["operation_id"], target(original)["operation"]["id"])
+        for changed in ({"operation_id": "old"}, {"id": ids[0]}, {"pause_id": "new"}, {"batch_id": "old"}):
+            with self.assertRaises(ca.ActionError):
+                self.manager.release_send_pause(pid, {**release, **changed}, catalog)
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, release, [])
+        with self.assertRaises(ca.ActionError):
+            self.manager.resume(ids[1], next(a for a in original["accounts"] if a["id"] == ids[1])["operation"]["id"], release["pause_id"])
+        with self.assertRaises(ca.ActionError):
+            self.manager.resume(pid, release["operation_id"], release["pause_id"])
+        self.assertEqual(self.manager.list()["upstream_pause"], original["upstream_pause"])
+        with mock.patch.object(self.manager, "open_rpc", side_effect=AssertionError("no provider")) as rpc:
+            self.manager.release_send_pause(pid, release, catalog)
+            with self.assertRaises(ca.ActionError):
+                self.manager.release_send_pause(pid, release, catalog)
+            rpc.assert_not_called()
+        self.assertEqual(self.manager.list()["batch"], batch)
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 1] + [0] * 6)
+        self.assertFalse(self.manager.controls.read("codex").get("pause"))
+        retry = target(self.manager.observed(catalog))["send_recovery"]
+        self.assertEqual(retry["action"], "retry-send")
+        self.assertEqual(retry["pause_id"], release["pause_id"])
+        proof = self.manager.stored_receipts()["items"][2]["send_recovery"]
+        self.assertEqual(proof["pause"], ca.receipt_digest(release["pause_id"]))
+        self.assertNotIn("retry", proof)
+        self.scenarios[pid] = "quota_allowed"
+        with self.assertRaises(ca.ActionError):
+            self.manager.retry_send(pid, retry, catalog, network_route=self.confirmed_route("other", "b"))
+        route = self.confirmed_route("new-pairing")
+        self.manager.retry_send(pid, retry, catalog, network_route=route)
+        result = self.wait()
+        self.assertEqual(result["batch"], batch)
+        self.assertEqual(self.manager.retry_targets(result), set(ids[3:]))
+        new = target(result)["operation"]
+        self.assertEqual(new["message_status"], "succeeded")
+        self.assertNotIn("batch_id", new)
+        self.assertNotEqual(new["id"], release["operation_id"])
+        with self.assertRaises(ca.ActionError):
+            self.manager.retry_send(pid, retry, catalog, network_route=route)
+        self.manager.start(pid, refresh_only=True)
+        self.wait()
+        restarted = ca.Manager(self.manager.root)
+        self.addCleanup(restarted.close)
+        after = restarted.observed(catalog)
+        receipt = restarted.stored_receipts()["items"][2]["send_recovery"]
+        self.assertEqual(receipt["retry"]["operation"], ca.receipt_digest(new["id"]))
+        self.assertEqual(receipt["attempts"], 1)
+        self.assertEqual(receipt["retry"]["message"], "succeeded")
+        self.assertNotIn(pid, json.dumps(receipt))
+        self.assertEqual(target(after)["send_retry_result"]["id"], new["id"])
+        self.assertNotIn("send_recovery", target(after))
+        self.assertEqual(after["batch"], batch)
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 2] + [0] * 6)
+        for i in ids[3:]:
+            self.scenarios[i] = "quota_allowed"
+        self.manager.retry_batch(batch["id"], ids, network_route=route, confirmed_ids=set(ids[3:]))
+        finished = self.wait()
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 2] + [1] * 6)
+        self.assertEqual(finished["batch"]["items"][2], batch["items"][2])
+
+    def test_retry_preflight_recovery_stays_on_one_member(self):
+        ids, catalog, first = self.failed_batch()
+        pid = ids[2]
+        def target(data):
+            return next(a for a in data["accounts"] if a["id"] == pid)
+        release = target(first)["send_recovery"]
+        self.manager.release_send_pause(pid, release, catalog)
+        binding = target(self.manager.list())["send_recovery"]
+        self.scenarios[pid] = "prequota_transport"
+        route = self.confirmed_route()
+        self.manager.retry_send(pid, binding, catalog, network_route=route)
+        view = self.wait()
+        pause = view["upstream_pause"]
+        operation = target(view)["operation"]
+        self.assertEqual(operation["message_status"], "not_sent")
+        self.assertEqual(self.calls(pid), 1)
+        self.assertTrue(ca.recoverable_quota_operation(target(view), pause, allow_post_send=True))
+        for field in ("member", "operation_id", "batch_id"):
+            altered = copy.deepcopy(target(view))
+            altered["operation"]["retry_of"][field] = "changed"
+            self.assertFalse(ca.pre_send_quota_pending(altered, pause))
+        context = self.manager.recovery_network_context(pid)
+        with self.assertRaises(ca.ActionError):
+            self.manager.bind_recovery_network(pid, operation["id"], pause["id"], context,
+                                               self.confirmed_route("wrong", "b"))
+        self.manager.bind_recovery_network(pid, operation["id"], pause["id"], context, route)
+        self.manager.record_quota_recovery(pid, operation["id"], pause["id"],
+                                            {**first["batch"]["items"][2]["operation"]["before"],
+                                             "ordinary_usage_allowed": True})
+        recovered = target(self.manager.list())["operation"]
+        self.assertEqual(recovered["message_status"], "not_sent")
+        self.assertIn("仅重试此账号", recovered["detail"])
+        self.manager.controls.resume("codex", pause["id"])
+        second = target(self.manager.observed(catalog))["send_recovery"]
+        self.assertEqual(second["pause_id"], release["pause_id"])
+        self.assertNotEqual(second["revision"], binding["revision"])
+        self.scenarios[pid] = "quota_allowed"
+        self.manager.retry_send(pid, second, catalog, network_route=route)
+        result = self.wait()
+        self.assertEqual(target(result)["send_retry_result"]["message_status"], "succeeded")
+        self.assertEqual(first["batch"], result["batch"])
+        self.assertEqual(self.manager.retry_targets(result), set(ids[3:]))
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 2] + [0] * 6)
+
+    def test_retry_waits_for_automatic_work_without_becoming_a_new_batch(self):
+        ids, catalog, first = self.failed_batch(size=4)
+        pid = ids[2]
+        def card():
+            return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+        self.manager.release_send_pause(pid, card()["send_recovery"], catalog)
+        binding = card()["send_recovery"]
+        lease = self.manager.controls.acquire("codex")
+        try:
+            blocked = card()
+            self.assertTrue(blocked.get("send_retry_waiting"))
+            self.assertNotIn("send_recovery", blocked)
+            with self.assertRaises(ca.ActionError):
+                self.manager.preview_send_retry(pid, binding, catalog, self.confirmed_route())
+        finally:
+            lease.close()
+        self.assertEqual(card()["send_recovery"], binding)
+        self.assertFalse(card().get("send_retry_waiting"))
+        self.assertEqual(self.manager.list()["batch"], first["batch"])
+
+    def test_old_noncompleted_turn_requires_review_of_uncertainty(self):
+        ids, catalog, view = self.failed_batch(size=4)
+        pid = ids[2]
+        directory = self.manager.directory(pid)
+        record = self.manager.read(directory)
+        op = record["operation"]
+        def card():
+            return next(a for a in self.manager.observed(catalog)["accounts"] if a["id"] == pid)
+        op["failure"] = {"stage": "sending", "category": "unknown"}
+        # The old writer produced exactly this shape for failed, interrupted,
+        # and malformed turn status. None is proof of a confirmed failure.
+        self.assertFalse(ca.send_recovery.failed(op))
+        for key in ("last_event", "turn_id", "thread_id", "last_request"):
+            bad = copy.deepcopy(record)
+            del bad["operation"]["diagnostics"][key]
+            self.manager.save(directory, bad)
+            self.assertNotIn("send_recovery", card())
+        for status in ("interrupted", "unknown", "completed", None):
+            bad = copy.deepcopy(record)
+            bad["operation"]["failure"]["turn_status"] = status
+            self.manager.save(directory, bad)
+            self.assertNotIn("send_recovery", card())
+        self.manager.save(directory, record)
+        release = card()["send_recovery"]
+        self.assertTrue(release["unconfirmed_turn"])
+        # JSON booleans must not be interchangeable with numeric 1.
+        for flag, reviewed in ((1, False), (1, True), (1.0, True), (True, 1)):
+            with self.subTest(flag=flag, reviewed=reviewed), self.assertRaises(ca.ActionError):
+                self.manager.release_send_pause(pid, {**release, "unconfirmed_turn": flag}, catalog,
+                                                reviewed_unconfirmed=reviewed)
+            self.assertEqual(self.manager.list()["upstream_pause"], view["upstream_pause"])
+        changed = copy.deepcopy(record)
+        changed["operation"]["diagnostics"]["turn_id"] = "another"
+        self.manager.save(directory, changed)
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, release, catalog, reviewed_unconfirmed=True)
+        self.manager.save(directory, record)
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, release, catalog)
+        with self.assertRaises(ca.ActionError):
+            self.manager.resume(pid, op["id"], release["pause_id"])
+        self.assertEqual(self.manager.list()["upstream_pause"], view["upstream_pause"])
+        self.manager.release_send_pause(pid, release, catalog, reviewed_unconfirmed=True)
+        self.assertEqual(self.calls(pid), 1)
+        binding = card()["send_recovery"]
+        self.assertTrue(binding["unconfirmed_turn"])
+        state = self.manager.controls.read("codex")
+        del state["acknowledgements"][pid]["reviewed_unconfirmed"]
+        self.assertIsNone(ca.send_recovery.acknowledged(record, op, state))
+        self.assertEqual(binding["action"], "retry-send")
+        self.assertNotIn("turn_status", self.manager.read(directory)["operation"]["failure"])
+        self.assertNotIn("turn_status", self.manager.list()["batch"]["items"][2]["operation"]["failure"])
+
+    def test_single_retry_can_fail_again_without_reusing_the_old_release(self):
+        ids, catalog, view = self.failed_batch(size=4)
+        pid = ids[2]
+        def card():
+            return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+        first = card()["send_recovery"]
+        self.manager.release_send_pause(pid, first, catalog)
+        retry = card()["send_recovery"]
+        route = self.confirmed_route()
+        self.scenarios[pid] = "allowed_terminal_stream"
+        self.manager.retry_send(pid, retry, catalog, network_route=route)
+        failed = self.wait()
+        self.assertEqual(failed["batch"], view["batch"])
+        second = card()["send_recovery"]
+        self.assertEqual(second["action"], "release-send-pause")
+        self.assertNotEqual(second["pause_id"], first["pause_id"])
+        self.assertEqual(second["operation_id"], card()["send_retry_result"]["id"])
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, first, catalog)
+        self.manager.release_send_pause(pid, second, catalog)
+        with self.assertRaises(ca.ActionError):
+            self.manager.retry_send(pid, retry, catalog, network_route=route)
+        # A query without explicit permission cannot send, even with fresh consent.
+        self.scenarios[pid] = "success"
+        self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=route)
+        self.wait()
+        self.assertEqual(card()["send_retry_result"]["message_status"], "not_sent")
+        self.assertEqual(self.calls(pid), 2)
+        self.scenarios[pid] = "quota_allowed"
+        self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=route)
+        self.wait()
+        saved = self.manager.stored_receipts()["items"][2]["send_recovery"]
+        self.assertEqual(saved["pause"], ca.receipt_digest(first["pause_id"]))
+        self.assertEqual(saved["retry"]["message"], "succeeded")
+        self.assertEqual(saved["attempts"], 3)
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 3, 0])
+
+    def test_single_retry_partial_or_missing_completion_never_offers_resend(self):
+        root = self.manager.root.parent
+        for i, (scenario, message, quota) in enumerate((
+                ("allowed_disconnect", "unknown", "not_read"),
+                ("allowed_quota_failure", "succeeded", "failed"))):
+            with self.subTest(scenario=scenario):
+                self.manager = ca.Manager(root / f"group{i}" / "profiles")
+                self.addCleanup(self.manager.close)
+                ids, catalog, view = self.failed_batch(size=4)
+                pid = ids[2]
+                def target(view):
+                    return next(a for a in view["accounts"] if a["id"] == pid)
+                self.manager.release_send_pause(pid, target(view)["send_recovery"], catalog)
+                self.scenarios[pid] = scenario
+                self.manager.retry_send(pid, target(self.manager.list())["send_recovery"], catalog,
+                                        network_route=self.confirmed_route())
+                result = self.wait()
+                self.assertEqual(result["batch"], view["batch"])
+                self.assertNotIn("send_recovery", target(result))
+                op = target(result)["send_retry_result"]
+                self.assertEqual((op["message_status"], op["quota_status"]), (message, quota))
+                self.assertEqual(self.calls(pid), 2)
+                self.assertEqual(self.manager.retry_targets(result), {ids[3]})
+
+    def test_account_only_failure_does_not_stop_peers_or_replace_batch_on_retry(self):
+        ids, catalog, view = self.failed_batch("usage_limit", size=4)
+        pid = ids[2]
+        def card():
+            return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+        self.assertFalse(view["upstream_pause"])
+        self.assertIn("quota", card()["restrictions"])
+        self.assertNotIn("send_recovery", card())
+        self.assertEqual(self.calls(ids[3]), 1)
+        self.manager.clear_quota_hold(pid, card()["quota_hold_revision"])
+        for scenario, count in (("success", 1), ("quota_allowed", 2)):
+            self.scenarios[pid] = scenario
+            retry = card()["send_recovery"]
+            self.assertIsNone(retry["pause_id"])
+            self.manager.retry_send(pid, retry, catalog, network_route=self.confirmed_route())
+            self.assertEqual(self.wait()["batch"], view["batch"])
+            self.assertEqual(self.calls(pid), count)
+        self.assertEqual(card()["send_retry_result"]["message_status"], "succeeded")
+        self.assertNotIn("send_recovery", card())
+
+    def test_release_preserves_account_holds_and_rejects_a_replacement_pause(self):
+        ids, catalog, view = self.failed_batch(size=3)
+        pid = ids[2]
+        directory = self.manager.directory(pid)
+        record = self.manager.read(directory)
+        record["restrictions"] = {k: {"created_at": ca.now()} for k in ("authentication", "quota", "rate_limit", "unknown")}
+        self.manager.save(directory, record)
+        old = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)["send_recovery"]
+        state = self.manager.controls.read("codex")
+        state["pause"]["id"] = "replacement"
+        self.manager.controls._save("codex", state)
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, old, catalog)
+        release = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)["send_recovery"]
+        self.manager.release_send_pause(pid, release, catalog)
+        self.assertEqual(self.manager.read(directory), record)
+        self.assertNotIn("send_recovery", next(a for a in self.manager.list()["accounts"] if a["id"] == pid))
+        self.assertEqual(self.calls(pid), 1)
+
+    def test_unconfirmed_message_never_gets_failed_turn_recovery(self):
+        ids, _, data = self.failed_batch("disconnect", size=3)
+        self.assertEqual(data["batch"]["items"][2]["operation"]["message_status"], "unknown")
+        self.assertFalse(any(a.get("send_recovery") for a in data["accounts"]))
+        self.assertEqual(self.calls(ids[2]), 1)
+
     def test_all_accounts_once_duplicate_requests_and_explicit_next_round(self):
         ids = [self.add(i) for i in range(3)]
         batch_id = self.manager.start_batch(None)["batch"]["id"]
@@ -289,6 +599,20 @@ class BatchTests(unittest.TestCase):
                          ["not_sent", "not_sent", "succeeded"])
         self.assertFalse(result["upstream_pause"])
         self.assertEqual(result["batch"]["id"], "original")
+
+    def test_change_after_quota_before_turn_stops_batch_without_sending(self):
+        ids = [self.add(i, "quota_allowed") for i in range(2)]
+        route = self.confirmed_route()
+        original = route._route.observe.return_value
+        route._route.observe.side_effect = lambda **kw: {
+            **original, "generation": 2 if self.calls(ids[0], "thread/start") else 1}
+        self.manager.start_batch(None, ids, network_route=route)
+        result = self.wait()
+        self.assertEqual([self.calls(pid) for pid in ids], [0, 0])
+        self.assertEqual([self.calls(pid, "account/rateLimits/read") for pid in ids], [1, 0])
+        self.assertFalse(result["upstream_pause"])
+        self.assertEqual(self.manager.retry_targets(result), set(ids))
+        self.assertIn("出口", result["batch"]["items"][0]["operation"]["detail"])
 
     def test_preflight_route_change_keeps_batch_for_same_device_after_two_reconnections(self):
         ids = [self.add(i, "quota_allowed") for i in range(2)]
