@@ -110,6 +110,8 @@ Ancestry resolution remains scoped to each Codex home. A child rollout in anothe
 
 The optional Hub marker in `state/hub-machine` enables role-specific behavior. macOS LaunchAgents provide periodic local collection and the Hub service. Standalone mode works without a Hub marker and does not contact the maintainer's fleet in the exported public candidate.
 
+`agent_monitor/collection.py` publishes the latest attempt per machine. Its `failure_stage` comes from the worker's bounded snapshot stages, with the same mapping for progress and completion. A later attempt replaces this information for that machine. `scheduled_sync` reports a running Hub scheduler. The dashboard keeps admission, contact, source observation and scan quality separate. See [snapshot diagnosis](adr/20261220-9e61-snapshot-sync-diagnosis.md) and [verification after a restart](operations/services.md#compare-hub-snapshots).
+
 ## Network and account actions
 
 `agent_monitor/network/network_policy.py` and `proxy_runtime/` use a pinned Electron helper for Chromium system-proxy resolution. This helper is installed locally; it is not a hosted gateway. `agent_monitor/network/network_report.py` and `ip_check/` perform system diagnostics, separate from log accounting; the network page automatically requests a diagnostic on missing or expired evidence.

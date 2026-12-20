@@ -240,6 +240,43 @@ const keys = ()=>nodes["#collection-impact"].children.map(row=>row.children[0].d
   await reload();
   assert.equal(nodes["#collection-headline"].dataset.tone,"warn");
   assert(keys().includes("failed"));
+  const issues = () => nodes["#collection-impact"].children.map(row =>
+    row.children[0].children.map(item => item.textContent).join(" "));
+  const detail = () => nodes["#sync-machines"].innerHTML;
+  const failed = (name,stage) => ({...machine(name,{scan_complete:true}), failure_stage:stage,
+    availability:"unreachable", last_attempt_outcome:"failure", reason:"exit 255"});
+  const hub = {...machine("central-2",{scan_complete:true}),this_machine:true};
+  sync.scheduled_sync=true;
+  sync.machines=[failed("alpha","remote_prepare"), hub, failed("gamma","transfer"),
+    failed("beta","remote_prepare")];
+  await reload();
+  assert(issues().some(line => /2 台.*远程准备.*central-2.*SSH/.test(line)));
+  assert(issues().some(line => /1 台.*传输.*rsync/.test(line)));
+  assert.match(detail(),/上次.*非交互.*SSH.*自动重试/);
+  assert.doesNotMatch(detail(),/更新统计与配额|密钥丢失|钥匙串/);
+  sync.machines.reverse();
+  Object.assign(sync.machines[0],{availability:"reachable",last_attempt_outcome:"success",
+    statistics:{scan_complete:false,source_error_count:1,source_error_counts:{unresolved_ancestor:1}}});
+  await reload();
+  assert(issues().some(line => /1 台.*远程准备/.test(line)));
+  assert(keys().includes("rescan"));
+  assert.equal((detail().match(/非交互/g)||[]).length,1);
+  sync.machines=[hub,failed("new","remote_export"),failed("saved","snapshot_admission")];
+  sync.machines[1].admitted=false;
+  sync.machines[1].availability="never";
+  await reload();
+  assert(issues().some(line => line.includes("导出") && line.includes("未计入")));
+  assert(issues().some(line => line.includes("接纳") && line.includes("上次")));
+  assert.doesNotMatch(detail(),/非交互/);
+  delete sync.scheduled_sync;
+  sync.machines=[failed("unknown","future-phase"),{...failed("local","local_export"),this_machine:true}];
+  await reload();
+  assert.match(detail(),/本机.*导出/);
+  assert.doesNotMatch(detail(),/自动重试|SSH|future-phase/);
+  sync.machines=[hub];
+  await reload();
+  assert.deepEqual(keys(),[]);
+  assert.doesNotMatch(detail(),/刷新失败|自动重试/);
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
         result = subprocess.run(["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=15)

@@ -148,16 +148,41 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(calls[-1][0][-1], sync._remote_python(sync._REMOTE_CLEANUP_SCRIPT, "clean", "/tmp/agent-monitor-export.A1b2C3d4"))
 
             previous_bytes = installed.db_path.read_bytes()
+            # The login session changed. A valid socket and an admitted
+            # generation do not imply that BatchMode can still sign.
+            def cannot_sign(args, **kwargs):
+                self.assertEqual(args[0], "ssh")
+                self.assertIn("BatchMode=yes", args)
+                raise subprocess.CalledProcessError(255, args, stderr="Permission denied (publickey).")
+
+            with self.assertRaises(subprocess.CalledProcessError) as denied:
+                sync.sync_machine(machine, root=root, runner=cannot_sign, quota_refresh=False)
+            self.assertEqual(denied.exception.stage, "remote_prepare")
+            with closing(generation.read_current_generation(machine.name, root=root)) as retained:
+                self.assertEqual(retained.meta["generation_id"], installed.meta["generation_id"])
+                self.assertEqual(retained.db_path.read_bytes(), previous_bytes)
+
             original_runner = runner
             def next_runner(args, **kwargs):
+                if args[0] == "ssh" and " export --out " in args[-1]:
+                    self.assertIn("--cached-quota", args[-1])
                 if args[0] == "rsync":
                     basis = Path(args[-1]) / "snapshot.db"
                     self.assertEqual(basis.read_bytes(), previous_bytes)
                     self.assertNotEqual(basis.stat().st_ino, installed.db_path.stat().st_ino)
                 return original_runner(args, **kwargs)
-            again = sync.sync_machine(machine, root=root, runner=next_runner, timeout=30)
+            again = sync.sync_machine(machine, root=root, runner=next_runner, timeout=30, quota_refresh=False)
+            # Successful transport of unchanged data is not a new reading.
+            self.assertEqual(again.meta["generated_at"], installed.meta["generated_at"])
             self.assertEqual(installed.db_path.read_bytes(), previous_bytes)
             again.close()
+            fixture = self.make_bundle(exporter, tmp_path / "newer", 52, "d" * 40,
+                                       generated_at="2026-08-04T12:20:00Z")
+            source_manifest = self.read_manifest(fixture)
+            with closing(sync.sync_machine(machine, root=root, runner=next_runner, quota_refresh=False)) as latest:
+                self.assertEqual(latest.meta["generated_at"], source_manifest["generated_at"])
+                self.assertNotEqual(latest.meta["generation_id"], installed.meta["generation_id"])
+                self.assertNotEqual(latest.db_path.read_bytes(), previous_bytes)
             installed.close()
 
     def test_remote_cleanup_has_an_independent_budget_after_the_main_deadline_fails(self):
@@ -640,7 +665,7 @@ class SyncTests(unittest.TestCase):
             self.assertFalse((machine_dir / ".publication-pending.json").exists())
 
     @staticmethod
-    def make_bundle(exporter, bundle, input_tokens, commit, *, identity=None):
+    def make_bundle(exporter, bundle, input_tokens, commit, *, identity=None, generated_at="2026-08-04T12:00:00Z"):
         source = bundle.with_suffix(".db")
         SyncTests.make_db(source, input_tokens)
         with mock.patch("agent_monitor.snapshots.exporter.exporter_version", return_value=commit):
@@ -649,7 +674,7 @@ class SyncTests(unittest.TestCase):
                 bundle,
                 refresh=False,
                 source_host_identity=identity or "host-v1:" + "4" * 64,
-                generated_at="2026-08-04T12:00:00Z",
+                generated_at=generated_at,
                 rate_limits={},
             )
         return bundle

@@ -94,6 +94,9 @@ sync_process._worker()
                     sync_process.subprocess, "Popen", side_effect=lambda *a, **k: self.launch_fixture(body, *a, **k)):
                 for fail in (True, False):
                     sync_process.sync_all(quota_refresh=fail, on_complete=server.COLLECTION.machine_completed)
+                    observations = server.COLLECTION.snapshot()["observations"]
+                    for name, stage in (("first", "transfer"), ("second", "remote_prepare")):
+                        self.assertEqual(observations[name].get("failure_stage"), stage if fail else None)
                     monitor.tick()
             raw = (monitor.path / "events.jsonl").read_text()
             failures = [row for line in raw.splitlines() if (row := json.loads(line))["kind"] == "snapshot_sync_failure"]
@@ -181,7 +184,11 @@ sync_process._worker()
 
     def test_reexec_waits_for_sync_shutdown(self):
         events = []
-        with mock.patch('agent_monitor.http_server.threading.Timer') as timer,\
+        # The mocked exec returns, so never shut down the next test's shared managers.
+        with tempfile.TemporaryDirectory() as folder,\
+             mock.patch.object(server.COLLECTION, "quota_refresh", server.quota_sync.Manager(Path(folder) / "quota.json")),\
+             mock.patch.object(server.client_network.hub, "close"),\
+             mock.patch('agent_monitor.http_server.threading.Timer') as timer,\
              mock.patch('agent_monitor.http_server.codex_accounts.manager.close', side_effect=lambda: events.append('accounts')),\
              mock.patch('agent_monitor.collection.sync_process.shutdown', side_effect=lambda: events.append('shutdown')),\
              mock.patch('agent_monitor.http_server.os.execv', side_effect=lambda *args: events.append('exec')):

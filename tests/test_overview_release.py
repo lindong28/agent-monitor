@@ -157,6 +157,92 @@ class RangeTests(unittest.TestCase):
                 verifier.local_origin(invalid)
 
 
+    def test_snapshot_check_compares_every_machine_without_account_or_order_assumptions(self):
+        stamp = "2026-11-22T12:00:00Z"
+        later = "2026-11-22T20:03:00+08:00"
+        def row(name, at, local=False):
+            return dict(name=name, this_machine=local, admitted=True, stale=False, availability="reachable",
+                        last_attempt_outcome="success", last_attempt_ts=at, last_successful_contact_ts=at,
+                        last_sync_ts=at, statistics={"observed_at": at, "scan_complete": False})
+
+        class Dashboard(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(state).encode())
+
+        with tempfile.TemporaryDirectory() as directory:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Dashboard)
+            self.addCleanup(server.server_close)
+            runner = threading.Thread(target=server.serve_forever, daemon=True)
+            runner.start()
+            self.addCleanup(runner.join, 2)
+            self.addCleanup(server.shutdown)
+            requests = []
+            url = "http://127.0.0.1:%d" % server.server_port
+            cli = [sys.executable, verifier.__file__, "--url", url, "--sync"]
+            baseline = Path(directory) / "previous.json"
+
+            def check(*args, code=0):
+                result = subprocess.run([*cli, *args], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn("private value", result.stdout + result.stderr)
+                return json.loads(result.stdout)
+
+            for owner, source in (("hub-a", "compile"), ("home", "cloud-06")):
+                state = dict(machines=[row(owner, stamp, True), row(source, stamp)], terminal=True,
+                             coverage={"declared": 2, "admitted": 2})
+                self.assertEqual(check()["status"], "observed")
+                state["machines"][1].update(last_attempt_outcome="failure", availability="unreachable",
+                                            reason="private value", failure_stage="remote_prepare")
+                first = check(code=1)
+                self.assertEqual(first["status"], "unverified")
+                baseline.write_text(json.dumps(first))
+                state["machines"] = [row(source, later), row(owner, later, True)]
+                args = ("--baseline", str(baseline))
+                self.assertEqual(check(*args)["status"], "passed")
+                # An older exporter had no observation time. The first value
+                # we see after reconnecting may be cached from before the outage.
+                state["machines"] = [row(owner, stamp, True), {**row(source, stamp), "statistics": {}}]
+                baseline.write_text(json.dumps(check(code=1)))
+                old = {"observed_at": "2026-11-22T11:59:00Z"}
+                state["machines"] = [{**row(source, later), "statistics": old}, row(owner, later, True)]
+                recovered = check(*args, code=1)
+                self.assertEqual(recovered["status"], "unverified")
+                self.assertIn("observed baseline missing", recovered["machines"][source]["issues"])
+                baseline.write_text(json.dumps(recovered))
+                next_time = "2026-11-22T12:06:00Z"
+                state["machines"] = [row(source, next_time), row(owner, next_time, True)]
+                self.assertEqual(check(*args)["status"], "passed")
+                baseline.write_text(json.dumps(first))
+                state["machines"] = [row(source, later), row(owner, later, True)]
+                for change in (dict(statistics={"observed_at": "2026-11-22T20:00:00+08:00"}),
+                               dict(last_successful_contact_ts=stamp), dict(last_sync_ts=stamp),
+                               dict(statistics={}), dict(last_attempt_ts=stamp),
+                               dict(last_attempt_outcome="failure"), dict(stale=True), dict(admitted=False),
+                               dict(name="replacement")):
+                    with self.subTest(source=source, change=change):
+                        state["machines"][0] = {**row(source, later), **change}
+                        state["coverage"]["admitted"] = 1 + int(state["machines"][0]["admitted"])
+                        self.assertEqual(check(*args, code=1)["status"], "unverified")
+                state["machines"].pop(0)
+                state["coverage"] = {"declared": 1, "admitted": 1}
+                self.assertIn(source, check(*args, code=1)["missing"])
+            for invalid in (None, {}, {**first, "collector": "elsewhere"}, {**first, "url": url + "/other"}):
+                baseline.write_text(json.dumps(invalid))
+                result = subprocess.run([*cli, *args], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stderr)["status"], "failed")
+                self.assertEqual(result.stdout, "")
+            for invalid in (["--baseline", str(baseline)], ["--sync", "--quota"], ["--sync", "--browser", "unused"]):
+                result = subprocess.run([*cli[:-1], *invalid], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2)
+            self.assertEqual(set(requests), {"/api/sync-status"})
+
     def test_receipt_uses_digest_checked_by_browser(self):
         with patch.object(verifier, "quota_renderer", return_value="after-check"):
             result = verifier.quota_check(lambda *args: None, lambda expr: {"count": 1},

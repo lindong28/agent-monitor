@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify the trend or quota navigation in a private browser on the local Agent Monitor."""
+"""Check local Agent Monitor trends, quota navigation or Hub snapshot progress."""
 import argparse
 import hashlib
+from http.client import HTTPConnection, HTTPException
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -255,14 +256,118 @@ def cancel(_signum, _frame):
     raise CheckError("verification cancelled")
 
 
+def _instant(value):
+    if value is None:
+        return None
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("missing time zone")
+    return stamp
+
+
+def snapshot_report(url, data, baseline=None):
+    """Keep one row per configured machine, including those without quota accounts."""
+    rows = data["machines"]
+    owners = [m["name"] for m in rows if m["this_machine"] is True]
+    if (len(owners) != 1 or len(rows) != data["coverage"]["declared"]
+            or sum(m["admitted"] is True for m in rows) != data["coverage"]["admitted"]):
+        raise CheckError("Incomplete machine list. Check the Hub and its selected configuration.")
+    owner = owners[0]
+    previous = {}
+    if baseline is not None:
+        previous = baseline["machines"]
+        if (baseline["url"] != url or baseline["collector"] != owner or not isinstance(previous, dict)
+                or owner not in previous or len(previous) != baseline["declared"]):
+            raise CheckError("Use a baseline from this dashboard and collecting machine.")
+    machines = {}
+    for row in rows:
+        name = row["name"]
+        if not name or not name.isprintable() or name in machines:
+            raise CheckError("Cannot identify every machine. Check the Hub configuration.")
+        # The worker can publish another copy of an unchanged observation.
+        # Never substitute the time of publication for the source reading.
+        times = {"contact": row["last_successful_contact_ts"], "published": row["last_sync_ts"],
+                 "observed": (row.get("statistics") or {}).get("observed_at")}
+        issues = []
+        if data["terminal"] is not True:
+            issues.append("round in progress")
+        if (row["last_attempt_outcome"] != "success" or row["availability"] != "reachable"
+                or _instant(times["contact"]) != _instant(row["last_attempt_ts"])):
+            issues.append("last contact not confirmed")
+        if row["admitted"] is not True:
+            issues.append("snapshot excluded")
+        if row["stale"] is not False:
+            issues.append("snapshot not current")
+        if baseline is not None and name not in previous:
+            issues.append("new machine without baseline")
+        for field, value in times.items():
+            at = _instant(value)
+            before = _instant(previous[name][field]) if name in previous else None
+            if at is None:
+                issues.append(field + " time missing")
+            elif name in previous and before is None:
+                issues.append(field + " baseline missing")
+            elif before is not None and at <= before:
+                issues.append(field + " time did not advance")
+        machines[name] = {**times, "issues": issues}
+    missing = sorted(set(previous) - set(machines))
+    status = "passed" if baseline is not None else "observed"
+    if missing or any(m["issues"] for m in machines.values()):
+        status = "unverified"
+    return dict(status=status, url=url, collector=owner, declared=len(rows), machines=machines, missing=missing)
+
+
+def check_snapshots(url, path):
+    target = urlsplit(url)
+    conn = HTTPConnection(target.hostname, target.port, timeout=15)
+    try:
+        before = json.loads(path.read_text()) if path else None
+        if path and not isinstance(before, dict):
+            raise CheckError("Supply a saved --sync report as the baseline.")
+        conn.request("GET", "/api/sync-status", headers={"Origin": url})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise CheckError("Cannot read sync status. Check the local dashboard and its Hub connection.")
+        report = snapshot_report(url, json.load(response), before)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, HTTPException) as exc:
+        raise CheckError("Cannot verify collection. Check the Hub response and the saved --sync report.") from exc
+    finally:
+        conn.close()
+    print(json.dumps(report, separators=(",", ":")))
+    if report["status"] == "unverified":
+        print("Hub snapshot progress unverified. Check 采集与诊断 and the next scheduled round.", file=sys.stderr)
+        for name, machine in report["machines"].items():
+            if machine["issues"]:
+                print(name, "—", ", ".join(machine["issues"]), file=sys.stderr)
+        if report["missing"]:
+            print("Missing machines", json.dumps(report["missing"]), file=sys.stderr)
+        if any(issue.endswith(" baseline missing") for m in report["machines"].values() for issue in m["issues"]):
+            print("Keep the original. Save a complete reading separately and compare the following round.",
+                  file=sys.stderr)
+        return 1
+    if before is None:
+        print("Hub snapshots observed. Compare with --baseline after the next scheduled round.", file=sys.stderr)
+    else:
+        print(f"Contact, publication and source times advanced on all {report['declared']} machines.", file=sys.stderr)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", type=local_origin, default="http://127.0.0.1:39001")
-    parser.add_argument("--quota", action="store_true",
-                        help="check current machine details, history-only providers, diagnostics and account cards")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quota", action="store_true",
+                      help="check current machine details, history-only providers, diagnostics and account cards")
+    mode.add_argument("--sync", action="store_true",
+                      help="read all Hub machine timestamps once, without a browser or refresh (JSON on stdout)")
+    parser.add_argument("--baseline", type=Path, help="compare --sync with an earlier JSON report from the same Hub")
     parser.add_argument("--agent-browser", help="public agent-browser executable")
     parser.add_argument("--browser", help="Chrome or Chromium executable")
     args = parser.parse_args()
+    if args.baseline and not args.sync:
+        parser.error("--baseline requires --sync")
+    if args.sync and (args.browser or args.agent_browser):
+        parser.error("--sync reads the dashboard API directly and takes no browser options")
     pinned = PROJECT / "node_modules/.bin/agent-browser"
     cli = args.agent_browser or (str(pinned) if pinned.exists() else shutil.which("agent-browser"))
     chrome = args.browser or shutil.which("chromium") or shutil.which("google-chrome")
@@ -270,6 +375,8 @@ def main():
         chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     try:
         signal.signal(signal.SIGTERM, cancel)
+        if args.sync:
+            return check_snapshots(args.url, args.baseline)
         if not cli or not chrome:
             raise CheckError("agent-browser or Chrome missing; specify --agent-browser and --browser")
         # Disposable supervisor-owned state, including a fresh profile and socket namespace.

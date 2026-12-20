@@ -12,7 +12,8 @@
     renderQuotaRefreshStatus(status?.quota_refresh);
     if (!status) return;
     if (status.instance_id) onServerInstance(status.instance_id);
-    const issues = machineIssues(status).filter(issue => issue.key !== "sync");
+    const failures = syncFailures(status);
+    const issues = machineIssues(status, failures).filter(issue => issue.key !== "sync");
     const attention = new Set(issues.filter(issue => !issue.automatic)
       .flatMap(issue => issue.machines || []));
     const automatic = issues.filter(issue => issue.automatic);
@@ -49,7 +50,8 @@
       ? (status.phase === "quota" ? "统计轮已结束 · 后台查询配额" : "后台更新统计与配额 · 新数据陆续显示") + (warningSummary ? ` · ${warningSummary}` : "")
       : warningSummary || "使用已采集数据 · 自动更新";
     const expandedMachines = new Set(qsa("#sync-machines details[open]").map(detail => detail.dataset.machine));
-    const markup = (status.machines || []).map(machine => renderMachineStatus(machine, expandedMachines.has(machine.name))).join("");
+    const markup = (status.machines || []).map(machine =>
+      renderMachineStatus(machine, expandedMachines.has(machine.name), failures.get(machine.name))).join("");
     if (machineList.innerHTML !== markup) {
       const focusedMachine = document.activeElement?.closest?.("details[data-machine]")?.dataset.machine;
       machineList.innerHTML = markup;
@@ -159,9 +161,36 @@
       && (machine.statistics_syncing || machine.last_attempt_outcome === "collector_busy");
   }
 
-  function renderMachineStatus(machine, expanded = false) {
+  // Only the current attempt can identify a stage. A transport exit code alone
+  // cannot distinguish authentication, remote setup and other SSH failures.
+  function syncFailures(sync) {
+    const machines = sync.machines || [];
+    const owner = machines.find(m => m.this_machine)?.name;
+    const collector = owner ? `采集端 ${owner}` : "采集端";
+    const stages = new Map([
+      ["remote_prepare", ["远程准备失败", `检查${collector} 到来源机的非交互 SSH 登录和远端临时目录`]],
+      ["remote_export", ["远程导出失败", "检查来源机的导出命令和采集日志"]],
+      ["transfer", ["快照传输失败", `检查${collector} 与来源机之间的 rsync 传输`]],
+      ["local_export", ["本机导出失败", `检查${collector} 的本机采集日志`]],
+      ["snapshot_admission", ["快照接纳失败", `在${collector} 核对来源身份、配置和快照校验结果`]],
+      ["cleanup", ["远端清理失败", "检查来源机的导出临时目录和清理日志"]],
+    ]);
+    const failures = new Map();
+    for (const machine of machines) {
+      if (machine.availability !== "unreachable"
+          && !["failure", "malformed_result"].includes(machine.last_attempt_outcome)) continue;
+      const stage = machine.last_attempt_outcome === "failure" && stages.get(machine.failure_stage);
+      const [impact, check] = stage || ["刷新失败", "请查看这台机器的采集详情"];
+      const scope = machine.admitted ? "用的是上次的数据" : "该机数据未计入合计";
+      const retry = sync.scheduled_sync === true ? "，系统将自动重试" : "";
+      const key = "failed" + (stage ? "-" + machine.failure_stage : "") + (machine.admitted ? "" : "-excluded");
+      failures.set(machine.name, {key, impact, next:`${scope}。${check}${retry}`});
+    }
+    return failures;
+  }
+
+  function renderMachineStatus(machine, expanded, failure) {
     const chips = [];
-    const refreshAttemptFailed = ["failure", "malformed_result"].includes(machine.last_attempt_outcome);
     if (!machine.admitted && !waitingForSnapshot(machine)) {
       chips.push(statusChip("bad", "未纳入"));
     } else if (machine.last_attempt_outcome === "collector_busy" && !machine.statistics_syncing) {
@@ -169,7 +198,7 @@
     } else if (machine.syncing) {
       chips.push(statusChip("info", machine.statistics_syncing === false ? "统计已更新 · 查询配额中" : (machine.statistics?.observed_at || machine.generated_at ? "刷新中 · 显示上次快照" : "刷新中 · 等待首份快照")));
     }
-    if (machine.availability === "unreachable" || refreshAttemptFailed) {
+    if (failure) {
       chips.push(statusChip("warn", "刷新失败"));
     } else if (machine.availability === "unknown" && !waitingForSnapshot(machine)) {
       chips.push(statusChip("warn", "未检查"));
@@ -203,19 +232,16 @@
       facts.push(`最后尝试 ${formatDate(machine.last_attempt_ts)}`);
     }
     let consequence = "";
-    if (!machine.admitted && waitingForSnapshot(machine)) {
+    if (failure) {
+      const exclusion = !machine.admitted ? exclusionText(machine) + "。" : "";
+      consequence = `${failure.impact}。${exclusion}${failure.next}。`;
+    } else if (!machine.admitted && waitingForSnapshot(machine)) {
       consequence = "等待首份快照，暂未计入合计。";
     } else if (!machine.admitted) {
       const exclusion = exclusionText(machine);
       consequence = `${exclusion}；该机数据未计入合计。检查这台机器的接入配置和采集状态。`;
-    } else if (machine.availability === "unreachable") {
-      const age = machine.stale ? "（已过期）" : "";
-      consequence = `用的是上次的数据${age}。检查这台机器的连接和采集状态，恢复后返回业务页更新统计与配额。`;
     } else if (waitingForSnapshot(machine)) {
       consequence = machine.statistics_syncing ? "正在更新，暂用上次的快照。" : "上次快照继续计入统计，下一轮会重试。";
-    } else if (refreshAttemptFailed) {
-      const age = machine.stale ? "（已过期）" : "";
-      consequence = `用的是上次的数据${age}。查看采集详情，处理后返回业务页更新统计与配额。`;
     } else if (machine.availability === "unknown") {
       consequence = machine.syncing ? "正在进行首次检查，暂用上次的数据；完成后会自动更新。" : "用的是上次的数据；本服务启动后还没检查过这台机器，可返回业务页更新统计与配额。";
     } else if (machine.stale) {
@@ -419,7 +445,7 @@
     qs("#incomplete-cost-body").innerHTML = rows(incomplete);
   }
 
-  function machineIssues(sync) {
+  function machineIssues(sync, failures = syncFailures(sync)) {
     const issues = [];
     const machines = sync.machines || [];
     const admitted = machines.filter(machine => machine.admitted);
@@ -428,13 +454,19 @@
       issues.push({key, who, impact:`${rows.length} 台${impact}`, next, automatic,
         target:"sync-panel", machines:rows.map(machine => machine.name)});
     }
-    add("excluded", machines.filter(m => !m.admitted && !waitingForSnapshot(m)), "用量与费用", "未计入合计",
+    const failed = m => failures.has(m.name);
+    add("excluded", machines.filter(m => !m.admitted && !failed(m) && !waitingForSnapshot(m)), "用量与费用", "未计入合计",
       "请核对接入配置和采集状态");
     add("first", machines.filter(m => !m.admitted && waitingForSnapshot(m)), "用量与费用", "等待首份快照",
       "暂未计入合计，等采集完成后再看", true);
-    const failed = m => m.availability === "unreachable" || ["failure", "malformed_result"].includes(m.last_attempt_outcome);
-    add("failed", admitted.filter(failed), "用量与费用", "刷新失败",
-      "仍按上次快照统计，请核对原机连接和采集记录");
+    const groups = new Map();
+    for (const machine of machines) {
+      const failure = failures.get(machine.name);
+      if (!failure) continue;
+      if (!groups.has(failure.key)) groups.set(failure.key, {...failure, rows:[]});
+      groups.get(failure.key).rows.push(machine);
+    }
+    for (const {key, rows, impact, next} of groups.values()) add(key, rows, "用量与费用", impact, next);
     add("retry", admitted.filter(m => m.stale && waitingForSnapshot(m)), "用量与费用", "快照过期",
       "近期记录可能缺失，等待采集完成或下轮重试", true);
     add("stale", admitted.filter(m => !failed(m) && m.stale && !waitingForSnapshot(m)), "用量与费用", "快照过期",

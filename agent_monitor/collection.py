@@ -22,14 +22,11 @@ def normalize_sync_outcomes(results, round_machines):
     outcomes = {}
     for name in sorted(set(round_machines) | set(results)):
         result = results.get(name)
-        failure = getattr(result, "failure", None) or {}
-        failure_kind = "collector_busy" if isinstance(failure, dict) and failure.get("kind") == "collector_busy" else "failure"
         if isinstance(result, sync_process.Outcome):
-            outcomes[name] = {
-                "kind": "success" if result.success else failure_kind,
-                "generation": None,
-                "reason": result.error,
-            }
+            if result.success:
+                outcomes[name] = {"kind": "success", "generation": None, "reason": None}
+            else:
+                outcomes[name] = _sync_failure(result)
             continue
         if not isinstance(result, sync.SyncResult):
             outcomes[name] = {
@@ -47,11 +44,7 @@ def normalize_sync_outcomes(results, round_machines):
                 "reason": None,
             }
         elif has_error and not has_generation:
-            outcomes[name] = {
-                "kind": failure_kind,
-                "generation": None,
-                "reason": str(result.error),
-            }
+            outcomes[name] = _sync_failure(result)
         else:
             outcomes[name] = {
                 "kind": "malformed",
@@ -61,21 +54,29 @@ def normalize_sync_outcomes(results, round_machines):
     return outcomes
 
 
-def busy_observation(attempted_at, reason):
-    return {"contact_status": "reachable", "last_attempt_outcome": "collector_busy",
-            "last_attempt_ts": attempted_at, "last_successful_contact_ts": attempted_at,
-            "reason": reason}
+def _sync_failure(result):
+    facts = result.failure if isinstance(result.failure, dict) else {}
+    busy = facts.get("kind") == "collector_busy"
+    outcome = {"kind": "collector_busy" if busy else "failure", "generation": None, "reason": str(result.error)}
+    stage = facts.get("stage")
+    if not busy and isinstance(stage, str) and stage in diagnostics.SNAPSHOT_STAGES:
+        outcome["failure_stage"] = stage
+    return outcome
 
 
-def failed_observation(previous, attempted_at, reason):
-    previous = previous or {}
-    return {
-        "contact_status": "unreachable",
-        "last_attempt_outcome": "failure",
-        "last_attempt_ts": attempted_at,
-        "last_successful_contact_ts": previous.get("last_successful_contact_ts"),
-        "reason": reason,
-    }
+def _sync_observation(previous, attempted_at, outcome):
+    """Publish progress and the final row from the same machine's attempt."""
+    kind = outcome["kind"]
+    if kind in ("success", "collector_busy"):
+        return {"contact_status": "reachable", "last_attempt_outcome": kind,
+                "last_attempt_ts": attempted_at, "last_successful_contact_ts": attempted_at,
+                "reason": outcome["reason"]}
+    if kind == "failure":
+        return {"contact_status": "unreachable", "last_attempt_outcome": kind,
+                "last_attempt_ts": attempted_at,
+                "last_successful_contact_ts": (previous or {}).get("last_successful_contact_ts"),
+                "reason": outcome["reason"], "failure_stage": outcome.get("failure_stage")}
+    return attempt_failure_observation(previous, attempted_at, outcome["reason"], outcome="malformed_result")
 
 
 def attempt_failure_observation(previous, attempted_at, reason, *, outcome="failure"):
@@ -324,21 +325,7 @@ class CollectionCoordinator:
             diagnostics.monitor.snapshot_sync_failure(name, facts)
         with self._lock:
             previous = self._state["observations"].get(name)
-            if outcome["kind"] == "success":
-                observation = {
-                    "contact_status": "reachable", "last_attempt_outcome": "success",
-                    "last_attempt_ts": attempted_at, "last_successful_contact_ts": attempted_at,
-                    "reason": None,
-                }
-            elif outcome["kind"] == "collector_busy":
-                observation = busy_observation(attempted_at, outcome["reason"])
-            elif outcome["kind"] == "failure":
-                observation = failed_observation(previous, attempted_at, outcome["reason"])
-            else:
-                observation = attempt_failure_observation(
-                    previous, attempted_at, outcome["reason"], outcome="malformed_result"
-                )
-            self._state["observations"][name] = observation
+            self._state["observations"][name] = _sync_observation(previous, attempted_at, outcome)
             self._state["statistics_pending"] = tuple(
                 item for item in self._state.get("statistics_pending", ()) if item != name
             )
@@ -400,27 +387,7 @@ class CollectionCoordinator:
                 observations = dict(self._state["observations"])
             for name, outcome in outcomes.items():
                 attempted_at = contact_times.get(name, completed_at)
-                if outcome["kind"] == "collector_busy":
-                    observations[name] = busy_observation(attempted_at, outcome["reason"])
-                elif outcome["kind"] == "failure":
-                    observations[name] = failed_observation(
-                        observations.get(name), attempted_at, outcome["reason"]
-                    )
-                elif outcome["kind"] == "success":
-                    observations[name] = {
-                        "contact_status": "reachable",
-                        "last_attempt_outcome": "success",
-                        "last_attempt_ts": attempted_at,
-                        "last_successful_contact_ts": attempted_at,
-                        "reason": None,
-                    }
-                else:
-                    observations[name] = attempt_failure_observation(
-                        observations.get(name),
-                        attempted_at,
-                        outcome["reason"],
-                        outcome="malformed_result",
-                    )
+                observations[name] = _sync_observation(observations.get(name), attempted_at, outcome)
         except Exception as exc:
             logger.exception("cross-machine sync failed: %s", exc)
             diagnostics.monitor.outcome("error")
@@ -591,6 +558,7 @@ class CollectionCoordinator:
                     "syncing": runtime["syncing"] and name in runtime.get("pending_machines", ()),
                     "statistics_syncing": runtime["syncing"] and name in runtime.get("statistics_pending", ()),
                     "reason": observation["reason"],
+                    "failure_stage": observation.get("failure_stage"),
                     "exclusion_reason": record.exclusion_reason,
                     "last_sync_ts": meta.get("published_at") if meta else None,
                     "generated_at": meta.get("generated_at") if meta else None,
@@ -632,6 +600,7 @@ class CollectionCoordinator:
                 )}
         return {
             "instance_id": self.instance_id,
+            "scheduled_sync": self._scheduler is not None and self._scheduler.is_alive() and not self._stop.is_set(),
             "quota_refresh": self.quota_refresh.status() if hub.enabled() else None,
             "refresh_requested": runtime.get("refresh_requested", 0),
             "refresh_completed": runtime.get("refresh_completed", 0),

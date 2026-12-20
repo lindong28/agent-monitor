@@ -114,6 +114,71 @@ function status(quota, gen, syncing) {return {instance_id: "one", syncing,
         self.assertEqual(observed["last_successful_contact_ts"], contacted)
         self.assertEqual(server.COLLECTION.snapshot()["observations"]["later"]["last_attempt_ts"], finished)
 
+    def test_sync_stages_follow_the_same_source_in_progress_and_at_completion(self):
+        coordinator = server.COLLECTION
+        outcome = agent_monitor.collection.sync_process.Outcome
+        sources = ("office-7", "field", "local")
+        stamp = "2026-09-28T00:00:00Z"
+        current = [SimpleNamespace(host=name, db_path=name, meta={"published_at": stamp})
+                   for name in sources]
+        records = [SimpleNamespace(machine=SimpleNamespace(name=item.host, is_self=item.host == "local"),
+                                   current=item, admitted=True, never=False, exclusion_reason=None)
+                   for item in current]
+        admission = SimpleNamespace(records=records, admitted=current,
+                                    config=SimpleNamespace(machines=[item.machine for item in records]))
+
+        def rows():
+            status = coordinator.status(admission=admission)
+            return {row["name"]: row for row in status["machines"]}
+
+        def run(results):
+            progress = {}
+
+            def collect(*, on_complete, quota_refresh, **kwargs):
+                self.assertFalse(quota_refresh)
+                for name, result in results.items():
+                    on_complete(name, result)
+                    progress[name] = rows()[name]
+                return results
+
+            with mock.patch("agent_monitor.collection.sync_process.sync_all", side_effect=collect):
+                coordinator.run_round(sources)
+            self.assertEqual(progress, rows())
+            return progress
+
+        def failure(stage):
+            return outcome(False, "same transport error", {"stage": stage, "returncode": 255,
+                                                           "detail": "not for the dashboard"})
+
+        with mock.patch.object(coordinator, "remember_accounts"), \
+                mock.patch("agent_monitor.collection.hub.enabled", return_value=True), \
+                mock.patch("agent_monitor.snapshots.statistics_snapshot.read_metadata",
+                           return_value={"observed_at": stamp, "scan_complete": False}):
+            first = run({"office-7": failure("remote_prepare"), "field": failure("transfer"),
+                         "local": outcome(True)})
+            self.assertEqual(first["office-7"]["failure_stage"], "remote_prepare")
+            self.assertEqual(first["field"]["failure_stage"], "transfer")
+            self.assertFalse(coordinator.status(admission=admission)["scheduled_sync"])
+            coordinator._scheduler = mock.Mock(is_alive=lambda: True)
+            self.assertTrue(coordinator.status(admission=admission)["scheduled_sync"])
+            self.assertEqual(first["field"]["last_successful_contact_ts"], stamp)
+            self.assertNotIn("not for the dashboard", json.dumps(first))
+            records.reverse()
+            second = run({"local": failure("local_export"), "field": failure("remote_export"),
+                          "office-7": outcome(True)})
+            self.assertIsNone(second["office-7"].get("failure_stage"))
+            self.assertFalse(second["office-7"]["statistics"]["scan_complete"])
+            self.assertEqual(second["field"]["failure_stage"], "remote_export")
+            self.assertEqual(second["local"]["failure_stage"], "local_export")
+            last = run({"field": failure("snapshot_admission"), "local": failure("private-path"),
+                        "office-7": outcome(False, "busy", {"stage": "remote_export", "kind": "collector_busy"})})
+            self.assertEqual(last["field"]["failure_stage"], "snapshot_admission")
+            self.assertIsNone(last["office-7"].get("failure_stage"))
+            self.assertIsNone(last["local"].get("failure_stage"))
+            self.assertNotIn("private-path", json.dumps(last))
+            coordinator.stop()
+            self.assertFalse(coordinator.status(admission=admission)["scheduled_sync"])
+
     def test_hub_interval_is_start_to_start_even_after_a_slow_or_failed_round(self):
         server.COLLECTION._state.update(started_at="2026-09-28T00:00:00Z", completed_at="2026-09-28T00:01:10Z")
         with mock.patch("agent_monitor.http_server.hub.enabled", return_value=True), mock.patch("agent_monitor.http_server.hub.interval", return_value=120):

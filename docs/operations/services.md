@@ -36,6 +36,22 @@ Read `member_details` for the number of current members checked per provider. If
 
 This mode reads existing data. It directs the pages' overview, collection and account list reads to their respective `/observed` paths and recovery reads to the existing incident endpoint. The same Hub and account read permissions apply. Old installations with no such path must be updated first. The check cannot establish whether ordinary reads persist state, an upstream is reachable or a particular automatic recheck ran. For the latter, follow the [member incident procedure](#check-a-codex-quota-incident-by-member) when the event occurs naturally.
 
+### Compare Hub snapshots
+
+Use the same local dashboard before and after a scheduled collection. The optional `--sync` mode makes one read of `/api/sync-status` per invocation. It runs without a browser and never starts collection or a provider request. Keep the JSON private because it includes machine names. Save each reading under a fresh name in a private working directory.
+
+```sh
+python3 scripts/verify_overview_release.py --sync --url http://127.0.0.1:39001 > before.json
+# After a normal Hub round and source collection
+python3 scripts/verify_overview_release.py --sync --url http://127.0.0.1:39001 --baseline before.json
+```
+
+Stdout contains the report. Stderr explains the result. A complete initial report can be `observed` (exit 0, one reading only) or `unverified` (exit 1, issues listed). Either can serve as the baseline. An invocation error or invalid response provides no baseline. Keep the original through partial recovery. After a deliberate roster change, review the change and take a fresh baseline for the new set.
+
+With `--baseline`, `passed` (exit 0) requires the same collector and roster, a completed round, and successful contact with current admitted data for every machine. Contact, publication and source observation must each have two known values and advance. A missing source, ongoing collection, failed attempt, stale reading or unchanged time leaves progress `unverified`. If a time was missing from the baseline, keep the original, save a separate reading with all times present and compare the following round against it. A first available time can come from cached data.
+
+Follow the stage in **采集与诊断** for failures. Inspect any separate scan findings and validate quotas by member. These times alone cannot establish that a new login worked without manual SSH or that every source record was collected.
+
 ## Network diagnostic findings
 
 The `/network` page and `agent-monitor network` report describe the server machine's latest diagnostic observation, not a historical range, the browser device's IP or provider-account availability. A `range=30d` URL parameter does not change this page's data. Read the observation timestamp, cache receipt and missing-observation messages before acting on a risk label.

@@ -20,11 +20,12 @@ from urllib.parse import unquote_plus, urlsplit
 
 # Only protocol facts and bounded, redacted upstream reasons cross this boundary.
 # Arbitrary exception text, argv and full response bodies remain excluded.
-_STAGES = {"unknown", "account_api", "admission", "child_start", "child_result",
+SNAPSHOT_STAGES = frozenset({"local_export", "remote_prepare", "remote_export", "transfer",
+                             "snapshot_admission", "cleanup", "snapshot_sync"})
+_STAGES = SNAPSHOT_STAGES | {"unknown", "account_api", "admission", "child_start", "child_result",
            "credentials", "profile_read", "quota_read", "initialize", "account_check",
-           "quota_parse", "cleanup", "remote_prepare", "remote_export", "transfer",
-           "network_start", "quota_worker", "pause_save", "recovery_commit", "device_login", "browser_login", "sending",
-           "snapshot_sync", "local_export", "snapshot_admission"}
+           "quota_parse", "network_start", "quota_worker", "pause_save", "recovery_commit",
+           "device_login", "browser_login", "sending"}
 _KINDS = {"collector_busy", "exception", "rpc_error", "turn_result", "http_error", "timeout", "process_exit",
           "invalid_result", "account_missing", "account_mismatch", "missing_windows"}
 _TRANSPORT_BLOCKS = frozenset({

@@ -2,6 +2,12 @@
 
 Reader: Agent. These source observations are outside the 2026-10-28 recovery guidance change; they are not evidence of the incident's root cause.
 
+## ISSUE-REFRESH-20261220-06ee — CLI may reject an accepted manual refresh
+
+Open, medium priority. The CLI maintenance team can reproduce this with isolated request and snapshot substitutes. In `9233841`, feed the real `http_server.refresh_endpoint` acknowledgement for `ack=1` to `agent_monitor.cli.refresh.refresh`. The acknowledgement identifies the request without `started_at`. The CLI reports that the round was unconfirmed and advises restarting and retrying even though work may be running. A full response can also misreport a successful source when its attempt finished before the overall round.
+
+The `test_quota_refresh` fixture supplies a start time and makes the two completion times equal. Follow the accepted request through a queued refresh and per-machine completion before suggesting another action. Keep the egress confirmation and use synthetic providers. The scheduled Hub path and read-only snapshot comparison do not invoke this command.
+
 ## ISSUE-LOGIN-20261129-f3b9 — Device polling interruption and scoped recovery
 
 Status: the continuation repair in `8fff99e` passed [both CI platforms](https://github.com/lindong28/agent-monitor/actions/runs/46276173139) and was deployed on four nodes. The affected account's recovery card was available and its prior quota reading was preserved. That release did not obtain a fresh quota. The cause of the third device-poll interruption on November 29 remains unconfirmed. Owner: agent-monitor account/network maintenance. Continue investigation when a newly authorized login reproduces the failure or existing connector evidence can distinguish its cause; do not contact the provider solely to close this observation.

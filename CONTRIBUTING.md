@@ -45,6 +45,7 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 | Purpose | Command / guide | Scope |
 | --- | --- | --- |
 | Full regression suite | `.venv/bin/python scripts/run_checks.py full` | Runs `python -m unittest discover -s tests` after preflight. Includes JavaScript checks invoked by Python wrappers. Browser acceptance is separate. |
+| Hub restart, SSH and collection diagnosis | [Compare every configured machine](docs/operations/services.md#compare-hub-snapshots) and [check the next normal login](docs/public-usage.md#optional-multi-machine-collection) | `full` covers socket inheritance, refused noninteractive signing, retained snapshots, progress and final results, and independent recovery. Verify real login and scheduled collection separately. |
 | Quota comparison and notices (配额比较、配额提示) | `.venv/bin/python scripts/run_checks.py quota` | [Check sorting, waits, skips, access restrictions and real exceptions before publishing](#quota-comparison-and-notices) |
 | One affected Python test module | `.venv/bin/python -m unittest discover -s tests -p 'test_machine_config.py'` | Replace the pattern with the affected module from the map |
 | Shared models and import boundaries | `.venv/bin/python -m unittest discover -s tests -p 'test_shared_contracts.py'` | Model compatibility, metadata isolation and dependency-light generation imports |
