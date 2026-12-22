@@ -880,6 +880,23 @@ const recent={attempted_at:'2026-10-16T11:50:00Z'};
 const waitingRead={updated_at:'2026-10-16T11:50:04Z'};
 const freshPeer={updated_at:selectedRead,reading_from:'beta',machines:['alpha','beta']};
 '''
+        check("an earlier recheck does not explain a new interruption", notices + r'''
+const skip={query_state:'skipped',skip_checked_at:'2026-10-16T11:50:00Z',
+  refresh_skip:{reason:'route_changed',guard_reason:'automatic_route_changed',dispatch:'unknown',
+    reader_stage:'after_start',network_change:'address'}};
+const previous={triggered_at:'2026-10-16T10:20:00Z',checked_at:originalRead,
+  outcome:'admitted',network_change:'proxy',observed_at:originalRead};
+const interrupted=updateView({...skip,egress_recheck:previous});
+assert.match(interrupted.inline,/网络配置变更，本轮未更新/);
+assert.match(interrupted.source,/查询进程启动后.*不提前重发.*历史复查.*代理设置.*出口复查通过.*已取得新额度读数/s);
+assert.doesNotMatch(interrupted.inline,/复查通过|待自动复查/);
+const again=updateView({...skip,egress_recheck:{...previous,checked_at:skip.skip_checked_at,outcome:'route_changed'}});
+assert.match(again.inline,/复查时网络配置再次变更/);
+assert.doesNotMatch(again.source,/历史复查/);
+const legacy=updateView({...skip,refresh_skip:{...skip.refresh_skip,reader_stage:undefined}});
+assert.match(legacy.source,/无法确认该账号是否已发出查询/);
+assert.doesNotMatch(legacy.source,/查询进程启动后/);
+''')
         check("overdue reading", notices + r'''
 const overdue=updateView();
 assert.match(overdue.inline,/已到期.*未更新/);

@@ -44,10 +44,11 @@ class Skipped(RuntimeError):
             message = _GUARD_MESSAGES[guard_reason] + "本批剩余自动查询已停止。"
         super().__init__(message)
 
-    def before_dispatch(self):
+    def for_reader(self, stage):
         # Batch.skipped is shared even with a sibling whose reader already ran.
         skip = Skipped(self.details["reason"], guard_reason=self.details.get("guard_reason"))
-        skip.details = dict(self.details, dispatch="not_started")
+        dispatch = "not_started" if stage in ("initial_check", "preparation") else "unknown"
+        skip.details = dict(self.details, dispatch=dispatch, reader_stage=stage)
         return skip
 
 

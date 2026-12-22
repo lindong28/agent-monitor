@@ -313,16 +313,29 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(passive[provider]["refresh_skip"]["reason"], reason)
                 self.assertNotIn("pause", Controls(self.root / "state/upstream_controls").read(provider))
 
+    @staticmethod
+    def failing_child_with_revocation(batch, payload):
+        from agent_monitor.network import automatic_egress as gate
+
+        def complete(*args, **kwargs):
+            # Revoke at the response boundary, after every pre-launch check.
+            batch.check.side_effect = gate.Skipped("route_changed")
+            return json.dumps(payload), ""
+
+        return SimpleNamespace(returncode=1, communicate=mock.Mock(side_effect=complete))
+
     def test_bridge_denial_after_child_is_skip_not_provider_pause(self):
         from agent_monitor.network import automatic_egress as gate
         from agent_monitor.accounts.upstream_controls import Controls
         batch = mock.Mock()
         batch.environment.return_value = {}
-        batch.check.side_effect = gate.Skipped("route_changed")
-        child = SimpleNamespace(returncode=1, communicate=lambda *a, **k: (json.dumps({'error': 'transport failed', 'failure': {'error_type': 'URLError'}}), ''))
+        child = self.failing_child_with_revocation(batch, {"error": "transport failed", "failure": {"error_type": "URLError"}})
         with mock.patch.object(quota_refresh.subprocess, "Popen", return_value=child):
-            with self.assertRaises(gate.Skipped):
+            with self.assertRaises(gate.Skipped) as rejected:
                 quota_refresh.load_rate_limits("claude", accounts.Account("fixture"), root=self.root, automatic_batch=batch)
+        child.communicate.assert_called_once()
+        self.assertEqual(rejected.exception.details["reader_stage"], "after_start")
+        self.assertEqual(rejected.exception.details["dispatch"], "unknown")
         self.assertNotIn("pause", Controls(self.root / "state/upstream_controls").read("claude"))
 
     def test_batch_revocation_does_not_erase_completed_provider_result(self):
@@ -359,7 +372,6 @@ class ProviderTests(unittest.TestCase):
                     self.assertIsNone(pause)
 
     def test_batch_denial_keeps_identity_parse_and_unknown_failures(self):
-        from agent_monitor.network import automatic_egress as gate
         from agent_monitor.accounts.upstream_controls import Controls
         failures = [dict(stage="account_check", kind="account_mismatch"),
                     dict(stage="quota_parse", kind="missing_windows"),
@@ -371,12 +383,12 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(detail=detail):
                 root = self.root / str(index)
                 batch = mock.Mock(); batch.environment.return_value = {}
-                batch.check.side_effect = gate.Skipped("route_changed")
                 payload = {"error": "confirmed fixture failure", "failure": detail}
-                child = SimpleNamespace(returncode=1, communicate=lambda *a, **k: (json.dumps(payload), ""))
+                child = self.failing_child_with_revocation(batch, payload)
                 with mock.patch.object(quota_refresh.subprocess, "Popen", return_value=child):
                     with self.assertRaises(quota_refresh.RefreshError):
                         quota_refresh.load_rate_limits("claude", accounts.Account("fixture"), root=root, automatic_batch=batch)
+                child.communicate.assert_called_once()
                 self.assertIn("pause", Controls(root / "state/upstream_controls").read("claude"))
 
     def test_existing_pause_prevents_even_automatic_probe(self):

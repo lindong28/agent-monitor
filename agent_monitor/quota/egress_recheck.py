@@ -27,6 +27,10 @@ def diagnostic(block):
     skip = block.get("refresh_skip")
     if isinstance(skip, dict) and skip.get("reason") in ("china", "unknown", "route_changed"):
         item = dict(reason=skip["reason"], dispatch="not_started" if skip.get("dispatch") == "not_started" else "unknown")
+        stage = skip.get("reader_stage")
+        if ((stage in ("initial_check", "preparation") and item["dispatch"] == "not_started")
+                or (stage == "after_start" and item["dispatch"] == "unknown")):
+            item["reader_stage"] = stage
         if skip.get("guard_reason") in ("automatic_route_changed", "automatic_admission_expired",
                                         "automatic_route_unobserved", "automatic_admission_missing"):
             item["guard_reason"] = skip["guard_reason"]

@@ -118,6 +118,8 @@ A standby machine can set `native_codex_quota_after_use_since` in its own existi
 
 From **总览 → 查看诊断**, compare the source, member, check and observation times. In **采集与诊断 → 配额更新**, automatic skips on one machine are grouped by their next action. Use **复制采集诊断** on the affected member. After a successful read, expand its update time on Overview to inspect the recheck. The [read-only member report](#check-a-codex-quota-incident-by-member) includes optional `egress_checks` with the same source identifiers as the rest of the report.
 
+For the current skip, `refresh_skip.reader_stage` identifies where the reader noticed the rejection. `initial_check` and `preparation` precede launch. `after_start` means the process started and delivery is uncertain. A missing stage stays unknown. **历史复查** belongs to a different interruption. A previous success cannot confirm recovery from the current skip.
+
 | Evidence at the original collector | Next action |
 | --- | --- |
 | `automatic_route_changed` with `dispatch=not_started` and a pending recheck | A configuration notification invalidated the batch. Its category cannot establish whether the public exit moved. After the 60-second probe window and any longer reported backoff, one later scheduled collection may check the exit again before the ordinary deadline. |

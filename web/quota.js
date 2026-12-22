@@ -1081,18 +1081,28 @@
     const skip = item.refresh_skip, check = item.egress_recheck;
     const categories = {dns:"DNS", proxy:"代理设置", address:"网络地址", link:"网络连接",
       mdns_debug:"mDNSResponder 调试状态", settings:"系统网络设置", routing:"路由或网卡", mixed:"多类网络设置", other:"其他网络设置"};
-    const facts = [];
+    const current = [], history = [];
     const change = category => Object.hasOwn(categories, category) ? categories[category] : "类别未记录";
     if (skip?.guard_reason === "automatic_route_changed") {
-      facts.push("本机收到网络配置变更通知（" + change(skip.network_change) + "），上次出口检查已失效。公网出口是否改变尚未核实。");
+      current.push("本机收到网络配置变更通知（" + change(skip.network_change) + "），上次出口检查已失效。公网出口是否改变尚未核实。");
     }
     if (skip && item.query_state === "skipped") {
-      facts.push(skip.dispatch === "not_started" ? "该账号本次未发出额度查询。"
-        : "无法确认该账号是否已发出查询，不提前重发。");
+      if (skip.dispatch === "not_started") {
+        const stage = skip.reader_stage === "preparation" ? "准备查询进程时停止，"
+          : skip.reader_stage === "initial_check" ? "首次检查出口时停止，" : "";
+        current.push(stage + "该账号本次未发出额度查询。");
+      } else {
+        const stage = skip.reader_stage === "after_start" ? "查询进程启动后才发现出口检查失效。" : "";
+        current.push(stage + "无法确认该账号是否已发出查询，不提前重发。");
+      }
     }
     if (check?.triggered_at) {
+      const skippedAt = item.skip_checked_at || skip?.checked_at;
+      // A recheck that was itself interrupted belongs to the current skip.
+      const separate = skip && (!skippedAt || (check.triggered_at !== skippedAt && check.checked_at !== skippedAt));
+      const facts = separate ? history : current;
       const when = check.checked_at ? formatDate(check.checked_at) + " " : "";
-      if (check.triggered_at !== (item.skip_checked_at || skip?.checked_at)) {
+      if (check.triggered_at !== skippedAt) {
         facts.push(formatDate(check.triggered_at) + " 本机收到网络配置变更通知（" + change(check.network_change) + "）。");
       }
       if (pendingEgressCheck(item)) {
@@ -1110,7 +1120,7 @@
         facts.push(when + "提前复查时" + reason + "，不再提前重试，等待正常采集周期。");
       }
     }
-    return facts;
+    return {current, history:history.length ? "历史复查 · " + history.join(" ") : ""};
   }
 
   function quotaFailureGuidance(failure) {
@@ -2588,9 +2598,10 @@
           record.sourceText.textContent += `\n出口检查时间：${failure.refresh_skip.checked_at}（不是额度观测时间）。`;
         }
         for (const item of group.failures) {
-          const facts = egressFacts(item);
-          if (facts.length) record.sourceText.textContent += "\n"
-            + (group.failures.length > 1 ? sourceName(item) + " · " : "") + facts.join(" ");
+          const {current, history} = egressFacts(item);
+          const prefix = group.failures.length > 1 ? sourceName(item) + " · " : "";
+          if (current.length) record.sourceText.textContent += "\n" + prefix + current.join(" ");
+          if (history) record.sourceText.textContent += "\n" + prefix + history;
         }
         for (const target of failure.refresh_skip?.targets || []) {
           const country = target.country_code || "地区未知";
@@ -3721,11 +3732,15 @@
       + (account.reading_from ? " · " + account.reading_from : "");
     details.appendChild(when);
     for (const check of account.egress_rechecks || []) {
-      const line = document.createElement("span");
-      line.className = "quota-history-note";
+      const {current, history} = egressFacts(check);
       const checked = check.skip_checked_at ? ["上次跳过的出口检查 " + formatDate(check.skip_checked_at)] : [];
-      line.textContent = [check.machine, ...checked, ...egressFacts(check)].join(" · ");
-      details.appendChild(line);
+      for (const text of [[...checked, ...current].join(" · "), history]) {
+        if (!text) continue;
+        const line = document.createElement("span");
+        line.className = "quota-history-note";
+        line.textContent = check.machine + " · " + text;
+        details.appendChild(line);
+      }
     }
     const retry = account.quota_observation?.quota_retry;
     if (retry) {
@@ -3768,7 +3783,8 @@
         else facts.push("该来源没有已核实的读数时间");
         if (update.attempted_at) facts.push("最近查询尝试 " + formatDate(update.attempted_at));
         if (update.skip_checked_at) facts.push("上次跳过的出口检查 " + formatDate(update.skip_checked_at));
-        facts.push(...egressFacts(update));
+        const {current, history} = egressFacts(update);
+        facts.push(...current);
         if (peer && status !== COVERED_USE_STATUS) facts.push(`${account.reading_from} 的同账号读数已覆盖，本来源的查询状态单独核对`);
         if (schedule) facts.push(schedule);
         if (update.interval_seconds > 0) facts.push("正常采集间隔 " + (update.interval_seconds % 60
@@ -3786,6 +3802,7 @@
         } else if (update.eligible) facts.push("轮到本账号时还需核对账号和出口");
         else if (!cycle.coversUse && update.usage_pending && !update.follow_used) facts.push("可在采集与诊断的自动刷新设置中，为该机器开启按使用更新");
         addDetail(facts.join("；") + "。");
+        if (history) addDetail(owner + " · " + history);
         if (diagnostic) {
           const box = document.createElement("details");
           box.className = "note-disclosure";

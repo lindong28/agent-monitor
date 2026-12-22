@@ -214,6 +214,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
     transport_proof = None
     transport_version = None
     transport_probe = temporary_503 and temporary_503.get("policy") == "transport"
+    ordinary = automatic_batch is not None and not any((probe_pause_id, renew_auth, pause_scope, post_send_operation_id,
+                                                        pre_send_quota, replacement, temporary_503, network_route))
+    reader_stage = None
     try:
         auth_failure = None
         scheduled_file = bool(automatic_batch and provider == "codex" and account.label
@@ -256,15 +259,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 probe_pause_id=probe_pause_id if pause_scope == "account" else None)
             if reason:
                 raise LocalUnavailable(reason)
-        try:
-            env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
-        except automatic_egress.Skipped as exc:
-            # This is the only automatic exit that proves the quota reader
-            # never started. A timeout or a rejected socket cannot prove it.
-            if not any((probe_pause_id, renew_auth, pause_scope, post_send_operation_id, pre_send_quota,
-                        replacement, temporary_503, network_route)):
-                raise exc.before_dispatch() from None
-            raise
+        reader_stage = "initial_check"
+        env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
+        reader_stage = "preparation"
         if scheduled_file:
             from agent_monitor.quota import codex_quota, quota_settings
             if quota_settings.renewal_authorized(root, account_profile, account, auth_path, activity_records=scheduled_records):
@@ -296,6 +293,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                             transport_block = None
                 else:
                     transport_block = "grant_inactive"
+            except automatic_egress.Skipped:
+                # The binding is optional. A revoked admission is not.
+                raise
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 diagnostics.monitor.record_failure("quota_transport_evidence", exc)
         if transport_probe:
@@ -307,11 +307,16 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             check_native()
         if recheck_current and not recheck_current():
             raise RecheckSuperseded("复查时账号、采集条件或读数已变化，未启动额度查询。")
+        parent_read, parent_write = os.pipe()
+        command = module_command("agent_monitor.quota.quota_refresh", provider, parent_read, deadline)
+        # Last local check after all reader preparation. The bridge still
+        # enforces admission for each connection once the process starts.
+        if ordinary:
+            automatic_batch.check()
         # Bridge events use UTC timestamps with millisecond precision.
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        parent_read, parent_write = os.pipe()
         child = subprocess.Popen(
-            module_command("agent_monitor.quota.quota_refresh", provider, parent_read, deadline),
+            command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, start_new_session=True, pass_fds=(parent_read,),
             env=env,
@@ -444,11 +449,20 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                                failure={"stage": stage, "kind": "invalid_result"}) from None
     except network_policy.NetworkPolicyError as exc:
         raise LocalUnavailable(str(exc), failure={"stage": stage, "kind": exc.kind}) from None
-    except (NotSignedIn, LocalUnavailable, automatic_egress.Skipped):
+    except automatic_egress.Skipped as exc:
+        if ordinary and reader_stage:
+            raise exc.for_reader("after_start" if child is not None else reader_stage) from None
+        raise
+    except (NotSignedIn, LocalUnavailable):
         raise
     except BaseException as exc:
         if automatic_batch and (bridge_explainable or isinstance(exc, (subprocess.TimeoutExpired, ConnectionError, TimeoutError))):
-            automatic_batch.check()
+            try:
+                automatic_batch.check()
+            except automatic_egress.Skipped as rejected:
+                if ordinary and child is not None:
+                    raise rejected.for_reader("after_start") from None
+                raise
         failure = exc
         facts = diagnostics.failure_details(exc, stage=stage,
                     kind="timeout" if isinstance(exc, subprocess.TimeoutExpired) else "exception",

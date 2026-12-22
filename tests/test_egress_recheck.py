@@ -10,12 +10,14 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from urllib.parse import urlsplit
+import uuid
 
 from agent_monitor import hub_config
 from agent_monitor.accounts.upstream_controls import Controls
 from agent_monitor.accounting import rollup
 from agent_monitor.network import automatic_egress as gate, network_policy
-from agent_monitor.quota import (egress_recheck, quota_coordination, quota_refresh, quota_service,
+from agent_monitor.quota import (codex_quota, egress_recheck, quota_coordination, quota_refresh, quota_service,
                                  quota_settings, quota_sync, quota_unavailable)
 from agent_monitor.runtime import hub
 from agent_monitor.snapshots import exporter
@@ -293,14 +295,85 @@ print(json.dumps(dict(reading=dict(five_hour_pct=12, seven_day_pct=34,
         self.assertIsNone(closed.get("refresh_attempted_at"))
         self.assertEqual(closed["egress_recheck"]["outcome"], "not_run")
 
+    @contextlib.contextmanager
+    def transport(self, *, token_check=None, narrow=None):
+        # Enable the real optional reader binding. Only credential data and the
+        # local bridge are fixtures, so a swallowed rejection can launch a child.
+        scope = "auto-" + uuid.uuid4().hex
+        with (mock.patch.object(quota_unavailable, "transport_enabled", return_value=True),
+              mock.patch.object(codex_quota, "identity_credential_digest", return_value="a" * 64),
+              mock.patch.object(quota_refresh, "_file_digest", return_value=b"x" * 32),
+              mock.patch.object(codex_quota, "file_token_block_code", return_value=None, side_effect=token_check),
+              mock.patch.object(network_policy, "narrow_automatic", return_value=scope, side_effect=narrow)):
+            yield scope
+
+    def test_revocation_during_transport_preparation_stops_before_launch(self):
+        self.manage("east")
+
+        def revoke(*args):
+            self.invalidate_at = 0
+
+        with (self.transport(token_check=revoke),
+              mock.patch.object(quota_refresh.diagnostics.monitor, "record_failure") as diagnostic):
+            row = self.tick()["codex"]["managed_accounts"][0]
+        diagnostic.assert_not_called()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(row["refresh_skip"]["dispatch"], "not_started")
+        self.assertEqual(row["refresh_skip"]["reader_stage"], "preparation")
+        self.assertEqual(row["egress_recheck"]["outcome"], "pending")
+        self.assertFalse(hub.quota_due(now=self.now + 59))
+        self.later(120)
+        with (self.transport() as scope,
+              mock.patch.object(quota_refresh.subprocess, "Popen", wraps=quota_refresh.subprocess.Popen) as launch):
+            row = self.tick()["codex"]["managed_accounts"][0]
+        launch.assert_called_once()
+        route = launch.call_args.kwargs["env"][network_policy.INTERNAL]
+        self.assertEqual(urlsplit(route).username, "agent-monitor." + scope)
+        self.assertEqual(self.sent(), ["east"])
+        self.assertEqual(row["egress_recheck"]["outcome"], "admitted")
+        self.assertEqual(len(self.probes), 4)
+        self.assertFalse(hub.quota_due())
+
+    def test_final_check_after_narrowing_and_optional_failure(self):
+        self.native = accounts.Account("native", "west@example.test")
+
+        def revoke(*args, **kwargs):
+            self.invalidate_at = 0
+            raise network_policy.NetworkPolicyError("unavailable")
+
+        with (self.transport(narrow=revoke),
+              mock.patch.object(quota_refresh.subprocess, "Popen", wraps=quota_refresh.subprocess.Popen) as launch):
+            row = self.tick()["codex"]
+        launch.assert_not_called()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(row["refresh_skip"]["dispatch"], "not_started")
+        self.assertEqual(row["refresh_skip"]["reader_stage"], "preparation")
+        self.assertEqual(row["egress_recheck"]["outcome"], "pending")
+        self.later(120)
+        with self.transport(narrow=network_policy.NetworkPolicyError("unavailable")):
+            row = self.tick()["codex"]
+        self.assertEqual(self.sent(), ["west"])
+        self.assertEqual(row["query_state"], "succeeded")
+
+    def test_optional_evidence_failure_keeps_an_admitted_reader(self):
+        self.manage("another")
+        with (self.transport(token_check=RuntimeError("fixture")),
+              mock.patch.object(quota_refresh.diagnostics.monitor, "record_failure") as diagnostic):
+            row = self.tick()["codex"]["managed_accounts"][0]
+        self.assertEqual(diagnostic.call_args.args[0], "quota_transport_evidence")
+        self.assertEqual(self.sent(), ["another"])
+        self.assertEqual(row["query_state"], "succeeded")
+
     def test_loss_after_dispatch_does_not_grant_the_sibling_budget_to_that_member(self):
         self.manage("a", "b")
         self.interrupted = True
         self.invalidate_at = 1
         a, b = self.tick()["codex"]["managed_accounts"]
         self.assertEqual(a["refresh_skip"]["dispatch"], "unknown")
+        self.assertEqual(a["refresh_skip"]["reader_stage"], "after_start")
         self.assertNotIn("egress_recheck", a)
         self.assertEqual(b["refresh_skip"]["dispatch"], "not_started")
+        self.assertEqual(b["refresh_skip"]["reader_stage"], "initial_check")
         self.assertEqual(self.sent(), ["a"])
         self.interrupted = False
         self.later(300)

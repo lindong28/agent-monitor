@@ -126,7 +126,7 @@ def main():
         stale = (now - timedelta(minutes=118)).isoformat()
         # One revoked batch. Use the real source projection for the four
         # undispatched members and a completed recheck from an earlier batch.
-        change = Skipped("route_changed", guard_reason="automatic_route_changed", category="dns").before_dispatch()
+        change = Skipped("route_changed", guard_reason="automatic_route_changed", category="dns").for_reader("preparation")
         receipt = dict(triggered_at=fresh, eligible_at=(now - timedelta(minutes=9)).isoformat(),
                        expires_at=(now + timedelta(minutes=50)).isoformat(),
                        network_change="dns", outcome="pending")
@@ -157,7 +157,11 @@ def main():
         rows.append(sample("recovered", machines=[machine.name], reading_from=machine.name, quota_updates=[recovered]))
         rows.append(sample("uncertain", stale, machines=[machine.name], reading_from=machine.name,
                            quota_updates=[dict(skipped, profile="uncertain", observed_at=stale, skip_checked_at=fresh,
-                                               refresh_skip=dict(change.details, dispatch="unknown"))]))
+                                               refresh_skip=dict(change.details, checked_at=fresh, dispatch="unknown",
+                                                                 reader_stage="after_start"),
+                                               egress_recheck=dict(triggered_at=old, checked_at=stale,
+                                                                   network_change="proxy", outcome="admitted",
+                                                                   observed_at=stale))]))
         used = dict(skipped, machine='reader', profile='used', observed_at=fresh, attempted_at=fresh,
                     query_state='succeeded', update_reason='after_use', usage_pending=True,
                     last_used_at=(now - timedelta(minutes=5)).isoformat(), follow_used=True)

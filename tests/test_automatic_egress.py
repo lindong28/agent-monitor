@@ -153,7 +153,7 @@ class AutomaticEgressTests(unittest.TestCase):
                 self.status.update(automatic_rejection="automatic_route_changed", network_change=key)
                 with self.assertRaises(gate.Skipped) as after:
                     batch.check()
-                before = after.exception.before_dispatch()
+                before = after.exception.for_reader("initial_check")
                 self.assertEqual(before.details["network_change"], category)
                 self.assertEqual(before.details["dispatch"], "not_started")
                 self.assertNotIn("dispatch", batch.skipped.details)

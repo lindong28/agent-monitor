@@ -244,14 +244,17 @@ class QuotaResultsTests(unittest.TestCase):
         update = row["quota_updates"][0]
         at = stamp(300)
         update.update(skip_checked_at=at, interval_seconds=3600, refresh_skip=dict(reason="route_changed",
-            guard_reason="automatic_route_changed", dispatch="not_started", network_change="dns"),
+            guard_reason="automatic_route_changed", dispatch="not_started", network_change="dns", reader_stage="preparation"),
             egress_recheck=dict(triggered_at=at, network_change="dns", outcome="pending", private="must not leave"))
         before = check(row)
         member = verify.key(row)
         event = before["accounts"][member]["egress_checks"][0]
         self.assertEqual(event["refresh_skip"]["dispatch"], "not_started")
+        self.assertEqual(event["refresh_skip"]["reader_stage"], "preparation")
         self.assertEqual(event["egress_recheck"]["network_change"], "dns")
         self.assertNotIn("must not leave", json.dumps(before))
+        update["refresh_skip"]["reader_stage"] = "must not leave"
+        self.assertNotIn("must not leave", json.dumps(check(row)))
         update.pop("refresh_skip")
         update.update(query_state="succeeded", egress_recheck=dict(triggered_at=at, checked_at=stamp(50),
                                                                    outcome="admitted", network_change="dns"))

@@ -71,7 +71,9 @@ Before publishing a change to quota messages, ordering or merged readings, run t
 | Does the selected reading still carry its restrictions? | `test_independent_quota` exercises the Hub merge and reload with missing permissions, same-reading repairs and out-of-order replies. A different reading must not inherit old access flags. |
 | Will the original device recognize this recovery? | The quota task exercises scheduled and manual receipts, including named and native logins, through the incident reader. It checks the original source when a later release replaces the compatibility entry. Owner and forwarded reads must preserve the evidence. |
 | What changed after a skip, failure or new observation? | `test_automatic_egress`, `test_verify_quota_updates`, `test_quota_current_state` and related `test_web_static` checks cover admission, outstanding work, refresh races and account-specific failures. |
-| Can a network interruption resume safely? | `test_egress_recheck` exercises three completed members and four stopped before dispatch, a later admission, refusals, concurrent collectors and subsequent intervals. Use `--automatic-egress-only` to follow the same distinction from the overview to the member diagnostic. |
+| Can a network interruption resume safely? | `test_egress_recheck` covers interrupted preparation, mixed dispatch outcomes, later admission, refusals, concurrent collectors and subsequent intervals. Use `--automatic-egress-only` to follow the same distinction from the overview to the member diagnostic. |
+
+Keep new reader preparation before the [shared launch check](docs/adr/20261222-2b92-quota-reader-start.md). Exercise it with optional connection evidence enabled. Revoke admission during preparation and again in a separate run after launch. Count which processes start and which members are read later. With a valid route, losing optional evidence alone must still allow normal collection.
 
 For a dashboard change, use the [browser prerequisites below](#explicit-browser-and-connector-acceptance). One command includes the same tests and starts each browser scenario separately.
 

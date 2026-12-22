@@ -1002,7 +1002,9 @@ try {
     assert.match(await visible('uncertain'),/网络配置变更，本轮未更新/);
     await click(row('uncertain')+' td > a.quota-history-note[href*="quota-source"]',
       "document.querySelector('#quota-source-details')?.innerText.includes('无法确认该账号是否已发出查询，不提前重发')");
-    assert.doesNotMatch(await read("document.querySelector('#quota-source-details').innerText"),/待自动复查/);
+    const uncertainDetails=await read("document.querySelector('#quota-source-details').innerText");
+    assert.doesNotMatch(uncertainDetails,/待自动复查/);
+    assert.match(uncertainDetails,/查询进程启动后.*不提前重发.*正常采集间隔.*历史复查.*代理设置.*出口复查通过/s);
     await bt('open',url);
     await until('recovered reading',()=>read("document.body.innerText.includes('recovered@example.test')"));
     assert.doesNotMatch(await visible('recovered'),/待自动复查|查看诊断|超过采集周期/);
@@ -1057,7 +1059,7 @@ try {
     await bt('eval',"Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined})");
     await click(entry+' > button',`document.activeElement === document.querySelector('${entry} textarea')`);
     const selected=await read("document.activeElement.value.substring(document.activeElement.selectionStart,document.activeElement.selectionEnd)");
-    assert.match(selected,/fixture-machine.*采集诊断.*@example.test.*出口检查时间.*DNS.*未发出额度查询.*暂无复查结果/s);
+    assert.match(selected,/fixture-machine.*采集诊断.*@example.test.*出口检查时间.*DNS.*准备查询进程时.*未发出额度查询.*暂无复查结果/s);
     assert.doesNotMatch(selected,/已取得新额度读数|检测到中国出口/);
     assert.equal(await read("document.querySelector('#quota-diagnostic-table').getBoundingClientRect().left >= document.querySelector('main').getBoundingClientRect().left"),true,'diagnostic prose remains within content');
     await bt('screenshot',path.join(root,'automatic-egress.png'));
