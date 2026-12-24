@@ -173,6 +173,11 @@ def main():
                                            dict(skipped, eligible=False)]),
                      sample('mixed', machines=['reader', machine.name],
                             quota_updates=[dict(used, profile='mixed'), dict(skipped, skip_checked_at=fresh)])])
+        # Follow one member from a due reading through a recorded deferral and a new observation.
+        cycle = sample('cycle', stale, seven_day_used_pct=14,
+                       quota_updates=[dict(used, profile='cycle', fixed=True, query_state='succeeded',
+                                           observed_at=stale, attempted_at=stale)])
+        rows.append(cycle)
         for row in rows:
             row['operator_disabled'] = False
         overview['rate_limits']['codex']['refresh_errors'] = [
@@ -307,6 +312,14 @@ def main():
                     auth.with_suffix('.moved').rename(auth)
                 if value.get('empty'): counts['empty'] = True
                 if value.get('interval'): rows[:] = interval_rows(value['interval'])
+                if args.automatic_egress and 'cycle' in value:
+                    update = cycle['quota_updates'][0]
+                    if value['cycle'] == 'pending':
+                        update['query_state'] = 'pending'
+                    elif value['cycle'] == 'published':
+                        cycle.update(updated_at=fresh, seven_day_used_pct=15,
+                                     quota_observation=dict(source='active_query', observed_at=fresh))
+                        update.update(query_state='succeeded', observed_at=fresh, attempted_at=fresh)
                 if value.get('running'):
                     from agent_monitor.runtime.process_identity import identity
                     name = value['running']; folder = registry / name

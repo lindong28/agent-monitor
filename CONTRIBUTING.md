@@ -67,7 +67,7 @@ Before publishing a change to quota messages, ordering or merged readings, run t
 
 | Reader question | Regression checks |
 | --- | --- |
-| Which balance or reset comes first? Is a warning actionable? | `test_quota_explorer` exercises the renderer. Routine waits and covered use stay out of the row. A skip, failed check or genuinely overdue source stays visible when another source is waiting. |
+| Which balance or reset comes first? Is a warning actionable? | `test_quota_explorer` exercises the renderer. Routine waits and covered use stay out of the row. An elapsed interval alone stays in the time disclosure. A current skip, failed check or pause stays visible when another source is waiting. Follow the same member through deferral and a new balance in the browser check. |
 | Does the selected reading still carry its restrictions? | `test_independent_quota` exercises the Hub merge and reload with missing permissions, same-reading repairs and out-of-order replies. A different reading must not inherit old access flags. |
 | Will the original device recognize this recovery? | The quota task exercises scheduled and manual receipts, including named and native logins, through the incident reader. It checks the original source when a later release replaces the compatibility entry. Owner and forwarded reads must preserve the evidence. |
 | What changed after a skip, failure or new observation? | `test_automatic_egress`, `test_verify_quota_updates`, `test_quota_current_state` and related `test_web_static` checks cover admission, outstanding work, refresh races and account-specific failures. |

@@ -961,6 +961,29 @@ try {
       assert.doesNotMatch(balance,/使用后的余量待更新|有新使用/);
       assert.doesNotMatch(balance,/未到期|查看诊断/);
     }
+    const cycle = row('cycle');
+    for (const state of ['due', 'pending', 'published']) {
+      if (state !== 'due') await configure({cycle:state});
+      await bt('open',url);
+      await until('cycle balance',()=>read(`document.querySelector('${cycle}')?.innerText.includes('${state === 'published' ? 85 : 86}%')`));
+      const text = await visible('cycle');
+      if (state === 'pending') {
+        assert.match(text,/本轮尚未查询.*查看诊断/);
+      } else {
+        assert.doesNotMatch(text,/已到期，未更新|查看诊断|超过采集周期/);
+        await click(cycle+' .quota-observation-details > summary',`document.querySelector('${cycle} details').open`);
+      }
+      await click(cycle+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('cycle@example.test')");
+      const details = await read("document.querySelector('#quota-source-details').innerText");
+      if (state === 'due') assert.match(details,/起可再次查询.*当前记录尚未显示到点后的查询结果/s);
+      if (state === 'pending') assert.match(details,/本轮查询时间已用完，待后续采集接续/);
+      if (state === 'published') {
+        assert.match(details,/上次查询成功/);
+        assert.doesNotMatch(details,/当前记录尚未显示到点后的查询结果|本轮查询时间已用完/);
+      }
+    }
+    await bt('open',url);
+    await until('mixed sources',()=>read(`!!document.querySelector('${row("mixed")} .quota-source-link')`));
     const mixed=await visible('mixed');
     assert.match(mixed,/fixture-machine 出口检查后已跳过.*查看诊断/);
     assert.doesNotMatch(mixed,/未到期/);
@@ -980,7 +1003,7 @@ try {
     assert.equal(await visible('shared'),beforeCancel);
     assert.equal((await stats()).refreshes,0);
     const waiting=await visible('waiting');
-    assert.match(waiting,/读数已超过采集周期/);
+    assert.doesNotMatch(waiting,/读数已超过采集周期/);
     assert.match(waiting,/网络配置变更，待自动复查.*查看诊断/);
     assert.doesNotMatch(alpha,/读数已超过采集周期/);
     await click(row('waiting')+' td > a.quota-history-note[href*="quota-source"]', "document.querySelector('#quota-source-details')?.innerText.includes('本机收到网络配置变更通知')");
@@ -1301,13 +1324,13 @@ try {
         await bt('open',url);
         await until('periodic row visible',()=>read(`!!document.querySelector('${row} .quota-source-link')`));
         const link = row+' .quota-source-link';
-        assert.equal(await read(`document.querySelector('${link}').textContent.includes('读数已超过采集周期')`),overdue);
-        if(!overdue) await click(row+' .quota-observation-details > summary',`document.querySelector('${row} details').open`);
+        assert.equal(await read(`document.querySelector('${link}').textContent`),'查看机器采集详情');
+        await click(row+' .quota-observation-details > summary',`document.querySelector('${row} details').open`);
         await click(link,`document.querySelector('#quota-source-details')?.innerText.includes('正常采集间隔 ${minutes} 分钟')`);
         assert.equal(await read("document.querySelector('#quota-source-details').innerText.includes('超过采集周期')"),overdue);
       }
     }
-    console.log('PASS: one Hub interval changed from 20 to 60 minutes. The same two 30-minute-old native and fixed readings changed from overdue to current on the overview, in diagnostics and in the CLI.');
+    console.log('PASS: one Hub interval changed from 20 to 60 minutes. The same two 30-minute-old native and fixed readings kept their observation ages on Overview and changed from overdue to current in diagnostics and in the CLI.');
     console.log('PASS: per-source usage and window status, usage opt-in with preview and local revoke, full dashboard settings, separate per-source renewal grant, cancellation and local revocation, exact enrollment persistence, new profile exclusion, polling preservation, disable/reload; no provider execution.');
   } else if (args['dashboard-only']) {
     await until('overview data',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));

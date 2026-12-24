@@ -679,7 +679,7 @@
         renderQuotaMachineRecords(data.rate_limits);
         scans = machineIssues(data.sync);
         snapshotFailed = false;
-        window.AgentMonitor.renderQuotaDiagnostics(data.rate_limits, quotaUpdated);
+        window.AgentMonitor.renderQuotaDiagnostics(data.rate_limits, quotaUpdated, data.sync);
         renderQuotaSignedOut(data.rate_limits, true);
         qs("#collection-quota-empty").hidden = !qs("#quota-machine-records").hidden || !qs("#quota-signed-out").hidden;
         qs("#quota-unattributed-help").hidden = qs("#quota-machine-records").hidden;

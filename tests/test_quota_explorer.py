@@ -55,14 +55,14 @@ global.document={readyState:'loading',body:node(),addEventListener(){},querySele
   querySelectorAll(){return [];},createElement:node,createTextNode(t){const n=node();n.textContent=t;return n;}};
 require('./web/app.js')();
 const ui=window.AgentMonitor, table=nodes['#quota-accounts'];
-function sourceFacts(cell, accounts) {
+function sourceFacts(cell, accounts, sync) {
   const link=descendants(cell).find(n=>n.className.includes('quota-source-link'));
   assert(link,'account-scoped diagnostics are reachable');
   assert.equal(descendants(cell).filter(n=>n.className.includes('quota-source-link')).length,1);
   const section=nodes['#quota-source-details']=node('section');
   nodes['#quota-diagnostic-table']=node('table');
   window.location.hash=new URL(link.href,window.location.origin).hash;
-  ui.renderQuotaDiagnostics({codex:{accounts}});
+  ui.renderQuotaDiagnostics({codex:{accounts}}, undefined, sync);
   assert(!section.hidden);
   delete nodes['#quota-diagnostic-table'];
   delete nodes['#quota-source-details'];
@@ -765,7 +765,7 @@ for (const [changed,expected] of [
   [{update_reason:'missing_reading'},'使用后尚无有效读数，待正常周期更新'],
   [{update_reason:'running'},'任务运行中，按周期更新'],
   [{fixed:true,update_reason:'fixed'},'按固定设置周期更新'],
-  [{query_state:'pending'},'已纳入本轮，待后续采集接续'],
+  [{query_state:'pending'},'本轮查询时间已用完，待后续采集接续'],
   [{native:true,profile:null,last_used_at:null,usage_pending:null},'原生 Codex 按正常周期更新'],
 ]) {
   ui.renderQuotaAccounts({codex:{accounts:[{...cycleAccount,quota_updates:[{...usageOwner,...changed},otherOwner]}]}});
@@ -795,6 +795,8 @@ for(const stale of [true,false]) {
   const cell=field(table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='used'),'配额更新');
   assert.equal(cell.textContent.includes("同步待核实"),stale);
   assert(cell.children[0].textContent.includes("alpha 采集时间"));
+  const details=sourceFacts(cell,[cycleAccount],{machines:[{name:'alpha',stale}]});
+  assert.equal(details.includes("来源机器同步待核实"),stale);
 }
 {
   const panel=node("section"), reason="network ".repeat(10)+"x".repeat(4000);
@@ -873,7 +875,7 @@ function updateView(update={}, changes={}, siblings=[]) {
   ui.renderQuotaAccounts({codex:{accounts:[sample]}});
   const rendered=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='cycle');
   const cell=field(rendered,'配额更新');
-  return {inline:cell.children.slice(1).map(n=>n.textContent).join(' '),detail:cell.children[0].textContent,
+  return {row:rendered.textContent, inline:cell.children.slice(1).map(n=>n.textContent).join(' '),detail:cell.children[0].textContent,
     source:sample.presence==='remembered' ? '' : sourceFacts(cell,[sample]),summary:cell.children[0].children[0].textContent};
 }
 const recent={attempted_at:'2026-10-16T11:50:00Z'};
@@ -899,11 +901,13 @@ assert.doesNotMatch(legacy.source,/查询进程启动后/);
 ''')
         check("overdue reading", notices + r'''
 const overdue=updateView();
-assert.match(overdue.inline,/已到期.*未更新/);
+assert.equal(overdue.inline,'');
+assert.match(overdue.detail,/起可再次查询.*查看机器采集详情/);
+assert.match(overdue.source,/上报时间未核实.*当前记录尚未显示到点后的查询结果/);
 assert.match(overdue.detail,/最近查询尝试/);
 assert(overdue.detail.includes(ui.formatDate(dueOwner.attempted_at)));
-assert.equal(overdue.summary,ui.quotaObservationAge(originalRead));
-assert.match(updateView({...recent,interval_seconds:300}).inline,/已到期.*未更新/);
+assert.equal(overdue.summary,'上次读数 '+ui.quotaObservationAge(originalRead));
+assert.equal(updateView({...recent,interval_seconds:300}).inline,'');
 ''')
         check("routine waits with and without a peer", notices + r'''
 for (const siblings of [[],[otherOwner]]) {
@@ -937,7 +941,8 @@ assert.doesNotMatch(nativeUse.detail,/同机查询间隔/);
 ''')
         check("expired native reading", native_source + r'''
 const expiredNative=updateView({...native,observed_at:originalRead,attempted_at:originalRead});
-assert.match(expiredNative.inline,/读数已超过采集周期.*查看诊断/);
+assert.equal(expiredNative.inline,'');
+assert.match(expiredNative.source,/读数已超过采集周期/);
 assert.doesNotMatch(expiredNative.inline,/已到期|更新时间待核实/);
 assert.doesNotMatch(expiredNative.source,/原生 Codex 按正常周期更新/);
 assert.doesNotMatch(expiredNative.source,/原生 Codex · 原生 Codex/);
@@ -984,8 +989,8 @@ assert.match(shared.detail,/同机查询间隔未到期/);
 ''')
         check("mixed sources with one overdue and one waiting", notices + r'''
 const mixed=updateView({}, {machines:['alpha','beta']}, [{...dueOwner,...recent,machine:'beta'}]);
-assert.match(mixed.inline,/alpha 已到期.*查看诊断/);
-assert.doesNotMatch(mixed.inline,/beta|未到期/);
+assert.equal(mixed.inline,'');
+assert.match(mixed.detail,/alpha.*起可再次查询/);
 assert.match(mixed.detail,/beta.*同机查询间隔未到期/);
 ''')
         check("failed or pending queries", notices + r'''
@@ -999,8 +1004,10 @@ assert.doesNotMatch(updateView({usage_pending:false,update_reason:'running',codi
   {updated_at:selectedRead}).inline,/已到期|未到期/);
 ''')
         check("overdue reset and ineligible sources", notices + r'''
-assert.match(updateView({update_reason:'window_reset',last_used_at:'2026-10-16T10:00:00Z'},
-  {five_hour_resets_at:pastReset}).inline,/已到期.*未更新/);
+const reset=updateView({update_reason:'window_reset',last_used_at:'2026-10-16T10:00:00Z'},
+  {five_hour_resets_at:pastReset});
+assert.match(reset.source,/已到配额窗口重置时间/);
+assert.match(reset.row,/重置后待更新/);
 for (const change of [{attempted_at:null},{attempted_at:'bad'},{attempted_at:'2027-01-01T00:00:00Z'},
   {interval_seconds:null},{native:true,profile:null},{disabled:true},{eligible:false}]) {
   assert.doesNotMatch(updateView(change).inline,/已到期|未到期/);
@@ -1018,7 +1025,8 @@ assert.equal(updateView({...previousSkip,interval_seconds:3600},newerPeer).inlin
 ''')
         check("overdue after a previous skip", skipped + r'''
 const missed=updateView(previousSkip,newerPeer);
-assert.match(missed.inline,/已到期，未更新/);
+assert.equal(missed.inline,'');
+assert.match(missed.detail,/起可再次查询/);
 assert.doesNotMatch(missed.inline,/跳过/);
 ''')
         check("current and periodic skips", notices + r'''
@@ -1029,7 +1037,7 @@ assert.match(stopped.source,/fixture 出口变化/);
 const staleSkip={coding_tasks:1, query_state:'skipped', last_used_at:'2026-10-16T09:00:00Z',
   usage_pending:false, skip_checked_at:selectedRead, reason:'fixture 出口变化'};
 const periodicSkip=updateView(staleSkip);
-assert.match(periodicSkip.inline,/读数已超过采集周期/);
+assert.doesNotMatch(periodicSkip.inline,/读数已超过采集周期/);
 assert.match(periodicSkip.inline,/跳过/);
 assert.match(periodicSkip.source,/读数已超过采集周期/);
 assert.match(periodicSkip.source,/同机查询间隔未到期/);
@@ -1099,7 +1107,7 @@ for (const [change, expected, absent] of [
   if (change.quota_updates?.[0]?.last_used_at && !change.quota_updates[0].usage_error) {
     assert.equal(verdict,'');
     assert(field(rendered,'7 天余量').textContent.includes('65%'));
-    assert.equal(field(rendered,'配额更新').children[0].children[0].textContent,ui.quotaObservationAge(selectedRead));
+    assert.equal(field(rendered,'配额更新').children[0].children[0].textContent,'上次读数 '+ui.quotaObservationAge(selectedRead));
   }
   if (change.five_hour_used_pct===99.9) assert(field(rendered,'5 小时余量').textContent.includes('不足 1%'));
 }
