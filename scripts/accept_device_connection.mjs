@@ -230,6 +230,7 @@ async function verifyFailedSend() {
   await click(release,`document.querySelector('${retry}')?.innerText==='仅重试此账号'`);
   assert.equal((await ownerRead()).upstream_pause,null);
   assert.deepEqual((await stats()).counts,before.counts);
+  assert.equal(await visible('#codex-batch-status'),'上批发送 · 发送失败 1 · 已解除暂停，尚未重试 1');
   const interim = await incident(baselineFile);
   assert.equal(interim.report.send_recovery?.state,'released');
   await bt('reload');
@@ -252,6 +253,7 @@ async function verifyFailedSend() {
     laterFailure = second.accounts.find(a=>a.id===id).send_retry_result;
     assert.equal(laterFailure.retry_of.failed_id,original.items[2].operation.id);
     assert.equal(laterFailure.message_status,'failed');
+    assert.equal(await visible('#codex-batch-status'),'上批发送 · 发送失败 1 · 单号重试失败 1');
     assert.notEqual(second.upstream_pause.id,ownerBefore.upstream_pause.id);
     assert.equal(second.upstream_pause.source.operation_id,laterFailure.id);
     assert.deepEqual(second.batch,ownerBefore.batch);
@@ -280,6 +282,7 @@ async function verifyFailedSend() {
     assert.equal((await stats()).recovery_reads,1);
     assert.deepEqual(checked.batch,ownerBefore.batch);
     assert.equal(checked.accounts.find(a=>a.id===id).send_retry_result.message_status,'not_sent');
+    assert.equal(await visible('#codex-batch-status'),'上批发送 · 发送失败 1 · 单号未发送 1');
     assert.equal((await incident(baselineFile)).report.send_recovery?.state,'not_sent');
     if (await read(expanded)) await click(card+' > details > summary','!'+expanded);
     await click('#codex-recovery-body [data-recovery-action="continue"]',expanded);
@@ -292,6 +295,7 @@ async function verifyFailedSend() {
   await until('retry persisted',()=>read(`document.querySelector('${card}')?.textContent.includes('最近单号测试成功')`));
   await openAccount(id);
   assert.match(await visible(card),/原批次仍保留/);
+  assert.equal(await visible('#codex-batch-status'),'上批发送 · 发送失败 1 · 单号已发送 1');
   const refreshed = await ownerRead();
   const result = refreshed.accounts.find(a=>a.id===id).send_retry_result;
   assert.equal(result.retry_of.operation_id,original.items[2].operation.id);
@@ -331,6 +335,39 @@ async function verifyFailedSend() {
     assert(after.forwarded['GET /api/codex-accounts/receipts']>0);
   }
   console.log('Single retry, cancellation, owner receipt, original 2/1/6 and six continuation targets verified.');
+  if (again) {
+    // Exercise the confirmed continuation on the isolated peer after recovery.
+    const pending = [3,4,5,6,7,8].map(i=>'member'+i+'@example.test');
+    await click('#codex-batch-retry',dialog);
+    assert.deepEqual((await identities()).sort(),pending);
+    await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
+    await until('remaining members finish',async()=>{
+      const batch = await currentBatch();
+      return batch.items.slice(3).every(i=>i.operation?.message_status==='succeeded');
+    });
+    await bt('reload');
+    await until('continued receipt loaded',()=>read("document.querySelector('#codex-send-receipt')?.textContent.includes('8/9')"));
+    const continued = await currentBatch();
+    assert.equal(continued.id,original.id);
+    assert.deepEqual(continued.items.map(i=>i.profile_id),original.items.map(i=>i.profile_id));
+    assert.deepEqual(continued.items.slice(0,3),original.items.slice(0,3));
+    const ownerAfter = await ownerRead();
+    assert.equal(ownerAfter.upstream_pause,null);
+    assert.equal(ownerAfter.accounts.find(a=>a.id===id).send_retry_result.id,result.id);
+    const counted = await stats();
+    for (const email of pending) assert.equal(counted.counts[email]['turn/start'],1);
+    for (const [email,calls] of Object.entries(counted.counts)) {
+      if (!pending.includes(email)) assert.deepEqual(calls,after.counts[email]);
+    }
+    for (const baseline of [baselineFile,laterFile]) {
+      const closed = await incident(baseline);
+      assert.deepEqual(closed.report.incident_findings.map(f=>f.reason),['send_not_confirmed']);
+      assert.equal(closed.report.send_recovery?.state,'succeeded');
+      assert.equal(closed.report.send_recovery.retry,final.report.send_recovery.retry);
+    }
+    assert.equal(await visible('#codex-batch-status'),'上批发送 · 发送失败 1 · 单号已发送 1');
+    console.log('Confirmed continuation sent only the six pending messages. Both recovery baselines still match.');
+  }
 }
 
 async function openAccount(id) {

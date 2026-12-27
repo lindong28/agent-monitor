@@ -163,6 +163,64 @@ test('a failed turn shows one warning and the server-scoped action on its row', 
   }
 });
 
+test('collapsed batch preserves failures and counts each linked single result separately', () => {
+  const cases = [
+    ['succeeded', 'observed', '单号已发送'],
+    ['succeeded', 'failed', '单号已发送，配额待补读'],
+    ['failed', 'not_read', '单号重试失败'],
+    ['unknown', 'not_read', '单号结果未知'],
+    ['not_sent', 'observed', '单号未发送'],
+    ['succeeded', 'observed', '单号已发送'],
+  ];
+  const items = cases.map((_, i) => ({profile_id:String(i), operation:{
+    id:'original-'+i, batch_id:'b', stage:'failed', message_status:'failed',
+  }}));
+  const accounts = cases.map(([message_status, quota_status], i) => {
+    const retry = {id:'test-'+i, stage:quota_status==='failed' ? 'partial' : message_status,
+      message_status, quota_status, retry_of:{batch_id:'b',operation_id:items[i].operation.id}};
+    return {...account(String(i)),operation:retry,send_retry_result:retry};
+  });
+  const f = fixture({accounts:accounts.reverse(),batch:{id:'b',items}});
+  const status = f.node('#codex-batch-status').textContent;
+  assert.match(status,/上批发送 · 发送失败 6/);
+  assert.match(status,/单号已发送 2/);
+  for (const [, , label] of cases.slice(1,5)) assert.ok(status.includes(label+' 1'),label);
+  const roster = elements(f.node('#codex-send-items')).map(n=>n.textContent);
+  for (const [, , label] of cases) assert.ok(roster.some(s=>s.includes('发送失败') && s.endsWith(label)));
+  assert.equal(f.calls.length,0);
+  f.cleanup();
+});
+
+test('a release, busy account or unrelated test never becomes a successful follow-up', () => {
+  const operation = {id:'first',batch_id:'b',stage:'failed',message_status:'failed'};
+  const binding = {action:'retry-send',id:'a',operation_id:'first',batch_id:'b',pause_id:'hold'};
+  const retry = {id:'fresh',stage:'succeeded',message_status:'succeeded',quota_status:'observed',
+    retry_of:{batch_id:'b',operation_id:'first'}};
+  for (const [data, released] of [
+    [{send_recovery:binding}, true],
+    [{send_recovery:{...binding,pause_id:null}}, false],
+    [{send_recovery:{...binding,operation_id:'other'}}, false],
+    [{send_recovery:{...binding,id:'other'}}, false],
+    [{send_recovery:{...binding,batch_id:'old'}}, false],
+    [{busy:true,send_retry_result:retry}, false],
+    [{busy:true,operation:retry,send_retry_result:retry}, false],
+    [{send_retry_result:{...retry,id:operation.id}}, false],
+    [{send_retry_result:{...retry,retry_of:{...retry.retry_of,batch_id:'previous'}}}, false],
+    [{send_retry_result:{...retry,retry_of:{...retry.retry_of,operation_id:'other'}}}, false],
+    [{}, false],
+  ]) {
+    const f = fixture({accounts:[{...account('a'),operation,...data}],
+      batch:{id:'b',items:[{profile_id:'a',operation}]}});
+    const status = f.node('#codex-batch-status').textContent;
+    const processing = data.busy && !data.operation;
+    assert.equal(status,processing ? '上批发送 · 处理中 1' : '上批发送 · 发送失败 1'+(released?' · 已解除暂停，尚未重试 1':''));
+    const roster = elements(f.node('#codex-send-items')).map(n=>n.textContent).join(' ');
+    assert.equal(roster.includes('已解除暂停，尚未重试'), released);
+    assert.doesNotMatch(roster,/单号已发送/);
+    f.cleanup();
+  }
+});
+
 test('a recovered preflight from an earlier batch is distinct from the current result', () => {
   const operation = {id:'new',batch_id:'second',stage:'succeeded',message_status:'succeeded',quota_status:'observed'};
   for (const recovered of [true, false]) {

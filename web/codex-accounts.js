@@ -154,9 +154,17 @@ function preflightRestored(operation) {
     && operation.quota_status === "observed" && operation.recovery_pause_id && operation.after?.observed_at;
 }
 
-function retryOutcome(account) {
-  const test = account?.send_retry_result;
-  if (!test) return "";
+function sendFollowUp(account, original, batchId) {
+  if (!account || account.busy || !batchId || !original?.id || original.batch_id !== batchId
+      || original.message_status !== "failed") return "";
+  const test = account.send_retry_result;
+  if (!test) {
+    const action = account.send_recovery;
+    return action?.action === "retry-send" && action.pause_id && action.id === account.id
+      && action.batch_id === batchId && action.operation_id === original.id ? "已解除暂停，尚未重试" : "";
+  }
+  if (!test.id || test.id === original.id || test.retry_of?.operation_id !== original.id
+      || test.retry_of.batch_id !== batchId) return "";
   if (test.message_status === "succeeded") {
     return test.quota_status !== "observed" ? "单号已发送，配额待补读"
       : test.stage === "partial" ? "单号已发送，重置时间未知" : "单号已发送";
@@ -543,13 +551,8 @@ export function init({ autoLoad = true } = {}) {
         let outcome = kind === "query" ? ({
           succeeded:"已完成", skipped:"已跳过", unattempted:"未查询", failed:"失败", active:"处理中"
         })[status] : running && status !== "succeeded" ? STAGES[op?.stage] || "处理中" : MESSAGE_STATUS[status] || "结果未知";
-        if (kind === "send" && !running && !account?.busy && status === "failed") {
-          const latest = retryOutcome(account);
-          if (latest) outcome += " · " + latest;
-          else if (account?.send_recovery?.action === "retry-send" && account.send_recovery.pause_id) {
-            outcome += " · 已解除暂停，尚未重试";
-          }
-        }
+        const latest = kind === "send" && sendFollowUp(account, op, receipt.id);
+        if (latest) outcome += " · " + latest;
         if (kind === "send" && !running && status === "succeeded" && op.quota_status === "failed") {
           outcome += "，发送后配额待补读";
         }
@@ -1738,6 +1741,7 @@ export function renderAccountBatch(state, controls) {
       return;
     }
     const statuses = { succeeded: 0, excluded: 0, unknown: 0, failed: 0, waiting: 0, queued: 0, running: 0, unsent: 0 };
+    const followUps = new Map();
     let resetRead = 0;
     for (const item of batch.items) {
       const account = accounts.find((value) => value.id === item.profile_id);
@@ -1748,8 +1752,11 @@ export function renderAccountBatch(state, controls) {
       else if (active && op?.stage === "login_queued") statuses.queued++;
       else if (active) statuses.running++;
       else if (op?.message_status === "unknown") statuses.unknown++;
-      else if (op?.message_status === "failed") statuses.failed++;
-      else if (pendingSend(item, account)) statuses.unsent++;
+      else if (op?.message_status === "failed") {
+        statuses.failed++;
+        const latest = sendFollowUp(account, op, batch.id);
+        if (latest) followUps.set(latest, (followUps.get(latest) || 0) + 1);
+      } else if (pendingSend(item, account)) statuses.unsent++;
       else if (!op || op.message_status === "not_sent") statuses.excluded++;
       const refresh = account?.operation;
       const applicable = refresh?.refresh_only && Date.parse(refresh.started_at) >= Date.parse(batch.created_at) ? refresh : null;
@@ -1769,6 +1776,7 @@ export function renderAccountBatch(state, controls) {
     for (const [key, label] of Object.entries({ waiting: "等待授权", queued: "授权排队", running: "处理中", unknown: "结果未知", failed: "发送失败" })) {
       if (statuses[key]) currentParts.push(`${label} ${statuses[key]}`);
     }
+    for (const [label, count] of followUps) currentParts.push(`${label} ${count}`);
     batchStatus.textContent = currentParts.length ? `上批发送 · ${currentParts.join(" · ")}` : "";
     batchRetry.hidden = statuses.unsent === 0;
     batchRetry.disabled = submittingBatch || busy || Boolean(upstreamPause);
