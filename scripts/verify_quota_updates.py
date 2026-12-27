@@ -303,12 +303,36 @@ def single_send_progress(previous, current, by_member):
             or any(item.get("message") != "failed" or item.get("stage") != "failed" for item in (start, row))):
         return result
 
+    # A pending peer may have been continued, then retried itself. Neither
+    # snapshot's peer operations can be evidence for this member.
+    peer_operations = []
+    for item in previous["items"] + current["items"]:
+        if item.get("member") != member:
+            link = item.get("send_recovery") or {}
+            peer_operations.extend((item.get("operation"), link.get("target_operation"),
+                                    (link.get("retry") or {}).get("operation")))
+    if start["operation"] in peer_operations or operation in peer_operations:
+        return result
+
     retry, attempts = proof.get("retry"), proof.get("attempts")
+    target, target_pause = proof.get("target_operation"), proof.get("target_pause")
+    if target and retry:
+        # Older owners can prove the batch link without an immediate target.
+        # When present, the target must be a distinct, earlier failed send.
+        if target == start["operation"]:
+            if "target_pause" in proof and target_pause != proof.get("pause"):
+                return result
+        elif (target == retry.get("operation") or type(attempts) is not int or attempts < 2
+              or target in peer_operations
+              or (target_pause and target_pause == proof.get("pause"))):
+            return result
     batch_failure = operation == start["operation"]
     if batch_failure:
         if any(proof.get(key) != value for key, value in expected.items()):
             return result
         if not retry:
+            if any(key in proof for key in ("attempts", "retry", "target_operation", "target_pause")):
+                return result
             return {**result, "state": "released"}
     else:
         # The batch keeps A. Establish B independently from the earlier snapshot,
@@ -320,7 +344,6 @@ def single_send_progress(previous, current, by_member):
         if (any(source.get(key) != value for source in (earlier, proof) for key, value in original.items())
                 or previous["pause"] == original["pause"]
                 or any(failed.get(key) != old.get(key) for key in ("member", "operation", "message", "stage"))
-                or any(item.get("operation") == operation for item in previous["items"])
                 or type(prior_count) is not int or prior_count < 1
                 or not retry or type(attempts) is not int):
             return result
@@ -334,7 +357,7 @@ def single_send_progress(previous, current, by_member):
             return result
 
     if (retry.get("member") != member or not retry.get("operation")
-            or any(retry["operation"] == item["operation"] for item in previous["items"] + current["items"])
+            or retry["operation"] == start["operation"] or retry["operation"] in peer_operations
             or type(attempts) is not int or attempts < 1):
         return result
     message = retry.get("message")

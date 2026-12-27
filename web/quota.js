@@ -1230,7 +1230,10 @@
     box.appendChild(body);
     const add = text => { const p = document.createElement("p"); p.textContent = text; body.appendChild(p); };
     const f = receipt.failure || {};
-    add(receipt.ok ? "本次配额读取成功；当前暂停状态以重新读取的结果为准。" : f.stage === "recovery_commit" ? "配额复验已有候选结果，本地保存或发布未完成；请先核对已有结果，不要重复授权或查询。" : "本次配额读取未完成；原因尚未确认，错误码本身不能证明网络故障或登录失效。");
+    add(receipt.ok ? "本次配额读取成功；当前暂停状态以重新读取的结果为准。"
+      : f.stage === "sending" ? "发送阶段出现异常。请从账号页核对这次消息的结果和技术诊断。配额读数无法确认这条消息是否已发出。"
+      : f.stage === "recovery_commit" ? "配额复验已有候选结果，本地保存或发布未完成；请先核对已有结果，不要重复授权或查询。"
+      : "本次配额读取未完成；原因尚未确认，错误码本身不能证明网络故障或登录失效。");
     if (receipt.observed_at) add(`记录时间：${receipt.observed_at}`);
     if (receipt.request) add(`本次对象：${receipt.request.machine} · ${receipt.request.account_label} · 工作区 ${receipt.request.account_id}；原暂停 ${receipt.request.pause_id}`);
     if (receipt.previous_recovery?.authentication_recovery?.outcome === "no_new_credentials") add(receipt.request?.mode === "verify_login"

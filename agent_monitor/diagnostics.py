@@ -78,43 +78,137 @@ def _redact_url_credentials(match):
     return re.sub(r"([?&#;])([^=?&#;]+)=([^&#;]*)", parameter, value) + punctuation
 
 
-def safe_upstream_detail(value, *, limit=512):
-    """Retain bounded context for trusted readers, removing credential syntax.
+# A secret-valued property can contain a whole object, not just a string.
+# Keep the syntax check separate from any interpretation of the error.
+_HEADER = r"proxy[_-]?authorization|authorization|x[_-]?api[_-]?key|set[_-]?cookie|cookie"
+_CONTENT = r"prompt|messages|input(?:[_-]?text)?|output(?:[_-]?text)?|generated[_-]?(?:text|output)"
+_PRIVATE_FIELD = re.compile(
+    r"password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|"
+    r"client[_-]?secret|token|secret|credential|jwt|signature|private[_-]?key|access[_-]?key|"
+    + _HEADER + "|" + _CONTENT, re.I)
+_ASSIGNMENT = r"""(?<![\w-])["']?(?:%s)["']?\s*[:=]\s*"""
+_PRIVATE_VALUE = _ASSIGNMENT % _PRIVATE_FIELD.pattern
+_PRIVATE_LINE = re.compile((_ASSIGNMENT % (_HEADER + "|" + _CONTENT)) + r"[^\r\n]*", re.I)
+# Old scalar replacements could leave fragments after the redaction marker.
+_AMBIGUOUS = re.compile(
+    _PRIVATE_VALUE + r"""(?=[{\[]|\Z)(?!\[redacted\](?:\s*[&,;})#]|$))"""
+    + r"""|\[credential header redacted\](?=\s*["'{])""", re.I)
+_JSON_START = re.compile(r'\{\s*"|\[\s*(?=["{\[\d-]|null\b|true\b|false\b)|"(?=[^"\n]*\\)')
 
-    This is not a public-sharing projection or a guarantee for arbitrary text.
-    """
-    if not isinstance(value, str):
-        return None
+
+def _plain_detail(value):
     # Headers have scheme/value and multi-cookie syntax: discard their complete
     # value, rather than only the first space- or semicolon-delimited token.
-    value = re.sub(r'''(?im)\b(?:proxy-authorization|authorization|x-api-key|set-cookie|cookie)["']?\s*[:=]\s*[^\r\n]*''', "[credential header redacted]", value)
+    value = _PRIVATE_LINE.sub("[credential header redacted]", value)
     value = re.sub(r"https?://[^\s\"'<>]+", _redact_url_credentials, value, flags=re.I)
     value = re.sub(r"(?i)\bBearer\s+[^\s,;\"}]+", "Bearer [redacted]", value)
-    value = re.sub(r'''(?ix)(?<![\w-])(["']?(?:password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|client[_-]?secret|token|secret|credential|jwt|authorization|signature|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}&\#)]+)''', r"\1[redacted]", value)
+    return re.sub(r"""(%s)(?:"(?:\\.|[^"\\\n])*(?:"|(?=\n|\Z))|'(?:\\.|[^'\\\n])*(?:'|(?=\n|\Z))|[^\s,;}&\#)]+)""" % _PRIVATE_VALUE,
+                  r"\1[redacted]", value, flags=re.I)
+
+
+def _detail_projection(value, secrets, clipped, depth=0):
+    if depth > 32:
+        clipped[0] = True
+        return "[diagnostic structure truncated]"
+
+    def project(item):
+        return _detail_projection(item, secrets, clipped, depth + 1)
+
+    if isinstance(value, dict):
+        # Error maps can be keyed by a request URL or another embedded error.
+        result = {}
+        for key, item in value.items():
+            name = project(key)
+            # Different credentials can produce the same safe URL. Preserve
+            # each cause without copying the original key back into the text.
+            if name in result:
+                name = f"({len(result) + 1}) {name}"
+                while name in result:
+                    name = "+" + name
+            result[name] = "[redacted]" if _PRIVATE_FIELD.fullmatch(key) else project(item)
+        return result
+    if isinstance(value, list):
+        return [project(item) for item in value]
+    if not isinstance(value, str):
+        return "[redacted]" if secrets and json.dumps(value) in secrets else value
+
+    # Parse before flattening, including an RPC 'body=' and JSON inside a
+    # string. A header or field in the prefix can own the following container.
+    start = _JSON_START.search(value)
+    prefix = value[:start.start()] if start else value
+    unsafe = _AMBIGUOUS.search(prefix)
+    if unsafe:
+        return _plain_detail(_mask_values(prefix[:unsafe.start()], secrets)) + "[redacted]"
+    if start and _PRIVATE_LINE.search(prefix.split("\n")[-1]):
+        return _plain_detail(_mask_values(prefix, secrets))
+    if not start:
+        return _plain_detail(_mask_values(value, secrets))
+    try:
+        payload, end = json.JSONDecoder().raw_decode(value, start.start())
+    except (ValueError, RecursionError):
+        # A clipped structure can still have a useful leading cause.
+        # Do not guess where a damaged private value or escape sequence ends.
+        cut = re.search(_PRIVATE_VALUE + r"|\[credential header redacted\]|\\", value, re.I)
+        safe = value[:cut.start()] + "[redacted]" if cut else value
+        return _plain_detail(_mask_values(safe, secrets))
+    clean = project(payload)
+    return (_plain_detail(_mask_values(prefix, secrets)) + json.dumps(clean, ensure_ascii=False)
+            + project(value[end:]))
+
+
+def _mask_values(value, secrets):
+    for secret in secrets:
+        value = value.replace(secret, "[redacted]")
+    return value
+
+
+def _project_text(value, secrets, clipped):
+    # A valid outer string may contain a lone surrogate escape in an inner
+    # response. Keep the readable cause and a writable UTF-8 record.
+    text = _detail_projection(value, secrets, clipped)
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def safe_upstream_detail(value, *, limit=512, secrets=(), clipped=None):
+    """Project error text for trusted readers. Free text is still private."""
+    if not isinstance(value, str):
+        return None
+    known = sorted({v for v in secrets if isinstance(v, str) and v}, key=len, reverse=True)
+    value = _project_text(value, known, clipped if clipped is not None else [False])
     return " ".join(value.split())[:limit]
 
+
+def saved_error_text(value):
+    """A flattened error can already include the original RPC message/data."""
+    return _project_text(value, (), [False]) if isinstance(value, str) else value
+
+
+def protect_saved_errors(value, *, context=False):
+    """Protect legacy diagnostic copies at readout without changing saved evidence."""
+    if isinstance(value, list):
+        return [protect_saved_errors(item, context=context) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if (key in {"rpc_message", "rpc_data", "detail", "upstream_code", "client_diagnostics"}
+                or (context and key in {"message", "additionalDetails"})) and isinstance(item, str):
+            result[key] = saved_error_text(item)
+        else:
+            result[key] = protect_saved_errors(item, context=key in {"error_context", "turn_start_error_context"})
+    return result
 
 
 def rpc_error_context(error, *, secrets=()):
     """Bounded diagnostic text, never an error classifier or request authority."""
     result = {}
     def text(value, key, clipped=False):
-        for secret in sorted({v for v in secrets if isinstance(v, str) and v}, key=len, reverse=True):
-            value = value.replace(secret, "[redacted]")
-        value = safe_upstream_detail(value, limit=2049)
+        truncated = [clipped]
+        value = safe_upstream_detail(value, limit=2049, secrets=secrets, clipped=truncated)
         result[key] = value[:2048]
-        result[key + "_truncated"] = clipped or len(value) > 2048
+        result[key + "_truncated"] = truncated[0] or len(value) > 2048
     message = error.get("message")
     if isinstance(message, str):
-        prefix, separator, body = message.partition("body=")
-        if separator:
-            try:
-                # Decode the client's embedded JSON escapes before redacting
-                # known credentials in this diagnostic projection.
-                decoded = json.loads(body)
-                message = prefix + separator + json.dumps(decoded, ensure_ascii=False, indent=2)
-            except (ValueError, RecursionError):
-                pass
         text(message, "rpc_message")
     if "data" in error:
         budget = [128]
@@ -131,8 +225,7 @@ def rpc_error_context(error, *, secrets=()):
                 clipped[0] |= len(value) > 32
                 return [bounded(item, depth + 1) for item in value[:32]]
             return value
-        # Separate lines keep header redaction from consuming unrelated fields.
-        text(json.dumps(bounded(error["data"]), ensure_ascii=False, indent=2), "rpc_data", clipped[0])
+        text(json.dumps(bounded(error["data"]), ensure_ascii=False), "rpc_data", clipped[0])
     return result
 
 

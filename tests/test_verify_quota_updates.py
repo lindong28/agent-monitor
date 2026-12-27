@@ -38,17 +38,42 @@ class QuotaResultsTests(unittest.TestCase):
         after = dict(before, pause=None, origin=None, action=None, operation=None, recovery=None)
         success = dict(original, operation="new", message="succeeded", quota="observed",
                        stage="succeeded", observed_at=stamp(5))
-        def check(evidence, **changes):
-            current = dict(after, items=[pending, dict(original, send_recovery=evidence)])
+        def check(evidence, peer=pending, **changes):
+            current = dict(after, items=[peer, dict(original, send_recovery=evidence)])
             current.update(changes)
             report = {"accounts": {"target": {}}}
             findings = verify.incident_findings(current, report, before)
-            self.assertIn({"reason": "not_sent", "member": "peer"}, findings)
+            if peer is pending:
+                self.assertIn({"reason": "not_sent", "member": "peer"}, findings)
             self.assertIn({"reason": "send_not_confirmed", "member": "target"}, findings)
             return report["send_recovery"]["state"], {f["reason"] for f in findings}
         self.assertEqual(check(proof)[0], "released")
         verified = dict(proof, retry=success, attempts=1)
         self.assertEqual(check(verified), ("succeeded", {"not_sent", "send_not_confirmed"}))
+        self.assertEqual(check(dict(verified, target_operation="failed", target_pause="event"))[0], "succeeded")
+        subsequent = dict(verified, attempts=2, target_operation="next-failure", target_pause="new-pause")
+        self.assertEqual(check(subsequent)[0], "succeeded")
+        # Continuing a pending peer creates another operation in the same batch.
+        continued = dict(success, member="peer", operation="continued")
+        self.assertEqual(check(subsequent, continued), ("succeeded", {"send_not_confirmed"}))
+        for wrong in (dict(subsequent, target_operation="continued"),
+                      dict(subsequent, retry=dict(success, operation="continued"))):
+            state, reasons = check(wrong, continued)
+            self.assertEqual(state, "unverified")
+            self.assertIn("original_recovery_unverified", reasons)
+        peer_retry = dict(continued, operation="peer-test")
+        peer_proof = dict(proof, member="peer", operation="continued", pause="peer-pause",
+                          attempts=2, target_operation="peer-failure", target_pause="peer-again", retry=peer_retry)
+        peer = dict(original, member="peer", operation="continued", send_recovery=peer_proof)
+        self.assertEqual(check(subsequent, peer)[0], "succeeded")
+        for op in ("peer-test", "peer-failure"):
+            self.assertEqual(check(dict(subsequent, target_operation=op), peer)[0], "unverified")
+            self.assertEqual(check(dict(subsequent, retry=dict(success, operation=op)), peer)[0], "unverified")
+        self.assertEqual(check(dict(subsequent, target_pause=None))[0], "succeeded")  # account-only refusal
+        for altered in (dict(subsequent, target_operation="new"), dict(subsequent, target_operation="waiting"),
+                        dict(subsequent, target_pause="event"), dict(subsequent, attempts=1),
+                        dict(subsequent, target_operation="failed"), dict(proof, attempts=2)):
+            self.assertEqual(check(altered)[0], "unverified")
         self.assertEqual(check(dict(verified, retry=dict(success, stage="partial", quota="failed",
                                                         observed_at=None)))[0], "sent_quota_unverified")
         self.assertEqual(check(dict(verified, retry=dict(success, message="unknown", stage="failed")))[0], "unknown")

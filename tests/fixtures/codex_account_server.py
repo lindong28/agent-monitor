@@ -189,6 +189,8 @@ for line in sys.stdin:
                 emit({"method": "error", "params": {"threadId": thread, "turnId": turn, "willRetry": retry,
                       "error": {"codexErrorInfo": info, "message": "SECRET_FIXTURE_TOKEN"}}})
             error = {"message": "SECRET_FIXTURE_TOKEN", "additionalDetails": "SECRET_FIXTURE_TOKEN"}
+            if scenario == "terminal_stream":
+                error["additionalDetails"] = ("retry stream closed" if allow_preflight else "initial stream closed")
             if scenario == "terminal_model":
                 error["codexErrorInfo"] = "modelNotFound"
             if scenario == "terminal_body":
@@ -196,7 +198,9 @@ for line in sys.stdin:
                     "message": "SECRET_FIXTURE_TOKEN", "request_id": "SECRET_FIXTURE_TOKEN"}})
             if scenario == "terminal_plain":
                 error = {"message": "The selected service tier is unavailable for this workspace. SECRET_FIXTURE_TOKEN",
-                         "additionalDetails": "Choose an available service tier; Authorization: Bearer PRIVATE_HEADER"}
+                         "additionalDetails": json.dumps({"reason": "Choose an available service tier",
+                             "Authorization": "Bearer PRIVATE_HEADER", "refreshToken": [{"data": "PRIVATE_CONTAINER"}],
+                             "prompt": ["PRIVATE_INPUT"], "output_text": "PRIVATE_OUTPUT", "request_id": "tier-marker"})}
             if scenario == "terminal_plain_alt":
                 error = {"message": "This workspace cannot use the requested service tier.",
                          "additionalDetails": "Select a supported tier. <img src=x onerror=window.contextExecuted=true> access_token=PRIVATE_FIELD"}

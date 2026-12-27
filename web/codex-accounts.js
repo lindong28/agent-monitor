@@ -1460,6 +1460,11 @@ export function init({ autoLoad = true } = {}) {
       if (restrictions.authentication || restrictions.unknown || restrictions.rate_limit || restrictions.login_rate_limit) controls.append(button("核对后解除此账号限制", "resume", account));
       if (account.last_failure && (account.last_failure.id !== op?.id || op?.recovery_pause_id)) {
         historyDetail.append(element("p", `历史失败摘要（非当前状态，${timestamp(account.last_failure.started_at)}）：${account.last_failure.detail}`, "quota-scope"));
+        // A successful retry replaces the previous retry slot. Its failed
+        // predecessor can now be available only in the history record.
+        if (![op, last, batchItem?.operation].some(shown => shown?.id === account.last_failure.id)) {
+          appendTurnDetails(historyDetail, account.last_failure);
+        }
         appendRpcFailure(historyDetail, account.last_failure.diagnostics, "历史请求错误");
         if (account.last_failure.diagnostics?.login_completion) historyDetail.append(element("p", `历史官方授权完成回执：${account.last_failure.diagnostics.login_completion.detail || "未提供详细原因"}。回执失败不证明未保存凭据。`, "quota-scope"));
       }

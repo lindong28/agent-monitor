@@ -577,6 +577,28 @@ class ExistingSourceRecoveryTests(unittest.TestCase):
             source_digest=quota.recovery_source_digest(self.auth))
         return root, controls, request
 
+    def test_legacy_reread_status_protects_first_failure_and_pause_without_rewrite(self):
+        root, controls, request = self.source("native")
+        path = controls.root / "codex.json"
+        state = json.loads(path.read_bytes())
+        state["last_quota_retry"] = {
+            "account_id": request["account_id"], "quota_rpc_budget_used": 2, "at": 123,
+            "outcome": "quota_confirmed",
+            "first_failure": {"rpc_message": 'first cause {"password": [redacted] "PRIVATE_FIRST" ] }',
+                              "rpc_message_truncated": True, "rpc_code": -32603}}
+        state["pause"]["failure"]["rpc_data"] = 'pause cause {"prompt":"PRIVATE_PROMPT"}'
+        path.write_text(json.dumps(state))
+        before = path.read_bytes()
+        status = quota_recovery.local_status()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn("PRIVATE_", json.dumps(status))
+        retry = status["last_quota_retry"]
+        self.assertIn("first cause", retry["first_failure"]["rpc_message"])
+        self.assertTrue(retry["first_failure"]["rpc_message_truncated"])
+        self.assertEqual(retry["quota_rpc_budget_used"], 2)
+        self.assertEqual((retry["at"], retry["outcome"]), (123, "quota_confirmed"))
+        self.assertIn("pause cause", status["pause"]["failure"]["rpc_data"])
+
     def test_existing_sources_recover_into_normal_cache_without_monitor_enrollment(self):
         from datetime import datetime, timezone
         from dataclasses import asdict

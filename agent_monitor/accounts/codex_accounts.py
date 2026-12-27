@@ -844,6 +844,9 @@ class Manager:
         return record
 
     def view(self, directory):
+        return diagnostic_evidence.protect_saved_errors(self._current_view(directory))
+
+    def _current_view(self, directory):
         record = self.current_record(directory)
         return self._account_view(directory, record, self.jobs.get(record["id"]))
 
@@ -949,7 +952,7 @@ class Manager:
     def list(self, eligible_ids=None):
         with self.guard:
             operator_checked_at = time.time()
-            accounts = [self.view(path.parent) for path in sorted(self.root.glob("*/profile.json"))]
+            accounts = [self._current_view(path.parent) for path in sorted(self.root.glob("*/profile.json"))]
             return self._cards(accounts, eligible_ids, operator_checked_at)
 
     def _cards(self, accounts, eligible_ids, operator_checked_at, *, observed_state=None):
@@ -979,8 +982,11 @@ class Manager:
                 # Withhold authority until a fresh read observes an idle owner.
                 if self._send_action(account, batch, original, {**shared, "active": None}):
                     account["send_retry_waiting"] = True
-        return {"accounts": accounts, "operator_checked_at": operator_checked_at, "message": MESSAGE, "batch": batch,
-                "quota_batch": self.quota_batch_view(saved), "upstream_pause": shared.get("pause")}
+        # Bind confirmation to the actual stored failure above. Two legacy
+        # values can have the same safe display and still require a new review.
+        return diagnostic_evidence.protect_saved_errors({
+            "accounts": accounts, "operator_checked_at": operator_checked_at, "message": MESSAGE, "batch": batch,
+            "quota_batch": self.quota_batch_view(saved), "upstream_pause": shared.get("pause")})
 
     @staticmethod
     def _send_action(card, batch, original, shared):

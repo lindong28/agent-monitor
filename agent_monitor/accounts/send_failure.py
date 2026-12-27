@@ -106,11 +106,6 @@ def error_context(error, source, *, secrets=()):
         value = error.get(field)
         if not isinstance(value, str) or not value.strip():
             continue
-        try:
-            # JSON-escaped credentials must be decoded before known-value redaction.
-            value = json.dumps(json.loads(value), ensure_ascii=False, indent=2)
-        except (ValueError, RecursionError):
-            pass
         safe = diagnostics.rpc_error_context({"message": value}, secrets=secrets)
         result[field] = safe["rpc_message"]
         result[field + "_truncated"] = safe["rpc_message_truncated"]

@@ -483,9 +483,38 @@ class AccountActionsTests(unittest.TestCase):
                 context = saved["operation"]["failure"].get("error_context")
                 self.assertIn(reason, json.dumps(context))
                 self.assertEqual(saved["last_failure"]["failure"]["error_context"], context)
-                for secret in ("SECRET_FIXTURE_TOKEN", "PRIVATE_HEADER", "PRIVATE_FIELD"):
+                persisted = (restarted.directory(saved["id"]) / "profile.json").read_text()
+                for secret in ("SECRET_FIXTURE_TOKEN", "PRIVATE_HEADER", "PRIVATE_FIELD",
+                               "PRIVATE_CONTAINER", "PRIVATE_INPUT", "PRIVATE_OUTPUT"):
                     self.assertNotIn(secret, json.dumps(saved))
+                    self.assertNotIn(secret, persisted)
+                if scenario == "terminal_plain":
+                    self.assertIn("tier-marker", json.dumps(context))
                 self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls(result)), 1)
+
+    def test_old_context_is_protected_in_display_copies_only(self):
+        card = self.run_case("terminal_plain_alt")
+        directory = self.manager.directory(card["id"])
+        path = directory / "profile.json"
+        record = json.loads(path.read_bytes())
+        damaged = 'historical cause {"access_token": [redacted] "PRIVATE_OLD" ] }'
+        for key in ("operation", "last_failure"):
+            failure = record[key]["failure"]
+            failure["error_context"] = [{"source": "turn/completed", "message": damaged,
+                                         "additionalDetails": '{"prompt": ["PRIVATE_INPUT"]}'}]
+        record["batch_result"] = record["last_failure"]
+        record["last_send_retry"] = record["last_failure"]
+        record["operation"]["diagnostics"]["rpc_failure"] = {"rpc_message": damaged}
+        ca.write_record(path, record)
+        original = path.read_bytes()
+        restarted = ca.Manager(self.manager.root)
+        self.addCleanup(restarted.close)
+        for view in (restarted.view(directory), restarted.list()):
+            data = json.dumps(view)
+            self.assertNotIn("PRIVATE_OLD", data)
+            self.assertNotIn("PRIVATE_INPUT", data)
+            self.assertIn("historical cause", data)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_send_provider_requires_matching_effective_route(self):
         key = "agent-monitor-http"

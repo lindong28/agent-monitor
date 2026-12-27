@@ -159,7 +159,7 @@ def account_entry(block, machines, self_machine=None, reading_from=None):
         "updated_at": (quota_applicability.observation(block.get("quota_observation")) or {}).get("observed_at") or block.get("updated_at"),
         "quota_observation": quota_applicability.observation(block.get("quota_observation")),
         "reset_credits": reset_credits.normalize(block.get("reset_credits")),
-        "refresh_error": text(block.get("refresh_error")),
+        "refresh_error": diagnostics.saved_error_text(text(block.get("refresh_error"))),
         "machines": sorted(machines),
         # Marked so a row can say which account the session in front of the
         # reader is spending. Three e-mail addresses do not tell them that; the
@@ -202,7 +202,7 @@ def codex_quota_update(block, machine, evidence):
             "coverage_required_after": text(policy.get("coverage_required_after")),
             "last_used_at": text(policy.get("last_used_at")), "usage_error": text(policy.get("usage_error")),
             "observed_at": read_at, "query_state": text(block.get("query_state")),
-            "attempted_at": text(block.get("refresh_attempted_at")), "reason": text(block.get("refresh_error")),
+            "attempted_at": text(block.get("refresh_attempted_at")), "reason": diagnostics.saved_error_text(text(block.get("refresh_error"))),
             "skip_checked_at": text(skip.get("checked_at")) if isinstance(skip, dict) else None}
 
 
@@ -419,7 +419,7 @@ class QuotaView:
                     refresh_error = "无法确认这台机器的配额刷新已生效，请更新它的 agent-monitor exporter 后重试。"
                 elif block.get("refresh_error") is not None:
                     value = block["refresh_error"]
-                    refresh_error = value if isinstance(value, str) and value.strip() else "配额刷新状态无效，请更新这台机器的 agent-monitor exporter 后重试。"
+                    refresh_error = diagnostics.saved_error_text(value) if isinstance(value, str) and value.strip() else "配额刷新状态无效，请更新这台机器的 agent-monitor exporter 后重试。"
                 evidence = quota_applicability.observation(block.get("quota_observation")) if isinstance(block, dict) else None
                 update = codex_quota_update(block, current.host, evidence) if provider == "codex" and isinstance(block, dict) else None
                 # The machine still owns this earlier egress check. Keep the diagnosis on its
@@ -440,7 +440,7 @@ class QuotaView:
                     if isinstance(block, dict) and (diagnostics.safe_failure(block.get("refresh_failure")) or block.get("refresh_pause")):
                         failure_entry.update(account_id=identity_id(block), account_label=block.get("account_label"),
                             failure=diagnostics.safe_failure(block.get("refresh_failure")),
-                            pause=block.get("refresh_pause"), query_state=block.get("query_state"))
+                            pause=diagnostics.protect_saved_errors(block.get("refresh_pause")), query_state=block.get("query_state"))
                     if (provider == "claude" and isinstance(block, dict) and block.get("signed_out") is True
                             and not failure_entry.get("account_id") and failure_entry.get("query_state") == "paused"
                             and isinstance(failure_entry.get("pause"), dict)

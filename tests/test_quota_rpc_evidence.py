@@ -57,6 +57,95 @@ class RpcEvidenceTests(unittest.TestCase):
         self.assertEqual(restored, facts)
         self.assertIn("fixture-request", diagnostics.failure_summary(restored))
 
+    def test_structured_errors_drop_entire_sensitive_values_before_serializing(self):
+        for key in ("refresh_token", "accessToken", "X-API-Key", "Authorization", "cookie",
+                    "prompt", "messages", "input", "output_text", "generatedText"):
+            with self.subTest(key=key):
+                record = {"error": {"message": "ordinary cause", key: [{"value": "PRIVATE_CONTAINER"}]},
+                          "next": "correlation-marker", "count": 3}
+                body = json.dumps(record).replace(key, "\\u%04x" % ord(key[0]) + key[1:])
+                facts = rpc_failure({"message": "request failed body=" + body,
+                                     "data": [record, {"wrapped": json.dumps(record)}]})
+                self.assertNotIn("PRIVATE_CONTAINER", json.dumps(facts))
+                for field in ("rpc_message", "rpc_data"):
+                    self.assertIn("ordinary cause", facts[field])
+                    self.assertIn("correlation-marker", facts[field])
+                self.assertEqual(json.loads(facts["rpc_message"].partition("body=")[2])["count"], 3)
+                self.assertEqual(diagnostics.safe_failure(facts), facts)
+
+    def test_protect_keys_and_escaped_values_in_mixed_payloads(self):
+        secret = "SENSITIVE_FIXTURE"
+        encoded = json.dumps(secret).replace("S", "\\u0053", 1)
+        for body in (json.dumps({"https://example.test/api?token=" + secret: "indexed cause"}),
+                     json.dumps({"https://user:" + secret + "@example.test/": "indexed cause"}),
+                     json.dumps({"Authorization: Basic " + secret: "indexed cause"}),
+                     json.dumps({json.dumps({"prompt": secret}): "indexed cause"}),
+                     json.dumps([400, json.dumps({"prompt": secret})]),
+                     'password: "value ' + secret,
+                     'Authorization: Basic ' + secret):
+            with self.subTest(body=body):
+                facts = rpc_failure({"message": "reason body=" + body, "data": {"detail": body}})
+                self.assertIn("reason", facts["rpc_message"])
+                self.assertNotIn(secret, json.dumps(facts))
+                self.assertEqual(diagnostics.safe_failure(facts), facts)
+        for body in (encoded, "[400, " + encoded + "]", "[null, " + encoded + "]"):
+            with self.subTest(body=body):
+                facts = rpc_failure({"message": "reason body=  " + body, "data": body}, secrets=(secret,))
+                for field in ("rpc_message", "rpc_data"):
+                    self.assertIn("[redacted]", facts[field])
+                    self.assertNotIn("ENSITIVE_FIXTURE", facts[field])
+
+    def test_projection_is_writable_even_when_the_embedded_escape_is_unpaired(self):
+        facts = rpc_failure({"message": r'ordinary cause {"detail":"x\ud800","other":"\ud83d\udca1"}'})
+        encoded = json.dumps(facts, ensure_ascii=False).encode("utf-8")
+        self.assertIn("ordinary cause", encoded.decode("utf-8"))
+        self.assertIn("\U0001f4a1", facts["rpc_message"])
+
+    def test_different_causes_survive_identical_redacted_urls(self):
+        for path in ("same", "other"):
+            with self.subTest(path=path):
+                payload = {"https://example.test/same?token=PRIVATE_FIRST": "first cause",
+                           f"https://example.test/{path}?token=PRIVATE_LAST": "second cause"}
+                facts = rpc_failure({"message": json.dumps(payload), "data": payload})
+                self.assertNotIn("PRIVATE_", json.dumps(facts))
+                for field in ("rpc_message", "rpc_data"):
+                    self.assertCountEqual(json.loads(facts[field]).values(), ["first cause", "second cause"])
+                    self.assertFalse(facts[field + "_truncated"])
+                self.assertEqual(diagnostics.safe_failure(facts), facts)
+
+    def test_message_structure_limit_marks_clipping(self):
+        payload = "deep"
+        for _ in range(36):
+            payload = [payload]
+        facts = rpc_failure({"message": "explanation " + json.dumps(payload)})
+        self.assertIn("explanation", facts["rpc_message"])
+        self.assertTrue(facts["rpc_message_truncated"])
+
+    def test_rereading_clipped_json_preserves_the_leading_cause(self):
+        record = {"cause": "early diagnosis", "detail": "x" * 3000}
+        facts = rpc_failure({"message": "failure body=" + json.dumps(record), "data": record})
+        for field in ("rpc_data", "rpc_message"):
+            self.assertTrue(facts[field + "_truncated"])
+            self.assertIn("early diagnosis", facts[field])
+        self.assertEqual(diagnostics.safe_failure(facts), facts)
+
+    def test_old_flattened_container_and_incomplete_json_are_not_returned(self):
+        for suffix in ('{"refresh_token": [redacted] "PRIVATE_OLD" ] }',
+                       '{"[credential header redacted] "value": "PRIVATE_OLD" } }',
+                       'password: [ "PRIVATE_OLD" ]',
+                       '{"prompt": ["PRIVATE_OLD",',
+                       '{"output_text":"PRIVATE_OLD"}',
+                       'Authorization: Bearer {"value":"PRIVATE_OLD"}',
+                       'prompt: private PRIVATE_OLD',
+                       'X-API-Key: {"value":"PRIVATE_OLD"}'):
+            with self.subTest(suffix=suffix):
+                failure = diagnostics.safe_failure({"rpc_message": "unusual cause " + suffix,
+                                                     "detail": "other cause " + suffix})
+                self.assertIn("unusual cause", failure["rpc_message"])
+                self.assertIn("other cause", failure["detail"])
+                self.assertNotIn("PRIVATE_OLD", json.dumps(failure))
+                self.assertEqual(diagnostics.safe_failure(failure), failure)
+
     def test_absent_null_and_truncation_are_distinguishable(self):
         absent = rpc_failure({"code": -32603, "message": "short"})
         null = rpc_failure({"code": -32603, "message": "x" * 3000, "data": None})

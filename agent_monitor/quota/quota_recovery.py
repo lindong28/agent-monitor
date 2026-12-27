@@ -487,7 +487,7 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
                     context["browser_authorizing"] = True
         except (codex_accounts.ActionError, OSError, ValueError):
             context["network_context"] = None
-    return {**context, **({"finished_recovery_request_id": finished_request} if finished_request else {}),
+    return diagnostics.protect_saved_errors({**context, **({"finished_recovery_request_id": finished_request} if finished_request else {}),
             **({"last_recovery_refusal": last_refusal} if last_refusal else {}),
             **({"pause_scope": "account", "shared_pause": shared.get("pause")} if pause_scope else {}),
             **({"native_source": True} if pause_scope == "native" else {}),
@@ -514,7 +514,7 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
                         "resolution_reason": resolution_reason,
                         "credential_path": str(auth), "quota_profile": profile or ""},
             "last_quota_retry": state.get("last_quota_retry"),
-            "last_recovery": upstream_controls.recovery_receipt(state)}
+            "last_recovery": upstream_controls.recovery_receipt(state)})
 
 
 def read_status(machine, *, profile=None, pause_scope=None, incident=False):
@@ -526,7 +526,8 @@ def read_status(machine, *, profile=None, pause_scope=None, incident=False):
         route, identity, _ = device_recovery.connected(machine)
         if pause_scope is not None:
             validate_selection(profile, pause_scope)
-        return device_recovery.exchange(route, identity, "incident" if incident else "status", options, 15)
+        return diagnostics.protect_saved_errors(
+            device_recovery.exchange(route, identity, "incident" if incident else "status", options, 15))
     command = "~/.local/bin/agent-monitor quota-recover --status"
     if incident:
         command += " --incident"
@@ -543,7 +544,7 @@ def read_status(machine, *, profile=None, pause_scope=None, incident=False):
     value = json.loads(result.stdout)
     if not isinstance(value, dict) or not value.get("source_host_identity"):
         raise ValueError("目标机器未返回可核验的状态。")
-    return value
+    return diagnostics.protect_saved_errors(value)
 
 
 class EgressPreviewError(ValueError):

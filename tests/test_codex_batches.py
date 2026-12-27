@@ -84,6 +84,28 @@ class BatchTests(unittest.TestCase):
                    for a in view["accounts"]]
         return ids, catalog, view
 
+    def test_older_sensitive_context_still_binds_the_actual_send_confirmation(self):
+        ids, catalog, _ = self.failed_batch("terminal_plain", size=4)
+        pid = ids[2]
+        directory = self.manager.directory(pid)
+
+        def change(secret):
+            record = self.manager.read(directory)
+            context = {"source": "turn/completed", "message": json.dumps({"prompt": secret})}
+            record["operation"]["failure"]["error_context"] = [context]
+            self.manager.save(directory, record)
+            view = self.manager.observed(catalog)
+            self.assertNotIn(secret, json.dumps(view))
+            return next(row for row in view["accounts"] if row["id"] == pid)
+
+        first, second = change("PRIVATE_ONE"), change("PRIVATE_TWO")
+        self.assertEqual(first["operation"], second["operation"])
+        self.assertNotEqual(first["send_recovery"]["revision"], second["send_recovery"]["revision"])
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, first["send_recovery"], catalog)
+        self.manager.release_send_pause(pid, second["send_recovery"], catalog)
+        self.assertEqual([self.calls(member) for member in ids], [1, 1, 1, 0])
+
     def test_failed_send_has_separate_retry_while_original_batch_can_continue(self):
         ids, catalog, original = self.failed_batch()
         pid = ids[2]

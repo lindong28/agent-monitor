@@ -45,6 +45,24 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(saved['detail'], detail)
                 self.assertEqual(diagnostics.safe_failure(saved), saved)
 
+    def test_dashboard_does_not_republish_stored_error_fragments(self):
+        old = 'quota read interrupted {"refresh_token": [redacted] "PRIVATE_FRAGMENT" ] }'
+        block = {"account_id": "a", "account_label": "a@example.test", "account_state": "known",
+                 "refresh_error": old, "query_state": "error", "refresh_failure": {"rpc_data": old},
+                 "refresh_pause": {"id": "fixture", "failure": {"detail": old}},
+                 "quota_update": {"native": True, "eligible": True, "follow_used": False, "disabled": False}}
+        source = SimpleNamespace(host="fixture", meta={"rate_limits": {"codex": block}})
+        before = json.dumps(block)
+        with mock.patch("agent_monitor.hub_config.enabled", return_value=False):
+            result = server.QUOTA_VIEW.live_from_admission(SimpleNamespace(admitted=[source]))["codex"]
+        row, = result["accounts"]
+        failure, = result["refresh_errors"]
+        for value in (row["refresh_error"], row["quota_updates"][0]["reason"], failure["reason"]):
+            self.assertIn("quota read interrupted", value)
+        self.assertEqual(failure["pause"]["id"], "fixture")
+        self.assertNotIn("PRIVATE_FRAGMENT", json.dumps(result))
+        self.assertEqual(json.dumps(block), before)
+
     def test_remote_egress_preview_runs_installed_target_bridge(self):
         machine = SimpleNamespace(name="macbook", ssh_host="macbook", is_self=False)
         payload = {"checked_host": "macbook", "targets": [{}, {}]}

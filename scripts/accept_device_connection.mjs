@@ -205,7 +205,10 @@ async function verifyFailedSend() {
     const text = await visible(technical);
     assert(text.includes(reason));
     assert(text.includes('仅供排查'));
-    assert.doesNotMatch(text,/SECRET_FIXTURE_TOKEN|PRIVATE_HEADER|PRIVATE_FIELD/);
+    for (const value of [text, JSON.stringify(ownerBefore)]) {
+      assert.doesNotMatch(value,/SECRET_FIXTURE_TOKEN|PRIVATE_HEADER|PRIVATE_FIELD|PRIVATE_CONTAINER|PRIVATE_INPUT|PRIVATE_OUTPUT/);
+      if (args['failed-send-only']==='plain') assert(value.includes('tier-marker'));
+    }
     assert.equal(await read(`!!document.querySelector('${technical} img') || !!window.contextExecuted`),false);
     assert(JSON.stringify(ownerBefore.accounts.find(a=>a.id===id).operation.failure.error_context).includes(reason));
     for (const width of [1440,390]) {
@@ -266,6 +269,20 @@ async function verifyFailedSend() {
     assert.match(await visible(card),/错误类型与原批次相同.*503.*再单独测试/);
     assert.match(await read("document.querySelector('#codex-send-items').textContent"),/单号重试失败/);
     assert.equal((await stats()).counts['member2@example.test']['turn/start'],2);
+    // Read only this isolated page's handoff, never the host clipboard.
+    await read("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{window.failureCopy=t}}});true");
+    const panel = '#codex-recovery-history', detail = '#codex-recovery-body .recovery-technical';
+    await click(panel+' > summary', "document.querySelector('#codex-recovery-history')?.open");
+    await until('send failure diagnostics',()=>read("document.querySelector('#codex-recovery-body .quota-recovery-panel')?.getAttribute('aria-busy')!=='true' && !!document.querySelector('#codex-recovery-body .recovery-technical')"));
+    await click(detail+' > summary',"document.querySelector('#codex-recovery-body .recovery-technical')?.open");
+    await click(detail+' [data-recovery-action=copy]',"!!window.failureCopy");
+    const handoff = await read('window.failureCopy');
+    await read("delete navigator.clipboard;delete window.failureCopy;true");
+    assert(handoff.includes('停止阶段：发送消息'));
+    assert(!handoff.includes('本次配额读取未完成'));
+    assert(handoff.includes('发送阶段出现异常'));
+    assert.doesNotMatch(handoff,/SECRET_FIXTURE_TOKEN|retry stream closed/);
+    await click(panel+' > summary', "!document.querySelector('#codex-recovery-history')?.open");
     // Another maintainer arrives without the original incident file.
     laterFile = path.join(root,'retry-incident.json');
     fs.writeFileSync(laterFile,JSON.stringify((await incident()).report));
@@ -314,6 +331,18 @@ async function verifyFailedSend() {
   assert.equal(final.report.send_recovery.attempts,preflight || again ? 2 : 1);
   if (again) {
     const later = await incident(laterFile);
+    const savedFailure = refreshed.accounts.find(a=>a.id===id).last_failure;
+    assert.equal(savedFailure.id,laterFailure.id);
+    assert(JSON.stringify(savedFailure.failure.error_context).includes('retry stream closed'));
+    const history = card+' details[data-section="history"]';
+    if (!(await read(`document.querySelector('${history}').open`))) {
+      await click(history+' > summary', `document.querySelector('${history}').open`);
+    }
+    const previous = await visible(history);
+    assert(previous.includes('initial stream closed'));
+    assert(previous.includes(laterFailure.id));
+    assert.equal(previous.split('retry stream closed').length,2);
+    assert.doesNotMatch(previous,/SECRET_FIXTURE_TOKEN/);
     assert.equal(result.retry_of.failed_id,laterFailure.id);
     assert.equal(later.report.send_recovery?.state,'succeeded');
     assert.notEqual(later.report.send_recovery.operation,final.report.send_recovery.operation);
