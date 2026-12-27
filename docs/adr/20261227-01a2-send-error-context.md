@@ -1,0 +1,13 @@
+# Preserve bounded context for an unclassified send failure
+
+Accepted 2026-12-27 after independent decision review. This extends [failed-send recovery](20261220-76d9-send-recovery.md), without changing send admission, pause release or retry authority.
+
+The app-server contract allows a failed turn to have `message` and optional `additionalDetails` without a recognized `codexErrorInfo`. Keeping only known categories and codes loses the reason for these valid failures. Adding phrases to the classifier would neither preserve unfamiliar reasons nor establish safe retry authority. Keep bounded, credential-redacted context separately from protocol facts instead.
+
+Save `failure.error_context` in the existing operation/profile slots, with at most four entries. Accept only the completed turn's error, a matching terminal notification with `willRetry: false`, or the rejected `turn/start` request. Each entry records its protocol source and up to 2,048 characters per text field, using the existing RPC diagnostic redactor before persistence. Mark field and entry truncation explicitly. Do not retain raw protocol traffic, prompts, generated output or stderr. These diagnostics remain private operator data, not a public-sharing projection; arbitrary upstream text is not guaranteed to be free of personal data.
+
+Keep classification and context separate: terminal agreement compares protocol facts only. Different wording for the same category must not downgrade it to unknown. Free text cannot change restrictions, grant permission, prove completion, or release a pause. The existing recovery digest already includes the whole failure object, so changed evidence invalidates an earlier confirmation. Old records without context remain readable; missing historical reasons cannot be reconstructed.
+
+Show the context as escaped text in the existing Accounts technical details for the affected current or historical operation. Main-row summaries, result state, original batch membership and the two recovery decisions remain unchanged. New failures overwrite existing bounded result slots as before; no event history or new storage service is introduced.
+
+Verify through the normal manager and Accounts client-to-owner flow with two equivalent errors, unrelated/retrying events, known-category agreement, bounded secret removal, restart readback and stale confirmation rejection. Local protocol fixtures do not establish provider behavior or production recovery. The official [turn events](https://learn.chatgpt.com/docs/app-server#turn-events) and [errors](https://learn.chatgpt.com/docs/app-server#errors) documentation were checked on 2026-12-27; the local fixtures retain the project's pinned protocol shape.

@@ -468,6 +468,25 @@ class AccountActionsTests(unittest.TestCase):
         result = self.run_case("failed_turn")
         self.assertEqual(result["operation"]["message_status"], "failed")
 
+    def test_unclassified_send_reason_survives_restart_without_granting_authority(self):
+        for scenario, reason in (("terminal_plain", "selected service tier"),
+                                 ("terminal_plain_alt", "requested service tier")):
+            with self.subTest(scenario=scenario):
+                result = self.run_case(scenario)
+                original = result["operation"]
+                self.assertEqual(original["failure"]["category"], "unknown")
+                self.assertEqual(original["message_status"], "failed")
+                self.assertTrue(self.manager.controls.read("codex")["pause"])
+                restarted = ca.Manager(self.manager.root)
+                self.addCleanup(restarted.close)
+                saved = restarted.list()["accounts"][0]
+                context = saved["operation"]["failure"].get("error_context")
+                self.assertIn(reason, json.dumps(context))
+                self.assertEqual(saved["last_failure"]["failure"]["error_context"], context)
+                for secret in ("SECRET_FIXTURE_TOKEN", "PRIVATE_HEADER", "PRIVATE_FIELD"):
+                    self.assertNotIn(secret, json.dumps(saved))
+                self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls(result)), 1)
+
     def test_send_provider_requires_matching_effective_route(self):
         key = "agent-monitor-http"
         spec = {"name": "OpenAI", "wire_api": "responses", "requires_openai_auth": True, "base_url": None}
@@ -502,6 +521,12 @@ class AccountActionsTests(unittest.TestCase):
                 if scenario in ("notify_stream", "turn_start_error"):
                     self.assertIn("OpenAI", op["failure"]["summary"])
                 self.assertIn("未确认", op["failure"]["summary"])
+                if scenario in ("notify_stream", "turn_start_error"):
+                    context = op["failure"].get("error_context")
+                    self.assertTrue(context)
+                    self.assertEqual(context[0]["source"], "error" if scenario == "notify_stream" else "turn/start")
+                else:
+                    self.assertNotIn("error_context", op["failure"])
                 self.assertNotIn("SECRET_FIXTURE_TOKEN", json.dumps(result))
                 self.assertEqual(sum(c.get("method") == "turn/start" for c in self.calls(result)), 1)
 

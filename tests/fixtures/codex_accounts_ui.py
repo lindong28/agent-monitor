@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--post-send", action="store_true")
     parser.add_argument("--send-recovery", action="store_true",
                         help="Start with an interrupted send batch, its original device disconnected, and a separate quota hold.")
-    parser.add_argument("--failed-send", choices=("legacy", "stream", "preflight"),
+    parser.add_argument("--failed-send", choices=("legacy", "stream", "preflight", "again", "plain", "plain-alt"),
                         help="Start with two successes, one failed turn, six unsent members and one disabled profile.")
     parser.add_argument("--facade", action="store_true", help="Open the browser on a client that forwards actions to the owner.")
     args = parser.parse_args()
@@ -52,7 +52,7 @@ def main():
             def spawn(_command, **kwargs):
                 kwargs["env"].update(FAKE_EMAIL=record["email"], FAKE_ACCOUNT=record["account_id"],
                                      FAKE_SCENARIO=scenarios.get(record["email"], "quota_allowed"))
-                if args.failed_send == "preflight" and record["operation"].get("retry_of"):
+                if args.failed_send in ("preflight", "again") and record["operation"].get("retry_of"):
                     scenarios.pop(record["email"], None)
                 return real_popen([sys.executable, str(ROOT / "tests/fixtures/codex_account_server.py")], **kwargs)
             with mock.patch.object(ca.subprocess, "Popen", side_effect=spawn),\
@@ -169,7 +169,8 @@ def main():
                 return [sys.executable, "-c", "import sys; sys.stdin.read(); print(" + repr(reply) + ")"]
             quota_refresh.module_command = command
             if args.failed_send:
-                scenarios["member2@example.test"] = "failed_turn" if args.failed_send == "legacy" else "terminal_stream"
+                scenarios["member2@example.test"] = {"legacy": "failed_turn", "plain": "terminal_plain",
+                    "plain-alt": "terminal_plain_alt"}.get(args.failed_send, "terminal_stream")
             else:
                 scenarios["member0@example.test"] = "prequota_transport"
             prior = client_network.ConfirmedRoute(route, account_egress.preview(route), action="batch-start")
@@ -207,11 +208,14 @@ def main():
             scenarios.clear()
             if args.failed_send == "preflight":
                 scenarios["member2@example.test"] = "prequota_transport"
+            elif args.failed_send == "again":
+                scenarios["member2@example.test"] = "allowed_terminal_stream"
         ca.manager = manager
         server.QUOTA_VIEW.action_catalog = lambda: [{"account_state": "known", "account_label": a["email"],
             "account_id": a["account_id"]} for a in manager.list()["accounts"]]
         html = account_page()
         forwarded = {}
+        context_saved = {}
         def note_hop(request):
             if request.headers.get(server.hub_actions.HOP_HEADER) == "1":
                 action = f"{request.command} {urlsplit(request.path).path}"
@@ -259,6 +263,18 @@ def main():
 
             def do_POST(self):
                 note_hop(self)
+                if self.path in ("/fixture/change-send-context", "/fixture/restore-send-context") and args.failed_send in ("plain", "plain-alt"):
+                    directory = manager.directory(profiles["member2"])
+                    with manager.guard:
+                        record = manager.read(directory)
+                        failure = record["operation"]["failure"]
+                        if self.path == "/fixture/change-send-context":
+                            context_saved["value"] = failure["error_context"]
+                            failure["error_context"] = [{"source": "turn/completed", "message": "Changed diagnostic reason"}]
+                        else:
+                            failure["error_context"] = context_saved.pop("value")
+                        manager.save(directory, record)
+                    return self._send_json({"changed": True})
                 if self.path == "/fixture/stabilize" and args.send_recovery:
                     fixture_network["stable"] = True
                     return self._send_json({"stable": True})

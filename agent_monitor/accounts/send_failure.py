@@ -1,6 +1,7 @@
-"""Safe facts from a Codex turn. No provider response text is retained."""
+"""Protocol facts and separate, bounded private diagnostics from a Codex turn."""
 
 import json
+from agent_monitor import diagnostics
 
 # CodexErrorInfo in the v2 app-server schema. Unknown enum names and arbitrary
 # error.message / additionalDetails can contain account data or credentials.
@@ -79,7 +80,7 @@ def turn_failure(error):
     return result
 
 
-def terminal_errors(pending, thread_id, turn_id):
+def _terminal_error_objects(pending, thread_id, turn_id):
     if not thread_id or not turn_id:
         return
     for event in pending:
@@ -87,7 +88,51 @@ def terminal_errors(pending, thread_id, turn_id):
         if (event.get("method") == "error" and isinstance(params, dict)
                 and params.get("threadId") == thread_id and params.get("turnId") == turn_id
                 and params.get("willRetry") is False):
-            yield turn_failure(params.get("error"))
+            yield params.get("error")
+
+
+def terminal_errors(pending, thread_id, turn_id):
+    # Only facts enter classification/agreement and restriction handling.
+    for error in _terminal_error_objects(pending, thread_id, turn_id):
+        yield turn_failure(error)
+
+
+def error_context(error, source, *, secrets=()):
+    """Project only documented error text through the shared credential boundary."""
+    if not isinstance(error, dict):
+        return None
+    result = {"source": source}
+    for field in ("message", "additionalDetails"):
+        value = error.get(field)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            # JSON-escaped credentials must be decoded before known-value redaction.
+            value = json.dumps(json.loads(value), ensure_ascii=False, indent=2)
+        except (ValueError, RecursionError):
+            pass
+        safe = diagnostics.rpc_error_context({"message": value}, secrets=secrets)
+        result[field] = safe["rpc_message"]
+        result[field + "_truncated"] = safe["rpc_message_truncated"]
+    return result if len(result) > 1 else None
+
+
+def _attach_context(result, contexts):
+    retained = []
+    for item in contexts:
+        if not item or item in retained:
+            continue
+        if len(retained) == 4:
+            result["error_context_truncated"] = True
+            break
+        retained.append(item)
+    if retained:
+        result["error_context"] = retained
+
+
+def _terminal_context(pending, thread_id, turn_id, secrets):
+    for error in _terminal_error_objects(pending, thread_id, turn_id):
+        yield error_context(error, "error", secrets=secrets)
 
 
 def terminal_evidence(pending, thread_id, turn_id):
@@ -99,7 +144,7 @@ def terminal_evidence(pending, thread_id, turn_id):
         return matched[0]
 
 
-def completed_failure(turn, thread_id, pending, provider):
+def completed_failure(turn, thread_id, pending, provider, *, secrets=()):
     status = turn.get("status")
     result = turn_failure(turn.get("error"))
     source = "turn/completed"
@@ -108,6 +153,10 @@ def completed_failure(turn, thread_id, pending, provider):
         if matched:
             result, source = matched, "error"
     result.update(turn_status=status if status in ("failed", "interrupted") else "unknown", source=source)
+    def contexts():
+        yield error_context(turn.get("error"), "turn/completed", secrets=secrets)
+        yield from _terminal_context(pending, thread_id, turn.get("id"), secrets)
+    _attach_context(result, contexts())
     if status != "failed":
         result["summary"] = ("Codex 回合被中断，发送结果未确认。" if status == "interrupted"
                              else "Codex 未返回有效的回合结束状态，发送结果未确认。")
@@ -137,11 +186,15 @@ def describe(result, *, confirmed=True):
     return f"{label} 报告{reason}。"
 
 
-def unconfirmed(failure, rpc, thread_id, turn_id, provider):
+def unconfirmed(failure, rpc, thread_id, turn_id, provider, *, secrets=()):
     """A notification does not prove completion. Preserve the transport category."""
     notice = terminal_evidence(getattr(rpc, "pending", ()), thread_id, turn_id)
     facts = notice or getattr(rpc, "diagnostics", {}).get("turn_start_error")
     result = dict(failure, turn_status="unconfirmed")
+    def contexts():
+        yield getattr(rpc, "diagnostics", {}).get("turn_start_error_context")
+        yield from _terminal_context(getattr(rpc, "pending", ()), thread_id, turn_id, secrets)
+    _attach_context(result, contexts())
     if facts and provider == "openai":
         result["provider"] = "openai"
         facts = dict(facts, provider="openai")

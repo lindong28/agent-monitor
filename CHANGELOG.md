@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-27
+
+- Accounts distinguishes a released pause, a recovered preflight and a new single test. The incident verifier can start from a failed single test while preserving the original batch results.
+- Accounts technical details retain bounded, credential-redacted context for new send failures even when their reason has no recognized category. Recovery still requires reviewing the current evidence and a separate confirmation for a new test.
+
 ## 2026-12-24
 
 - Overview shows the age of the last quota reading. Open the time to see when a machine may query again. Recorded failures, skips and pauses still lead to the affected member’s diagnostics.

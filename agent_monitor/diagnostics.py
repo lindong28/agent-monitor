@@ -87,7 +87,7 @@ def safe_upstream_detail(value, *, limit=512):
         return None
     # Headers have scheme/value and multi-cookie syntax: discard their complete
     # value, rather than only the first space- or semicolon-delimited token.
-    value = re.sub(r'''(?im)\b(?:proxy-authorization|authorization|set-cookie|cookie)["']?\s*[:=]\s*[^\r\n]*''', "[credential header redacted]", value)
+    value = re.sub(r'''(?im)\b(?:proxy-authorization|authorization|x-api-key|set-cookie|cookie)["']?\s*[:=]\s*[^\r\n]*''', "[credential header redacted]", value)
     value = re.sub(r"https?://[^\s\"'<>]+", _redact_url_credentials, value, flags=re.I)
     value = re.sub(r"(?i)\bBearer\s+[^\s,;\"}]+", "Bearer [redacted]", value)
     value = re.sub(r'''(?ix)(?<![\w-])(["']?(?:password|passwd|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|client[_-]?secret|token|secret|credential|jwt|authorization|signature|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}&\#)]+)''', r"\1[redacted]", value)

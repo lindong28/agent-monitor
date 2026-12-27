@@ -194,6 +194,12 @@ for line in sys.stdin:
             if scenario == "terminal_body":
                 error["additionalDetails"] = json.dumps({"error": {"code": "rate_limit_exceeded",
                     "message": "SECRET_FIXTURE_TOKEN", "request_id": "SECRET_FIXTURE_TOKEN"}})
+            if scenario == "terminal_plain":
+                error = {"message": "The selected service tier is unavailable for this workspace. SECRET_FIXTURE_TOKEN",
+                         "additionalDetails": "Choose an available service tier; Authorization: Bearer PRIVATE_HEADER"}
+            if scenario == "terminal_plain_alt":
+                error = {"message": "This workspace cannot use the requested service tier.",
+                         "additionalDetails": "Select a supported tier. <img src=x onerror=window.contextExecuted=true> access_token=PRIVATE_FIELD"}
             status = {"terminal_interrupt": "interrupted", "terminal_invalid": "inProgress"}.get(scenario, "failed")
             emit({"method": "turn/completed", "params": {"threadId": tid,
                   "turn": {"id": "1", "status": status, "error": error}}})

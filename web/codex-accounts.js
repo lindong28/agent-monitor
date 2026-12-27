@@ -149,7 +149,24 @@ function failedSendAccount(accounts, pause) {
     && account.send_recovery.operation_id === source.operation_id && account.send_recovery.pause_id === pause.id);
 }
 
-function sendGuidance(account, last, pause, unsent) {
+function preflightRestored(operation) {
+  return operation?.stage === "interrupted" && operation.message_status === "not_sent"
+    && operation.quota_status === "observed" && operation.recovery_pause_id && operation.after?.observed_at;
+}
+
+function retryOutcome(account) {
+  const test = account?.send_retry_result;
+  if (!test) return "";
+  if (test.message_status === "succeeded") {
+    return test.quota_status !== "observed" ? "单号已发送，配额待补读"
+      : test.stage === "partial" ? "单号已发送，重置时间未知" : "单号已发送";
+  }
+  if (test.message_status === "failed") return "单号重试失败";
+  if (test.message_status === "not_sent") return "单号未发送";
+  return "单号结果未知";
+}
+
+function sendGuidance(account, last, pause, unsent, original) {
   if (!last || account.busy || account.disabled) return "";
   const retry = account.send_retry_result;
   const action = account.send_recovery;
@@ -167,7 +184,8 @@ function sendGuidance(account, last, pause, unsent) {
   if (retry?.message_status === "not_sent") {
     const check = pause?.source?.operation_id === retry.id && retry.failure?.stage === "checking"
       ? "请先在通道暂停处检查配额，再回到此账号。" : "";
-    return "最近单号测试未发出消息。原批次的失败记录保留。" + check + wait + pending;
+    const recovered = preflightRestored(retry) ? "已补查发送前配额。" : "";
+    return "最近单号测试未发出消息。" + recovered + "原批次的失败记录保留。" + check + wait + pending;
   }
   if (last.message_status !== "failed") return "";
   const legacy = action?.unconfirmed_turn || (last.failure?.stage === "sending" && !last.failure.turn_status
@@ -176,10 +194,18 @@ function sendGuidance(account, last, pause, unsent) {
     + (last.failure?.summary || (last.failure?.http_status
     ? `Codex 未完成这次消息（HTTP ${last.failure.http_status}）。`
     : legacy ? "原记录缺少具体错误原因。" : "Codex 未能完成这次消息。原记录缺少具体错误原因。"));
-  const effect = action?.action === "release-send-pause" ? "共享通道已暂停。"
-    : action?.action === "retry-send" && action.pause_id ? "已解除本次暂停，原失败记录保留。"
+  const effect = action?.action === "release-send-pause" ? "解除共享暂停只恢复通道，不会重新发送消息。"
+    : action?.action === "retry-send" && action.pause_id ? "已解除本次暂停。解除时没有发送消息，原失败记录保留。"
     : pause ? "通道仍有暂停，请核对当前保护状态。" : "";
-  return `${retry ? "最近单号测试失败。" : ""}${cause}本次可能已消耗额度。${effect}${wait}${pending}`;
+  const failure = last.failure;
+  const same = retry && failure?.category && failure.category !== "unknown"
+    && failure.category === original?.failure?.category
+    && failure.http_status === original.failure.http_status && failure.upstream_code === original.failure.upstream_code;
+  const next = !failure?.upstream_code && (!failure?.category || failure.category === "unknown")
+    ? "请核对「技术诊断」中的回合记录，原因未查明前不要反复测试。"
+    : retry ? "请先确认服务已恢复或已处理上述问题，再单独测试。" : "";
+  return (retry ? "最近单号测试失败。" : "") + (same ? "错误类型与原批次相同。" : "")
+    + cause + "本次可能已消耗额度。" + next + effect + wait + pending;
 }
 
 function appendTurnDetails(section, op) {
@@ -188,6 +214,12 @@ function appendTurnDetails(section, op) {
   const info = [`发送操作 ${op.id}`, timestamp(op.started_at), failure.turn_status && `回合 ${failure.turn_status}`,
     failure.source, failure.upstream_code, failure.summary].filter(Boolean);
   section.append(element("p", info.join(" · "), "quota-scope"));
+  for (const context of failure.error_context ?? []) {
+    for (const field of ["message", "additionalDetails"]) {
+      if (context[field]) section.append(element("p", `${context.source} ${field}（已脱敏${context[field + "_truncated"] ? "并截断" : ""}，仅供排查）：${context[field]}`, "quota-scope"));
+    }
+  }
+  if (failure.error_context_truncated) section.append(element("p", "错误上下文过多，仅保留前四条。", "quota-scope"));
   const network = op.diagnostics?.network_at_failure ?? op.diagnostics?.network;
   if (network?.coverage === "recent_connections_only" && network.events?.length) {
     const results = [...new Set(network.events.map(event => event.result).filter(Boolean))];
@@ -511,6 +543,13 @@ export function init({ autoLoad = true } = {}) {
         let outcome = kind === "query" ? ({
           succeeded:"已完成", skipped:"已跳过", unattempted:"未查询", failed:"失败", active:"处理中"
         })[status] : running && status !== "succeeded" ? STAGES[op?.stage] || "处理中" : MESSAGE_STATUS[status] || "结果未知";
+        if (kind === "send" && !running && !account?.busy && status === "failed") {
+          const latest = retryOutcome(account);
+          if (latest) outcome += " · " + latest;
+          else if (account?.send_recovery?.action === "retry-send" && account.send_recovery.pause_id) {
+            outcome += " · 已解除暂停，尚未重试";
+          }
+        }
         if (kind === "send" && !running && status === "succeeded" && op.quota_status === "failed") {
           outcome += "，发送后配额待补读";
         }
@@ -1282,7 +1321,7 @@ export function init({ autoLoad = true } = {}) {
       // manifest identifies members that can continue from this batch.
       const retry = account.send_retry_result;
       const last = retry || (batchItem ? batchItem.operation : op && !op.refresh_only && !op.login_only ? op : account.batch_result);
-      const guidance = (!batch || batchItem) && sendGuidance(account, last, upstreamPause, unsent);
+      const guidance = (!batch || batchItem) && sendGuidance(account, last, upstreamPause, unsent, batchItem?.operation);
       if (guidance) currentDetail.prepend(element("p", guidance, "account-send-guidance"));
       const sending = account.busy && op && !op.refresh_only && !op.login_only;
       if (batchItem || last) {
@@ -1313,7 +1352,12 @@ export function init({ autoLoad = true } = {}) {
         historyDetail.append(element("p", `最近${op.login_only ? "登录" : "配额查询"}：已完成 · 开始于 ${timestamp(op.started_at)}`, "quota-scope"));
       }
       const retained = account.batch_result;
-      if (retained && retained !== last && retained.batch_id !== batch?.id) historyDetail.append(element("p", `保留的批次结果：${MESSAGE_STATUS[retained.message_status] || "状态未知"} · 开始于 ${timestamp(retained.started_at)}`, "quota-scope"));
+      if (retained && retained !== last && retained.batch_id !== batch?.id) {
+        const result = preflightRestored(retained)
+          ? `${timestamp(retained.after.observed_at)} 已补查发送前配额，当时没有发送消息`
+          : MESSAGE_STATUS[retained.message_status] || "状态未知";
+        historyDetail.append(element("p", `保留的批次结果：${result} · 开始于 ${timestamp(retained.started_at)}`, "quota-scope"));
+      }
       const shownMessageIds = new Set([op?.id]);
       for (const batchMessage of [retained, batchItem?.operation]) {
         if (batchMessage?.message && !shownMessageIds.has(batchMessage.id)) {
@@ -1625,7 +1669,8 @@ export function renderAccountPause(pause, target, controls, machine, accounts = 
   const failed = failedSendAccount(accounts, pause);
   if (failed) {
     pauseSummary.textContent = "Codex 查询与发送已暂停";
-    pauseDetail.textContent = `${failed.email} 发送失败。核对该账号的结果后，可手动解除本次共享暂停。`;
+    const stopped = failed.send_retry_result ? "单号重试再次失败" : "发送失败";
+    pauseDetail.textContent = `${failed.email} ${stopped}。请先核对失败详情。解除共享暂停不会重新发送消息。`;
     pauseRecovery.disabled = false;
     pauseRecovery.textContent = "查看失败账号";
     return;

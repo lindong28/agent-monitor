@@ -284,37 +284,65 @@ def inspect(overview, machines, baseline=None, checkpoints=()):
 
 
 def single_send_progress(previous, current, by_member):
-    """Keep a separate result for a new test of the original failed member."""
+    """Check either the batch failure or the failed single test that paused the owner."""
     old = previous["origin"]
-    member = old.get("member")
+    member, operation = old.get("member"), old.get("operation")
+    baseline = {item.get("member"): item for item in previous["items"]}
+    start = baseline.get(member) or {}
     row = by_member.get(member) or {}
     proof = row.get("send_recovery") or {}
-    operation = old.get("operation")
-    original = dict(member=member, operation=operation, pause=previous["pause"], batch=previous["batch"])
-    result = {**original, "state": "unverified"}
-    if (not all(original.values()) or previous["management_machine"] != current["management_machine"]
+    expected = dict(member=member, operation=operation, pause=previous["pause"], batch=previous["batch"])
+    result = {**expected, "state": "unverified"}
+    if (not all(expected.values()) or previous["management_machine"] != current["management_machine"]
             or previous["batch"] != current["batch"] or previous["operation"] != operation
-            or old.get("stage") != "failed" or current["pause"] == previous["pause"]
-            or len(current["items"]) != len(by_member) or None in by_member
-            or sorted(item["member"] for item in previous["items"]) != sorted(by_member)
-            or not any(item["member"] == member and item["operation"] == operation and item["message"] == "failed"
-                       for item in previous["items"])
-            or row.get("operation") != operation or row.get("message") != "failed" or row.get("stage") != "failed"
-            or any(proof.get(key) != value for key, value in original.items())):
+            or old.get("stage") != "failed" or old.get("message") != "failed"
+            or current["pause"] == previous["pause"]
+            or len(current["items"]) != len(by_member) or not all(by_member)
+            or len(previous["items"]) != len(baseline) or baseline.keys() != by_member.keys()
+            or not start.get("operation") or row.get("operation") != start["operation"]
+            or any(item.get("message") != "failed" or item.get("stage") != "failed" for item in (start, row))):
         return result
-    retry = proof.get("retry")
-    if not retry:
-        return {**result, "state": "released"}
+
+    retry, attempts = proof.get("retry"), proof.get("attempts")
+    batch_failure = operation == start["operation"]
+    if batch_failure:
+        if any(proof.get(key) != value for key, value in expected.items()):
+            return result
+        if not retry:
+            return {**result, "state": "released"}
+    else:
+        # The batch keeps A. Establish B independently from the earlier snapshot,
+        # then require B's acknowledgement or a new operation explicitly targeting B.
+        earlier = start.get("send_recovery") or {}
+        failed = earlier.get("retry") or {}
+        prior_count = earlier.get("attempts")
+        original = {**expected, "operation": start["operation"], "pause": earlier.get("pause")}
+        if (any(source.get(key) != value for source in (earlier, proof) for key, value in original.items())
+                or previous["pause"] == original["pause"]
+                or any(failed.get(key) != old.get(key) for key in ("member", "operation", "message", "stage"))
+                or any(item.get("operation") == operation for item in previous["items"])
+                or type(prior_count) is not int or prior_count < 1
+                or not retry or type(attempts) is not int):
+            return result
+        if retry.get("operation") == operation:
+            if (attempts == prior_count and proof.get("released_pause") == previous["pause"]
+                    and all(retry.get(key) == failed.get(key) for key in ("member", "message", "stage"))):
+                return {**result, "state": "released"}
+            return result
+        if (attempts <= prior_count or proof.get("target_operation") != operation
+                or proof.get("target_pause") != previous["pause"]):
+            return result
+
     if (retry.get("member") != member or not retry.get("operation")
             or any(retry["operation"] == item["operation"] for item in previous["items"] + current["items"])
-            or type(proof.get("attempts")) is not int or proof["attempts"] < 1):
+            or type(attempts) is not int or attempts < 1):
         return result
     message = retry.get("message")
     state = message if message in ("failed", "not_sent", "unknown") else "unverified"
     if message == "succeeded" and retry.get("stage") in ("succeeded", "partial"):
         quota = retry.get("quota") == "observed" and retry.get("observed_at")
         state = "succeeded" if quota and retry["stage"] == "succeeded" else "sent_quota_unverified"
-    return {**result, "state": state, "retry": retry["operation"], "attempts": proof["attempts"]}
+    return {**result, "state": state, "retry": retry["operation"], "attempts": attempts}
 
 
 def incident_findings(current, report, previous=None):

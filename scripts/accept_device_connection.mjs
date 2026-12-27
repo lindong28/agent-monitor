@@ -16,7 +16,7 @@ const {values:args} = parseArgs({options:{
   'failed-send-only':{type:'string'}, 'send-recovery-only':{type:'boolean'}, 'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
 }});
 if (args.help) {
-  console.log('--failed-send-only legacy|stream|preflight checks single retry and optional quota recovery without replacing the batch.');
+  console.log('--failed-send-only legacy|stream|preflight|again|plain|plain-alt checks single retry, quota recovery or a second failure without replacing the batch.');
   console.log('--send-recovery-only exercises a held account and continuation of its independent original send batch.');
   console.log('--post-send-only exercises completed sends with a stable or changed device route and a synthetic Codex peer.');
   console.log('Usage: npm ci && node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome [--python /path/to/python] [--launchd] [--disclosures-only] [--network-only] [--facade] [--dashboard-only] [--quota-settings-only] [--quota-comparison-only] [--peer-coverage-only] [--automatic-egress-only] [--quota-actions-only] [--vendor /path/to/web/vendor]\nRuns six synthetic accounts using the pinned public agent-browser CLI and an isolated headless Chrome. --network-only checks automatic system diagnostics, cache reuse, restart restoration and failure recovery using synthetic probes. --facade runs account actions through the local facade. --dashboard-only checks full overview removal and refresh with persisted synthetic state. --automatic-egress-only checks automatic-region skips and retained readings without provider requests. --quota-settings-only checks account enrollment, cancellation, persistence and disabling on the full dashboard. --agent-browser can select an alternate CLI executable. --launchd additionally creates and removes an isolated macOS test job. No provider account requests.');
@@ -160,6 +160,9 @@ async function originalSend() {
 async function verifyFailedSend() {
   const preflight = args['failed-send-only']==='preflight';
   const legacy = args['failed-send-only']==='legacy';
+  const plain = ['plain','plain-alt'].includes(args['failed-send-only']);
+  const again = args['failed-send-only']==='again';
+  let laterFile, laterFailure;
   const {original,currentBatch,firstIncident,baselineFile,incident} = await originalSend();
   const before = await stats();
   const id = before.profiles.member2;
@@ -186,13 +189,35 @@ async function verifyFailedSend() {
   const guidance = await visible(card);
   assert.match(guidance,/另有 6 个账号尚未发送/);
   assert.equal(guidance.split('可能已消耗额度').length,2);
-  assert.match(guidance,legacy ? /无法区分失败与中断.*原记录缺少具体错误原因/ : /OpenAI.*503/);
+  assert.match(guidance,legacy ? /无法区分失败与中断.*原记录缺少具体错误原因/ : plain ? /未取得可安全识别的错误原因/ : /OpenAI.*503/);
   if (legacy) assert.doesNotMatch(guidance,/503/);
   assert.doesNotMatch(guidance,/SECRET_FIXTURE_TOKEN|发送操作 [0-9a-f-]+/);
   const technical = card+' details[data-section="diagnostics"]';
   await click(technical+' > summary',`document.querySelector('${technical}').open`);
   assert((await visible(technical)).includes(original.items[2].operation.id));
-  assert.doesNotMatch(await visible(technical),/SECRET_FIXTURE_TOKEN/);
+  assert.doesNotMatch(await visible(technical),/SECRET_FIXTURE_TOKEN/);  if (plain) {
+    const reason = args['failed-send-only']==='plain' ? 'selected service tier' : 'requested service tier';
+    const text = await visible(technical);
+    assert(text.includes(reason));
+    assert(text.includes('仅供排查'));
+    assert.doesNotMatch(text,/SECRET_FIXTURE_TOKEN|PRIVATE_HEADER|PRIVATE_FIELD/);
+    assert.equal(await read(`!!document.querySelector('${technical} img') || !!window.contextExecuted`),false);
+    assert(JSON.stringify(ownerBefore.accounts.find(a=>a.id===id).operation.failure.error_context).includes(reason));
+    for (const width of [1440,390]) {
+      await bt('set','viewport',String(width),'900');
+      assert.equal(await read('document.documentElement.scrollWidth<=innerWidth'),true);
+      await bt('scrollintoview',technical);
+      await bt('screenshot',path.join(root,`send-error-${width}.png`));
+    }
+    await bt('set','viewport','1440','1000');
+    await fetch(url+'/fixture/change-send-context',{method:'POST'});
+    const stale = {id,binding:ownerBefore.accounts.find(a=>a.id===id).send_recovery};
+    const status = await read(`(async()=>{const r=await fetch('/api/codex-accounts/release-send-pause',{method:'POST',headers:{'Content-Type':'application/json','X-Agent-Monitor':'codex-accounts'},body:${JSON.stringify(JSON.stringify(stale))}});return r.status})()`);
+    assert.equal(status,409,'changed context rejects the old confirmation through the same client API');
+    assert.equal((await ownerRead()).upstream_pause.id,ownerBefore.upstream_pause.id);
+    assert.deepEqual((await stats()).counts,before.counts);
+    await fetch(url+'/fixture/restore-send-context',{method:'POST'});
+  }
   await click(card+' > details > summary','!'+expanded);
   await click('#codex-operation-history > summary',"document.querySelector('#codex-operation-history').open");
   await click(`#codex-send-items [data-profile="${id}"]`,expanded);
@@ -217,6 +242,32 @@ async function verifyFailedSend() {
   assert.equal(detail.includes('原回合未确认成功'),legacy);
   await cancel();
   assert.deepEqual((await stats()).counts,before.counts);
+  if (again) {
+    await click(retry,dialog);
+    await click('dialog[open] .btn-primary',`!!document.querySelector('${release}') && document.querySelector('${card}').innerText.includes('重试失败')`);
+    await bt('reload');
+    await until('new pause persisted',()=>read(`!!document.querySelector('${release}')`));
+    await click('#codex-pause-recovery',expanded);
+    const second = await ownerRead();
+    laterFailure = second.accounts.find(a=>a.id===id).send_retry_result;
+    assert.equal(laterFailure.retry_of.failed_id,original.items[2].operation.id);
+    assert.equal(laterFailure.message_status,'failed');
+    assert.notEqual(second.upstream_pause.id,ownerBefore.upstream_pause.id);
+    assert.equal(second.upstream_pause.source.operation_id,laterFailure.id);
+    assert.deepEqual(second.batch,ownerBefore.batch);
+    assert.match(await visible('#codex-pause-detail'),/单号重试再次失败/);
+    assert.match(await visible(card),/错误类型与原批次相同.*503.*再单独测试/);
+    assert.match(await read("document.querySelector('#codex-send-items').textContent"),/单号重试失败/);
+    assert.equal((await stats()).counts['member2@example.test']['turn/start'],2);
+    // Another maintainer arrives without the original incident file.
+    laterFile = path.join(root,'retry-incident.json');
+    fs.writeFileSync(laterFile,JSON.stringify((await incident()).report));
+    await read('window.confirm=()=>true;true');
+    await click(release,`document.querySelector('${retry}')?.innerText==='仅重试此账号'`);
+    assert.match(await visible(card),/解除时没有发送消息/);
+    assert.equal((await incident(laterFile)).report.send_recovery?.state,'released');
+    assert.equal((await stats()).counts['member2@example.test']['turn/start'],2);
+  }
   if (preflight) {
     await click(retry,dialog);
     await click('dialog[open] .btn-primary',`document.querySelector('${card}').innerText.includes('最近单号测试未发出消息')`);
@@ -251,7 +302,16 @@ async function verifyFailedSend() {
   const final = await incident(baselineFile);
   assert.equal(final.code,1);
   assert.equal(final.report.send_recovery?.state,'succeeded');
-  assert.equal(final.report.send_recovery.attempts,preflight ? 2 : 1);
+  assert.equal(final.report.send_recovery.attempts,preflight || again ? 2 : 1);
+  if (again) {
+    const later = await incident(laterFile);
+    assert.equal(result.retry_of.failed_id,laterFailure.id);
+    assert.equal(later.report.send_recovery?.state,'succeeded');
+    assert.notEqual(later.report.send_recovery.operation,final.report.send_recovery.operation);
+    assert.equal(later.report.send_recovery.retry,final.report.send_recovery.retry);
+    assert.deepEqual(later.report.incident_findings,final.report.incident_findings);
+    assert.match(await read("document.querySelector('#codex-send-items').textContent"),/单号已发送/);
+  }
   assert.deepEqual(final.report.incident_findings.map(f=>f.reason).sort(),[...Array(6).fill('not_sent'),'send_not_confirmed']);
   await click('#codex-batch-retry',dialog);
   assert.deepEqual((await identities()).sort(),[3,4,5,6,7,8].map(i=>'member'+i+'@example.test'));
@@ -260,13 +320,13 @@ async function verifyFailedSend() {
   for (const [email,calls] of Object.entries(after.counts)) {
     if (email!=='member2@example.test') assert.deepEqual(calls,before.counts[email]);
     else {
-      assert.equal(calls['turn/start'],2);
-      assert.equal(calls['account/rateLimits/read'],before.counts[email]['account/rateLimits/read']+(preflight ? 3 : 2));
+      assert.equal(calls['turn/start'],again ? 3 : 2);
+      assert.equal(calls['account/rateLimits/read'],before.counts[email]['account/rateLimits/read']+(preflight || again ? 3 : 2));
     }
   }
   if (args.facade) {
-    assert.equal(after.forwarded['POST /api/codex-accounts/release-send-pause'],1);
-    assert.equal(after.forwarded['POST /api/codex-accounts/retry-send'],preflight ? 2 : 1);
+    assert.equal(after.forwarded['POST /api/codex-accounts/release-send-pause'],again || plain ? 2 : 1);
+    assert.equal(after.forwarded['POST /api/codex-accounts/retry-send'],preflight || again ? 2 : 1);
     if (preflight) assert.equal(after.forwarded['POST /api/quota-recovery'],1);
     assert(after.forwarded['GET /api/codex-accounts/receipts']>0);
   }

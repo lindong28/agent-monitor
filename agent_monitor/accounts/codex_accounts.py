@@ -451,6 +451,10 @@ class Rpc:
                         self.diagnostics["rpc_error_code"] = code
                     if method == "turn/start":
                         self.diagnostics["turn_start_error"] = send_failure.turn_failure(error)
+                        context = send_failure.error_context(error, "turn/start",
+                            secrets=redactions + codex_quota.credential_secrets(self.auth_path))
+                        if context:
+                            self.diagnostics["turn_start_error_context"] = context
                     if method == "account/rateLimits/read":
                         detail = ("当前 Codex 不支持配额查询接口，请核对 CLI 版本。" if code == -32601 else
                                   "Codex 配额查询失败，本次未取得新读数；请查看技术详情中的错误摘要。")
@@ -1138,7 +1142,13 @@ class Manager:
                     proof = dict(member=item["member"], operation=item["operation"], batch=receipt_digest(batch["id"]),
                                  pause=receipt_digest(released))
                     if retry:
-                        proof.update(retry=result(rec, retry), attempts=link["attempt"])
+                        proof.update(retry=result(rec, retry), attempts=link.get("attempt"),
+                                     target_operation=receipt_digest(link.get("failed_id")),
+                                     target_pause=receipt_digest(link.get("pause_id")))
+                        if send_recovery.reviewable(retry):
+                            acknowledged = send_recovery.acknowledged(rec, retry, state)
+                            if acknowledged:
+                                proof["released_pause"] = receipt_digest(acknowledged)
                     item["send_recovery"] = proof
             origin = None
             pid = source.get("profile_id")
@@ -2473,7 +2483,8 @@ class Manager:
                 self.update(directory, record, diagnostics=dict(identifiers))
             completed = rpc.event("turn/completed", lambda p: p.get("threadId") == thread_id and p.get("turn", {}).get("id") == turn_id, deadline)
             if completed["turn"].get("status") != "completed":
-                failure = send_failure.completed_failure(completed["turn"], thread_id, getattr(rpc, "pending", ()), provider)
+                failure = send_failure.completed_failure(completed["turn"], thread_id, getattr(rpc, "pending", ()), provider,
+                    secrets=(*getattr(rpc, "redaction_values", ()), *codex_quota.credential_secrets(directory / "codex/auth.json")))
                 status = "failed" if failure["turn_status"] == "failed" else "unknown"
                 self.update(directory, record, message_status=status, failure=failure)
                 raise ActionError(failure["summary"], 502)
@@ -2580,7 +2591,8 @@ class Manager:
             # account state; generic 401s remain unclassified.
             if (record["operation"]["message_status"] == "unknown" and failure["stage"] == "sending"
                     and not failure.get("turn_status")):
-                failure = send_failure.unconfirmed(failure, rpc, thread_id, turn_id, provider)
+                failure = send_failure.unconfirmed(failure, rpc, thread_id, turn_id, provider,
+                    secrets=(*getattr(rpc, "redaction_values", ()), *codex_quota.credential_secrets(directory / "codex/auth.json")))
                 record["operation"]["failure"] = failure
             rpc_failure = (getattr(rpc, "diagnostics", {}) or {}).get("rpc_failure")
             if codex_quota.authentication_quota_failure(rpc_failure):

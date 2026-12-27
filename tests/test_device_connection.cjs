@@ -163,6 +163,38 @@ test('a failed turn shows one warning and the server-scoped action on its row', 
   }
 });
 
+test('a recovered preflight from an earlier batch is distinct from the current result', () => {
+  const operation = {id:'new',batch_id:'second',stage:'succeeded',message_status:'succeeded',quota_status:'observed'};
+  for (const recovered of [true, false]) {
+    const previous = {id:'old',batch_id:'first',message_status:'not_sent',stage:'interrupted',
+      quota_status:'observed',recovery_pause_id:recovered ? 'hold' : null,after:{observed_at:'2026-01-01T00:01:00Z'}};
+    const f = fixture({accounts:[{...account('a'),operation,batch_result:previous}],
+      batch:{id:'second',items:[{profile_id:'a',operation}]}});
+    const row = elements(f.node('#codex-account-list').children[0]);
+    assert.equal(row.some(n=>n.textContent.includes('已补查发送前配额，当时没有发送消息')),recovered);
+    assert.ok(row.some(n=>n.className==='account-outcome' && n.textContent==='已发送'));
+    f.cleanup();
+  }
+});
+
+test('a second failed turn compares only recorded error types and names the effect of release', () => {
+  for (const [category, status, same] of [['responseStreamDisconnected',503,true],
+    ['responseStreamDisconnected',429,false],['unknown',undefined,false]]) {
+    const original = {id:'first',stage:'failed',message_status:'failed',
+      failure:{stage:'sending',category:'responseStreamDisconnected',http_status:503}};
+    const retry = {id:'again',stage:'failed',message_status:'failed',
+      failure:{stage:'sending',turn_status:'failed',category,http_status:status}};
+    const f = fixture({accounts:[{...account('a'),operation:retry,send_retry_result:retry,
+      send_recovery:{action:'retry-send',pause_id:'second'}}],batch:{id:'b',items:[{profile_id:'a',operation:original}]}});
+    const text = elements(f.node('#codex-account-list').children[0])
+      .find(n=>n.className==='account-send-guidance').textContent;
+    assert.equal(text.includes('错误类型与原批次相同'),same);
+    assert.match(text,/解除时没有发送消息/);
+    if (category==='unknown') assert.match(text,/原因未查明前不要反复测试/);
+    f.cleanup();
+  }
+});
+
 test('a partial retry reports the message separately from a missing quota or reset', () => {
   const initial = {id:'failed',stage:'failed',message_status:'failed',failure:{stage:'sending',category:'unknown'}};
   for (const quota of ['failed','observed']) {

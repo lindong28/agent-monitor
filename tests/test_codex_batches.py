@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from agent_monitor.accounts import codex_accounts as ca
+from scripts import verify_quota_updates as verify
 from tests.test_codex_accounts import seed_auth
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -277,6 +278,17 @@ class BatchTests(unittest.TestCase):
         def card():
             return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
         first = card()["send_recovery"]
+        # Recovery permission follows the complete original evidence, not a
+        # maintainer-maintained copy of whichever fields the UI happens to show.
+        directory = self.manager.directory(pid)
+        recorded = self.manager.read(directory)
+        changed = copy.deepcopy(recorded)
+        changed["operation"]["failure"]["error_context"] = [{
+            "source": "turn/completed", "message": "A different diagnostic reason."}]
+        self.manager.save(directory, changed)
+        with self.assertRaises(ca.ActionError):
+            self.manager.release_send_pause(pid, first, catalog)
+        self.manager.save(directory, recorded)
         self.manager.release_send_pause(pid, first, catalog)
         retry = card()["send_recovery"]
         route = self.confirmed_route()
@@ -288,9 +300,30 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(second["action"], "release-send-pause")
         self.assertNotEqual(second["pause_id"], first["pause_id"])
         self.assertEqual(second["operation_id"], card()["send_retry_result"]["id"])
+
+        def incident():
+            return dict(self.manager.stored_receipts(), management_machine="hub")
+
+        # Start investigating here, without a report from before the first retry.
+        baseline = incident()
+        self.assertNotEqual(baseline["operation"], baseline["items"][2]["operation"])
+
+        def check(expected, current=None, previous=baseline):
+            report = {"accounts": {item["member"]: {} for item in baseline["items"]}}
+            findings = verify.incident_findings(current or incident(), report, previous)
+            self.assertEqual(report["send_recovery"]["state"], expected)
+            reasons = {f["reason"] for f in findings}
+            self.assertTrue({"not_sent", "send_not_confirmed"} <= reasons)
+            self.assertEqual("original_recovery_unverified" in reasons, expected != "succeeded")
+
+        check("unverified")
         with self.assertRaises(ca.ActionError):
             self.manager.release_send_pause(pid, first, catalog)
         self.manager.release_send_pause(pid, second, catalog)
+        check("released")
+        wrong_release = incident()
+        wrong_release["items"][2]["send_recovery"]["released_pause"] = ca.receipt_digest(first["pause_id"])
+        check("unverified", wrong_release)
         with self.assertRaises(ca.ActionError):
             self.manager.retry_send(pid, retry, catalog, network_route=route)
         # A query without explicit permission cannot send, even with fresh consent.
@@ -298,6 +331,7 @@ class BatchTests(unittest.TestCase):
         self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=route)
         self.wait()
         self.assertEqual(card()["send_retry_result"]["message_status"], "not_sent")
+        check("not_sent")
         self.assertEqual(self.calls(pid), 2)
         self.scenarios[pid] = "quota_allowed"
         self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=route)
@@ -306,7 +340,31 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(saved["pause"], ca.receipt_digest(first["pause_id"]))
         self.assertEqual(saved["retry"]["message"], "succeeded")
         self.assertEqual(saved["attempts"], 3)
+        self.assertEqual(saved["target_operation"], ca.receipt_digest(second["operation_id"]))
+        self.assertEqual(saved["target_pause"], ca.receipt_digest(second["pause_id"]))
         self.assertEqual([self.calls(i) for i in ids], [1, 1, 3, 0])
+        after = incident()
+        check("succeeded", dict(after, items=list(reversed(after["items"]))))
+        for key in ("management_machine", "batch"):
+            check("unverified", dict(after, **{key: "other"}))
+        for key in ("operation", "pause"):
+            check("unverified", after, dict(baseline, **{key: "other"}))
+        for key, value in (("member", after["items"][0]["member"]), ("operation", "different"),
+                           ("target_operation", saved["operation"]), ("target_pause", saved["pause"]),
+                           ("pause", "other"), ("batch", "other"), ("attempts", 1), ("attempts", True)):
+            wrong = copy.deepcopy(after)
+            wrong["items"][2]["send_recovery"][key] = value
+            check("unverified", wrong)
+        for snapshot in (baseline, after):
+            wrong = copy.deepcopy(snapshot)
+            wrong["items"][2]["send_recovery"]["retry"]["member"] = after["items"][0]["member"]
+            check("unverified", wrong if snapshot is after else after, wrong if snapshot is baseline else baseline)
+        # An older reader omitted the immediate target. It still proves the
+        # original batch link, but cannot substantiate this specific recovery.
+        legacy = copy.deepcopy(after)
+        del legacy["items"][2]["send_recovery"]["target_operation"]
+        check("unverified", legacy)
+        check("unverified", dict(after, items=after["items"] + after["items"][:1]))
 
     def test_single_retry_partial_or_missing_completion_never_offers_resend(self):
         root = self.manager.root.parent

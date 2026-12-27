@@ -91,6 +91,7 @@ class EvidenceTests(unittest.TestCase):
     def test_header_schemes_and_multi_cookie_values_never_survive_projection(self):
         for message, secrets in (("Authorization: Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"]),
                 ("Cookie: first=one; session=fixture-secret", ["one", "fixture-secret"]),
+                ("X-API-Key: fixture-private", ["fixture-private"]),
                 ('{"refreshToken":"fixture-token"}', ["fixture-token"]),
                 ("Proxy-Authorization: Digest username=fixture-user, response=fixture-response", ["fixture-user", "fixture-response"])):
             with self.subTest(message=message):
