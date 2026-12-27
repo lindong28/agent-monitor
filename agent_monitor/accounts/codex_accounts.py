@@ -1144,13 +1144,22 @@ class Manager:
                 retry = send_recovery.latest(rec, original)
                 link = (retry or {}).get("retry_of") or {}
                 released = link.get("original_pause_id") or send_recovery.acknowledged(rec, original, state)
-                if released or retry:
+                conflict = send_recovery.conflicting_retry(rec, original, retry)
+                if send_recovery.account_only_failure(original):
+                    item["account_only_failure"] = True
+                if released or retry or conflict:
                     proof = dict(member=item["member"], operation=item["operation"], batch=receipt_digest(batch["id"]),
                                  pause=receipt_digest(released))
-                    if retry:
+                    if conflict:
+                        proof["retry_conflict"] = True
+                    elif retry:
                         proof.update(retry=result(rec, retry), attempts=link.get("attempt"),
                                      target_operation=receipt_digest(link.get("failed_id")),
                                      target_pause=receipt_digest(link.get("pause_id")))
+                        if link.get("account_only") is True:
+                            proof["target_account_only"] = True
+                        if send_recovery.account_only_failure(retry):
+                            proof["retry"]["account_only_failure"] = True
                         if send_recovery.reviewable(retry):
                             acknowledged = send_recovery.acknowledged(rec, retry, state)
                             if acknowledged:

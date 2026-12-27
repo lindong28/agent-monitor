@@ -139,6 +139,48 @@ class QuotaResultsTests(unittest.TestCase):
                 self.assertEqual([c.args[1] for c in read.call_args_list],
                                  ["overview?sync=0", "codex-accounts/receipts"])
 
+    def test_preflight_of_a_separate_test_has_its_own_recovery(self):
+        batch = dict(member="account", operation="original", message="failed", stage="failed",
+                     quota="not_read", observed_at=None, quota_limited=False)
+        blocked = dict(batch, operation="check", message="not_sent")
+        proof = dict(member="account", operation="original", pause="original-pause", batch="batch",
+                     target_operation="original", target_pause="original-pause", retry=blocked, attempts=1)
+        before = dict(management_machine="owner", active=False, batch="batch", pause="quota-pause",
+                      action="send", operation="check", origin=dict(blocked, pre_send_quota=True),
+                      items=[dict(batch, send_recovery=proof)])
+        result = dict(blocked, stage="interrupted", quota="observed", observed_at=stamp(5), recovered="quota-pause")
+        recovery = dict(pause="quota-pause", operation="check", machine="owner",
+                        observed_at=result["observed_at"], result=dict(result, pre_send_quota=True))
+        after = dict(before, pause=None, action=None, operation=None, origin=None, recovery=recovery)
+
+        def check(link, state, previous=before, **changes):
+            report = {"accounts": {"account": {}}}
+            current = dict(after, items=[dict(batch, send_recovery=link)], **changes)
+            reasons = {f["reason"] for f in verify.incident_findings(current, report, previous)}
+            self.assertIn("send_not_confirmed", reasons)
+            self.assertEqual((report.get("send_recovery") or {}).get("state"), state)
+            self.assertEqual("original_recovery_unverified" in reasons, state == "unverified")
+
+        check(dict(proof, retry=result), "not_sent")
+        sent = dict(batch, operation="sent", message="succeeded", stage="succeeded",
+                    quota="observed", observed_at=stamp(2))
+        later = dict(proof, retry=sent, attempts=2)
+        check(later, "succeeded")
+        # A confirmation without dispatch permission still advances attempts.
+        check(dict(proof, attempts=2, retry=dict(blocked, operation="denied")), "not_sent")
+        check(dict(later, attempts=3), "succeeded")
+        check(dict(later, attempts=3, target_operation="other"), "unverified")
+        for key in ("target_operation", "target_pause", "pause", "batch", "member"):
+            check(dict(later, **{key: "other"}), "unverified")
+        check(dict(later, attempts=1), "unverified")
+        conflicting = dict(proof, retry=dict(blocked, quota="observed"))
+        check(later, "unverified", dict(before, items=[dict(batch, send_recovery=conflicting)]))
+        check(dict(later, retry=dict(sent, message="failed", stage="failed", quota="not_read")), "failed")
+        check(dict(later, retry=dict(sent, operation="check")), "unverified")
+        for wrong in (None, dict(recovery, machine="peer"), dict(recovery, pause="other"),
+                      dict(recovery, result=dict(result, operation="different"))):
+            check(later, "unverified", recovery=wrong)
+
     def test_original_preflight_receipt_is_distinct_from_the_later_send(self):
         original = dict(member="member", operation="unattempted", message="not_sent", quota="not_read",
                         stage="failed", observed_at=None, recovered=None, quota_limited=False)

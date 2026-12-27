@@ -297,6 +297,8 @@ async function verifyFailedSend() {
     await click('dialog[open] .btn-primary',`document.querySelector('${card}').innerText.includes('最近单号测试未发出消息')`);
     assert.equal((await stats()).counts['member2@example.test']['turn/start'],1);
     assert.equal((await incident(baselineFile)).report.send_recovery?.state,'not_sent');
+    laterFile = path.join(root,'preflight-incident.json');
+    fs.writeFileSync(laterFile,JSON.stringify((await incident()).report));
     await click('#codex-pause-recovery',"document.querySelector('#codex-recovery-body h3')?.textContent.includes('单号重试未发送')");
     await click('#codex-recovery-body [data-recovery-action="probe"]',dialog);
     await click('dialog[open] .btn-primary',"document.querySelector('#codex-recovery-body h3')?.textContent==='当前没有通道暂停'");
@@ -304,6 +306,9 @@ async function verifyFailedSend() {
     assert.equal((await stats()).recovery_reads,1);
     assert.deepEqual(checked.batch,ownerBefore.batch);
     assert.equal(checked.accounts.find(a=>a.id===id).send_retry_result.message_status,'not_sent');
+    const late = await incident(laterFile);
+    assert.equal(late.report.send_recovery?.state,'not_sent');
+    assert(!late.report.incident_findings.some(f=>f.reason==='original_recovery_unverified'));
     assert.equal(await visible('#codex-batch-status'),'上批发送 · 发送失败 1 · 单号未发送 1');
     assert.equal((await incident(baselineFile)).report.send_recovery?.state,'not_sent');
     if (await read(expanded)) await click(card+' > details > summary','!'+expanded);
@@ -329,6 +334,13 @@ async function verifyFailedSend() {
   assert.equal(final.code,1);
   assert.equal(final.report.send_recovery?.state,'succeeded');
   assert.equal(final.report.send_recovery.attempts,preflight || again ? 2 : 1);
+  if (preflight) {
+    const late = await incident(laterFile);
+    assert.equal(late.report.send_recovery?.state,'succeeded');
+    assert.equal(late.report.send_recovery.retry,final.report.send_recovery.retry);
+    assert.equal(late.report.incident.recovery.result.message,'not_sent');
+    assert.deepEqual(late.report.incident_findings,final.report.incident_findings);
+  }
   if (again) {
     const later = await incident(laterFile);
     const savedFailure = refreshed.accounts.find(a=>a.id===id).last_failure;

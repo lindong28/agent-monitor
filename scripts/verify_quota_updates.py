@@ -283,9 +283,44 @@ def inspect(overview, machines, baseline=None, checkpoints=()):
                 outstanding=sorted(outstanding), unassigned=sorted(unassigned))
 
 
-def single_send_progress(previous, current, by_member):
-    """Check either the batch failure or the failed single test that paused the owner."""
-    old = previous["origin"]
+def account_failure_baseline(previous):
+    """Without a shared pause only an explicit, unique account refusal identifies a send."""
+    if any(previous.get(key) for key in ("pause", "origin", "action", "operation")):
+        return None
+    candidates = []
+    for item in previous["items"]:
+        link = item.get("send_recovery") or {}
+        latest = link.get("retry", item)
+        if (not link.get("retry_conflict") and latest and latest.get("account_only_failure") is True
+                and latest.get("member") == item.get("member") and latest.get("message") == "failed"
+                and latest.get("stage") == "failed"):
+            candidates.append(latest)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def retry_target_valid(proof, batch_operation, peer_operations):
+    """When present the target must be a distinct, earlier failed send."""
+    retry = proof.get("retry")
+    if not retry:
+        return True
+    target = proof.get("target_operation")
+    pause = proof.get("target_pause")
+    if not target:
+        # Original owners exposed only the batch link.
+        return not any(k in proof for k in ("target_operation", "target_pause", "target_account_only"))
+    if proof.get("target_account_only") and pause is not None:
+        return False
+    if target == batch_operation:
+        return "target_pause" not in proof or pause == proof.get("pause")
+    attempts = proof.get("attempts")
+    return (target != retry.get("operation") and type(attempts) is int and attempts >= 2
+            and target not in peer_operations and not (pause and pause == proof.get("pause")))
+
+
+def single_send_progress(previous, current, by_member, *, refusal=None, recovered_preflight=False):
+    """Check a batch failure or the latest failed or interrupted single test."""
+    old = refusal or previous["origin"]
+    account_only = refusal is not None
     member, operation = old.get("member"), old.get("operation")
     baseline = {item.get("member"): item for item in previous["items"]}
     start = baseline.get(member) or {}
@@ -293,10 +328,12 @@ def single_send_progress(previous, current, by_member):
     proof = row.get("send_recovery") or {}
     expected = dict(member=member, operation=operation, pause=previous["pause"], batch=previous["batch"])
     result = {**expected, "state": "unverified"}
-    if (not all(expected.values()) or previous["management_machine"] != current["management_machine"]
-            or previous["batch"] != current["batch"] or previous["operation"] != operation
-            or old.get("stage") != "failed" or old.get("message") != "failed"
-            or current["pause"] == previous["pause"]
+    earlier = start.get("send_recovery") or {}
+    if (not (member and operation and previous["batch"]) or previous["management_machine"] != current["management_machine"]
+            or previous["batch"] != current["batch"] or proof.get("retry_conflict") or earlier.get("retry_conflict")
+            or old.get("stage") != "failed" or old.get("message") != ("not_sent" if recovered_preflight else "failed")
+            or (not account_only and (not previous["pause"] or current["pause"] == previous["pause"]
+                                      or previous["operation"] != operation))
             or len(current["items"]) != len(by_member) or not all(by_member)
             or len(previous["items"]) != len(baseline) or baseline.keys() != by_member.keys()
             or not start.get("operation") or row.get("operation") != start["operation"]
@@ -316,18 +353,13 @@ def single_send_progress(previous, current, by_member):
 
     retry, attempts = proof.get("retry"), proof.get("attempts")
     target, target_pause = proof.get("target_operation"), proof.get("target_pause")
-    if target and retry:
-        # Older owners can prove the batch link without an immediate target.
-        # When present, the target must be a distinct, earlier failed send.
-        if target == start["operation"]:
-            if "target_pause" in proof and target_pause != proof.get("pause"):
-                return result
-        elif (target == retry.get("operation") or type(attempts) is not int or attempts < 2
-              or target in peer_operations
-              or (target_pause and target_pause == proof.get("pause"))):
-            return result
+    if not all(retry_target_valid(link, start["operation"], peer_operations) for link in (earlier, proof)):
+        return result
     batch_failure = operation == start["operation"]
     if batch_failure:
+        if account_only and (earlier or row.get("account_only_failure") is not True
+                             or not target or (target == operation and proof.get("target_account_only") is not True)):
+            return result
         if any(proof.get(key) != value for key, value in expected.items()):
             return result
         if not retry:
@@ -335,29 +367,46 @@ def single_send_progress(previous, current, by_member):
                 return result
             return {**result, "state": "released"}
     else:
-        # The batch keeps A. Establish B independently from the earlier snapshot,
-        # then require B's acknowledgement or a new operation explicitly targeting B.
-        earlier = start.get("send_recovery") or {}
+        # The batch keeps A. Establish the handoff attempt B independently,
+        # then check its acknowledgement, preflight recovery or next test.
         failed = earlier.get("retry") or {}
         prior_count = earlier.get("attempts")
         original = {**expected, "operation": start["operation"], "pause": earlier.get("pause")}
         if (any(source.get(key) != value for source in (earlier, proof) for key, value in original.items())
-                or previous["pause"] == original["pause"]
+                or (previous["pause"] and previous["pause"] == original["pause"])
                 or any(failed.get(key) != old.get(key) for key in ("member", "operation", "message", "stage"))
                 or type(prior_count) is not int or prior_count < 1
                 or not retry or type(attempts) is not int):
             return result
-        if retry.get("operation") == operation:
-            if (attempts == prior_count and proof.get("released_pause") == previous["pause"]
+        if recovered_preflight:
+            # This check sent nothing. A new test still targets the *earlier* send.
+            if (failed.get("quota") != "not_read" or not target or target == operation
+                    or "target_pause" not in earlier or "target_pause" not in proof
+                    or any(proof.get(k) != earlier.get(k)
+                           for k in ("target_operation", "target_pause", "target_account_only"))
+                    or target_pause == previous["pause"]):
+                return result
+            if retry.get("operation") == operation:
+                saved = current["recovery"]["result"]
+                if attempts != prior_count or any(retry.get(k) != saved.get(k) for k in
+                                                  ("stage", "recovered", "message", "quota", "observed_at")):
+                    return result
+            # The target stays fixed across checks stopped before dispatch.
+            # Each confirmation counts as an attempt, including unsent ones.
+            elif attempts <= prior_count:
+                return result
+        elif retry.get("operation") == operation:
+            if (not account_only and attempts == prior_count and proof.get("released_pause") == previous["pause"]
                     and all(retry.get(key) == failed.get(key) for key in ("member", "message", "stage"))):
                 return {**result, "state": "released"}
             return result
-        if (attempts <= prior_count or proof.get("target_operation") != operation
-                or proof.get("target_pause") != previous["pause"]):
+        elif (attempts <= prior_count or target != operation or target_pause != previous["pause"]
+              or (account_only and (proof.get("target_account_only") is not True or "target_pause" not in proof))):
             return result
 
     if (retry.get("member") != member or not retry.get("operation")
-            or retry["operation"] == start["operation"] or retry["operation"] in peer_operations
+            or retry["operation"] in (start["operation"], earlier.get("target_operation"))
+            or retry["operation"] in peer_operations
             or type(attempts) is not int or attempts < 1):
         return result
     message = retry.get("message")
@@ -422,6 +471,11 @@ def incident_findings(current, report, previous=None):
                 for old in previous["items"]:
                     if old["message"] != "not_sent" and by_member[old["member"]]["operation"] != old["operation"]:
                         flag("original_operation_changed", old)
+        refusal = account_failure_baseline(previous)
+        if refusal:
+            report["send_recovery"] = single_send_progress(previous, current, by_member, refusal=refusal)
+            if report["send_recovery"]["state"] != "succeeded":
+                flag("original_recovery_unverified", refusal)
         if previous["pause"]:
             old = previous["origin"] or {}
             recovery = current["recovery"] or {}
@@ -433,8 +487,10 @@ def incident_findings(current, report, previous=None):
                 in_original_batch = sent and any(row["operation"] == previous["operation"]
                                                  and row["member"] == old.get("member") for row in previous["items"])
                 current_member = by_member.get(old.get("member")) or {}
-                preflight = (in_original_batch and old.get("message") == "not_sent" and old.get("quota") == "not_read"
-                             and old.get("stage") == "failed" and previous["batch"] == current["batch"])
+                retry_check = (sent and not in_original_batch and old.get("pre_send_quota") is True)
+                preflight = ((in_original_batch or retry_check) and old.get("message") == "not_sent"
+                             and old.get("quota") == "not_read" and old.get("stage") == "failed"
+                             and previous["batch"] == current["batch"])
                 if in_original_batch and (not preflight or current_member.get("operation") == previous["operation"]):
                     item = current_member
                 if preflight:
@@ -448,6 +504,11 @@ def incident_findings(current, report, previous=None):
                            and old.get("member") and old["member"] == item.get("member")
                            and item.get("operation") == old["operation"] and item.get("quota") == "observed"
                            and item.get("recovered") == previous["pause"] and item.get("observed_at") and outcome)
+                if retry_check:
+                    progress = single_send_progress(previous, current, by_member,
+                                                    recovered_preflight=bool(matched and preflight))
+                    report["send_recovery"] = progress
+                    matched = matched and preflight and progress["state"] != "unverified"
             if previous["action"] == "send" and old.get("message") == "failed":
                 report["send_recovery"] = single_send_progress(previous, current, by_member)
                 matched = report["send_recovery"]["state"] == "succeeded"
@@ -894,7 +955,11 @@ def main():
                     "not_sent": "No new send confirmed. Check the test status in Accounts.",
                     "unverified": "Recovery not verified. Check the original account, operation, pause and batch.",
                 }
-                print((progress["member"] or "unknown")[:12], explanation[progress["state"]])
+                message = explanation[progress["state"]]
+                original = (previous["incident"].get("origin") or {})
+                if original.get("pre_send_quota") and progress["state"] != "unverified":
+                    message = "Quota check recovered without sending. " + message
+                print((progress["member"] or "unknown")[:12], message)
             if not args.source_machine:
                 print("Hub receipts only. Add --source-machine NAME before recovery to record a separate device pause.")
             else:

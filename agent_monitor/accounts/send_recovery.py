@@ -26,6 +26,10 @@ def failed(operation):
     return _recorded_failure(operation) and operation["failure"].get("turn_status") == "failed"
 
 
+def account_only_failure(operation):
+    return failed(operation) and operation["failure"].get("category") in ("usageLimitExceeded", "unauthorized")
+
+
 def unconfirmed_turn(operation):
     """Old writers collapsed failed, interrupted and invalid terminal states."""
     diag = (operation or {}).get("diagnostics") or {}
@@ -48,6 +52,17 @@ def latest(record, original):
                 and link.get("member") == member(record) and op.get("id") and op["id"] != original["id"]
                 and not op.get("batch_id") and not op.get("refresh_only") and not op.get("login_only")):
             return op
+
+
+def conflicting_retry(record, original, selected):
+    """An unusable link to this send is different from no attempt at all."""
+    for key in ("operation", "last_send_retry"):
+        op = record.get(key) or {}
+        link = op.get("retry_of") or {}
+        if op != selected and (link.get("operation_id") == original["id"]
+                               or link.get("batch_id") == original["batch_id"]):
+            return True
+    return False
 
 
 def matching_pause(record, operation, pause):
@@ -82,7 +97,7 @@ def action(card, batch, original, state, *, quota_blocked):
     # A test stopped before dispatch can be attempted after fixing its
     # prerequisite. A successful, running or uncertain send cannot be replayed.
     target = attempt or original
-    account_only = failed(target) and target["failure"].get("category") in ("usageLimitExceeded", "unauthorized")
+    account_only = account_only_failure(target)
     prior_release = None
     if attempt and attempt.get("message_status") == "not_sent" and attempt.get("stage") in ("failed", "interrupted", "cancelled"):
         prior = attempt["retry_of"]

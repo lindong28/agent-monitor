@@ -294,6 +294,135 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn("turn_status", self.manager.read(directory)["operation"]["failure"])
         self.assertNotIn("turn_status", self.manager.list()["batch"]["items"][2]["operation"]["failure"])
 
+    def test_late_incident_after_account_refusal_without_a_shared_pause(self):
+        ids, catalog, first = self.failed_batch(size=4)
+        pid = ids[2]
+
+        def card():
+            return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+
+        def incident():
+            return dict(self.manager.stored_receipts(), management_machine="hub")
+
+        self.manager.release_send_pause(pid, card()["send_recovery"], catalog)
+        self.scenarios[pid] = "allowed_usage_limit"
+        self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=self.confirmed_route())
+        self.wait()
+        before = incident()
+        self.assertIsNone(before["pause"])
+        self.assertIn("quota", card()["restrictions"])
+
+        def check(current, expected, baseline=before):
+            report = {"accounts": {item["member"]: {} for item in before["items"]}}
+            findings = verify.incident_findings(current, report, baseline)
+            self.assertEqual((report.get("send_recovery") or {}).get("state"), expected)
+            self.assertTrue({"not_sent", "send_not_confirmed"} <= {f["reason"] for f in findings})
+
+        self.manager.clear_quota_hold(pid, card()["quota_hold_revision"])
+        check(incident(), "unverified")
+        self.scenarios[pid] = "quota_allowed"
+        self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=self.confirmed_route())
+        self.wait()
+        after = incident()
+        check(dict(after, items=list(reversed(after["items"]))), "succeeded")
+        self.assertEqual(first["batch"], self.manager.list()["batch"])
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 3, 0])
+        for key, value in (("target_operation", "wrong"), ("target_pause", "wrong"),
+                           ("target_account_only", False), ("attempts", True), ("attempts", 1)):
+            wrong = copy.deepcopy(after)
+            wrong["items"][2]["send_recovery"][key] = value
+            check(wrong, "unverified")
+        check(dict(after, management_machine="peer"), "unverified")
+        missing = copy.deepcopy(before)
+        del missing["items"][2]["send_recovery"]["retry"]["account_only_failure"]
+        check(after, None, missing)
+        # Two different affected accounts cannot select a unique send baseline.
+        ambiguous = copy.deepcopy(before)
+        ambiguous["items"][0].update(message="failed", stage="failed", account_only_failure=True)
+        check(after, None, ambiguous)
+        # The message outcome is independent of the quota read after it.
+        partial = copy.deepcopy(after)
+        partial["items"][2]["send_recovery"]["retry"].update(stage="partial", quota="failed", observed_at=None)
+        check(partial, "sent_quota_unverified")
+
+    def test_new_test_cannot_reuse_a_known_failed_operation(self):
+        ids, catalog, _ = self.failed_batch(size=4)
+        pid = ids[2]
+
+        def card():
+            return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+
+        def incident():
+            return dict(self.manager.stored_receipts(), management_machine="hub")
+
+        def retry(scenario):
+            self.scenarios[pid] = scenario
+            self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=self.confirmed_route())
+            self.wait()
+
+        self.manager.release_send_pause(pid, card()["send_recovery"], catalog)
+        retry("allowed_failed_turn")
+        prior_id = card()["operation"]["id"]
+        self.manager.release_send_pause(pid, card()["send_recovery"], catalog)
+        retry("allowed_usage_limit")
+        baseline = incident()
+        self.assertEqual(baseline["items"][2]["send_recovery"]["target_operation"], ca.receipt_digest(prior_id))
+        self.manager.clear_quota_hold(pid, card()["quota_hold_revision"])
+        retry("quota_allowed")
+
+        def check(expected):
+            report = {"accounts": {item["member"]: {} for item in baseline["items"]}}
+            findings = verify.incident_findings(incident(), report, baseline)
+            self.assertEqual(report["send_recovery"]["state"], expected)
+            self.assertEqual(any(f["reason"] == "original_recovery_unverified" for f in findings),
+                             expected != "succeeded")
+
+        check("succeeded")
+        directory = self.manager.directory(pid)
+        wrong = self.manager.read(directory)
+        wrong["operation"]["id"] = prior_id
+        self.manager.save(directory, wrong)
+        check("unverified")
+        self.assertEqual([self.calls(i) for i in ids], [1, 1, 4, 0])
+
+    def test_later_conflicting_link_cannot_be_downgraded_to_release_only(self):
+        ids, catalog, _ = self.failed_batch(size=4)
+        pid = ids[2]
+        directory = self.manager.directory(pid)
+
+        def card():
+            return next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
+
+        def snapshot():
+            return dict(self.manager.stored_receipts(), management_machine="hub")
+
+        before = snapshot()
+
+        def state():
+            report = {"accounts": {item["member"]: {} for item in before["items"]}}
+            verify.incident_findings(snapshot(), report, before)
+            return report["send_recovery"]["state"]
+
+        self.manager.release_send_pause(pid, card()["send_recovery"], catalog)
+        self.assertEqual(state(), "released")
+        self.scenarios[pid] = "quota_allowed"
+        self.manager.retry_send(pid, card()["send_recovery"], catalog, network_route=self.confirmed_route())
+        self.wait()
+        saved = self.manager.read(directory)
+        self.assertEqual(state(), "succeeded")
+        for field in ("operation_id", "batch_id", "member", "failed_id", "pause_id"):
+            wrong = copy.deepcopy(saved)
+            wrong["operation"]["retry_of"][field] = "wrong"
+            self.manager.save(directory, wrong)
+            with self.subTest(field=field):
+                self.assertEqual(state(), "unverified")
+        unrelated = copy.deepcopy(saved)
+        unrelated["operation"]["retry_of"].update(operation_id="old", batch_id="elsewhere")
+        self.manager.save(directory, unrelated)
+        self.assertEqual(state(), "released")
+        self.manager.save(directory, saved)
+        self.assertEqual(state(), "succeeded")
+
     def test_single_retry_can_fail_again_without_reusing_the_old_release(self):
         ids, catalog, view = self.failed_batch(size=4)
         pid = ids[2]
@@ -421,6 +550,7 @@ class BatchTests(unittest.TestCase):
         self.assertIn("quota", card()["restrictions"])
         self.assertNotIn("send_recovery", card())
         self.assertEqual(self.calls(ids[3]), 1)
+        before = dict(self.manager.stored_receipts(), management_machine="hub")
         self.manager.clear_quota_hold(pid, card()["quota_hold_revision"])
         for scenario, count in (("success", 1), ("quota_allowed", 2)):
             self.scenarios[pid] = scenario
@@ -429,6 +559,10 @@ class BatchTests(unittest.TestCase):
             self.manager.retry_send(pid, retry, catalog, network_route=self.confirmed_route())
             self.assertEqual(self.wait()["batch"], view["batch"])
             self.assertEqual(self.calls(pid), count)
+            current = dict(self.manager.stored_receipts(), management_machine="hub")
+            report = {"accounts": {i["member"]: {} for i in before["items"]}}
+            verify.incident_findings(current, report, before)
+            self.assertEqual(report["send_recovery"]["state"], "succeeded" if count == 2 else "not_sent")
         self.assertEqual(card()["send_retry_result"]["message_status"], "succeeded")
         self.assertNotIn("send_recovery", card())
 
