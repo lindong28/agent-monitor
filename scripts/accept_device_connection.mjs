@@ -130,6 +130,12 @@ async function click(selector, expect) {
   await until('click result: '+selector,()=>read(expect));
   if(receiptError) console.log('Click receipt unavailable ('+(receiptError.killed?'timeout':receiptError.code || 'error')+'); verified its result on the pinned page without repeating the click.');
 }
+async function cancelSend(trigger) {
+  // Closing the dialog starts a reload. Its cancellation receipt can move the next target.
+  const feedback = JSON.stringify(trigger + ' + [role="status"]');
+  await click('dialog[open] button:not(.btn-primary)',
+    `!document.querySelector('dialog[open]') && document.querySelector(${feedback})?.textContent === '已取消，本次未发送。'`);
+}
 async function originalSend() {
   await bt('open', url + '/accounts?return='+encodeURIComponent('/?quota_provider=all&quota_search=&quota_window=seven_day&quota_sort=reset&quota_credits=1&quota_history=false&account_actions=false#quota-explorer'));
   const currentBatch = async () => (await (await fetch(url+'/api/codex-accounts',
@@ -182,7 +188,6 @@ async function verifyFailedSend() {
   const expanded = `document.querySelector('${card} > details')?.open`;
   const visible = selector => read(`document.querySelector('${selector}')?.innerText`);
   const dialog = "!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')";
-  const cancel = () => click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
   const identities = () => read(`[...document.querySelectorAll('dialog[open] .account-egress-identities li')].map(li=>li.textContent.split('（')[0])`);
   await until('release control',()=>read(`!!document.querySelector('${release}')`));
   await click('#codex-pause-recovery',expanded);
@@ -241,7 +246,7 @@ async function verifyFailedSend() {
   const detail = await visible('dialog[open]');
   for (const required of ['单号重试','原批次','fixture-device','192.0.2.1']) assert(detail.includes(required),required);
   assert.equal(detail.includes('原回合未确认成功'),legacy);
-  await cancel();
+  await cancelSend(retry);
   assert.deepEqual((await stats()).counts,before.counts);
   if (again) {
     await click(retry,dialog);
@@ -319,7 +324,7 @@ async function verifyFailedSend() {
   assert.deepEqual(final.report.incident_findings.map(f=>f.reason).sort(),[...Array(6).fill('not_sent'),'send_not_confirmed']);
   await click('#codex-batch-retry',dialog);
   assert.deepEqual((await identities()).sort(),[3,4,5,6,7,8].map(i=>'member'+i+'@example.test'));
-  await cancel();
+  await cancelSend('#codex-batch-retry');
   const after = await stats();
   for (const [email,calls] of Object.entries(after.counts)) {
     if (email!=='member2@example.test') assert.deepEqual(calls,before.counts[email]);
@@ -501,7 +506,7 @@ try {
     await click('#codex-recovery-body [data-recovery-action="continue"]',"document.activeElement?.id==='codex-batch-retry'");
     await click('#codex-batch-retry',dialogReady);
     assert.equal(await read("document.querySelectorAll('dialog[open] .account-egress-identities li').length"),8);
-    await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
+    await cancelSend('#codex-batch-retry');
     assert.deepEqual((await stats()).counts,before);
     await click('#codex-batch-retry',dialogReady);
     await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
@@ -821,8 +826,9 @@ try {
     assert.equal(await read("document.querySelector('[data-id=\"0\"] .quota-assessment')?.innerText || ''"),'','both refreshed windows have future reset times');
     await openAccount('1');
     assert.match(await read("document.querySelector('[data-id=\"1\"] .quota-assessment').innerText"),/整体待核/,'primary reset time was omitted');
-    await click('[data-reader-state="codex-account:1:send"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
-    await click('dialog[open] button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
+    const send = '[data-reader-state="codex-account:1:send"]';
+    await click(send,"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+    await cancelSend(send);
     assert.deepEqual((await stats()).starts,[],'cancelling single send never submits');
     await bt('set','viewport','390','844');
     await bt('fill','#codex-account-search','no-such-account');
