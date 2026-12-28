@@ -116,7 +116,7 @@ def check(binary):
             print(f"Verified {case}: one synthetic request, zero tools, {len(entries)} usage records.")
 
 
-def run_terminal(args, env, pass_fds):
+def run_terminal(args, env, pass_fds, *, on_ready=None):
     """Drive a real Kimi TUI only inside this new disposable project."""
     import fcntl
     import pty
@@ -158,6 +158,10 @@ def run_terminal(args, env, pass_fds):
                     os.write(master, b"\r")
                     stage = 1
                 elif stage == 1 and b"WelcometoKimiCode" in text and b"context:" in text:
+                    if on_ready is not None:
+                        on_ready()
+                        assert process.poll() is None
+                        deadline = time.monotonic() + 30
                     time.sleep(.3)  # Keep the Enter key distinct from pasted text.
                     os.write(master, b"Reply with OK.")
                     time.sleep(.3)
@@ -336,69 +340,87 @@ def check_managed(binary):
                 assert [v["remaining"] for v in row["quota"]["windows"]] == [90, 80]
             return result.get("session_id")
 
+        # Use the normal account launcher and the real isolated Kimi TUI.
+        from agent_monitor.accounts import client_process
+        from agent_monitor.cli.client import launch
+        normal = root / "unchanged-native-home"
+        normal.mkdir()
+
+        def native(selected, project, on_ready=None):
+            def guarded_native(command, *, env, pass_fds):
+                assert command == [str(binary)]
+                home = Path(env["KIMI_CODE_HOME"])
+                assert home == client_registry.profile_home(profiles, store.client, pids[selected])
+                assert env["KIMI_CODE_BASE_URL"] == address + "/coding/v1"
+                assert not Path.cwd().samefile(normal) and Path.cwd().samefile(project)
+                safe = {k: env[k] for k in ("KIMI_CODE_HOME", "KIMI_CODE_OAUTH_HOST", "KIMI_CODE_BASE_URL")}
+                safe.update(HOME=str(project), TMPDIR=str(project), SHELL="/usr/bin/false", LANG="en_US.UTF-8",
+                            PATH="/usr/bin:/bin", KIMI_CODE_NO_AUTO_UPDATE="1", KIMI_DISABLE_TELEMETRY="1")
+                args = client_process.guarded_command(binary, (), home.parent, project, Route.endpoint)
+                return run_terminal(args, safe, pass_fds, on_ready=on_ready)
+
+            project.mkdir(exist_ok=True)
+            prior = Path.cwd()
+            try:
+                os.chdir(project)
+                with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(normal)}):
+                    assert launch(store, pids[selected], runner=guarded_native) == 0
+                    assert os.environ["KIMI_CODE_HOME"] == str(normal)
+            finally:
+                os.chdir(prior)
+            assert not list(normal.iterdir())
+
         for subject in ("A", "B"):
             data = {"agent_id": "kimi", "name": subject, "region": region}
             pids[subject] = accounts.Manager(profiles).action("add", data, "local")["profile_id"]
-            with (store.profile_lock(pids["A"]) if subject == "B" else contextlib.nullcontext()):
+            if subject == "A":
                 perform("login")
         expected = {}
+
+        def login_and_test_b():
+            # A's actual terminal remains open until B's entire action settles.
+            assert subject == "B"
+            perform("login")
+            expected[perform("send")] = "B"
+            assert calls == [("B", True, True)]
+
+        overlap = (root / "overlap-project").resolve()
+        native("A", overlap, on_ready=login_and_test_b)
+        assert devices == ["A", "B"] and [name for name, *_ in calls] == ["B", "A"]
+        print("B signed in and sent while A's terminal stayed open. A's next call still used A.")
+        before_users, before_reads = len(subjects), len(reads)
         for subject in ("A", "B", "A"):
             expected[perform("send")] = subject
-        assert devices == ["A", "B"]
-        assert subjects == ["A", "B", "A", "A", "B", "B", "A", "A"], subjects
-        assert reads == subjects[2:], reads
-        assert calls == [(s, True, True) for s in ("A", "B", "A")], calls
-        assert len(expected) == 3 and None not in expected
+        assert subjects[before_users:] == ["A", "A", "B", "B", "A", "A"], subjects
+        assert reads[before_reads:] == subjects[before_users:], reads
+        assert calls[2:] == [(s, True, True) for s in ("A", "B", "A")], calls
+        assert len(expected) == 4 and None not in expected
         for _ in range(2):
             errors = []
             scan = native_sources.discover(errors)
             sessions = {s["session_id"]: s["account"]["account_id"] for s in scan.sessions if s["agent_id"] == "kimi"}
             entries = [e for path in scan.files for e in scan.parse(path, errors)]
-            assert len(entries) == 3 and sessions == expected
-            assert sum(e.input_tokens + e.output_tokens for e in entries) == 153
+            assert len(entries) == len(sessions) == 5
+            assert {sid: sessions[sid] for sid in expected} == expected
+            other = [e for e in entries if e.session_id not in expected]
+            assert len(other) == 1 and sessions[other[0].session_id] == "A" and other[0].project == str(overlap)
+            assert sum(e.input_tokens + e.output_tokens for e in entries) == 255
         print("Two Kimi device flows, A/B/A with restarts, identity, tool-free model calls, quota and usage verified.")
-        # Run the same native command a project user gets from the account
-        # panel. Only a disposable project and this loopback fixture are visible.
-        from agent_monitor.accounts import client_process
-        from agent_monitor.cli.client import launch
         project = (root / "fixture-project").resolve()
-        project.mkdir()
-        normal = root / "unchanged-native-home"
-        normal.mkdir()
-
-        def guarded_native(command, *, env, pass_fds):
-            assert command == [str(binary)]
-            home = Path(env["KIMI_CODE_HOME"])
-            assert home == client_registry.profile_home(profiles, store.client, pids[subject])
-            assert env["KIMI_CODE_BASE_URL"] == address + "/coding/v1"
-            assert not Path.cwd().samefile(normal) and Path.cwd().samefile(project)
-            safe = {k: env[k] for k in ("KIMI_CODE_HOME", "KIMI_CODE_OAUTH_HOST", "KIMI_CODE_BASE_URL")}
-            safe.update(HOME=str(project), TMPDIR=str(project), SHELL="/usr/bin/false", LANG="en_US.UTF-8",
-                        PATH="/usr/bin:/bin", KIMI_CODE_NO_AUTO_UPDATE="1", KIMI_DISABLE_TELEMETRY="1")
-            args = client_process.guarded_command(binary, (), home.parent, project, Route.endpoint)
-            return run_terminal(args, safe, pass_fds)
-
-        prior = Path.cwd()
-        try:
-            os.chdir(project)
-            with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(normal)}):
-                for subject in ("B", "A"):
-                    assert launch(store, pids[subject], runner=guarded_native) == 0
-                    assert os.environ["KIMI_CODE_HOME"] == str(normal)
-        finally:
-            os.chdir(prior)
-        assert not list(normal.iterdir()) and [n for n, *_ in calls[3:]] == ["B", "A"], (len(calls), unexpected)
+        for subject in ("B", "A"):
+            native(subject, project)
+        assert [n for n, *_ in calls[5:]] == ["B", "A"], (len(calls), unexpected)
         for _ in range(2):
             scan = native_sources.discover([])
             current = {s["session_id"]: s["account"]["account_id"] for s in scan.sessions
-                       if s["agent_id"] == "kimi" and s["session_id"] not in expected}
+                       if s["agent_id"] == "kimi" and s["session_id"] not in sessions}
             usage = [e for path in scan.files for e in scan.parse(path, []) if e.session_id in current]
             assert sorted(current.values()) == ["A", "B"] and len(usage) == 2
             assert all(e.project == str(project) and e.input_tokens + e.output_tokens == 51 for e in usage)
         print("Native B/A in the same project, selected subjects and two usage reads verified. Default unchanged.")
         subject, failure = "B", 429
         perform("send")
-        assert len(calls) == 6 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
+        assert len(calls) == 8 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
         assert store.snapshot()["pause"]
         print("Managed Kimi rate limit caused one attempt and a durable pause without automatic replay.")
 
