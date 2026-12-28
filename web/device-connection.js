@@ -1,7 +1,11 @@
-export function createDeviceConnection({request, controller, current = () => true, deviceFeedback = () => {}, deviceConnect, deviceCancel, onConnected = () => {}}) {
+export function createDeviceConnection({request, controller, current = () => true, deviceFeedback = () => {}, deviceConnect, deviceCancel, onConnected = () => {}, accountOwner = "hub"}) {
   let pairing = null;
-  controller.signal.addEventListener("abort", () => pairing?.finish(new DOMException("页面已离开", "AbortError")), {once:true});
-  deviceCancel?.addEventListener("click", () => pairing?.finish(new Error("已取消本机连接；本次操作未继续。")));
+  const cancelPairing = () => pairing?.finish(new Error("已取消本机连接；本次操作未继续。"));
+  controller.signal.addEventListener("abort", () => {
+    pairing?.finish(new DOMException("页面已离开", "AbortError"));
+    deviceCancel?.removeEventListener("click", cancelPairing);
+  }, {once:true});
+  deviceCancel?.addEventListener("click", cancelPairing);
   function requireDevice() {
     if (pairing) return pairing.promise;
     if (controller.signal.aborted) return Promise.reject(new DOMException("页面已离开", "AbortError"));
@@ -9,7 +13,7 @@ export function createDeviceConnection({request, controller, current = () => tru
     // Re-pair on each action so a refresh or a restarted local service needs no
     // separate connect click, and no capability is persisted in browser storage.
     const nonce = [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, "0")).join("");
-    const popup = window.open(`http://127.0.0.1:39002/pair?origin=${encodeURIComponent(location.origin)}&nonce=${nonce}`, "agent-monitor-device", "width=520,height=240");
+    const popup = window.open(`http://127.0.0.1:39002/pair?origin=${encodeURIComponent(location.origin)}&nonce=${nonce}${accountOwner === "local" ? "&account_owner=local" : ""}`, "agent-monitor-device", "width=520,height=240");
     if (!popup) {
       const message = "浏览器阻止了本机连接窗口。请允许此页面打开弹窗，再重试原操作；本次操作未继续。";
       deviceFeedback(message, true);

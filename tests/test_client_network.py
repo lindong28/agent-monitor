@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import tempfile
@@ -286,6 +287,214 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaisesRegex(client_network.NetworkError, '版本不支持'):
             legacy.observe()
 
+    def test_service_origins_validate_before_resolution_and_require_new_connector(self):
+        for origin in ('http://vendor.example', 'https://127.0.0.1', 'https://localhost',
+                       'https://name.local', 'https://vendor.example:443',
+                       'https://vendor.example/path', 'https://user@vendor.example', 'https://[broken'):
+            with self.subTest(origin=origin), self.assertRaises(client_network.NetworkError):
+                client_network.validated_origins((origin,))
+        legacy = self.hub.register('old connector', (client_network.OBSERVATION_CAPABILITY,))
+        with self.assertRaisesRegex(client_network.NetworkError, '尚不支持'):
+            legacy.observe(origins=('https://controlled.test',))
+        self.assertTrue(legacy.queue.empty())
+        with self.assertRaises(client_network.NetworkError):
+            client_network.confirmation({'generation': 0, 'routes': {'https://controlled.test': 'DIRECT'}})
+
+    def test_service_confirmation_pins_actual_connector_target_scope_and_route(self):
+        connector, route, seen = self.connector(b'device-A')
+        origins = ('https://controlled.test',)
+        observed = route.observe(origins=origins)
+        self.assertEqual(set(observed['routes']), set(origins))
+        self.assertIs(observed['strict_origins'], True)
+        self.assertEqual(seen, [], 'local resolution must not contact the origin')
+        token = route.issue(['grok/one'], None, 'service-send', preview=observed)
+        confirmed = route.consume(token, ['grok/one'], None, 'service-send')
+        confirmed.check_before_start()
+        with self.assertRaises(client_network.NetworkError):
+            route.consume(token, ['grok/one'], None, 'service-send')
+        with network_policy.using_route(confirmed.endpoint):
+            env = network_policy.child_environment({'NO_PROXY': '*', 'HTTPS_PROXY': 'http://wrong'}, scope='b' * 32)
+        self.assertEqual(env['NO_PROXY'], '')
+        with client_connector.connect_via(env[network_policy.INTERNAL], 'controlled.test:443', scope='b' * 32) as sock:
+            self.assertEqual(sock.recv(8), b'device-A')
+        for target in ('chatgpt.com:443', 'controlled.test:8443', '127.0.0.1:443'):
+            with self.subTest(target=target), self.assertRaises(client_network.NetworkError):
+                client_connector.connect_via(env[network_policy.INTERNAL], target, scope='b' * 32)
+        self.assertEqual(seen, ['controlled.test:443'])
+        self.change_fixture(connector, route='PROXY 127.0.0.1:1')
+        with self.assertRaises(client_network.ConfirmationChanged):
+            confirmed.check_before_start()
+        with self.assertRaises(client_network.NetworkError):
+            client_connector.connect_via(env[network_policy.INTERNAL], 'controlled.test:443', scope='b' * 32)
+        self.assertEqual(seen, ['controlled.test:443'])
+
+    def test_service_preview_keeps_probe_geography_separate_from_service_routes(self):
+        _, route, seen = self.connector(b'device-A')
+        preview = self.device_preview(route, origins=('https://controlled.test',))
+        self.assertEqual(set(preview['routes']), {'https://controlled.test'})
+        self.assertEqual(set(preview['probe_routes']), set(client_network.PREVIEW_ORIGINS))
+        self.assertEqual({target['host'] for target in preview['targets']}, set(account_egress.TARGETS))
+        self.assertTrue(all(target['ip'] is None for target in preview['targets']))
+        self.assertCountEqual(seen, ['chatgpt.com:443', 'auth.openai.com:443'])
+        self.device_preview(route, origins=('https://controlled.test',))
+        self.assertEqual(len(seen), 2, 'service previews must retain the existing probe cooldown')
+
+    def test_service_automatic_admission_reaches_real_child_only_through_bound_bridge(self):
+        from agent_monitor.network import automatic_egress
+        connector, _, seen = self.connector(b'device-A')
+        origins = ('https://controlled.test',)
+        resolution = network_policy.resolve_origins(connector.local_route, origins)
+        key = resolution['routes'][origins[0]]
+        evidence = (resolution['generation'], dict.fromkeys(client_network.PREVIEW_ORIGINS, key),
+                    [{'host': host, 'country_code': 'US', 'error': None} for host in account_egress.TARGETS], None)
+        with network_policy.using_route(connector.local_route), \
+                mock.patch.object(automatic_egress, '_evidence', return_value=evidence):
+            batch = automatic_egress.Batch(origins=origins,
+                representative_origins={origins[0]: 'https://chatgpt.com'})
+            env = batch.environment()
+        # The synthetic proxy accepts CONNECT then returns non-TLS fixture
+        # bytes. Requests must fail TLS locally; the arrival count proves the
+        # child consumed the automatic proxy capability and excluded auth.
+        child_env = {name: value for name, value in env.items() if name in {
+            'HOME', 'TMPDIR', 'PYTHONPYCACHEPREFIX', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+            'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy', network_policy.INTERNAL}}
+        code = ('import requests, sys\n'
+                'for url in sys.argv[1:]:\n'
+                ' try: requests.get(url, timeout=1)\n'
+                ' except requests.RequestException: pass\n'
+                'print("fixture-complete")\n')
+        completed = subprocess.run([sys.executable, '-c', code, *origins, 'https://auth.openai.com'],
+                                   env=child_env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(completed.stdout.strip(), 'fixture-complete')
+        self.assertEqual(seen, ['controlled.test:443'])
+        batch.check()
+
+    def local_dashboard(self, connector):
+        from agent_monitor.runtime import process_identity
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / 'state').mkdir()
+        owner = [12345, {'start': 1, 'uid': os.getuid()}]
+        class Dashboard(server.Handler):
+            def do_GET(self):
+                if self.path == '/api/health?asset_watch=1':
+                    self._send_json({'pid': owner[0], 'source_root': str(root)})
+                elif self.path == '/api/runtime-context':
+                    self._send_json({'statistics_source': 'hub', 'hub_url': connector.server, 'local_network': True})
+                else:
+                    super().do_GET()
+        dashboard = self.start_http(Dashboard)
+        (root / 'state/port').write_text(str(dashboard.server_port))
+        for patch in (mock.patch.object(client_connector, 'PROJECT_ROOT', root),
+                      mock.patch.object(process_identity, 'read_owned', side_effect=lambda *_: (owner[0], dict(owner[1])))):
+            patch.start(); self.addCleanup(patch.stop)
+        return 'http://127.0.0.1:' + str(dashboard.server_port), owner
+
+    def pair(self, connector, origin, suffix=''):
+        connection = http.client.HTTPConnection('127.0.0.1', connector.pair_server.server_port, timeout=6)
+        try:
+            connection.request('GET', '/pair?origin=' + origin + '&nonce=' + 'e' * 32 + suffix)
+            response = connection.getresponse()
+            body = response.read().decode()
+            if response.status != 200:
+                return response.status, None
+            value, _ = json.JSONDecoder().raw_decode(body.split('postMessage(', 1)[1])
+            return response.status, value['connection']
+        finally:
+            connection.close()
+
+    def test_local_account_pair_has_distinct_owner_capability_and_real_channel(self):
+        connector, ordinary, seen = self.connector(b'device-A')
+        origin, _ = self.local_dashboard(connector)
+        self.assertTrue(connector.local_pair_origin(origin))
+        code, original = self.pair(connector, origin)
+        self.assertEqual(code, 200)
+        self.assertEqual(original['id'], ordinary.id)
+        code, connection = self.pair(connector, origin, '&account_owner=local')
+        self.assertEqual(code, 200)
+        self.assertNotEqual(connection['id'], ordinary.id)
+        local = self.hub.local_browser_route(connection, origin)
+        self.assertEqual(local.account_owner_origin, origin)
+        self.assertNotIn(client_network.BROWSER_CALLBACK_CAPABILITY, local.capabilities)
+        self.assertNotIn(client_network.RECOVERY_DEBUG_CAPABILITY, local.capabilities)
+        self.assertIsNone(local.quota_machine)
+        with self.assertRaises(client_network.NetworkError):
+            self.hub.browser_route(connection)
+        for value, target in ((original, origin), (connection, self.url)):
+            with self.assertRaises(client_network.NetworkError):
+                self.hub.local_browser_route(value, target)
+        preview = local.observe(origins=('https://controlled.test',))
+        confirmed = local.consume(local.issue(['grok/one'], None, 'service-send', preview),
+                                  ['grok/one'], None, 'service-send')
+        with client_connector.connect_via(confirmed.endpoint, 'controlled.test:443') as sock:
+            self.assertEqual(sock.recv(8), b'device-A')
+            previous_thread = connector.local_account_thread
+            code, replacement = self.pair(connector, origin, '&account_owner=local')
+            self.assertEqual(code, 200)
+            self.assertEqual(replacement['id'], connection['id'])
+            self.assertIs(previous_thread, connector.local_account_thread)
+            self.assertTrue(previous_thread.is_alive())
+            sock.sendall(b'live')
+            self.assertEqual(sock.recv(4), b'live')
+        self.assertEqual(seen, ['controlled.test:443'])
+        ordinary.require()
+        latest = self.hub.local_browser_route(replacement, origin)
+        active_thread = connector.local_account_thread
+        connector.close()
+        self.assertFalse(active_thread.is_alive())
+        with self.assertRaises(client_network.NetworkError):
+            latest.require()
+
+    def test_local_account_pair_rejects_wrong_origin_and_revokes_changed_generation(self):
+        connector, ordinary, seen = self.connector(b'device-A')
+        origin, owner = self.local_dashboard(connector)
+        before = len(self.hub.routes)
+        for target, suffix in ((self.url, '&account_owner=local'), ('http://evil.test', '&account_owner=local'),
+                               (origin, '&account_owner=other'), (origin, '&account_owner=local&nonce=' + 'f' * 32)):
+            self.assertEqual(self.pair(connector, target, suffix)[0], 403)
+        self.assertEqual(len(self.hub.routes), before)
+        _, connection = self.pair(connector, origin, '&account_owner=local')
+        local = self.hub.local_browser_route(connection, origin)
+        worker = connector.local_account_thread
+        self.change_fixture(connector, invalidate=True)
+        # Wake the long poll; the next owner/generation check revokes locally.
+        local.enqueue(None, None, kind='configuration')
+        worker.join(4)
+        self.assertFalse(worker.is_alive())
+        with self.assertRaises(client_network.NetworkError):
+            local.require()
+        ordinary.require()
+        _, connection = self.pair(connector, origin, '&account_owner=local')
+        local = self.hub.local_browser_route(connection, origin)
+        worker = connector.local_account_thread
+        owner[1]['start'] = 2
+        connector.local_account_peer.forward({'channel': 'a' * 32, 'target': 'controlled.test:443'})
+        local.enqueue(None, None, kind='configuration')
+        worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(connector.local_account_peer.stopped.is_set())
+        self.assertEqual(seen, [])
+
+    def test_local_registration_refuses_recovery_privileges_and_wrong_host(self):
+        capabilities = [client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
+                        client_network.ORIGIN_CAPABILITY, client_network.LOCAL_ACCOUNT_CAPABILITY]
+        payload = {'label': 'local', 'account_owner': 'local', 'owner_origin': self.url, 'capabilities': capabilities}
+        for change, host in (({'recovery_device_key': 'f' * 64}, None), ({'owner_origin': 'http://other.test'}, None),
+                             ({'capabilities': capabilities + [client_network.BROWSER_CALLBACK_CAPABILITY]}, None),
+                             ({}, 'external.test')):
+            connection = http.client.HTTPConnection('127.0.0.1', self.http.server_port, timeout=3)
+            try:
+                headers = {'X-Agent-Monitor': 'connector', 'Content-Type': 'application/json'}
+                if host: headers['Host'] = host
+                connection.request('POST', '/api/client-network/register', json.dumps({**payload, **change}), headers)
+                response = connection.getresponse(); response.read()
+                self.assertEqual(response.status, 403)
+            finally:
+                connection.close()
+        self.assertEqual(len(self.hub.routes), 0)
+
     def test_browser_reads_generation_age_without_account_or_public_requests(self):
         connector, route, seen = self.connector(b'device-A')
         def status(**extra):
@@ -321,7 +530,7 @@ class NetworkTests(unittest.TestCase):
         self.assertTrue(select.select([connector.fixture_process.stdout], [], [], 3)[0])
         self.assertTrue(json.loads(connector.fixture_process.stdout.readline())['changed'])
 
-    def device_preview(self, route):
+    def device_preview(self, route, *, origins=None):
         def probe(host, env):
             address = urlsplit(env[network_policy.INTERNAL])
             scope = address.username.partition('.')[2] or None
@@ -329,7 +538,7 @@ class NetworkTests(unittest.TestCase):
                 self.assertEqual(sock.recv(8), b'device-A')
             return account_egress.unknown(host, 'fixture unknown geography')
         with mock.patch.object(account_egress, '_run_probe', side_effect=probe):
-            return account_egress.preview(route)
+            return account_egress.preview(route, origins=origins)
 
     def test_confirmed_capability_survives_child_scope_and_rejects_changed_route(self):
         connector, route, seen = self.connector(b'device-A')

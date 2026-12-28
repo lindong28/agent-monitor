@@ -11,9 +11,9 @@
   };
 
   const timeDims = new Set(["day", "week", "month"]);
-  const filterNames = ["agent", "project", "model", "machine"];
-  const filterAllLabels = { agent: "全部 Agent", project: "全部会话目录", model: "全部模型", machine: "全部机器" };
-  const dimLabels = { day: "天", week: "周", month: "月", agent: "Agent 类型", project: "会话目录", model: "模型", machine: "机器" };
+  const filterNames = ["agent", "project", "model", "machine", "account"];
+  const filterAllLabels = { agent: "全部 Agent", project: "全部会话目录", model: "全部模型", machine: "全部机器", account: "全部账号归属" };
+  const dimLabels = { day: "天", week: "周", month: "月", agent: "Agent 类型", project: "会话目录", model: "模型", machine: "机器", account: "账号归属" };
   let dimensions = [];
   let xDimPinned = false;
   let loadGeneration = 0;
@@ -235,7 +235,7 @@
     allValues.forEach((value) => {
       const option = document.createElement("option");
       option.value = value;
-      option.textContent = value;
+      option.textContent = displayLabel(value, name).fullLabel;
       select.appendChild(option);
     });
     select.value = selected || "";
@@ -334,10 +334,12 @@
     if (summary) {
       const metricName = AgentMonitor.qs("#metric").selectedOptions[0].textContent;
       const rangeName = AgentMonitor.qs("#range").selectedOptions[0].textContent;
-      const filters = filterNames.map(name => desiredFilterValue(name)).filter(Boolean);
+      const filters = filterNames.filter(name => desiredFilterValue(name)).map(name => displayLabel(desiredFilterValue(name), name).fullLabel);
       const dates = dateParams();
       summary.textContent = `${metricName} · ${dates.start ? dates.start + " 至 " + dates.end : rangeName} · ${dimensions.length ? "按 " + dimensions.map(dim => dimLabels[dim]).join(" × ") : "不分组"}${filters.length ? " · 筛选：" + filters.join("、") : " · 全部来源"}`;
     }
+    const accountScope = AgentMonitor.qs("#account-usage-scope");
+    if (accountScope) accountScope.hidden = data.totals_provenance?.basis !== "retained_session_usage";
     AgentMonitor.qs("#pivot-status").textContent = (data.excluded_rollup_dates?.length && AgentMonitor.excludedRollupText(data.excluded_rollup_dates, metric === "cost" && !data.cost_coverage?.known)) ||
       (data.rows.length ? "" : "当前日期与筛选范围内无记录");
   }
@@ -598,7 +600,7 @@
     AgentMonitor.chart("pivotRanking", "ranking-chart", {
       type: "bar",
       data: {
-        labels: ranked.rows.map(row => row.key.join(" · ")),
+        labels: ranked.rows.map(row => row.key.map((value, i) => displayLabel(value, ranked.dimensions[i]).text).join(" · ")),
         datasets: [AgentMonitor.dataset(metricLabel, ranked.rows.map(row => row.value), 0, { maxBarThickness: 32 })],
       },
       options: AgentMonitor.chartOptions({
@@ -606,7 +608,7 @@
         plugins: {
           legend: { display: false },
           tooltip: { callbacks: {
-            title: items => ranked.rows[items[0].dataIndex].key.join(" · "),
+            title: items => ranked.rows[items[0].dataIndex].key.map((value, i) => displayLabel(value, ranked.dimensions[i]).fullLabel).join(" · "),
             label: context => metric === "cost"
               ? [AgentMonitor.costReading(context.raw, ranked.rows[context.dataIndex].cost_coverage),
                  AgentMonitor.costCoverageText(ranked.rows[context.dataIndex].cost_coverage)]
@@ -626,7 +628,7 @@
     const expanded = new Map(AgentMonitor.qsa("#group-ranking .ranking-periods[open]").map(element => [element.dataset.key, element.scrollTop]));
     AgentMonitor.qs("#group-ranking").innerHTML = ranked.rows.length ? ranked.rows.map((row) => {
       const key = JSON.stringify([ranked.dimensions, row.key, metric]);
-      const label = row.key.map((value, i) => `<span><small>${escapeHtml(dimLabels[ranked.dimensions[i]])}</small>${escapeHtml(value)}</span>`).join("");
+      const label = row.key.map((value, i) => `<span><small>${escapeHtml(dimLabels[ranked.dimensions[i]])}</small>${escapeHtml(displayLabel(value, ranked.dimensions[i]).fullLabel)}</span>`).join("");
       const periods = row.periods.map((period) => `<div class="ranking-period"><span>${escapeHtml(period.label)}</span><span class="reading-amount">${metric === "cost" ? AgentMonitor.costReading(period.value, period.cost_coverage).split(" · ")[0] : formatValue(period.value, metric)}</span></div>`).join("");
       const query = new URLSearchParams({ range: AgentMonitor.getRange(), ...dateParams(), sort: metric === "cost" ? "cost" : "tokens" });
       filterNames.forEach(name => { const value = desiredFilterValue(name); if (value) query.set(name, value); });
@@ -642,7 +644,7 @@
     ranking.scrollTop = rankingScroll;
   }
   function displayLabel(value, dim) {
-    const fullLabel = String(value || "");
+    const fullLabel = String(dim === "agent" ? AgentMonitor.agentLabel(value) : dim === "account" ? AgentMonitor.accountLabel(value) : value || "");
     if (dim !== "project") {
       return { text: fullLabel, fullLabel };
     }

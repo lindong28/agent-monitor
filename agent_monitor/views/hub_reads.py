@@ -8,7 +8,7 @@ from agent_monitor.network import network_policy
 PATHS = frozenset(('/api/overview', '/api/pivot', '/api/pivot-filters', '/api/sync-status',
                    '/api/collection', '/api/overview/observed', '/api/collection/observed',
                    '/api/cost-diagnostics', '/api/sessions', '/api/timezone'))
-QUERY_KEYS = frozenset(('range', 'start', 'end', 'machine', 'agent', 'project', 'model',
+QUERY_KEYS = frozenset(('range', 'start', 'end', 'machine', 'agent', 'project', 'model', 'account',
                        'x', 'group', 'group_by', 'metric', 'compare', 'with_filters',
                        'cost_status', 'sort', 'order', 'scope', 'session_agent', 'sync'))
 # Existing Web navigation carries these local presentation fields into API reads.

@@ -136,12 +136,13 @@
 
   function legacyCostHistory(rows) {
     return {
-      columns: ["claude-code", "codex"],
+      columns: [...new Set(["claude-code", "codex", ...rows.flatMap(row => Object.keys(row.by_agent || {}))])],
       rows: rows.map((row) => ({
         x: row.date,
         values: {
           "claude-code": row.claude_cost,
           codex: row.codex_cost,
+          ...row.by_agent,
         },
       })),
     };
@@ -319,6 +320,21 @@
     const profileController = new AbortController();
     onPageCleanup(() => profileController.abort());
     let profileGeneration = 0;
+    let clientGeneration = 0;
+    async function loadClientSnapshot() {
+      const container = qs('#client-quota-accounts');
+      if (!container) return;
+      const ticket = ++clientGeneration;
+      const current = () => initializationCurrent() && ticket === clientGeneration;
+      try {
+        const module = await import('/web/client-accounts.js' + (assetVersion ? `?v=${encodeURIComponent(assetVersion)}` : ''));
+        if (!current()) return;
+        await module.loadPassive(container, {fetcher: (...args) => platform.fetch(...args),
+          signal: profileController.signal, current, document, returnTo: '/#quota-explorer'});
+      } catch (error) {
+        if (current() && error.name !== 'AbortError') container.textContent = 'Grok / Kimi Code / Antigravity CLI 额度记录未取得，可前往账号管理查看。';
+      }
+    }
     async function loadAccountSnapshot() {
       const generation = ++profileGeneration;
       try {
@@ -369,6 +385,7 @@
     async function loadOverview(force) {
       if (!pageCurrent()) return;
       loadAccountSnapshot();
+      loadClientSnapshot();
       let generation = force === true ? overviewGeneration : ++overviewGeneration;
       const selectedRange = getRange();
       if (force === true) {

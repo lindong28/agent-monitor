@@ -20,7 +20,7 @@ import uuid
 from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from socketserver import TCPServer
-from agent_monitor.accounts import codex_accounts
+from agent_monitor.accounts import client_accounts, codex_accounts
 from agent_monitor.network import account_egress
 from agent_monitor.network import client_network
 from agent_monitor.quota import device_recovery
@@ -136,6 +136,7 @@ def _pivot_from_view(query, window):
             projects=set(query.get("project", [])) or None,
             models=set(query.get("model", [])) or None,
             machines=set(query.get("machine", [])) or None,
+            accounts=query.get("account"),
             time_range=window,
         )
     return rollup.query_pivot(
@@ -146,6 +147,7 @@ def _pivot_from_view(query, window):
         projects=set(query.get("project", [])) or None,
         models=set(query.get("model", [])) or None,
         machines=set(query.get("machine", [])) or None,
+        accounts=query.get("account"),
         time_range=window,
     )
 
@@ -430,6 +432,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if client_network.handle(self):
             return
+        if parsed.path.startswith(("/api/client-accounts/", "/api/local-client-accounts/")):
+            self._handle_client_accounts(parsed, post=True)
+            return
         if (parsed.path.startswith("/api/codex-accounts/") or parsed.path in
                 ("/api/account-memory/remove", "/api/restart", "/api/refresh", "/api/network", "/api/quota-recovery", "/api/quota-settings")):
             header = "codex-accounts" if parsed.path.startswith("/api/codex-accounts/") else "action"
@@ -475,7 +480,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _hub_action_path(path):
-        return path.startswith('/api/codex-accounts') or path in (
+        return path.startswith(('/api/codex-accounts', '/api/client-accounts')) or path in (
             '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-recovery/incident',
             '/api/quota-settings', '/api/refresh')
 
@@ -494,7 +499,8 @@ class Handler(BaseHTTPRequestHandler):
         if post:
             try:
                 length = int(self.headers.get('Content-Length', '0'))
-                limit = 16384 if parsed.path in ('/api/quota-settings', '/api/codex-accounts/egress-preview') else 4096
+                limit = 16384 if parsed.path in ('/api/quota-settings', '/api/codex-accounts/egress-preview',
+                                                 '/api/client-accounts/egress-preview', '/api/client-accounts/start') else 4096
                 if self.headers.get('Transfer-Encoding') or not 0 <= length <= limit:
                     raise ValueError()
                 if parsed.path == '/api/refresh' and length == 0:
@@ -554,6 +560,59 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "请从本机地址或服务主机名打开页面执行操作。"}, status=403, send_body=send_body)
             return False
         return True
+
+    def _handle_client_accounts(self, parsed, post=False, send_body=True):
+        if not self._check_browser_boundary("action", require_origin=post, send_body=send_body):
+            return
+        local = parsed.path.startswith("/api/local-client-accounts")
+        origin = None
+        path = parsed.path
+        if local:
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            if (not self._local_network_address() or self.headers.get("Host") != origin[7:]
+                    or not hub_reads.origin() or (post and self.headers.get("Origin") != origin)):
+                self._send_json({"error": "本机账号只能从原机页面管理。"}, status=403, send_body=send_body)
+                return
+            path = path.replace("/api/local-client-accounts", "/api/client-accounts", 1)
+        if parsed.query or not (hub_actions.supports(self.command, path)
+                                or local and post and path == "/api/client-accounts/network-status"):
+            self._send_json({"error": "操作地址或方法不支持。"}, status=405, send_body=send_body)
+            return
+        try:
+            owner = hub.local_machine() or "self"
+            extra = {}
+            if post:
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if (self.headers.get("Transfer-Encoding") or not 0 < size <= 16384
+                            or self.headers.get_content_type() != "application/json"):
+                        raise ValueError()
+                    payload = json.loads(self.rfile.read(size))
+                    if not isinstance(payload, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeDecodeError):
+                    raise codex_accounts.ActionError("请求内容无效或超出大小限制。") from None
+                endpoint = parsed.path.rsplit("/", 1)[1]
+                extra = client_accounts.manager.action(endpoint, payload, owner, local_origin=origin)
+                if endpoint in ("egress-preview", "challenge", "network-status", "batch-history"):
+                    self._send_json(extra)
+                    return
+            result = client_accounts.manager.view(owner, receipts=parsed.path.endswith("/receipts"))
+            if not local and not post:
+                from agent_monitor.snapshots import client_quota
+                try:
+                    with COLLECTION.admission() as admission:
+                        result["observed"] = client_quota.observations(admission, owner)
+                except Exception as exc:
+                    logger.warning("Client snapshot read failed: %s", type(exc).__name__)
+                    result["observation_error"] = "暂未读到其他机器的额度。"
+            self._send_json({**result, **extra}, send_body=send_body)
+        except (codex_accounts.ActionError, client_network.NetworkError) as exc:
+            self._send_json({"error": str(exc)}, status=getattr(exc, "status", 409), send_body=send_body)
+        except Exception as exc:
+            logger.error("Client account operation unavailable: %s", type(exc).__name__)
+            self._send_json({"error": "账号回执暂不可用。先核对原机记录，再决定是否继续。"},
+                            status=503, send_body=send_body)
 
     def _handle_codex_accounts(self, path, post=False, send_body=True):
         if not post and not self._check_browser_boundary("codex-accounts", send_body=send_body):
@@ -1083,8 +1142,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == '/api/runtime-context':
             target = hub_reads.origin()
+            local_owner = (hub.local_machine() if target and self._local_network_address()
+                           and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}" else None)
             self._send_json({'host': socket.gethostname(), 'subject_id': self.server.local_network.subject_id,
                              'local_network': self._local_network_address(), 'hub_url': target,
+                             'local_account_machine': local_owner,
                              'statistics_source': 'hub' if target else 'local'}, send_body=send_body)
             return
         if parsed.path == '/api/local-network':
@@ -1107,6 +1169,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if target and self._hub_action_path(parsed.path):
             self._forward_hub_action(parsed, send_body=send_body)
+            return
+        if parsed.path.startswith(("/api/client-accounts", "/api/local-client-accounts")):
+            self._handle_client_accounts(parsed, send_body=send_body)
             return
         if target and hub_reads.supports(parsed.path):
             if self.headers.get('X-Agent-Monitor-Read-Hop'):
@@ -1348,6 +1413,7 @@ def main():
         COLLECTION.stop()
         diagnostics.monitor.close()
         try:
+            client_accounts.manager.close()
             codex_accounts.manager.close()
         finally:
             client_network.hub.close()

@@ -2,7 +2,9 @@
 
 [![CI](https://github.com/lindong28/agent-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/lindong28/agent-monitor/actions/workflows/ci.yml)
 
-面向个人的 **Claude Code 与 Codex 用量**命令行工具和 Web 仪表盘。你可以查看已记录的 token 用量与估算费用、查找会话、对比账号额度记录，以及排查采集或网络故障。仪表盘目前使用中文界面。
+用命令行或中文 Web 仪表盘查看 **Codex、Grok、Kimi Code、Antigravity CLI（agy）和 Claude Code** 的本地用量、估算费用和会话。你还可以对比已有的额度记录，管理支持的账号，排查采集和网络故障。
+
+[账号管理](docs/public-usage.md#native-client-accounts)保留原生默认账号。受管 Kimi Code 可在符合条件的 macOS 上单独登录、查额度、试发和续办，登录后从账号行复制启动命令到原机项目目录。Grok 与 agy 可查看历史、登记和停用配置，受管登录、额度和试发仍有限制。没有读到用量的会话仍会标明缺口。
 
 agent-monitor 读取本地 agent 日志，也可以通过 SSH 汇总你明确配置的机器快照。它不转发模型请求，也不依赖其他项目的服务或配置。
 
@@ -50,7 +52,7 @@ agent-monitor 读取本地 agent 日志，也可以通过 SSH 汇总你明确配
 - Python 3.10 或更新版本，包含 `venv` 和 `pip`；另需 Git、curl 和 `nc`（netcat）。
 - x86-64 或 ARM64 平台上的 macOS 或 Linux。macOS 支持可选的 LaunchAgents。Linux 需要 Electron 的共享库和可用的 Chromium 沙箱，详见 [Linux 沙箱配置](docs/public-usage.md#linux-sandbox-setup)。安装器会报告缺少的库。目前的生命周期脚本不支持 Windows。
 - 安装时需要联网下载 Python 包、Chart.js、IBM Plex 字体，以及固定版本的 Electron 系统代理运行时。下载内容保存在本源码目录的 `.venv`、`web/vendor` 和 `.runtime` 中。
-- 查看真实用量需要你自己的 Claude Code/Codex 日志。服务商 CLI、登录和订阅权限仅在可选的账号或额度操作中需要；连接远程机器时才需要 SSH 和 rsync。
+- 查看用量只需要相应客户端的本地记录。主动操作还需要对应的官方客户端、登录和订阅权限。多机采集使用 SSH 和 rsync。
 
 核心日志分析流程无需登录服务商，也无需调用模型。安装器会短暂启动代理辅助进程进行检查；安装和升级不会自动执行公网诊断；需要时可主动运行 `./agent-monitor network --json`（会访问外部诊断服务）。使用 `--no-services` 时，也不会安装后台服务。
 
@@ -75,6 +77,7 @@ demo_home="$PWD/.runtime/demo-home"
 mkdir -p "$demo_home"
 cp -R examples/demo-home/. "$demo_home/"
 HOME="$demo_home" CLAUDE_CONFIG_DIR="$demo_home/.claude" CODEX_HOME="$demo_home/.codex" \
+  GROK_HOME="$demo_home/.grok" KIMI_CODE_HOME="$demo_home/.kimi-code" \
   ./install.sh --no-services
 ```
 
@@ -83,6 +86,7 @@ HOME="$demo_home" CLAUDE_CONFIG_DIR="$demo_home/.claude" CODEX_HOME="$demo_home/
 ```bash
 demo_home="$PWD/.runtime/demo-home"
 HOME="$demo_home" CLAUDE_CONFIG_DIR="$demo_home/.claude" CODEX_HOME="$demo_home/.codex" \
+  GROK_HOME="$demo_home/.grok" KIMI_CODE_HOME="$demo_home/.kimi-code" \
   AGENT_MONITOR_BIND=127.0.0.1 ./agent-monitor start
 ./agent-monitor status
 ```
@@ -162,7 +166,7 @@ agent_monitor/contracts/                共享用量、额度类型与快照常�
 agent_monitor/ingestion/                数据加载、归档合并与项目身份恢复
 agent_monitor/views/                    概览、会话与网络查询及其缓存
 runtime_rebuild.py / token_cost.py       外部 Python 恢复入口与跨项目计费契约
-parsers/                                Claude/Codex 日志与账号数据源读取器
+parsers/                                客户端日志与账号数据源读取器
 web/                                    仪表盘页面模块、导航、共享组件和样式
 proxy_runtime/                          系统代理解析辅助程序
 ip_check/                               网络诊断与归因

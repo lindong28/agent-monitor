@@ -10,9 +10,13 @@ ACCOUNT_ACTIONS = frozenset(('egress-preview', 'network-status', 'add', 'batch-s
                             'refresh', 'refresh-all', 'refresh-selected', 'refresh-retry',
                             'set-disabled', 'attribute-account-pause', 'login', 'resume', 'cancel',
                             'forget-login', 'clear-quota-hold', 'release-rate-limit', 'review-shared-pause', 'commit-recovery', 'confirm-browser-callback'))
-POST_PATHS = frozenset('/api/codex-accounts/' + name for name in ACCOUNT_ACTIONS) | {
+CLIENT_POSTS = frozenset('/api/client-accounts/' + name for name in (
+    'set-model', 'close-batch', 'batch-history',
+    'add', 'set-disabled', 'release', 'automatic-off', 'cancel', 'egress-preview', 'start', 'challenge'))
+POST_PATHS = frozenset('/api/codex-accounts/' + name for name in ACCOUNT_ACTIONS) | CLIENT_POSTS | {
     '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-settings', '/api/refresh'}
-GET_PATHS = frozenset(('/api/codex-accounts', '/api/codex-accounts/receipts',
+GET_PATHS = frozenset(('/api/client-accounts', '/api/client-accounts/receipts',
+                       '/api/codex-accounts', '/api/codex-accounts/receipts',
                        '/api/codex-accounts/observed', '/api/quota-recovery',
                        '/api/quota-recovery/incident', '/api/quota-settings'))
 HOP_HEADER = 'X-Agent-Monitor-Action-Hop'

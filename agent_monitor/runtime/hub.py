@@ -277,6 +277,9 @@ def collect():
             request = _pending_quota_request()
             if quota_due_now or request is not None:
                 query(request)
+            if request is None and (ROOT / "state/client-accounts").is_dir():
+                from agent_monitor.accounts.client_accounts import refresh_scheduled
+                refresh_scheduled(ROOT)
             while not stopping.wait(QUOTA_POLL_INTERVAL):
                 request = _pending_quota_request()
                 if request is not None:

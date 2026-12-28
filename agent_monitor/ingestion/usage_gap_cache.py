@@ -15,11 +15,14 @@ _RESPONSE_COUNTER_FINGERPRINT = "4b98f5ae7c0a695c2172f81cde2d6c31e794cb887932a92
 _PROJECTION_FINGERPRINT = "c12dfdc5927ea686fb85dbb4b7d9b1f047d1bf1a78c74f7ff627cfd1815235b0"
 # Cached source identity evidence affects only attribution, not raw parsing.
 _IDENTITY_EVIDENCE_FINGERPRINT = "3cb2f9dbb8f0b56f843dd0171f097a0fa44dc5d618bbe16e96ad4f3a006a490c"
+# The native-reader split leaves the two existing raw parser paths unchanged.
+# Native signatures use the unmapped digest plus their own source bytes.
+_NATIVE_READER_SPLIT = "cc036ef56f50b293ca6bf47ca6f0f77c3fd3b96f7085b592fbfa385a935a5e0b"
 
 
 def compatible_fingerprint(fingerprint):
     if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT,
-                       _IDENTITY_EVIDENCE_FINGERPRINT):
+                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT):
         return _PREVIOUS_FINGERPRINT
     return fingerprint
 

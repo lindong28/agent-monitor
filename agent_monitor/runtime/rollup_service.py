@@ -88,10 +88,14 @@ def definition(command, interval):
     if interval < 1 or not command:
         raise ValueError("rollup schedule: command must be nonempty and interval must be positive seconds.")
     log = str(ROOT / "state/rollup-daemon.log")
+    env = {"PYTHONPATH": str(ROOT)}
+    if command == "rollup":
+        # Distinguish our timer from a user's local-only rollup command.
+        env["AGENT_MONITOR_STANDALONE_TIMER"] = "1"
     return {"Label": LABEL, "ProgramArguments": [str(ROOT / "agent-monitor"), command],
             "RunAtLoad": True, "StartInterval": interval, "WorkingDirectory": str(ROOT),
             "StandardOutPath": log, "StandardErrorPath": log,
-            "EnvironmentVariables": {"PYTHONPATH": str(ROOT)}}
+            "EnvironmentVariables": env}
 
 
 def require_success(result, action, remaining):

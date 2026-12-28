@@ -20,6 +20,16 @@ During statistics sync, a Hub can supply its unexpired public LiteLLM catalog to
 
 For nominal pricing, [pricing_fetcher.py](../../agent_monitor/accounting/pricing_fetcher.py) checks supported service-context values before applying rates. Its Claude Code path explicitly admits `inference_geo=not_available`; that sentinel does not name a region or authorize arbitrary future values. Unsupported context remains unpriced with `unsupported_service_context` provenance. Recorded costs follow the separate recorded-cost validation path.
 
+## Native client observations
+
+| Source | Count once | Retain as unknown or incomplete |
+| --- | --- | --- |
+| Grok | Read per-model values in `usage.json` for each original turn. Remove cached reads and writes from inclusive input before adding them as separate buckets. Use valid recorded USD ticks. Resolve inherited turns through explicit fork boundaries in the session summaries. | A missing ancestor or fork boundary cannot establish a second charge. A missing or invalid price does not erase measured tokens. |
+| Kimi Code | Count identified `step.end` usage in each agent's `wire.jsonl`. The step identity survives imports. Keep parent and child sessions identifiable. | Ignore the duplicate turn summary. A summary alone cannot establish unique steps. Keep reported prompt usage with a missing cache breakdown marked incomplete. |
+| Antigravity CLI | Use explicit planner response counters in text transcripts, keyed by conversation, step and time. Keep cache reads separate. Use the conversation summary database for session discovery. | A listing or binary conversation alone supplies no token count. Partial transcripts do not establish complete usage. |
+
+Retain the client and machine dimensions. Suppress disputed account attribution without inventing a new usage event. Missing prices, recorded monetary cost, token totals and remaining subscription quota are distinct. A test turn with a persisted usage record uses the ordinary parser. Its action receipt must never add a second charge.
+
 ## Account attribution and quota plans
 
 [parsers/accounts.py](../../parsers/accounts.py) reads current local account metadata. In the default-home passive path, [quota_service.rate_limits](../../agent_monitor/quota/quota_service.py) pairs that metadata with a stored quota observation. The stamp does not prove which account produced an older observation after a sign-in change. Managed Codex homes instead supply their registry profile identity through `managed_codex_rate_limits`; their credential plan is read locally only when both the selected account ID and email match that registry identity. Missing or mismatched credential metadata remains unknown. A current row with neither raw plan source is marked `plan_verification=unverified` and the Web view shows **套餐未核实**. Cross-account session-link exclusions remain a separate safeguard described in [architecture](../public-architecture.md#usage-path). These quota identities must not be treated as retrospective usage or billing attribution.

@@ -10,6 +10,7 @@ import time
 import uuid
 
 from agent_monitor.network import account_egress, network_policy
+from agent_monitor.network.client_network import NetworkError, validated_origins
 
 # Evidence is reusable only on the same helper and generation. No credentials or
 # durable files: each target is observed at most once a minute in this process.
@@ -113,7 +114,12 @@ def _safe_targets(targets):
 
 
 class Batch:
-    def __init__(self):
+    def __init__(self, *, origins=None, representative_origins=None):
+        # The configuration owner must establish the representative mapping's
+        # same-rule/same-egress premise. Proxy-key equality alone cannot do so.
+        # Never derive this opt-in from existing Codex probe success.
+        self.origins = origins
+        self.representative_origins = dict(representative_origins) if isinstance(representative_origins, dict) else None
         self.lock = threading.Lock()
         self.env = None
         self.checked_at = None
@@ -131,15 +137,34 @@ class Batch:
                 raise self.skipped
             if self.env is None:
                 try:
+                    if self.origins is not None:
+                        try:
+                            self.origins = validated_origins(self.origins)
+                        except NetworkError:
+                            raise Skipped("unknown") from None
+                        representatives = self.representative_origins
+                        if (not representatives or set(representatives) != set(self.origins)
+                                or any(not isinstance(value, str) or value not in {"https://" + host for host in account_egress.TARGETS}
+                                       for value in representatives.values())):
+                            raise Skipped("unknown")
                     route = network_policy.endpoint()
                     generation, origins, targets, reason = _evidence(route)
                     self.targets = _safe_targets(targets)
                     if reason:
                         guard_reason = "automatic_route_changed" if reason == "route_changed" else None
                         raise Skipped(reason, self.targets, guard_reason=guard_reason)
+                    if self.origins is not None:
+                        resolved = network_policy.resolve_origins(route, self.origins)
+                        if resolved["generation"] != generation:
+                            raise Skipped("route_changed", self.targets)
+                        for origin, representative in self.representative_origins.items():
+                            key = origins.get(representative)
+                            if not key or key == "DIRECT" or resolved["routes"][origin] != key:
+                                raise Skipped("unknown", self.targets)
+                        origins = resolved["routes"]
                     scope = "auto-" + uuid.uuid4().hex
                     self.route = route
-                    self.renewal_available = len(origins) == len(account_egress.TARGETS)
+                    self.renewal_available = self.origins is None and len(origins) == len(account_egress.TARGETS)
                     target = next((row for row in targets if row.get("host") == "chatgpt.com"), {})
                     proxy = origins.get("https://chatgpt.com")
                     if proxy and target.get("ip") and target.get("country_code") and not target.get("error"):
@@ -147,8 +172,10 @@ class Batch:
                             [proxy, target["ip"], target["country_code"]]).encode()).hexdigest()
                         self.quota_egress = (proxy, digest)
                         self.quota_generation = generation
+                    options = {"strict_origins": True} if self.origins is not None else {}
                     network_policy.admit_automatic(route, scope, generation, sorted(set(origins.values())), 120,
-                                                   origins=origins if self.renewal_available else None)
+                                                   origins=origins if self.renewal_available or self.origins is not None else None,
+                                                   **options)
                     with network_policy.using_route(route):
                         self.env = network_policy.child_environment(os.environ, scope=scope)
                     self.checked_at = datetime.now(timezone.utc).isoformat()

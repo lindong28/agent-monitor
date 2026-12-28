@@ -1,0 +1,426 @@
+"""Owner-side account actions for native clients. Web and scheduled reads share receipts."""
+
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import copy
+import hmac
+import logging
+import re
+import secrets
+import threading
+
+from agent_monitor import client_registry as registry
+from agent_monitor.accounts import client_policy as policy
+from agent_monitor.accounts.client_runtime import AutomaticRoute, Runtime
+from agent_monitor.accounts.client_store import Store, new_profile, operation, record_item
+from agent_monitor.accounts.codex_accounts import ActionError, START_INTERVAL_SECONDS, now
+from agent_monitor.network import account_egress, automatic_egress, client_network
+
+logger = logging.getLogger(__name__)
+
+
+def _find(state, pid):
+    if not isinstance(pid, str) or pid not in state["profiles"]:
+        raise ActionError("账号记录已变化，请先更新。", 409)
+    return state["profiles"][pid]
+
+
+def _batch_view(state, action, reasons):
+    batch = state["batches"].get(action)
+    if not batch:
+        return None
+    result = copy.deepcopy(batch)
+    if batch["remaining"] and not state.get("active"):
+        result["close_token"] = policy.digest(batch)
+    result["eligible"] = [pid for pid in batch["remaining"] if pid in reasons and action not in reasons[pid]]
+    return result
+
+
+def _model(value):
+    if isinstance(value, str) and (not value or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._/-]{0,95}", value)):
+        return value
+    raise ActionError("模型名称无效。")
+
+
+class Manager:
+    def __init__(self, root=None, *, runtime=Runtime, spacing=START_INTERVAL_SECONDS):
+        self._root, self.runtime, self.spacing = root, runtime, spacing
+        self._guard = threading.Lock()
+        self._jobs = {}
+
+    @property
+    def root(self):
+        return self._root or registry.root_path()
+
+    def _view_provider(self, client, owner, receipts):
+        store = Store(self.root, client, owner)
+        runtime = self.runtime(store)
+        state = store.snapshot()
+        rows, reasons = [], {}
+        for p in state["profiles"].values():
+            row = copy.deepcopy(p)
+            if not receipts and not p["managed"]:
+                current = runtime.discover(p)
+                if current:
+                    try:
+                        policy.bind(row, current, state["profiles"])
+                    except ActionError:
+                        row["conflict"] = True
+            if p["managed"] and p.get("bound") and not p["conflict"] and not p["disabled"]:
+                row["launch"] = "agent-monitor client " + client.id + " " + p["id"]
+            elif not p["managed"]:
+                row["launch"] = client.id
+            reasons[p["id"]] = row["unavailable"] = policy.restrictions(state, row, runtime)
+            if "launch" in row["unavailable"]:
+                row.pop("launch", None)
+            if not row["bound"]:
+                row["identity"] = None
+            rows.append(row)
+        return {"id": client.id, "label": client.label, "installed": runtime.installed,
+                "registration_notice": getattr(getattr(runtime, "adapter", None), "REGISTRATION_NOTICE", None),
+                "accounts": rows, "batches": {a: _batch_view(state, a, reasons) for a in ("send", "quota")},
+                "pause": state["pause"], "busy": bool(state.get("active"))}
+
+    def view(self, owner, *, receipts=False):
+        providers = []
+        for client in registry.CLIENTS.values():
+            try:
+                providers.append(self._view_provider(client, owner, receipts))
+            except (ActionError, OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                logger.warning("Profile inventory unavailable: agent=%s type=%s", client.id, type(exc).__name__)
+                providers.append({"id": client.id, "label": client.label, "installed": False, "busy": False,
+                                  "accounts": [], "batches": {}, "pause": None,
+                                  "notice": "原机账号记录暂不可用，先核对来源和身份，不要重复登记。"})
+        return {"management_machine": owner, "providers": providers, "observed": []}
+
+    def action(self, endpoint, data, owner, *, local_origin=None):
+        if endpoint == "challenge":
+            return self._challenge(data)
+        if endpoint == "network-status" and local_origin:
+            route = client_network.hub.local_browser_route(data.get("connection"), local_origin)
+            return {"connected": True, "label": route.label}
+        aid = data.get("agent_id")
+        if not isinstance(aid, str) or aid not in registry.CLIENTS:
+            raise ActionError("请选择已支持的客户端。")
+        store = Store(self.root, registry.CLIENTS[aid], owner)
+        if endpoint == "batch-history":
+            return {"batch": store.past_batch(data.get("batch_id"))}
+        if endpoint == "cancel":
+            with self._guard:
+                job = self._jobs.get(aid)
+                if (not job or not registry.valid_id(data.get("operation_id"))
+                        or data["operation_id"] not in job["ids"]):
+                    raise ActionError("操作已变化，请先更新原账号记录。", 409)
+                job["cancel"].set()
+            return {}
+        if endpoint in ("egress-preview", "start"):
+            return self._admit(store, endpoint, data, local_origin)
+        with store.edit() as state:
+            pid = data.get("profile_id")
+            if endpoint == "add":
+                name, model = data.get("name"), data.get("model", "")
+                if not policy.printable(name, 64) or name.strip() != name:
+                    raise ActionError("请为账号填写 1 到 64 个可见字符的名称。")
+                if any(p["name"].casefold() == name.casefold() for p in state["profiles"].values()):
+                    raise ActionError("这个名称已登记，请更新原账号。", 409)
+                model = _model(model)
+                region = data.get("region")
+                if region not in (("mainland-cn", "global") if aid == "kimi" else (None,)):
+                    raise ActionError("请选择对应的账号地区。")
+                pid = secrets.token_hex(16)
+                state["profiles"][pid] = new_profile(pid, name, model, region)
+                return {"profile_id": pid}
+            if endpoint == "set-model":
+                p = _find(state, pid)
+                if not p["managed"] or data.get("expected") != p["model"]:
+                    raise ActionError("原测试模型已变化，请先更新账号。", 409)
+                p["model"] = _model(data.get("model"))
+            elif endpoint == "close-batch":
+                action = data.get("action")
+                batch = state["batches"].get(action) if action in ("quota", "send") else None
+                if (not batch or not batch["remaining"] or data.get("batch_id") != batch["id"]
+                        or data.get("expected") != policy.digest(batch)):
+                    raise ActionError("原批次已变化，请先核对最新回执。", 409)
+                # End the pending work without replacing any per-account outcome.
+                stamp = now()
+                batch.update(closed_at=stamp, updated_at=stamp, remaining=[])
+            elif endpoint == "release":
+                obj = state if pid is None else _find(state, pid)
+                key = "pause" if pid is None else "hold"
+                if not obj[key] or obj[key]["id"] != data.get("pause_id"):
+                    raise ActionError("暂停事件已变化，请重新核对限制。", 409)
+                store.archive(dict(obj[key], released_at=now()))
+                obj[key] = None
+            elif endpoint in ("set-disabled", "automatic-off"):
+                p = _find(state, pid)
+                if endpoint == "set-disabled":
+                    if type(data.get("disabled")) is not bool:
+                        raise ActionError("请明确选择启用或停用。")
+                    p["disabled"] = data["disabled"]
+                if endpoint == "automatic-off" or p["disabled"]:
+                    p.update(automatic=False)
+                    p.pop("enrollment", None)
+            else:
+                raise ActionError("不支持该操作。", 404)
+        return {}
+
+    def _selection(self, store, state, data, runtime):
+        action, ids, batch = data.get("action"), data.get("profile_ids"), data.get("batch", False)
+        resume = data.get("resume_id")
+        if (action not in ("login", "send", "quota", "auto") or type(batch) is not bool
+                or not isinstance(ids, list) or not 1 <= len(ids) <= 200
+                or not all(isinstance(k, str) for k in ids) or len(ids) != len(set(ids))
+                or (not batch and len(ids) != 1) or (batch and action not in ("send", "quota"))
+                or (resume is not None and (not batch or not registry.valid_id(resume)))):
+            raise ActionError("账号选择或操作类型无效。")
+        if state.get("active"):
+            raise ActionError("当前客户端还有操作在执行，先查看进度。", 409)
+        old = state["batches"].get(action)
+        if resume:
+            if not old or old["id"] != resume:
+                raise ActionError("原批次已变化，请更新后再继续。", 409)
+            allowed = [k for k in old["remaining"] if action not in policy.restrictions(
+                state, _find(state, k), runtime)]
+            if ids != allowed:
+                raise ActionError("只能按原顺序继续当前可操作且确定未发的账号，请先更新。", 409)
+        elif old and old["remaining"] and (batch or (action == "send" and ids[0] in old["remaining"])):
+            raise ActionError("原批次仍有未完成成员，请先从原批次继续或结束余下操作。", 409)
+        profiles = [_find(state, pid) for pid in ids]
+        origins = []
+        for p in profiles:
+            if not p["managed"]:
+                current = runtime.discover(p)
+                if current:
+                    policy.bind(p, current, state["profiles"])
+            problem = policy.restrictions(state, p, runtime).get(action)
+            if problem:
+                raise ActionError(problem, 409)
+            origins.extend(runtime.origins(action, p))
+        origins = client_network.validated_origins(tuple(dict.fromkeys(origins)))
+        binding = policy.digest([store.owner, store.client.id, state["revision"], action, batch, resume,
+                                 origins, [(p["id"], p["identity"], p["model"], p["region"]) for p in profiles],
+                                 runtime.selection(action, profiles)])
+        return profiles, origins, binding
+
+    def _admit(self, store, endpoint, data, local_origin):
+        runtime = self.runtime(store)
+        route = (client_network.hub.local_browser_route(data.get("connection"), local_origin)
+                 if local_origin else client_network.hub.browser_route(data.get("connection")))
+        action = data.get("action")
+        if endpoint == "egress-preview":
+            state = store.snapshot()
+            profiles, origins, binding = self._selection(store, state, data, runtime)
+            preview = account_egress.preview(route, origins=origins)
+            token = route.issue([binding], state["revision"], "client-" + action, preview=preview)
+            return {**preview, "confirmation": token, "origins": list(origins), "management_machine": store.owner,
+                    "profile_names": [p["name"] for p in profiles], "approval_action": action}
+        lease = ExitStack()
+        try:
+            lease.enter_context(store.acquire())
+            state = store.recover()
+            profiles, origins, binding = self._selection(store, state, data, runtime)
+            confirmed = route.consume(data.get("confirmation"), [binding], state["revision"], "client-" + action)
+            confirmed.check_before_start()
+            if action == "auto":
+                p = profiles[0]
+                p.update(automatic=True, enrollment=runtime.selection("auto", profiles))
+                store.save(state)
+                return {}
+            for p in profiles:
+                lease.enter_context(store.profile_lock(p["id"]))
+                store.create_home(p)
+            items = store.queue(state, action, profiles, batch=data.get("batch"), resume=data.get("resume_id"),
+                                connection=confirmed.label)
+            return self._spawn(lease, store, state, runtime, items, confirmed)
+        finally:
+            lease.close()
+
+    def _spawn(self, lease, store, state, runtime, items, route):
+        aid = store.client.id
+        job = {"cancel": threading.Event(), "ids": {i["operation"]["id"] for i in items},
+               "token": None, "challenge": None}
+        result = {"operation_id": items[0]["operation"]["id"]}
+        if state["active"]["action"] == "login":
+            job["token"] = result["challenge_token"] = secrets.token_urlsafe(32)
+        held = lease.pop_all()
+        try:
+            thread = threading.Thread(target=self._execute, name="client-" + aid, daemon=True,
+                                      args=(job, held, store, state, runtime, items, route))
+            job["thread"] = thread
+            with self._guard:
+                self._jobs[aid] = job
+                thread.start()
+        except BaseException:
+            held.close()
+            with self._guard:
+                if self._jobs.get(aid) is job:
+                    del self._jobs[aid]
+            raise
+        return result
+
+    def _challenge(self, data):
+        token = data.get("challenge_token")
+        with self._guard:
+            for job in self._jobs.values():
+                if (job.get("token") and isinstance(token, str) and token.isascii()
+                        and hmac.compare_digest(job["token"], token)
+                        and registry.valid_id(data.get("operation_id")) and data["operation_id"] in job["ids"]
+                        and not job["cancel"].is_set()):
+                    return ({"pending": True, "challenge": job["challenge"]} if job["challenge"]
+                            else {"pending": True})
+        return {"pending": False}
+
+    def _execute(self, job, lease, store, state, runtime, items, route):
+        aid = store.client.id
+        try:
+            self._run(job, store, state, runtime, items, route)
+        except Exception as exc:
+            # Leave the durable phase in place. Recovery under the next
+            # exclusive lease distinguishes possible dispatch from pending work.
+            logger.error("Client receipt interrupted: agent=%s type=%s", aid, type(exc).__name__)
+        finally:
+            with self._guard:
+                if self._jobs.get(aid) is job:
+                    del self._jobs[aid]
+            lease.close()
+
+    def _run(self, job, store, state, runtime, items, route):
+        def challenge(value):
+            with self._guard:
+                job["challenge"] = value
+
+        stop = None
+        for index, item in enumerate(items):
+            op, pid = item["operation"], item["profile_id"]
+            p = state["profiles"][pid]
+            if not stop and index and self.spacing:
+                job["cancel"].wait(self.spacing)
+            if job["cancel"].is_set():
+                stop = "已停止剩余操作，未派发。"
+            if stop:
+                op.update(status="not_sent", reason=stop, updated_at=now())
+            else:
+                outcome = self._perform(store, state, runtime, p, op, route, job["cancel"], challenge)
+                if outcome == "shared" or op["status"] in {"unknown", "cancelled"}:
+                    stop = "前一个账号的操作需要核实，本次未派发。"
+            record_item(state, pid, op)
+            store.save(state)
+        state["active"] = None
+        store.save(state)
+
+    def _perform(self, store, state, runtime, p, op, route, cancelled, challenge):
+        def dispatched(phase="dispatch"):
+            if cancelled.is_set():
+                raise InterruptedError()
+            op.update(status="running", phase=phase, updated_at=now())
+            record_item(state, p["id"], op)
+            store.save(state)
+
+        try:
+            problem = policy.restrictions(state, p, runtime).get(op["action"])
+            if problem:
+                result = {"status": "not_sent", "reason": problem, "scope": "account"}
+            else:
+                route.check_before_start()
+                result = runtime.run(op["action"], p, op["id"], route, cancelled, challenge, dispatched)
+        except automatic_egress.Skipped:
+            result = {"status": "not_sent", "scope": "none",
+                      "reason": "自动读取未能核实原机出口，已跳过。下个周期按原授权重新检查。"}
+        except Exception as exc:
+            sent = op["status"] == "running" and op.get("phase") == "dispatch"
+            op["failure_type"] = type(exc).__name__
+            result = {"status": "unknown" if sent else "not_sent", "scope": "shared",
+                      "reason": ("原机操作中断，结果待核实。请勿重复提交。" if sent else
+                                 "派发前未能完成身份、权限或网络核验，未提交本次操作。")}
+        scope = policy.finish(state, p, op, result, store.client.label)
+        if op["action"] == "send" and op["status"] == "completed":
+            # Settle the individual receipt independently of publishing the
+            # batch index and any later quota request. This never replays a send.
+            op["agent_id"] = store.client.id
+            store.archive(op)
+        if op["action"] == "send" and op["status"] == "completed" and runtime.reread(p):
+            # Persist the send before even starting the separate quota operation.
+            record_item(state, p["id"], op)
+            store.save(state)
+            if cancelled.is_set():
+                op["followup"] = "已发送，未补查配额。可单独刷新。"
+                return scope
+            query = operation("quota")
+            query.update(profile_id=p["id"], follows=op["id"], owner=store.owner, identity=p["identity"])
+            state["active"]["items"].append({"profile_id": p["id"], "operation": query})
+            old = p["last"].get("quota")
+            if old and old["status"] not in {"completed", "pending"}:
+                store.archive(old)
+            scope = self._perform(store, state, runtime, p, query, route, cancelled, challenge)
+            record_item(state, p["id"], query)
+            op["followup"] = "已补查配额。" if query["status"] == "completed" else "已发送，配额未更新。只需单独刷新。"
+        return scope
+
+    def scheduled(self, owner, interval, *, route_factory=AutomaticRoute):
+        """One scheduled collection, never a Web read, login, continuation or send.
+
+        Prefer the least recently attempted eligible account. One time-limited
+        client operation per collection keeps a large enrollment from occupying
+        the entire existing collector. Ineligible/busy members do not consume it.
+        """
+        for client in registry.CLIENTS.values():
+            store = Store(self.root, client, owner)
+            try:
+                if not (store.folder / "accounts.json").is_file():
+                    continue
+                if not any(p.get("automatic") for p in store.read()["profiles"].values()):
+                    continue
+                with store.acquire():
+                    state = store.recover()
+                    runtime = self.runtime(store)
+                    due = []
+                    for p in state["profiles"].values():
+                        if not p["automatic"] or not p["managed"] or not p["bound"]:
+                            continue
+                        if policy.restrictions(state, p, runtime).get("auto"):
+                            continue
+                        if runtime.selection("auto", [p]) != p.get("enrollment"):
+                            p.update(automatic=False)
+                            p["automatic_notice"] = "原授权的客户端、身份或出口关系已变化，请重新确认。"
+                            store.save(state)
+                            continue
+                        last = p["last"].get("quota", {}).get("updated_at")
+                        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() if last else float("inf")
+                        if age >= interval:
+                            due.append((-age, p["id"], p))
+                    for _, pid, p in sorted(due):
+                        try:
+                            handle = store.profile_lock(pid)
+                        except ActionError:
+                            continue
+                        with handle:
+                            if not runtime.home(p).is_dir():
+                                continue
+                            route = route_factory(runtime, p)
+                            items = store.queue(state, "quota", [p], batch=False, resume=None,
+                                                automatic=True, connection=route.label)
+                            self._run({"cancel": threading.Event()}, store, state, runtime, items, route)
+                            break
+            except (OSError, ActionError, TypeError, KeyError, ValueError, RuntimeError) as exc:
+                logger.warning("Scheduled quota skipped: agent=%s type=%s", client.id, type(exc).__name__)
+
+    def close(self):
+        with self._guard:
+            jobs = list(self._jobs.values())
+            for job in jobs:
+                job["cancel"].set()
+        for job in jobs:
+            job["thread"].join(timeout=5)
+
+
+manager = Manager()
+
+
+def refresh_scheduled(root):
+    # Don't open client homes or even resolve executables on installations
+    # without managed profiles. The owning machine's existing scheduler calls us.
+    base = root / "state/client-accounts"
+    if not base.is_dir():
+        return
+    from agent_monitor import hub_config
+    Manager(base).scheduled(hub_config.local_machine() or "self", hub_config.quota_interval())

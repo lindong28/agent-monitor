@@ -3,7 +3,7 @@
   if (typeof module === "object" && module.exports) module.exports = factory;
   else (root.AgentMonitorModules ||= {}).sessions = factory;
 })(typeof window === "undefined" ? globalThis : window, function createSessions(dependencies) {
-  const { platform, qs, qsa, params, getRange, setParam, copyText, api, bindShell, moneyPrecise, integer, codexSessionAccountLabel, collectionUrl, renderSyncStatus, waitForSyncTerminal, refreshStatistics, formatDate, dayKey, timeOfDay, escapeHtml, pageScope, watchPageData, replaceCurrentUrl } = dependencies;
+  const { platform, qs, qsa, params, getRange, setParam, copyText, api, bindShell, moneyPrecise, integer, agentLabel = value => value, accountLabel = value => value, codexSessionAccountLabel, collectionUrl, renderSyncStatus, waitForSyncTerminal, refreshStatistics, formatDate, dayKey, timeOfDay, escapeHtml, pageScope, watchPageData, replaceCurrentUrl } = dependencies;
   const { window, document } = platform;
   // Project identifiers share a long host-and-owner prefix, so truncating from
   // the left kept "hub.com/" and dropped the part that tells them apart. Keep
@@ -26,13 +26,14 @@
     page: 0,
     status: "loading",
     search: "",
-    filters: { agent: "", project: "", model: "", machine: "", cost_status: "" },
+    filters: { agent: "", project: "", model: "", machine: "", account: "", cost_status: "" },
   };
   let sessionsGeneration = 0;
   const SESSION_FILTERS = [
     { key: "machine", select: "#filter-machine", field: "machine" },
     { key: "agent", select: "#filter-agent", field: "agent_id" },
     { key: "project", select: "#filter-project", field: "project" },
+    { key: "account", select: "#filter-account", field: "account_key" },
     { key: "model", select: "#filter-model", field: "model" },
     { key: "cost_status", select: "#filter-cost-status", values: ["unknown"] },
   ];
@@ -255,7 +256,7 @@
   }
 
   function isValidSessionsPayload(data) {
-    const textFields = ["session_id", "agent_id", "project", "model", "started_at"];
+    const textFields = ["session_id", "agent_id", "project"];
     const numberFields = ["tokens", "usage_events"];
     return (
       Array.isArray(data) &&
@@ -265,7 +266,9 @@
           typeof row === "object" &&
           !Array.isArray(row) &&
           textFields.every((field) => typeof row[field] === "string" && row[field]) &&
-          numberFields.every((field) => Number.isFinite(row[field])) &&
+          (row.usage_available === false
+            ? row.tokens === null && row.usage_events === null && row.cost_usd === null && row.model === null && (row.started_at === null || typeof row.started_at === "string")
+            : numberFields.every((field) => Number.isFinite(row[field])) && typeof row.model === "string" && row.model && typeof row.started_at === "string" && row.started_at) &&
           (row.cost_usd === null || Number.isFinite(row.cost_usd)) &&
           typeof row.estimated === "boolean"
       )
@@ -296,7 +299,7 @@
   // happens, those entries keep their full path.
   function optionLabels(key, values) {
     if (key !== "project") {
-      return values.slice();
+      return values.map(value => key === "agent" ? agentLabel(value) : key === "account" ? accountLabel(value) : value);
     }
     const short = values.map((value) => projectLabel(value));
     const seen = short.reduce((counts, label) => {
@@ -319,12 +322,13 @@
     const groups = new Map();
     rows.forEach(row => {
       const day = (row.ended_at && dayKey(row.ended_at)) || "日期未知";
-      if (!groups.has(day)) groups.set(day, { day, rows: [], tokens: 0, cost: null, partial: false });
+      if (!groups.has(day)) groups.set(day, { day, rows: [], tokens: null, cost: null, partial: false, missingUsage: false });
       const group = groups.get(day);
       group.rows.push(row);
-      group.tokens += row.tokens;
+      if (Number.isFinite(row.tokens)) group.tokens = (group.tokens ?? 0) + row.tokens;
+      if (row.usage_available === false) group.missingUsage = true;
       if (Number.isFinite(row.cost_usd)) group.cost = (group.cost ?? 0) + row.cost_usd;
-      if (row.cost_usd == null || row.unpriced_records > 0) group.partial = true;
+      if (row.usage_available !== false && (row.cost_usd == null || row.unpriced_records > 0)) group.partial = true;
     });
     return [...groups.values()];
   }
@@ -389,15 +393,15 @@
       detailParams.set("session_machine", row.machine || "");
       detailParams.set("session_agent", row.agent_id);
       const sourceValues = [
-        source.showAgent && `<span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(row.agent_id)}</span>`,
+        source.showAgent && `<span class="pill agent-${escapeHtml(row.agent_id)}">${escapeHtml(["codex", "claude-code"].includes(row.agent_id) ? row.agent_id : agentLabel(row.agent_id))}</span>`,
         source.showMachine && `<small>${escapeHtml(row.machine || "本机")}</small>`,
       ].filter(Boolean);
       tr.innerHTML = `
         ${source.label ? `<td data-label="${source.label}">${sourceValues.join("<br>")}</td>` : ""}
-        <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(title)}</a>${row.title && !projectInFilter ? `<small>${escapeHtml(project)}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${row.agent_id === "codex" ? `<small>${escapeHtml(codexSessionAccountLabel(row.account))}</small>` : ""}</td>
-        <td data-label="最近用量" class="nowrap"${showTimeOnly ? ` title="${escapeHtml(formatDate(row.ended_at))}"` : ""}>${escapeHtml(showTimeOnly ? timeOfDay(row.ended_at) : formatDate(row.ended_at))}</td>
-        <td data-label="估算成本" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
-        <td data-label="token" class="numeric">${integer(row.tokens)}</td>
+        <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(title)}</a>${row.title && !projectInFilter ? `<small>${escapeHtml(project)}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${`<small>${escapeHtml(sessionAccountLabel(row))}</small>`}${row.usage_available === false ? "<small>当前范围未提供用量</small>" : ""}</td>
+        <td data-label="${row.usage_available === false ? "创建时间" : "最近用量"}" class="nowrap"${showTimeOnly && row.ended_at ? ` title="${escapeHtml(formatDate(row.ended_at))}"` : ""}>${row.usage_available === false ? "创建：" : ""}${row.ended_at ? escapeHtml(showTimeOnly ? timeOfDay(row.ended_at) : formatDate(row.ended_at)) : "时间未知"}</td>
+        <td data-label="记录费用" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
+        <td data-label="token" class="numeric">${row.tokens == null ? "未知" : integer(row.tokens)}</td>
       `;
       tr.addEventListener("click", (event) => {
         if (!event.target.closest("a, button") && !window.getSelection()?.toString()) tr.querySelector("a").click();
@@ -420,7 +424,7 @@
         toggle.type = "button";
         toggle.className = "session-day-toggle quota-toggle";
         toggle.setAttribute("aria-expanded", String(expanded));
-        toggle.innerHTML = `<span>${escapeHtml(group.day)}</span><span>${integer(group.rows.length)} 个会话</span><span class="session-day-total">${sessionEntryCost(group.cost)}${group.partial && group.cost !== null ? ' · 部分未计价' : ''} · ${integer(group.tokens)} tokens</span>`;
+        toggle.innerHTML = `<span>${escapeHtml(group.day)}</span><span>${integer(group.rows.length)} 个会话</span><span class="session-day-total">${sessionEntryCost(group.cost)}${group.partial && group.cost !== null ? ' · 部分未计价' : ''} · ${group.tokens == null ? "用量未知" : integer(group.tokens) + " tokens"}${group.missingUsage && group.tokens != null ? " · 部分会话用量未知" : ""}</span>`;
         toggle.addEventListener("click", () => {
           sessionsView.expandedDays.set(group.day, !expanded);
           renderSessions();
@@ -606,9 +610,21 @@
     return moneyPrecise(value);
   }
 
+  function sessionAccountLabel(meta) {
+    if (meta.agent_id === "codex") return codexSessionAccountLabel(meta.account);
+    const account = meta.account;
+    if (!account) return "账号归属未知";
+    return "账号：" + [...new Set([account.name, account.account_id, account.email].filter(Boolean))].join(" · ");
+  }
+
   function renderSessionDetail(entries, content, readingState = {expanded: new Set(), technical: new Set(), metadata: false}, meta = {}) {
+    if (meta.session_id || entries.length) {
+      qs("#session-project").textContent = meta.title || projectLabel(meta.project) || "会话目录未记录";
+      qs("#session-account").textContent = sessionAccountLabel(meta);
+    }
     if (!entries.length) {
-      content.innerHTML = '<div class="panel empty-state">此范围内没有留存用量。可切换全部留存记录，或返回列表调整筛选。</div>';
+      if (meta.session_id) qs("#session-times").textContent = meta.created_at ? "创建时间：" + formatDate(meta.created_at) : "创建时间未知";
+      content.innerHTML = `<div class="panel empty-state">此范围内没有留存用量，费用与 Token 均未知。可切换全部留存记录，或返回列表调整筛选。${meta.session_id ? `<p>${escapeHtml(agentLabel(meta.agent_id))} · ${escapeHtml(meta.project || "会话目录未记录")}</p>` : ""}</div>`;
       return;
     }
     const executionIds = readingState.executionIds || (readingState.executionIds = new Set());
@@ -625,20 +641,21 @@
     const field = (name, value) => `<div><dt>${name}</dt><dd>${escapeHtml(value || "—")}</dd></div>`;
     const costBasis = entry => entry.cost_usd == null ? "金额未知" :
       ({recorded: "日志记录金额", nominal: "按配置价格估算"}[entry.cost_provenance?.basis] || "金额依据未知");
-    const qualityText = entry => entry.agent_id !== "claude-code" ? "此质量分类不适用于 Codex" :
+    const qualityText = entry => entry.agent_id === "codex" ? "此质量分类不适用于 Codex" :
+      entry.agent_id !== "claude-code" ? ({observed: "已记录用量，未核对账单", incomplete: "用量记录不完整", unknown: "用量记录完整性未知"}[entry.usage_quality] || "用量记录完整性未知") :
       ({observed: "有结束标记，最终用量仍未确认", incomplete: "不完整：只计已记录 token", unknown: "用量记录完整性未知"}[entry.usage_quality] || "用量记录完整性未知");
     const costReason = reason => ({usage_incomplete: "用量记录不完整", unknown_model: "模型价格未知",
       missing_rates: "缺少适用费率", unsupported_service_context: "服务模式无法定价",
       conflicting_service_context: "服务模式记录冲突", mode_unreported: "部分服务模式未记录，按标准模式估值",
       invalid_recorded_cost: "源记录金额无效"}[reason] || "计价原因未识别");
     qs("#session-project").textContent = meta.title || projectLabel(meta.project || distinct("project").join("、")) || "会话目录未记录";
-    qs("#session-account").textContent = meta.agent_id === "codex" ? codexSessionAccountLabel(meta.account) : "";
+    qs("#session-account").textContent = sessionAccountLabel(meta);
     qs("#session-times").textContent = `最近用量：${last === null ? "时间未知" : formatDate(last)}`;
     content.innerHTML = `<div class="session-metrics">
       <article><h3>记录费用</h3><strong>${sessionEntryCost(cost)}</strong><p>${cost === null ? "当前记录均无法计价" : unknown ? "部分未计价 · 仅合计可计价记录 · 非账单" : "仅合计可计价记录 · 非账单"}</p></article>
       <article><h3>Token</h3><strong>${integer(tokens)}</strong><p>输入＋输出＋缓存</p></article></div>
       <details class="panel session-metadata" ${readingState.metadata ? "open" : ""}><summary>会话信息 · ${models.length} 个模型</summary><dl class="session-fields">
-        ${field("Agent", distinct("agent_id").join("、"))}
+        ${field("Agent", distinct("agent_id").map(agentLabel).join("、"))}
         ${field("会话目录", meta.project || distinct("project").join("、"))}
         ${field("模型", models.join("、"))}
         ${field("创建时间", meta.created_at ? formatDate(meta.created_at) : "源数据未提供")}
@@ -683,7 +700,7 @@
         function expand() {
           const row = document.createElement("tr");
           row.className = "session-entry-detail";
-          row.innerHTML = `<td colspan="7"><div class="session-entry-evidence"><p class="scope-note">${escapeHtml(formatDate(e.timestamp))} · ${escapeHtml(e.model || "模型未记录")}</p><dl class="session-fields">${e.cost_provenance?.reason ? field("计价说明", costReason(e.cost_provenance.reason)) : ""}${field("金额依据", costBasis(e))}${field("用量记录完整性", qualityText(e))}${field("用量事件数", String(e.usage_event_count ?? "未知"))}</dl><details class="entry-technical" ${readingState.technical.has(key) ? "open" : ""}><summary>技术证据 · ID、服务模式与价格来源</summary><dl class="session-fields">${field("执行会话 ID", e.session_id)}${field("消息 ID", e.message_id)}${field("日志请求 ID", e.request_id)}${field("Agent", e.agent_id)}${field("会话目录", e.project)}${field("服务模式（日志值）", e.service_context ? JSON.stringify(e.service_context) : "未记录")}${field("价格来源", e.cost_provenance?.sources?.join("、"))}${field("价格核验日期", e.cost_provenance?.verified_at)}${field("计价时间口径", e.cost_provenance?.time_basis === "valuation_time" ? "计算时价格，非历史实际费率" : "未知")}</dl><p class="scope-note">ID 来自源日志，用于核对原始记录。</p></details></div></td>`;
+          row.innerHTML = `<td colspan="7"><div class="session-entry-evidence"><p class="scope-note">${escapeHtml(formatDate(e.timestamp))} · ${escapeHtml(e.model || "模型未记录")}</p><dl class="session-fields">${e.cost_provenance?.reason ? field("计价说明", costReason(e.cost_provenance.reason)) : ""}${field("金额依据", costBasis(e))}${field("用量记录完整性", qualityText(e))}${field("用量事件数", String(e.usage_event_count ?? "未知"))}</dl><details class="entry-technical" ${readingState.technical.has(key) ? "open" : ""}><summary>技术证据 · ID、服务模式与价格来源</summary><dl class="session-fields">${field("执行会话 ID", e.session_id)}${field("消息 ID", e.message_id)}${field("日志请求 ID", e.request_id)}${field("Agent", agentLabel(e.agent_id))}${field("会话目录", e.project)}${field("服务模式（日志值）", e.service_context ? JSON.stringify(e.service_context) : "未记录")}${field("价格来源", e.cost_provenance?.sources?.join("、"))}${field("价格核验日期", e.cost_provenance?.verified_at)}${field("计价时间口径", e.cost_provenance?.time_basis === "valuation_time" ? "计算时价格，非历史实际费率" : "未知")}</dl><p class="scope-note">ID 来自源日志，用于核对原始记录。</p></details></div></td>`;
           row.querySelector("details").addEventListener("toggle", event => {
             if (event.currentTarget.open) readingState.technical.add(key); else readingState.technical.delete(key);
           });
@@ -718,5 +735,5 @@
     render();
   }
 
-  return { initSessions, turnSessionPage, populateSessionFilters, setSessionFiltersDisabled, isValidSessionsPayload, normalizeSessionsPayload, optionLabels, filteredSessions, sessionDateGroups, renderSessions, renderSessionState, syncStickyHeaderOffset, renderSessionPager, initSessionDetail, sessionEntryCost, renderSessionDetail, sessionsView };
+  return { initSessions, turnSessionPage, populateSessionFilters, setSessionFiltersDisabled, isValidSessionsPayload, normalizeSessionsPayload, optionLabels, filteredSessions, sessionDateGroups, renderSessions, renderSessionState, syncStickyHeaderOffset, renderSessionPager, initSessionDetail, sessionEntryCost, renderSessionDetail, sessionAccountLabel, sessionsView };
 });

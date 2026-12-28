@@ -104,12 +104,9 @@ def export_quota(*, gui_quota=False, blocked_accounts=None, automatic_quota=Fals
     }
 
 
-def export_cached_bundle(db_path=rollup.DEFAULT_DB_PATH, output_path=None):
-    """Copy retained records without provider discovery or business-state updates."""
-    db_path = Path(db_path)
-    if not db_path.is_file():
-        raise ExportError("saved rollup database is missing; no cached statistics were exported")
-    cache_path = db_path.parent / "quota_snapshot.json"
+def saved_rate_limits(db_path):
+    """Return only validated, already-saved readings, without client discovery."""
+    cache_path = Path(db_path).parent / "quota_snapshot.json"
     try:
         limits = json.loads(cache_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -119,6 +116,15 @@ def export_cached_bundle(db_path=rollup.DEFAULT_DB_PATH, output_path=None):
     if (not isinstance(limits, dict) or set(limits) - {"claude", "codex"}
             or any(not isinstance(block, dict) for block in limits.values())):
         raise ExportError("saved quota cache is invalid; inspect state/quota_snapshot.json")
+    return limits
+
+
+def export_cached_bundle(db_path=rollup.DEFAULT_DB_PATH, output_path=None):
+    """Copy retained records without provider discovery or business-state updates."""
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        raise ExportError("saved rollup database is missing; no cached statistics were exported")
+    limits = saved_rate_limits(db_path)
     try:
         return export_bundle(db_path, output_path, refresh=False, rate_limits=limits)
     except sqlite3.Error:
@@ -195,6 +201,9 @@ def export_bundle(
             "transfer_digest": transfer_digest,
             **stats,
         }
+        if db_path == ROOT / "state" / "rollup.db" and refresh:
+            from agent_monitor.snapshots import client_quota
+            manifest["rate_limits"] = client_quota.attach(manifest["rate_limits"], ROOT / "state/client-accounts")
         manifest["manifest_digest"] = manifest_digest(manifest)
         _validate_manifest_shape(manifest)
         _validate_manifest_facts(manifest, stats, transfer_digest)
@@ -380,6 +389,9 @@ def _rate_limits(refresh=False, *, blocked_accounts=None, scheduled=False, autom
     )
     if native_requested:
         hub.mark_quota_collected(root=ROOT)
+    if refresh and scheduled and automatic and not hub_config.enabled() and (ROOT / "state/client-accounts").is_dir():
+        from agent_monitor.accounts.client_accounts import refresh_scheduled
+        refresh_scheduled(ROOT)
     return limits
 
 

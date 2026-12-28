@@ -397,7 +397,7 @@
 
   function costDiagnosticsQuery() {
     const query = new URLSearchParams({range: getRange()});
-    for (const key of ["start", "end", "machine", "agent", "model", "project"]) {
+    for (const key of ["start", "end", "machine", "agent", "model", "project", "account"]) {
       for (const value of params().getAll(key)) query.append(key, value);
     }
     return query;
@@ -558,6 +558,23 @@
 
   async function initCollection() {
     const current = pageScope();
+    const clientRecords = qs("#client-account-records");
+    const clientController = new AbortController();
+    window.AgentMonitor.onPageCleanup(() => clientController.abort());
+    let clientModule;
+    async function loadClientRecords(active) {
+      if (!clientRecords) return;
+      try {
+        const version = document.querySelector('meta[name="asset-version"]')?.content;
+        clientModule ||= import("/web/client-accounts.js" + (version ? `?v=${encodeURIComponent(version)}` : ""));
+        const module = await clientModule;
+        if (active()) await module.loadPassive(clientRecords, {fetcher: (...args) => platform.fetch(...args), signal: clientController.signal,
+          current: active, diagnostics: true, returnTo: window.location.pathname + window.location.search + window.location.hash, document});
+      } catch (_) {
+        if (active()) clientRecords.textContent = "客户端账号记录未能加载，可重新读取机器与配额快照。";
+        clientModule = null;
+      }
+    }
     const back = qs("#collection-return");
     const raw = params().get("return");
     if (raw) {
@@ -662,6 +679,7 @@
     qs("#reload-cost-diagnostics").addEventListener("click", loadCosts);
     async function load() {
       const request = ++snapshotRequest;
+      const clientRead = loadClientRecords(() => current() && request === snapshotRequest);
       let changed = false;
       try {
         const data = await api("/api/collection");
@@ -702,6 +720,7 @@
         }
       }
       if (changed || !costRequest) await loadCosts();
+      await clientRead;
     }
     qs("#quota-event-link")?.addEventListener("click", () => {
       const heading = qs("#quota-diagnostics h2");

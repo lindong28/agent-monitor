@@ -52,6 +52,7 @@ class ConversationCache:
 
         collect receives fully validated events and the current complete ancestry.
         Its third result is the first visible event's ordinal within this bucket.
+        An optional fourth argument limits metadata-only projection to those roots.
         """
         moving = window is not None and (query.get("range") or ["30d"])[0] != "custom"
         bounds = None if window is None else (window[0].isoformat(),
@@ -105,6 +106,17 @@ class ConversationCache:
                     source_rows.extend((records[first][0], row) for row in bucket_rows)
                 for name, values in filters.items():
                     options.setdefault(name, set()).update(values)
+            missing = {key for key in index.metadata if index.root(key) == key and key not in buckets}
+            if missing:
+                metadata_rows, filters, _ = collect([], index, projects, missing)
+                source_rows.extend((float("inf"), row) for row in metadata_rows)
+                for name, values in filters.items():
+                    options.setdefault(name, set()).update(values)
+                if moving:
+                    from datetime import datetime
+                    reusable = reusable and all(not index.metadata[key].get("created_at") or
+                        datetime.fromisoformat(index.metadata[key]["created_at"].replace("Z", "+00:00")) <= window[1]
+                        for key in missing)
             # A group's first candidate may be outside the visible filters. Use
             # its first *visible* ordinal at this generation's current positions.
             source_rows.sort(key=lambda item: item[0])

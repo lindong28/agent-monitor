@@ -361,7 +361,7 @@
   }
 
   const charts = modules.charts({ platform, palette, OTHER_COLOR, qs });
-  const { excludedRollupText, money, moneyPrecise, costCoverageText, costReading, integer, compactNumber, barValueLabels, shortText, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts, agentLabel } = charts;
+  const { excludedRollupText, money, moneyPrecise, costCoverageText, costReading, integer, compactNumber, barValueLabels, shortText, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts, agentLabel, accountLabel } = charts;
 
   const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, collectionUrl, updateSyncOverviewLink, formatDate });
   const { latestCodexQuotaReading, updateCodexQuotaReadings, codexSessionAccountLabel, renderQuotaAccounts, renderQuotaSignedOut, formatQuotaReset, renderQuotaMachineRecords, quotaFilter, resetQuotaReadings } = quota;
@@ -416,7 +416,7 @@
   function collectionUrl(hash = "", fromQuota = false) {
     if (window.location.pathname === "/collection") return "/collection" + window.location.search + hash;
     const url = new URL("/collection", window.location.origin);
-    for (const key of ["range", "start", "end", "machine", "agent", "model", "project"]) {
+    for (const key of ["range", "start", "end", "machine", "agent", "model", "project", "account"]) {
       for (const value of params().getAll(key)) url.searchParams.append(key, value);
     }
     url.searchParams.set("return", fromQuota ? quotaReturnUrl(true) : currentPageUrl());
@@ -511,7 +511,7 @@
   const overview = modules.overview({ excludedRollupText, platform, assetVersion, qs, qsa, params, getRange, api, runtimeContext, hubUrl, bindShell, pageScope, onPageCleanup, watchPageData, money, integer, compactNumber, barValueLabels, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costReading, costTableReading, renderChartTable, agentLabel, escapeHtml, restoreQuotaFilter: quota.restoreQuotaFilter, resetQuotaReadings, renderQuotaAccounts, renderSyncStatus, waitForSyncTerminal });
   const { initOverview: initOverviewPage, renderOverview, renderRangeCost, showOverviewLoadError } = overview;
 
-  const sessions = modules.sessions({ platform, qs, qsa, params, getRange, setParam, copyText, api, bindShell, moneyPrecise, integer, codexSessionAccountLabel, collectionUrl, renderSyncStatus, waitForSyncTerminal, refreshStatistics, formatDate, dayKey, timeOfDay, escapeHtml, pageScope, watchPageData, replaceCurrentUrl });
+  const sessions = modules.sessions({ platform, qs, qsa, params, getRange, setParam, copyText, api, bindShell, moneyPrecise, integer, agentLabel, accountLabel, codexSessionAccountLabel, collectionUrl, renderSyncStatus, waitForSyncTerminal, refreshStatistics, formatDate, dayKey, timeOfDay, escapeHtml, pageScope, watchPageData, replaceCurrentUrl });
   const { initSessions: initSessionsPage } = sessions;
 
   function escapeHtml(value) {
@@ -804,8 +804,20 @@
     const current = pageScope();
     await runtimeContext();
     if (!current()) return;
-    const module = await import('/web/codex-accounts.js' + (assetVersion ? `?v=${assetVersion}` : ''));
-    if (current()) module.init();
+    const suffix = assetVersion ? `?v=${encodeURIComponent(assetVersion)}` : '';
+    async function initialize(path, noticeId, label) {
+      try {
+        const module = await import(path + suffix);
+        if (current()) await module.init();
+      } catch (error) {
+        const notice = qs(noticeId);
+        if (current() && notice) notice.textContent = `${label}账号界面未能加载，请重新加载页面。`;
+      }
+    }
+    await Promise.all([
+      initialize('/web/codex-accounts.js', '#codex-account-notice', 'Codex '),
+      initialize('/web/client-accounts.js', '#client-account-notice', 'Grok / Kimi Code / Antigravity CLI '),
+    ]);
   }
   function openCodexAccount(id, task = "manage") {
     const url = new URL('/accounts', window.location.origin);

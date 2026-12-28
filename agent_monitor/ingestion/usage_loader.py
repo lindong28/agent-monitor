@@ -27,6 +27,7 @@ class UsageLoader:
         self.cache = cache
         self.source_headers = {}
         self.source_archive_path = None
+        self.native_metadata_cache = {}
         self._lock = threading.RLock()
 
     def load_rollup_entries(self):
@@ -115,12 +116,19 @@ class UsageLoader:
         roots = codex_profiles.sources(source_errors)
         roots_known = roots_known and len(source_errors) == before_roots
         scanned_roots = set()
-        paths = self.usage_paths(source_errors=source_errors, codex_roots=roots, scanned_roots=scanned_roots)
+        from .native_sources import discover, reader_signatures
+        native_scan = discover(source_errors, metadata_cache=None if force_reload else self.native_metadata_cache)
+        paths = self.usage_paths(source_errors=source_errors, codex_roots=roots,
+                                scanned_roots=scanned_roots, native_scan=native_scan)
 
-        fingerprint = compatible_fingerprint(self.parser_fingerprint())
+        reader = self.parser_fingerprint()
+        fingerprint = compatible_fingerprint(reader)
+        native_readers = reader_signatures(reader, native_scan)
         checked_indexes = {}
         contexts = {}
-        sessions = []
+        sessions = list(native_scan.sessions)
+        for path, context in native_scan.files.items():
+            self.source_headers[str(path)] = (context.project, None)
         deferred_paths = set()
         # Sessions and archived_sessions in one home share their ancestry/model DB.
         homes = {}
@@ -155,7 +163,8 @@ class UsageLoader:
 
         def signature_for(path):
             file_stat = path.stat()
-            metadata = None
+            native_file = native_scan.files.get(path)
+            metadata = native_file.signature() if native_file else None
             if path in contexts:
                 _, history, discovery_complete = contexts[path]
                 # Historical usage models come from source records, not the
@@ -166,9 +175,12 @@ class UsageLoader:
                 if dependencies is None:
                     return None
                 metadata = dependencies
-            return json.dumps((file_stat.st_mtime_ns, file_stat.st_size, fingerprint, metadata))
+            parser = native_readers[native_file.agent_id] if native_file else fingerprint
+            return json.dumps((file_stat.st_mtime_ns, file_stat.st_size, parser, metadata))
 
         def parse(path):
+            if path in native_scan.files:
+                return native_scan.parse(path, source_errors)
             context = contexts.get(path)
             return self.parse_usage_file(path, source_errors=source_errors,
                                      codex_models=context[0] if context else None,
@@ -181,7 +193,14 @@ class UsageLoader:
             from agent_monitor.contracts.session import merge_metadata
             archive.session_metadata = links.apply(merge_metadata(archive.session_metadata, sessions))
             entries = MtimeCache(lambda: paths, parse).load(source_errors=source_errors)
-            return self.deduped(list(entries) + retained, source_errors), authority
+            # Closed native observations keep the same first durable fact in
+            # diagnostic reads as in normal archive replay, including conflicts.
+            from parsers.native_usage import AGENTS, mask_uncertain_accounts
+            native_retained = [entry for entry in retained if entry.agent_id in AGENTS]
+            other_retained = [entry for entry in retained if entry.agent_id not in AGENTS]
+            merged = self.deduped(native_retained + list(entries) + other_retained, source_errors)
+            archive.session_metadata = mask_uncertain_accounts(archive.session_metadata, source_errors)
+            return merged, authority
         from .fork_usage import source_context
         return archive.collect(paths, parse, signature_for, source_errors, USAGE_TIMEZONE,
                                copy_context=source_context(copy_homes, links),
@@ -210,6 +229,9 @@ class UsageLoader:
                 unique[key] = entry
             elif entry.agent_id == "claude-code":
                 unique[key] = complete_usage_observation(unique[key], entry, source_errors)
+            elif entry.agent_id in ("grok", "kimi", "agy"):
+                from parsers.native_usage import merge_observation
+                unique[key] = merge_observation(unique[key], entry, source_errors)
         return list(unique.values())
 
     def enrich_entries(self, entries, read_only=False, diagnostic=False, source_errors=()):
@@ -338,7 +360,7 @@ class UsageLoader:
             "status": "active",
         }
 
-    def usage_paths(self, source_errors=None, *, codex_roots=None, scanned_roots=None):
+    def usage_paths(self, source_errors=None, *, codex_roots=None, scanned_roots=None, native_scan=None):
         paths = []
         for base_dir in claude._get_claude_dirs():
             base = Path(base_dir)
@@ -360,6 +382,10 @@ class UsageLoader:
         for raw_path in extra.split(","):
             if raw_path.strip():
                 paths.append(Path(raw_path.strip()))
+        if native_scan is None:
+            from .native_sources import discover
+            native_scan = discover(source_errors)
+        paths.extend(native_scan.files)
         return paths
 
     def walk_jsonl_paths(self, base, source_errors):
@@ -407,6 +433,11 @@ class UsageLoader:
 
     def parse_usage_file(self, path, source_errors=None, codex_models=None, codex_history=None):
         path = Path(path)
+        if path.name in ("usage.json", "wire.jsonl", "transcript.jsonl"):
+            from .native_sources import discover
+            native_scan = discover(source_errors)
+            if path in native_scan.files:
+                return native_scan.parse(path, source_errors)
         if codex_models is not None or self.is_codex_usage_path(path):
             if codex_models is None:
                 codex_models = codex._load_thread_models(

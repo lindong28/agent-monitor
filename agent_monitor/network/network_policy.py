@@ -248,9 +248,25 @@ def _automatic_request(route, path, data=None, timeout=.5):
         raise NetworkPolicyError("automatic_admission_unavailable") from None
 
 
-def admit_automatic(route, scope, generation, routes, seconds, *, origins=None):
+def resolve_origins(route, origins):
+    """Local resolution only; the adapter supplies the exact HTTPS target set."""
+    from agent_monitor.network.client_network import confirmation, validated_origins, NetworkError
+    targets = validated_origins(origins)
+    try:
+        value = confirmation(_automatic_request(route, "resolve", {
+            "targets": targets, "strict_origins": True}, timeout=11))
+        if value.get("strict_origins") is not True or set(value["routes"]) != set(targets):
+            raise NetworkPolicyError("service_origins_unconfirmed")
+        return value
+    except NetworkError:
+        raise NetworkPolicyError("service_origins_unconfirmed") from None
+
+
+def admit_automatic(route, scope, generation, routes, seconds, *, origins=None, strict_origins=False):
     """Install a bounded capability on the existing loopback bridge."""
     data = dict(scope=scope, generation=generation, routes=routes, seconds=seconds, origins=origins)
+    if strict_origins:
+        data["strict_origins"] = True
     if _automatic_request(route, "automatic-egress", data).get("admitted") is not True:
         raise NetworkPolicyError("automatic_admission_unavailable")
 

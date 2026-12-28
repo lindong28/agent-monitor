@@ -132,8 +132,7 @@ class OverviewView:
         by_agent = {"claude-code": None, "codex": None}
         for row in cost_rows:
             value = row["values"].get("value")
-            if value is not None:
-                by_agent[row["x"]] = value
+            by_agent[row["x"]] = value
         return {
             "cost_usd": (sum(value for value in by_agent.values() if value is not None)
                          if any(value is not None for value in by_agent.values()) else None),
@@ -153,6 +152,7 @@ class OverviewView:
                 "date": row["x"],
                 "claude_cost": row["values"].get("claude-code"),
                 "codex_cost": row["values"].get("codex"),
+                "by_agent": dict(row["values"]),
             }
             for row in pivot["rows"]
         ]

@@ -52,6 +52,7 @@ class StorageSourceBoundaryTests(unittest.TestCase):
             ("agent_monitor/storage.py", "_connect_read_only", "rollup_read_chokepoint"),
             ("agent_monitor/storage.py", "_private_read_copy", "locked_source_private_copy_recovery"),
             ("agent_monitor/ingestion/usage_archive.py", "read", "retained_usage_read_only"),
+            ("agent_monitor/ingestion/native_sources.py", "_metadata_connection", "agy_private_metadata_copy_with_wal"),
             ("agent_monitor/ingestion/usage_archive.py", "collect", "retained_usage_transaction_write"),
             ("agent_monitor/snapshots/statistics_snapshot.py", "_write_encoded_content", "unpublished_statistics_write"),
             ("agent_monitor/snapshots/collected.py", "_open_collection", "retained_usage_read_only"),

@@ -559,6 +559,21 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
 .codex-account-card .codex-account-reading { margin: 0; grid-template-columns: max-content minmax(0, 1fr); }
 .codex-account-card .codex-account-reading dd { margin: 0; }
 .account-detail-section > :last-child { margin-bottom: 0; }
+.client-account-provider, #client-account-actions { margin-top: var(--sp-6); }
+.client-account-provider > .note-disclosure { margin-top: var(--sp-4); }
+.client-account-receipts:empty, #client-account-notice:empty, #client-device-status:empty { display: none; }
+.client-account-add { display: flex; flex-wrap: wrap; align-items: end; gap: var(--sp-4); }
+.client-account-add label { display: grid; gap: var(--sp-2); max-width: 100%; }
+.client-account-add input, .client-account-add select { max-width: 100%; }
+.client-account-add select { min-height: var(--h-control); padding-inline: var(--sp-4); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--ink); font: inherit; }
+.client-account-add > p { flex-basis: 100%; }
+.client-quota-windows { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 3fr); gap: var(--sp-3) var(--sp-4); }
+.client-quota-windows dt, .client-quota-windows dd { margin: 0; overflow-wrap: anywhere; }
+.client-quota-windows dd { display: grid; gap: var(--sp-2); }
+.client-passive-group { margin-top: var(--sp-5); }
+.client-passive-account { padding: var(--sp-4) 0; border-top: 1px solid var(--line); }
+.client-passive-account h4 { margin: 0 0 var(--sp-3); overflow-wrap: anywhere; }
+.client-account-provider .account-detail-section > code { display: block; overflow-wrap: anywhere; margin-bottom: var(--sp-3); }
 .recovery-diagnostic { margin-block: var(--sp-5); }
 .recovery-diagnostic > .disclosure-body { background: var(--surface); }
 .account-egress-dialog { box-sizing: border-box; width: min(640px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); overflow: auto; padding: var(--sp-7); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--ink); box-shadow: var(--e-overlay); }

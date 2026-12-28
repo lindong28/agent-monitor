@@ -89,6 +89,7 @@ class ConnectorRoute:
         self.quota_approvals = client_network.ApprovalStore()
         self.egress_cache, self.egress_lock = {}, threading.Lock()
         self.hub_forward = None
+        self.owner_check = None
         self.browser_callbacks = browser_callback_transport.CallbackForwards(self.server)
 
     @property
@@ -130,13 +131,14 @@ class ConnectorRoute:
             error.failure = {"stage": action, "error_type": type(exc).__name__}
             raise error from None
 
-    def observe(self, scope=None):
-        """Read generation, resolve fixed origins locally, then read fresh scoped facts."""
+    def observe(self, scope=None, *, origins=None):
+        """Resolve the exact requested origins locally, then read scoped facts."""
+        targets = client_network.PREVIEW_ORIGINS if origins is None else client_network.validated_origins(origins)
         before = network_policy.observations(self.local_route)
         parsed = urlsplit(self.local_route)
         auth = base64.b64encode((parsed.username + ":" + parsed.password).encode()).decode()
         request = urllib.request.Request(f"http://127.0.0.1:{parsed.port}/resolve",
-            data=json.dumps({"targets": client_network.PREVIEW_ORIGINS}).encode(),
+            data=json.dumps({"targets": targets, **({"strict_origins": True} if origins is not None else {})}).encode(),
             headers={"Proxy-Authorization": "Basic " + auth, "Content-Type": "application/json"})
         try:
             with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=client_network.CONNECT_SECONDS) as response:
@@ -146,6 +148,8 @@ class ConnectorRoute:
         scoped = self.local_route if not scope else f"http://agent-monitor.{scope}:{parsed.password}@127.0.0.1:{parsed.port}"
         after = network_policy.observations(scoped)
         result = client_network.confirmation(resolution)
+        if origins is not None and (result.get("strict_origins") is not True or set(result["routes"]) != set(targets)):
+            raise client_network.NetworkError("设备代理未确认所选服务的完整目标集合。")
         if before.get("generation") != result["generation"] or after.get("generation") != result["generation"]:
             raise client_network.NetworkError("观察期间设备网络已变化，请重新查看出口。")
         if self.recovery_debug and "recovery_generation" in result:
@@ -158,6 +162,8 @@ class ConnectorRoute:
     def forward(self, task):
         upstream = tunnel = None
         try:
+            if self.owner_check is not None:
+                self.owner_check()
             if task.get("type") == "quota-recovery-device-v1":
                 from agent_monitor.quota import device_recovery
                 try:
@@ -180,7 +186,8 @@ class ConnectorRoute:
                 if scope is not None and not re.fullmatch(r"[a-f0-9]{32}", scope):
                     raise ValueError()
                 try:
-                    observation = self.observe(scope)
+                    options = {"origins": task["origins"]} if "origins" in task else {}
+                    observation = self.observe(scope, **options)
                 except client_network.NetworkError:
                     observation = None
                 self.request("observed", {"channel": task["channel"], "observation": observation})
@@ -294,6 +301,67 @@ class ConnectorRoute:
             self.hub_forward.close()
 
 
+class _LocalAccountTransport:
+    """Control/channel traffic only to the verified dashboard's literal loopback.
+
+    Provider sockets still belong to ConnectorRoute and the product bridge.
+    This transport never delegates loopback control traffic to a system proxy.
+    """
+    def __init__(self, port, validate):
+        self.port, self.validate = port, validate
+        self.guard = threading.Lock()
+        self.sockets = set()
+        self.closed = False
+
+    def connect(self):
+        self.validate()
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=8)
+        with self.guard:
+            if self.closed:
+                sock.close()
+                raise client_network.NetworkError("本机账号连接已结束。")
+            self.sockets = {item for item in self.sockets if item.fileno() >= 0}
+            self.sockets.add(sock)
+        return sock
+
+    def request(self, action, data, headers):
+        self.validate(closing=action == "close")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port,
+            timeout=client_network.POLL_SECONDS + 5)
+        sock = None
+        try:
+            connection.connect()
+            sock = connection.sock
+            with self.guard:
+                if self.closed:
+                    raise client_network.NetworkError("本机账号连接已结束。")
+                self.sockets = {item for item in self.sockets if item.fileno() >= 0}
+                self.sockets.add(sock)
+            connection.request("POST", "/api/client-network/" + action,
+                               json.dumps(data or {}), {**headers, "Content-Type": "application/json"})
+            response = connection.getresponse()
+            body = response.read(65537)
+            if response.status != 200 or len(body) > 65536:
+                raise client_network.NetworkError("本机账号服务拒绝了连接，请重新连接。")
+            value = json.loads(body)
+            if not isinstance(value, dict):
+                raise ValueError("invalid local account reply")
+            if action not in ("close", "register"):
+                self.validate()
+            return value
+        finally:
+            with self.guard:
+                self.sockets.discard(sock)
+            connection.close()
+
+    def close(self):
+        with self.guard:
+            self.closed = True
+            for sock in self.sockets:
+                client_network.close_socket(sock)
+            self.sockets.clear()
+
+
 class Connector(ConnectorRoute):
     # Kept separate from the ordinary route: its previously issued browser and
     # control capabilities must never gain authenticated device privileges.
@@ -314,6 +382,9 @@ class Connector(ConnectorRoute):
         self.recovery_failure = None
         self.recovery_thread = None
         self.retry_peer = None
+        self.local_account_lock = threading.Lock()
+        self.local_account_peer = None
+        self.local_account_thread = None
         try:
             self.pair_server = ThreadingHTTPServer(("127.0.0.1", pair_port), self.pair_handler())
         except OSError as exc:
@@ -332,6 +403,7 @@ class Connector(ConnectorRoute):
     def registration_data(self, ssh_target):
         return {"label": self.label, "capabilities": [
             client_network.OBSERVATION_CAPABILITY, client_network.CONFIGURATION_CAPABILITY,
+            client_network.ORIGIN_CAPABILITY,
             *([client_network.BROWSER_CALLBACK_CAPABILITY] if ssh_target else []),
             *([client_network.RECOVERY_DEBUG_CAPABILITY] if self.recovery_debug else [])]}
 
@@ -454,6 +526,13 @@ class Connector(ConnectorRoute):
 
     def close(self):
         self.revoke()
+        with self.local_account_lock:
+            local_peer, local_thread = self.local_account_peer, self.local_account_thread
+            self.local_account_peer = self.local_account_thread = None
+        if local_peer:
+            local_peer.close()
+        if local_thread and local_thread is not threading.current_thread():
+            local_thread.join(client_network.POLL_SECONDS + 6)
         peer = self.retry_peer
         if peer:
             peer.close()
@@ -521,8 +600,12 @@ class Connector(ConnectorRoute):
                 query = parse_qs(urlsplit(self.path).query)
                 origin, nonce = query.get("origin", [""])[0], query.get("nonce", [""])[0]
                 action = urlsplit(self.path).path
+                account_owner = query.get("account_owner", [""])
                 if (action not in ("/pair", "/process-network", "/process-network-probe") or self.headers.get("Host") != expected_host
                         or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+                        or len(query.get("origin", [])) != 1 or len(query.get("nonce", [])) != 1
+                        or account_owner not in ([""], ["local"])
+                        or (account_owner == ["local"] and action != "/pair")
                         or connector.stopped.is_set() or not connector.registration):
                     self.send_error(403)
                     return
@@ -568,6 +651,12 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
                     self.end_headers(); self.wfile.write(body); return
                 message = {"type": "agent-monitor-network", "nonce": nonce,
                            "connection": connector.pairing_route().registration["connection"]}
+                if account_owner == ["local"]:
+                    try:
+                        message["connection"] = connector.local_account_connection(origin)
+                    except (client_network.NetworkError, OSError, ValueError, http.client.HTTPException):
+                        self.send_error(403)
+                        return
                 if action == "/process-network":
                     message = {"type": "agent-monitor-process-network", "nonce": nonce}
                     if not connector.process_report_lock.acquire(blocking=False):
@@ -593,7 +682,64 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
                 self.wfile.write(body)
         return Pair
 
+    def local_account_connection(self, origin):
+        """Create a separate, revocable route for the verified local owner only."""
+        owner = self.local_pair_identity(origin)
+        generation = network_policy.observations(self.local_route).get("generation")
+        if owner is None or type(generation) is not int or self.stopped.is_set():
+            raise client_network.NetworkError("未能核实本机账号服务或网络代际。")
+
+        def validate(*, closing=False):
+            if self.local_pair_identity(origin) != owner:
+                raise client_network.NetworkError("本机账号服务已改变，请重新连接。")
+            if not closing and (self.stopped.is_set()
+                    or network_policy.observations(self.local_route).get("generation") != generation):
+                raise client_network.NetworkError("本机网络已改变，请重新连接。")
+
+        with self.local_account_lock:
+            previous, previous_thread = self.local_account_peer, self.local_account_thread
+            binding = (origin, owner, generation)
+            if (previous and not previous.stopped.is_set() and previous_thread and previous_thread.is_alive()
+                    and getattr(previous, "local_owner_binding", None) == binding):
+                validate()
+                return dict(previous.registration["connection"])
+            if previous:
+                previous.close()
+            if previous_thread:
+                previous_thread.join(client_network.POLL_SECONDS + 6)
+                if previous_thread.is_alive():
+                    raise client_network.NetworkError("原本机连接尚未退出，请稍候重新连接。")
+            peer = ConnectorRoute(origin, self.label, self.local_route)
+            peer.local_owner_binding = binding
+            peer.owner_check = validate
+            peer.hub_forward = _LocalAccountTransport(urlsplit(origin).port, validate)
+            try:
+                peer.registration = peer.request("register", {"label": self.label, "account_owner": "local",
+                    "owner_origin": origin, "capabilities": [client_network.OBSERVATION_CAPABILITY,
+                        client_network.CONFIGURATION_CAPABILITY, client_network.ORIGIN_CAPABILITY,
+                        client_network.LOCAL_ACCOUNT_CAPABILITY]})
+                validate()
+            except BaseException:
+                peer.close()
+                raise
+
+            def poll():
+                try:
+                    peer.poll()
+                except (client_network.NetworkError, OSError, ValueError, http.client.HTTPException):
+                    pass
+                finally:
+                    peer.close()
+
+            worker = threading.Thread(target=poll, daemon=True)
+            self.local_account_peer, self.local_account_thread = peer, worker
+            worker.start()
+            return dict(peer.registration["connection"])
+
     def local_pair_origin(self, origin):
+        return self.local_pair_identity(origin) is not None
+
+    def local_pair_identity(self, origin):
         """Only the live dashboard recorded by this installation is an alias.
 
         A caller-controlled loopback server's runtime JSON is not an identity
@@ -605,10 +751,10 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
         try:
             port = int((state / 'port').read_text().strip())
             if not 0 < port < 65536 or origin != f'http://127.0.0.1:{port}':
-                return False
+                return None
             owned = process_identity.read_owned(state, PROJECT_ROOT)
             if owned is None:
-                return False
+                return None
 
             def read(path):
                 # Fixed literal loopback only; no environment proxy or redirects.
@@ -628,13 +774,14 @@ window.opener?.postMessage({type:'agent-monitor-probe-ready',nonce:c.nonce},c.or
 
             health = read('/api/health?asset_watch=1')
             context = read('/api/runtime-context')
-            return (health.get('pid') == owned[0] and health.get('source_root') == str(PROJECT_ROOT)
+            valid = (health.get('pid') == owned[0] and health.get('source_root') == str(PROJECT_ROOT)
                     and context.get('local_network') is True
                     and context.get('statistics_source') == 'hub'
                     and context.get('hub_url') == self.server
                     and process_identity.read_owned(state, PROJECT_ROOT) == owned)
+            return owned if valid else None
         except (OSError, ValueError, http.client.HTTPException, process_identity.IdentityUnknown):
-            return False
+            return None
 
 
 def main():

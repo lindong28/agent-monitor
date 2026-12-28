@@ -8,6 +8,7 @@ state
 web/vendor/
 machines.local.json
 hub.local.json
+client-egress.local.json
 .env
 .env.*
 !.env.example

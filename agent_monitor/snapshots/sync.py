@@ -369,6 +369,10 @@ def sync_quota(machine, current, *, root=generation.DEFAULT_GENERATIONS_ROOT,
                 or not all(isinstance(block, dict) for block in payload["rate_limits"].values())):
             raise SyncError("quota response identity or schema does not match this machine")
         limits = payload["rate_limits"]
+        from agent_monitor.snapshots.client_quota import BLOCK
+        previous = current.meta.get("rate_limits") or {}
+        if BLOCK in previous:
+            limits = {**limits, BLOCK: copy.deepcopy(previous[BLOCK])}
     except (OSError, ValueError, subprocess.SubprocessError, SyncError, exporter.ExportError) as exc:
         reason = (_timeout_reason(exc) if isinstance(exc, subprocess.TimeoutExpired) else
                   _command_failure_reason(exc) if isinstance(exc, subprocess.CalledProcessError) else str(exc))

@@ -1,5 +1,9 @@
 # Dashboard presentation
 
+Overview, Explore and Sessions keep the same client identities and colors when filters or data order change. Show a session with missing usage as incomplete. Preserve unknown account and price states. Group additional quota readings by client, machine and actual unit. Keep the observation time and source visible. Do not rank a count, a monthly share and a weekly percentage on one scale.
+
+On Accounts, keep the native client rows, machine selector, action details and original batch separate from Codex selections. Display active restrictions before registration and beside the affected action. Changing the owner invalidates the selection. Keep a completed send visible when its quota follow-up fails. The recovery control names only the eligible unstarted members and requires a new connection confirmation.
+
 `web/styles.css` is shared by Overview, Explore, Sessions, Collection, Network and Guide. This guide preserves the implemented presentation boundaries without requiring the original template service or another project's UI at runtime.
 
 Use the existing CSS tokens and components for typography, neutral surfaces, tables, disclosures and actions. The dashboard uses Chinese labels. Keep account identity, quota value, reset/observation time and available action associated in the same row or narrow-screen card. Put traceability in accessible details, while keeping limitations that change interpretation beside the affected result. Do not repeat a conclusion already clear from the value or group context.

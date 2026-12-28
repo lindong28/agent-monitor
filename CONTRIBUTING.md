@@ -9,6 +9,7 @@ Use a separate checkout or worktree. Installation writes runtime files in that c
 ```bash
 test_home="$(mktemp -d)"
 HOME="$test_home" CLAUDE_CONFIG_DIR="$test_home/.claude" CODEX_HOME="$test_home/.codex" \
+  GROK_HOME="$test_home/.grok" KIMI_CODE_HOME="$test_home/.kimi-code" \
   ./install.sh --no-services
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python scripts/run_checks.py full
@@ -94,6 +95,12 @@ node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome --p
 They check separate permission for the native login, retained settings and cancellation, a changed collection interval through Overview, Collection and the read-only verifier, and exact source recovery through the client forwarding handler. Omit `--facade` for a direct owner. The fixtures use synthetic identities and observations. For a live incident, [retain the original owner and source baselines](docs/operations/services.md#check-a-codex-quota-incident-by-member) before any authorized recovery.
 
 ## Explicit browser and connector acceptance
+
+Use `--failed-send-only disconnect --facade` for a three-member Codex send. The local RPC fixture disconnects after receiving the second request. The browser reopens the saved batch on a client, the synthetic owner acknowledges the matching hold using the ordinary operator control and the browser confirms only the third member. The middle result stays unknown.
+
+Use the browser command below with `--native-clients-only` to check the managed client rows on the full Accounts page. The fixture uses real loopback handlers on both machines, a simulated pairing acknowledgement and synthetic provider results. It verifies the owner, confirmation, persisted batch and reload before continuing only the unstarted member. The Codex checks below remain separate.
+
+On macOS with the official Kimi Code 2.11.0 executable, run `.venv/bin/python scripts/accept_kimi_client.py --binary "$HOME/.local/bin/kimi"` to exercise the managed adapter against disposable loopback services. This requires the macOS sandbox. It checks synthetic device authorization for two profiles, restarts, request identities, quota reads, usage attribution, tool-free connectivity tests, failure counts and proxy rejection. It also drives the native terminal in a disposable project, verifies the selected subjects across launches and checks that the original default home stays empty. No vendor login or subscription is exercised. Do not point this fixture at a real account or use it as permission to test one.
 
 `scripts/accept_device_connection.mjs` is an optional developer acceptance runner, not a runtime dependency or part of the default CI command. It uses the public [agent-browser](https://github.com/vercel-labs/agent-browser) CLI pinned in `package-lock.json`; no maintainer helper or private harness is required. Run the development setup above first, then install the optional Node dependency and supply an installed Chrome/Chromium executable:
 

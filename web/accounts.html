@@ -155,6 +155,17 @@
                 </div></div>
               <p class="quota-scope">仅限可信私人网络使用：能访问本服务的人可操作这些账号。</p>
             </section>
+            <section id="client-account-actions" aria-labelledby="client-account-heading">
+              <div class="panel-head"><h2 id="client-account-heading">Grok、Kimi Code 与 agy 账号</h2><button id="client-accounts-reload" type="button" class="btn">更新账号状态</button></div>
+              <div id="client-account-owner-control" class="account-filters" hidden><label for="client-account-owner">管理机器</label><select id="client-account-owner" aria-label="管理机器"><option value="hub">Hub（原管理机器）</option></select></div>
+              <p id="client-account-owner-note" class="quota-scope" hidden></p>
+              <p id="client-account-notice" class="quota-scope" role="status" aria-live="polite"></p>
+              <p id="client-device-status" class="quota-scope" role="status"></p>
+              <button id="client-device-cancel" type="button" class="btn" hidden>取消连接</button>
+              <div id="client-account-groups"></div>
+              <details class="note-disclosure"><summary>连接与操作说明</summary><div class="disclosure-body supplementary-body"><p>登录、额度查询和测试消息复用本页的设备连接及出口确认。首次使用请在当前设备安装并启用 Agent Monitor 连接服务；可按上方「连接与登录帮助」检查。</p><p>登记账号不改变原生默认账号。登录指引只留在发起页面；已提交的操作和批次回执由账号管理机器保存，离开页面不会取消操作。结果未知的发送不会自动重发。</p></div></details>
+              <details class="note-disclosure"><summary>其他机器的客户端记录</summary><div id="client-account-observed" class="disclosure-body supplementary-body"></div></details>
+            </section>
       </main>
     </div>
     <script>AgentMonitor.initClientNavigation(); AgentMonitor.initAccounts().catch(error => { document.querySelector('#codex-account-notice').textContent = error.message; });</script>

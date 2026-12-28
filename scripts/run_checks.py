@@ -47,8 +47,10 @@ def test_environment(home):
     # Capture both the login home and caller overrides before changing discovery.
     homes = {Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir)}
     protected = {base / part for base in homes for part in (
-        ".codex", ".claude", ".claude.json", ".config/claude", ".local/share/codex-accounts")}
-    for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+        ".codex", ".claude", ".claude.json", ".config/claude", ".local/share/codex-accounts",
+        ".grok", ".kimi-code", ".gemini/antigravity-cli")}
+    for key in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                "GROK_HOME", "KIMI_CODE_HOME"):
         if os.environ.get(key):
             protected.add(Path(os.environ[key]))
     # OAuth accepts one literal directory. The parser also accepts a list.
@@ -60,6 +62,7 @@ def test_environment(home):
         "AGENT_MONITOR_KEEP_TEST_ARTIFACTS", "ARCHIVE_TEST_ROOT") if key in os.environ}
     env.update(
         HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"), CODEX_HOME=str(home / ".codex"),
+        GROK_HOME=str(home / ".grok"), KIMI_CODE_HOME=str(home / ".kimi-code"),
         XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
         PATH=os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", os.defpath))),
         PYTHONPATH=str(ROOT / "tests/fixtures/checks"),

@@ -1,0 +1,474 @@
+"""Fabricated native histories only; no client process, credentials or upstream."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from agent_monitor.ingestion import native_sources
+from agent_monitor.ingestion.project_identity import ProjectIdentityStore
+from agent_monitor.ingestion.usage_loader import UsageLoader
+from parsers import agy, grok
+from scripts import run_checks
+
+AT = "2026-12-01T01:00:00+00:00"
+LATER = "2026-12-01T02:00:00+00:00"
+MILLIS = 1796086800000
+
+
+class NativeUsageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.sources = []
+        self.stack.enter_context(mock.patch.object(native_sources, "usage_sources", side_effect=lambda **kw: self.sources))
+        self.stack.enter_context(mock.patch("parsers.claude._get_claude_dirs", return_value=[]))
+        self.stack.enter_context(mock.patch("parsers.codex_profiles.sources", return_value=[]))
+        from parsers.codex_profiles import SessionLinks
+        self.stack.enter_context(mock.patch("parsers.codex_profiles.session_links", return_value=SessionLinks()))
+        self.stack.enter_context(mock.patch.dict(os.environ, AGENT_MONITOR_EXTRA_JSONL=""))
+        self.stack.enter_context(mock.patch("agent_monitor.accounting.pricing_fetcher.get_pricing", return_value={}))
+        self.loader = UsageLoader(ProjectIdentityStore(self.root / "identity.sqlite3"))
+
+    def test_installed_standalone_timer_publishes_only_self_without_a_quota_request(self):
+        from agent_monitor import hub_config
+        from agent_monitor.accounting import rollup
+        from agent_monitor.accounts import client_accounts
+        from agent_monitor.cli import rollup_run
+        from agent_monitor.runtime import rollup_service
+        from agent_monitor.snapshots import sync
+
+        schedule = rollup_service.definition("rollup", 3600)
+        self.assertEqual(schedule["ProgramArguments"][-1], "rollup")
+        db = self.root / "rollup.db"
+        saved = {"codex": {"updated_at": AT}}
+        self.dump(self.root / "quota_snapshot.json", saved)
+        result = {"buckets_written": 1, "usage_buckets_written": 1, "days_recomputed": 1,
+                  "last_rollup_ts": LATER, "db_path": str(db)}
+        local = SimpleNamespace(is_self=True, name="this-machine")
+        remote = SimpleNamespace(is_self=False, name="other")
+        config = SimpleNamespace(self_machine=local, machines=(local, remote))
+        self.stack.enter_context(mock.patch.object(rollup, "run", return_value=result))
+        self.stack.enter_context(mock.patch.object(sync, "load_machine_config", return_value=config))
+        publish = self.stack.enter_context(mock.patch.object(sync, "sync_machine"))
+        authorized = self.stack.enter_context(mock.patch.object(client_accounts, "refresh_scheduled"))
+        hub = self.stack.enter_context(mock.patch.object(hub_config, "enabled", return_value=False))
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            rollup_run.main()
+            publish.assert_not_called()
+            authorized.assert_not_called()
+            os.environ.update(schedule["EnvironmentVariables"])
+            rollup_run.main()
+            publish.assert_called_once()
+            args, options = publish.call_args
+            self.assertIs(args[0], local)
+            self.assertFalse(options["quota_refresh"])
+            self.assertEqual(options["export_kwargs"]["rate_limits"], saved)
+            self.assertEqual(options["export_kwargs"]["generated_at"], LATER)
+            self.assertGreater(options["collection_max_age"], 0)
+            authorized.assert_called_once()
+            publish.reset_mock()
+            authorized.reset_mock()
+            publish.side_effect = OSError("private-path")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
+                rollup_run.main()
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertIn("Dashboard publication unverified", errors.getvalue())
+            self.assertNotIn("private-path", errors.getvalue())
+            publish.assert_called_once()
+            authorized.assert_called_once()
+            hub.return_value = True
+            rollup_run.main()
+            publish.assert_called_once()
+            authorized.assert_called_once()
+
+    def source(self, agent, profile="native", account=None):
+        source = SimpleNamespace(agent_id=agent, profile_id=profile, home=self.root / (agent + "-" + profile), account=account)
+        source.home.mkdir(exist_ok=True)
+        self.sources.append(source)
+        return source
+
+    def dump(self, path, value, *, lines=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(row) for row in value) + "\n" if lines else json.dumps(value))
+        return path
+
+    def grok_turn(self, number=1, at=AT, model="grok-test", input_=100, output=30, cache=40):
+        usage = dict(inputTokens=input_, outputTokens=output, cachedReadTokens=cache,
+                     cacheCreationTokens=0, reasoningTokens=20, totalTokens=input_ + output,
+                     modelCalls=2, costUsdTicks=100000000)
+        return dict(turnNumber=number, endedAt=at, modelUsage={model: usage},
+                    inputTokens=input_, outputTokens=output)
+
+    def grok_session(self, source, session, turns, **summary):
+        folder = source.home / "sessions" / session
+        self.dump(folder / "summary.json", dict(info={"id": session, "cwd": "fixture-project"},
+                  created_at=AT, generated_title="Synthetic title", **summary))
+        return self.dump(folder / "usage.json", {"sessionId": session, "turns": turns,
+                         "session": {"inputTokens": 999999}})
+
+    def kimi_step(self, identity="step-a", *, input_=10, cache=20, agent="main", at=MILLIS):
+        return {"type": "context.append_loop_event", "agentId": agent, "time": at,
+                "event": {"type": "step.end", "uuid": identity, "requestId": "request-a", "model": "kimi-test",
+                          "usage": {"inputOther": input_, "output": 3, "inputCacheRead": cache, "inputCacheCreation": 0}}}
+
+    def kimi_session(self, source, session="one", *, agent="main", rows=None):
+        folder = source.home / "sessions" / "workspace" / session
+        path = folder / "agents" / agent / "wire.jsonl"
+        self.dump(source.home / "session_index.jsonl", [{"sessionId": session, "sessionDir": str(folder),
+                  "workDir": "fixture-project"}], lines=True)
+        return self.dump(path, [{"type": "metadata", "created_at": MILLIS}] + (rows or [self.kimi_step()]), lines=True)
+
+    def agy_rows(self, *, tokens=True, cache=50):
+        rows = [{"step_index": 0, "type": "USER_INPUT", "created_at": AT, "content": "DO_NOT_ARCHIVE"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": LATER, "status": "DONE", "model": "agy-test"}]
+        if tokens:
+            rows[1].update(input_tokens=10, output_tokens=5, cache_read_tokens=cache, thinking="DO_NOT_ARCHIVE")
+        return rows
+
+    def agy_session(self, source, session="one", *, rows=None):
+        return self.dump(source.home / "brain" / session / ".system_generated/logs/transcript.jsonl",
+                         rows or self.agy_rows(), lines=True)
+
+    def load(self, **options):
+        return self.loader.load_all_entries(archive_path=self.root / "archive.sqlite3", **options)
+
+    def test_grok_turn_models_cache_reasoning_and_recorded_cost(self):
+        source = self.source("grok")
+        first = self.grok_turn()
+        first["modelUsage"]["another-model"] = dict(first["modelUsage"]["grok-test"], inputTokens=25, cachedReadTokens=0)
+        self.grok_session(source, "one", [first, self.grok_turn(2, LATER, input_=200, cache=0)])
+        entries = self.load()
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(sum(e.input_tokens + e.cache_read_tokens for e in entries), 325)
+        self.assertEqual(sum(e.output_tokens for e in entries), 90)  # reasoning already included
+        self.assertAlmostEqual(sum(e.cost_usd for e in entries), .03)
+        self.assertEqual(entries.session_metadata[0]["created_at"], AT)
+        self.assertEqual(entries.session_metadata[0]["title"], "Synthetic title")
+
+    def test_grok_resume_fork_repeat_delete_and_new_events_conserve_usage(self):
+        source = self.source("grok")
+        turn = self.grok_turn()
+        parent = self.grok_session(source, "parent", [turn])
+        child = self.grok_session(source, "child", [turn, self.grok_turn(2, LATER)],
+                                  parent_session_id="parent", forked_at="2026-12-01T01:30:00+00:00")
+        first = self.load()
+        self.assertEqual(len(first), 2)
+        self.assertEqual({e.session_id for e in first}, {"parent", "child"})
+        with mock.patch.object(grok, "parse_file", wraps=grok.parse_file) as parse:
+            self.assertEqual(len(self.load()), 2)
+            self.assertEqual(parse.call_count, 0)
+        parent.unlink()
+        self.assertEqual(len(self.load()), 2)
+        saved = json.loads(child.read_text())
+        saved["turns"].append(self.grok_turn(3, "2026-12-01T03:00:00+00:00"))
+        self.dump(child, saved)
+        self.assertEqual(len(self.load()), 3)
+        self.assertEqual(len(self.load(read_only=True)), 3)
+
+    def test_grok_conflicting_copies_do_not_invent_max_or_add_usage(self):
+        source = self.source("grok")
+        path = self.grok_session(source, "one", [self.grok_turn()])
+        self.load()
+        self.dump(path, {"sessionId": "one", "turns": [self.grok_turn(input_=200, output=10)]})
+        entries = self.load()
+        self.assertEqual((entries[0].input_tokens, entries[0].output_tokens), (60, 30))
+        self.assertTrue(any(e["stage"] == "usage_observation" for e in entries.source_errors))
+        self.assertTrue(any(e["stage"] == "usage_observation" for e in self.load().source_errors))
+        self.assertEqual(self.load(read_only=True)[0].input_tokens, 60)
+
+    def test_independent_grok_turns_with_equal_counters_are_not_duplicates(self):
+        source = self.source("grok")
+        for session in ("one", "two"):
+            self.grok_session(source, session, [self.grok_turn()])
+        self.assertEqual(len(self.load()), 2)
+
+    def test_bad_grok_model_or_cost_does_not_discard_other_known_tokens(self):
+        source = self.source("grok")
+        turn = self.grok_turn()
+        valid = turn["modelUsage"]["grok-test"]
+        valid["costUsdTicks"] = -1
+        turn["modelUsage"] = {"broken-model": {"inputTokens": None}, "grok-test": valid}
+        self.grok_session(source, "one", [turn])
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].input_tokens, 60)
+        self.assertIsNone(entries[0].cost_usd)
+        self.assertTrue(entries.source_errors)
+
+    def test_cyclic_grok_ancestry_is_a_gap_not_a_hang_or_zero_cost(self):
+        source = self.source("grok")
+        self.grok_session(source, "one", [self.grok_turn()], parent_session_id="two", forked_at=LATER)
+        self.grok_session(source, "two", [self.grok_turn()], parent_session_id="one", forked_at=LATER)
+        entries = self.load()
+        self.assertEqual(list(entries), [])
+        self.assertEqual(len(entries.session_metadata), 2)
+        self.assertTrue(any("cyclic" in e["error"] for e in entries.source_errors))
+
+    def test_kimi_steps_not_turn_totals_and_subagent_import_copies(self):
+        source = self.source("kimi")
+        step = self.kimi_step()
+        rollup = {"type": "usage.record", "usageScope": "turn", "usage": step["event"]["usage"]}
+        self.kimi_session(source, rows=[rollup, step, step])
+        self.kimi_session(source, agent="child", rows=[self.kimi_step("step-b", agent="child", input_=4)])
+        imported = self.source("kimi", "import")
+        self.kimi_session(imported, "imported", rows=[step])
+        entries = self.load()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(sum(e.input_tokens for e in entries), 14)
+        self.assertTrue(all(e.cost_usd is None for e in entries))
+        child = next(s for s in entries.session_metadata if s["session_id"] == "one:child")
+        self.assertEqual(child["parent_session_id"], "one")
+        self.assertIsNotNone(child["created_at"])
+        self.assertEqual(len(self.load()), 2)
+
+    def test_kimi_rollup_only_and_invalid_step_keep_session_not_zero_usage(self):
+        source = self.source("kimi")
+        self.kimi_session(source, rows=[{"type": "usage.record", "usageScope": "turn", "usage": {"output": 99}}])
+        entries = self.load()
+        self.assertEqual(list(entries), [])
+        self.assertEqual(len(entries.session_metadata), 1)
+        self.assertTrue(entries.source_errors)
+        invalid = self.kimi_step()
+        invalid["event"]["usage"]["inputOther"] = -1
+        self.kimi_session(source, rows=[invalid, self.kimi_step("valid")])
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries.source_errors)
+
+    def test_kimi_optional_cache_preserves_reported_prompt_only_once(self):
+        source = self.source("kimi")
+        step = self.kimi_step(input_=48)
+        del step["event"]["usage"]["inputCacheRead"]
+        summary = {"type": "usage.record", "usage": step["event"]["usage"]}
+        self.kimi_session(source, rows=[summary, step, step])
+        for entries in (self.load(), self.load()):
+            self.assertEqual(len(entries), 1)
+            self.assertEqual((entries[0].input_tokens, entries[0].output_tokens, entries[0].usage_quality),
+                             (48, 3, "incomplete"))
+            self.assertIsNone(entries[0].cost_usd)
+            self.assertTrue(any(row["stage"] == "usage_coverage" for row in entries.source_errors))
+        step["event"]["usage"]["inputCacheRead"] = 0
+        self.kimi_session(source, rows=[summary, step])
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].usage_quality, "observed")
+
+    def test_kimi_imported_usage_does_not_relabel_the_original_account(self):
+        account = {"name": "A", "account_id": "A", "email": "a@example.invalid"}
+        source = self.source("kimi", "first", account)
+        self.kimi_session(source)
+        self.assertEqual(self.load().session_metadata[0]["account"], account)
+        second = self.source("kimi", "copy", dict(account, name="B", account_id="B"))
+        self.kimi_session(second, "imported")
+        for read_only in (False, False, True):
+            entries = self.load(read_only=read_only)
+            self.assertEqual(len(entries), 1)
+            self.assertTrue(all(s["account"] is None for s in entries.session_metadata))
+            self.assertTrue(any(e["stage"] == "account_attribution" for e in entries.source_errors))
+        self.kimi_session(second, "imported", rows=[self.kimi_step(input_=90)])
+        entries = self.load()
+        self.assertEqual(entries[0].input_tokens, 10)
+        self.assertTrue(all(s["account"] is None for s in entries.session_metadata))
+        self.assertTrue(any(e["stage"] == "usage_observation" for e in entries.source_errors))
+
+    def test_agy_cached_uncached_tokens_missing_coverage_and_metadata(self):
+        source = self.source("agy")
+        self.agy_session(source)
+        self.agy_session(source, "two", rows=self.agy_rows(cache=0))
+        self.agy_session(source, "unmeasured", rows=self.agy_rows(tokens=False))
+        with contextlib.closing(sqlite3.connect(source.home / "conversation_summaries.db")) as conn, conn:
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, title TEXT, parent_conversation_id TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)",
+                         ("one", json.dumps(["file:///fixture/project"]), "Native title", ""))
+        with mock.patch.object(self.loader, "enrichment_context", return_value={"blocked_paths": {}, "projects": {}, "metadata": {}}):
+            entries = self.load(read_only=True)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(sum(e.input_tokens for e in entries), 20)
+        self.assertEqual(sum(e.cache_read_tokens for e in entries), 50)
+        self.assertEqual(sum(e.output_tokens for e in entries), 10)
+        self.assertEqual(len(entries.session_metadata), 3)
+        row = next(s for s in entries.session_metadata if s["session_id"] == "one")
+        self.assertEqual((row["project"], row["title"], row["created_at"]), ("/fixture/project", "Native title", AT))
+        self.assertTrue(any(e["stage"] == "usage_coverage" for e in entries.source_errors))
+
+    def test_source_failure_retains_archive_and_private_text_is_not_persisted(self):
+        source = self.source("kimi")
+        path = self.kimi_session(source, rows=[self.kimi_step(), {"type": "context.append_message", "message": {"content": "DO_NOT_ARCHIVE"}}])
+        self.assertEqual(len(self.load()), 1)
+        path.write_text('{"DO_NOT_ARCHIVE":')
+        failed = self.load()
+        self.assertEqual(len(failed), 1)
+        self.assertTrue(failed.source_errors)
+        self.assertNotIn(b"DO_NOT_ARCHIVE", (self.root / "archive.sqlite3").read_bytes())
+        self.assertNotIn("DO_NOT_ARCHIVE", json.dumps(failed.source_errors))
+        self.sources.clear()
+        self.assertEqual(len(self.load()), 1)
+
+    def test_account_conflict_stays_unknown_and_invalid_metadata_does_not_abort(self):
+        account = {"name": "first", "account_id": "first", "email": "first@example.invalid"}
+        source = self.source("grok", account=account)
+        self.grok_session(source, "one", [self.grok_turn()])
+        other = self.source("grok", "copy", dict(account, name="second", account_id="second"))
+        self.grok_session(other, "one", [self.grok_turn()])
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertIsNone(entries.session_metadata[0]["account"])
+        self.sources.append(SimpleNamespace(agent_id="grok", home=source.home, account=None))
+        scan = native_sources.discover([])
+        self.assertTrue(any(s["account"] is None for s in scan.sessions))
+
+    def test_discovery_preserves_account_without_inventing_email(self):
+        account = {"name": "profile", "account_id": "known-id"}
+        source = self.source("grok", "managed", account)
+        self.grok_session(source, "one", [self.grok_turn()])
+        self.assertEqual(native_sources.discover([]).sessions[0]["account"], account)
+
+    def test_grok_cross_home_nested_ancestry_and_missing_parent(self):
+        source = self.source("grok")
+        imported = self.source("grok", "import")
+        turn = self.grok_turn()
+        self.grok_session(source, "parent", [turn])
+        self.grok_session(source, "child", [turn], parent_session_id="parent", forked_at=LATER)
+        self.grok_session(imported, "grandchild", [turn], parent_session_id="child", forked_at=LATER)
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].session_id, "parent")
+        self.grok_session(imported, "missing", [turn, self.grok_turn(2, "2026-12-02T01:00:00+00:00")],
+                          parent_session_id="unavailable", forked_at=LATER)
+        entries = self.load()
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(any("parent metadata is unavailable" in e["error"] for e in entries.source_errors))
+
+    def test_invalid_session_metadata_does_not_abort_other_sources(self):
+        source = self.source("grok")
+        self.grok_session(source, "invalid", [self.grok_turn()], parent_session_id=42)
+        kimi_source = self.source("kimi")
+        self.kimi_session(kimi_source)
+        entries = self.load()
+        self.assertEqual([e.agent_id for e in entries], ["kimi"])
+        self.assertTrue(any(r["session_id"] == "invalid" for r in entries.session_metadata))
+        self.assertTrue(entries.source_errors)
+
+    def test_incomplete_agy_observation_completes_without_double_count(self):
+        source = self.source("agy")
+        rows = self.agy_rows()
+        rows[1].update(status="RUNNING", output_tokens=1)
+        path = self.agy_session(source, rows=rows)
+        entries = self.load()
+        self.assertEqual(entries[0].usage_quality, "incomplete")
+        rows[1].update(status="DONE", output_tokens=5)
+        self.dump(path, rows, lines=True)
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual((entries[0].output_tokens, entries[0].usage_quality), (5, "observed"))
+
+    def test_native_discovery_does_not_read_auth(self):
+        source = self.source("grok")
+        self.grok_session(source, "one", [self.grok_turn()])
+        self.dump(source.home / "auth.json", {"secret": "DO_NOT_READ"})
+        original = Path.open
+        def guard(path, *args, **kwargs):
+            if path.name == "auth.json":
+                raise AssertionError("authentication is not a usage source")
+            return original(path, *args, **kwargs)
+        with mock.patch.object(Path, "open", guard):
+            self.assertEqual(len(self.load()), 1)
+
+    def test_agy_coverage_gap_is_cached_then_rechecked_when_source_changes(self):
+        source = self.source("agy")
+        path = self.agy_session(source, rows=self.agy_rows(tokens=False))
+        first = self.load()
+        self.assertTrue(first.source_errors)
+        with mock.patch.object(agy, "parse_file", wraps=agy.parse_file) as parse:
+            second = self.load()
+            self.assertEqual(second.source_errors, first.source_errors)
+            self.assertEqual(parse.call_count, 0)
+        self.dump(path, self.agy_rows(), lines=True)
+        self.assertEqual(len(self.load()), 1)
+
+    def test_agy_wal_metadata_is_read_without_touching_source_files(self):
+        source = self.source("agy")
+        self.agy_session(source)
+        db = source.home / "conversation_summaries.db"
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, title TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES ('one', '[]', 'WAL title')")
+            conn.commit()
+            paths = [db, Path(str(db) + "-wal"), Path(str(db) + "-shm")]
+            before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+            scan = native_sources.discover([])
+            self.assertEqual(scan.sessions[0]["title"], "WAL title")
+            self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}, before)
+
+    def test_bad_source_does_not_stop_other_clients(self):
+        broken = self.source("grok")
+        (broken.home / "sessions").write_text("not a directory")
+        working = self.source("kimi")
+        self.kimi_session(working)
+        entries = self.load()
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(any(e["stage"] == "scan" for e in entries.source_errors))
+
+    def test_agy_unchanged_metadata_avoids_copy_and_wal_change_refreshes(self):
+        source = self.source("agy")
+        self.agy_session(source)
+        db = source.home / "conversation_summaries.db"
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, title TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES ('one', '[]', 'first')")
+            conn.commit()
+            self.load()
+            with mock.patch.object(native_sources, "_metadata_connection", wraps=native_sources._metadata_connection) as snapshot:
+                self.load()
+                self.assertEqual(snapshot.call_count, 0)
+                conn.execute("UPDATE conversation_summaries SET title='changed'")
+                conn.commit()
+                entries = self.load()
+                self.assertEqual(snapshot.call_count, 1)
+                self.assertEqual(entries.session_metadata[0]["title"], "changed")
+
+
+class NativeSourceGuardTests(unittest.TestCase):
+    def test_runner_rejects_native_roots_and_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "isolated"
+            home.mkdir()
+            custom = root / "custom-grok"
+            with mock.patch.dict(os.environ, GROK_HOME=str(custom)):
+                env = run_checks.test_environment(home)
+            roots = json.loads(env["AGENT_MONITOR_TEST_PROTECTED"])
+            self.assertIn(str(custom), roots)
+            for name in (".grok", ".kimi-code", ".gemini/antigravity-cli"):
+                self.assertTrue(any(p.endswith(name) for p in roots))
+            program = '''import json, os, sys
+from pathlib import Path
+roots=json.loads(os.environ['AGENT_MONITOR_TEST_PROTECTED'])
+for root in roots:
+ for event in ('open', 'os.scandir', 'sqlite3.connect'):
+  try: sys.audit(event, str(Path(root)/'statistics.json'))
+  except RuntimeError as exc: assert 'SOURCE_GUARD:' in str(exc)
+  else: raise AssertionError(event)
+Path(os.environ['HOME']).joinpath('synthetic').write_text('allowed')
+print('guard passed')
+'''
+            result = subprocess.run([sys.executable, "-c", program], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("guard passed", result.stdout)

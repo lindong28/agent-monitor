@@ -2,7 +2,7 @@
 import json
 import threading
 from collections import OrderedDict
-from datetime import timezone
+from datetime import datetime, timezone
 
 
 class SessionCache:
@@ -49,6 +49,9 @@ class SessionCache:
         # Check the reader's candidates, before exact time/dimension filtering.
         # On the same UTC end date its widened SQL candidate range is unchanged.
         if moving and any(entry.timestamp > end for entry in entries):
+            return
+        if moving and any(row.get("created_at") and datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")) > end
+                          for row in getattr(entries, "session_metadata", ())):
             return
         payload = json.dumps(result, ensure_ascii=True, separators=(",", ":"))
         if len(payload) > self.max_bytes:

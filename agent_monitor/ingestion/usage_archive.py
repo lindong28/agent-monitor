@@ -58,6 +58,10 @@ def _source_gap_signature(errors, signature, path, before):
     if signature is None or before is None or _file_identity(path) != before:
         return None
     for error in errors:
+        if error.get("path") == str(path) and error.get("stage") == "usage_coverage":
+            # Native readers report deterministic missing counters. Reuse only
+            # under the same source identity and metadata-aware parse signature.
+            continue
         if (error.get("stage") == "usage_observation" and error.get("error") ==
                 "incomparable usage observations; retained earlier observed snapshot"):
             continue  # This parse's own conflict; cross-file merges use archive_observation_errors.
@@ -245,6 +249,11 @@ class UsageArchive:
                 diagnostics = []
                 entry = complete_usage_observation(existing, entry, diagnostics)
                 errors.extend((path, position, error) for error in diagnostics)
+            elif entry.agent_id in ("grok", "kimi", "agy"):
+                from parsers.native_usage import merge_observation
+                diagnostics = []
+                entry = merge_observation(existing, entry, diagnostics)
+                errors.extend((path, position, error) for error in diagnostics)
             elif seen:
                 continue
             seen = True
@@ -338,6 +347,8 @@ class UsageArchive:
                 self.session_metadata = merge_metadata(self._read_sessions(conn), session_metadata)
                 if session_metadata_transform is not None:
                     self.session_metadata = session_metadata_transform(self.session_metadata)
+                from parsers.native_usage import mask_uncertain_accounts
+                self.session_metadata = mask_uncertain_accounts(self.session_metadata, source_errors)
                 conn.executemany("INSERT INTO usage_sessions VALUES (?, ?, ?) ON CONFLICT(agent_id, session_id) DO UPDATE SET metadata=excluded.metadata WHERE metadata != excluded.metadata",
                                  [(row["agent_id"], row["session_id"], json.dumps(row, sort_keys=True)) for row in self.session_metadata])
                 result = (prepare(conn), authority) if prepare is not None else self._read(conn)

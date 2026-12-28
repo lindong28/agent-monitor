@@ -63,7 +63,10 @@ def validate(row):
     if row["created_at"] is not None and timestamp(row["created_at"]) is None:
         raise ValueError("invalid session creation time")
     account = row.get("account")
-    if account is not None and (not isinstance(account, dict) or set(account) != {"name", "account_id", "email"}
+    allowed = [{"name", "account_id", "email"}]
+    if row["agent_id"] in ("grok", "kimi", "agy"):
+        allowed.append({"name", "account_id"})
+    if account is not None and (not isinstance(account, dict) or set(account) not in allowed
                                 or any(not isinstance(v, str) or not v for v in account.values())):
         raise ValueError("invalid session account")
     return dict(row)

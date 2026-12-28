@@ -116,6 +116,18 @@ Keep an intermediate report when an update is observed. If a later response cont
 
 To investigate a conflicting state, compare the original machine's saved quota, the admitted statistics snapshot and the independent query receipt. Where both carry check times, the newer Codex attempt or skip owns the outcome as a unit. The best applicable reading can come from a different event. Check the underlying failure before expanding recovery. The [overview trend probe](../../scripts/overview_release_probe.js) covers statistics only.
 
+## Native client recovery
+
+Check the owner on **账号管理** first. Reopen the same account or original batch after a page or connection failure. The owner's saved result takes precedence over the browser's last click. Completed members stay complete. An interrupted dispatch may have used quota and stays unknown. Resolve the cause of a shared pause before releasing that specific event. Account-local holds remain separate. Review the listed unstarted members, confirm the device route again and continue only those members. For a completed send with an unsuccessful quota follow-up, refresh quota alone. No background task resumes a send. If the official client is unavailable, its version changed or an existing Kimi worktree has pending work, resolve that condition on the owner before starting an action.
+
+The owner records each successful test separately before updating the batch and starting the quota follow-up. If a write was interrupted, refreshing the page can recover an exact matching result from the original private history. This requires the same owner, client, operation, batch, profile, identity, connection and model, plus a session or request identifier. The pause still requires review. Without that receipt a lost provider response remains unknown. Neither later usage nor a matching timestamp is proof of delivery.
+
+Pending tests cannot be sent from a separate account row. If a remaining account is disabled or is no longer needed, end the remaining work explicitly. The owner verifies the batch and its exact current receipts before closing it. Only the original unclosed batch offers continuation. Previous results are available in the batch history on the same machine.
+
+Manual approval covers the selected action. Scheduled quota reads require a separate opt-in and verified routing on the owner. They default to off. Only after confirming the route for every official destination may the operator record the corresponding existing probe origins in the machine's ignored `config/client-egress.local.json`. Use the client ID as the top-level key, then each exact HTTPS origin as a key with its validated representative origin as value. See [the automatic route checks](#automatic-quota-region-skips). If that relationship cannot be established, leave automatic reads off. Revocation, identity changes, changed route bindings and disabling a profile prevent further use of the old enrollment.
+
+For incident review keep the owner's private account registry, current batches, previous receipts and holds together. Never submit the profile directory, browser code, startup token or provider logs with a public issue. Follow [the persistence boundaries](../public-architecture.md#persistence-and-maintenance) on recovery.
+
 ## Automatic quota region skips
 
 When a fixed native collector uses a peer's reading, subsequent snapshot exports keep that decision and its original expiry. A passive export checks the local login, quota windows and recent local activity. Changed threads await the next scheduled usage check. Earlier egress failures retain their original timestamps in the source details.

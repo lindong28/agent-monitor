@@ -490,7 +490,8 @@ class OverviewApiShapeTests(unittest.TestCase):
 
         self.assertEqual(len(rows), 30)
         self.assertEqual(rows[0]["date"], "2026-05-16")
-        self.assertEqual(rows[-1], {"date": "2026-06-14", "claude_cost": 0.0, "codex_cost": 2.0})
+        self.assertEqual(rows[-1], {"date": "2026-06-14", "claude_cost": None, "codex_cost": 2.0,
+                                    "by_agent": {"claude-code": None, "codex": 2.0}})
 
     def test_rollup_coverage_uses_same_shanghai_calendar_window_as_query(self):
         now = datetime(2026, 6, 13, 17, 30, tzinfo=timezone(timedelta(hours=-7)))

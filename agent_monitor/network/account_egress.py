@@ -14,7 +14,7 @@ import threading
 import time
 
 from agent_monitor.network import network_policy
-from agent_monitor.network.client_network import NetworkError, confirmation
+from agent_monitor.network.client_network import NetworkError, confirmation, validated_origins
 from agent_monitor.runtime.python_entrypoint import module_command
 
 # ChatGPT-authenticated Codex defaults, verified against rust-v0.162.1.
@@ -125,10 +125,11 @@ def _run_probe(host, env):
         return unknown(host, "无法完成出口探测，未重试")
 
 
-def _device_preview(route):
+def _device_preview(route, origins=None):
+    options = {} if origins is None else {"origins": tuple(dict.fromkeys((*origins, *("https://" + host for host in TARGETS))))}
     with route.egress_lock:
         route.preview_context = None
-        before = confirmation(route.observe())
+        before = confirmation(route.observe(**options))
         cache = route.egress_cache
         now = time.monotonic()
         due = [host for host in TARGETS if host not in cache or cache[host][0] <= now]
@@ -149,10 +150,12 @@ def _device_preview(route):
                 if not isinstance(delay, (int, float)) or isinstance(delay, bool) or not math.isfinite(delay):
                     delay = 0
                 cache[host] = (time.monotonic() + max(60, delay), result, None, None)
-        observed = route.observe(scope=scope)
+        observed = route.observe(scope=scope, **options)
         after = confirmation(observed)
         if before["generation"] != after["generation"]:
             raise NetworkError("探测期间设备网络配置已变化，请等待探测冷却结束后重新查看出口。")
+        if origins is not None and before["routes"] != after["routes"]:
+            raise NetworkError("探测期间服务目标路由已变化，请重新查看出口。")
         updates = {}
         for host in TARGETS:
             origin = "https://" + host
@@ -171,16 +174,25 @@ def _device_preview(route):
             dict(cache[host][1], cached=host not in due,
                  retry_after_seconds=max(0, math.ceil(cache[host][0] - time.monotonic())))
             for host in TARGETS]}
+        if origins is not None:
+            # The public IP readings remain explicitly scoped to TARGETS.
+            # Equal proxy keys do not prove a remote proxy's per-domain egress.
+            result["probe_routes"] = {"https://" + host: after["routes"]["https://" + host] for host in TARGETS}
+            result["routes"] = {origin: after["routes"][origin] for origin in origins}
         route.preview_context = result
         return result
 
 
-def preview(route=None):
+def preview(route=None, *, origins=None):
     # Share successful and failed observations across tabs/users. A preview
     # never clears provider pauses and has no path to the account manager.
+    if origins is not None:
+        origins = validated_origins(origins)
+        if route is None:
+            raise NetworkError("此服务操作需要已配对设备的出口确认。")
     if route:
         route.require()
-        return _device_preview(route)
+        return _device_preview(route, origins)
     cache = _cache
     with _lock:
         now = time.monotonic()

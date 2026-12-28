@@ -383,7 +383,8 @@ export function init({ autoLoad = true } = {}) {
   }
   let lastBatchStatus = "";
   let hasSnapshot = false;
-  let locatePending = new URLSearchParams(window.location?.search || "").get("profile");
+  const targetParams = new URLSearchParams(window.location?.search || "");
+  let locatePending = !targetParams.has("agent") || targetParams.get("agent") === "codex" ? targetParams.get("profile") : null;
   let refreshingAll = false;
   const controller = new AbortController();
   const deviceStatus = root.querySelector("#codex-device-status");
@@ -1260,7 +1261,7 @@ export function init({ autoLoad = true } = {}) {
       const technicalDetail = element("section", undefined, "account-detail-section");
       const managementDetail = element("section", undefined, "account-detail-section");
 
-      if (new URLSearchParams(window.location?.search || "").get("profile") === account.id) {
+      if ((!targetParams.has("agent") || targetParams.get("agent") === "codex") && targetParams.get("profile") === account.id) {
         card.dataset.located = "true";
         flags.append(element("span", "当前账号", "status-pill info"));
       }
@@ -1546,7 +1547,14 @@ export function init({ autoLoad = true } = {}) {
   const back = document.querySelector('#accounts-return');
   const rawBack = new URLSearchParams(window.location?.search || "").get('return');
   if (back && rawBack) {
-    try { const url = new URL(rawBack, location.origin); if (url.origin === location.origin && url.pathname === '/') back.href = url.pathname + url.search + url.hash; } catch (_) {}
+    try {
+      const url = new URL(rawBack, location.origin);
+      const names = {'/': '配额列表', '/explore': '透视', '/sessions': '会话', '/collection': '采集与诊断'};
+      if (url.origin === location.origin && names[url.pathname]) {
+        back.href = url.pathname + url.search + url.hash;
+        back.textContent = `返回${names[url.pathname]}`;
+      }
+    } catch (_) {}
   }
   if (window.location?.pathname !== '/accounts') window.AgentMonitor.openCodexAccount = openAccount;
   function visibility() { if (!document.hidden) load(); }

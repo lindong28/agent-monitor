@@ -12,10 +12,13 @@ const {values:args} = parseArgs({options:{
   'agent-browser':{type:'string'}, browser:{type:'string'}, python:{type:'string'},
   'quota-comparison-only':{type:'boolean'}, 'quota-settings-only':{type:'boolean'}, 'dashboard-only':{type:'boolean'}, vendor:{type:'string'}, facade:{type:'boolean'}, 'disclosures-only':{type:'boolean'}, 'network-only':{type:'boolean'}, launchd:{type:'boolean'}, help:{type:'boolean'},
   'account-scopes-only':{type:'boolean'}, 'automatic-egress-only':{type:'boolean'},
+  'native-clients-only':{type:'boolean'},
   'quota-actions-only':{type:'boolean'}, 'profile-recovery-only':{type:'boolean'},
   'failed-send-only':{type:'string'}, 'send-recovery-only':{type:'boolean'}, 'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
 }});
 if (args.help) {
+  console.log('--native-clients-only exercises synthetic Grok, Kimi Code and agy batches on the full dashboard through a real local facade and owner.');
+  console.log('--failed-send-only disconnect --facade checks A complete, B uncertain and C unsent on the Codex owner, then continues C.');
   console.log('--failed-send-only legacy|stream|preflight|again|plain|plain-alt checks single retry, quota recovery or a second failure without replacing the batch.');
   console.log('--send-recovery-only exercises a held account and continuation of its independent original send batch.');
   console.log('--post-send-only exercises completed sends with a stable or changed device route and a synthetic Codex peer.');
@@ -175,6 +178,38 @@ async function verifyFailedSend() {
   const ownerRead = async () => (await (await fetch(ownerOrigin+'/api/codex-accounts/observed',
     {headers:{'X-Agent-Monitor':'codex-accounts'}})).json());
   const ownerBefore = await ownerRead();
+  if (args['failed-send-only'] === 'disconnect') {
+    const stateOf = batch => batch.items.map(i=>i.operation.message_status);
+    const counts = snapshot => [0,1,2].map(i=>snapshot.counts['member'+i+'@example.test']['turn/start']);
+    assert.deepEqual(stateOf(original), ['succeeded','unknown','not_sent']);
+    assert.deepEqual(counts(before),[1,1,0]);
+    assert.equal(ownerBefore.upstream_pause.source.profile_id,before.profiles.member1);
+    const unknown = 'article[data-id="' + before.profiles.member1 + '"]';
+    await bt('reload');
+    await until('uncertain result visible on return',()=>read("document.querySelector('"+unknown+"')?.innerText.includes('未知')"));
+    assert.deepEqual((await currentBatch()).items, original.items);
+    const response = await fetch(ownerOrigin+'/fixture/release/'+ownerBefore.upstream_pause.id,{method:'POST'});
+    assert.equal(response.status,200);
+    await bt('reload');
+    await until('C eligible after operator release',()=>read("!!document.querySelector('#codex-batch-retry:not(:disabled)')"));
+    assert.deepEqual(counts(await stats()),[1,1,0]);
+    await click('#codex-batch-retry',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
+    assert.deepEqual(await read("[...document.querySelectorAll('dialog[open] .account-egress-identities li')].map(li=>li.textContent.split('（')[0])"),['member2@example.test']);
+    await click('dialog[open] .btn-primary',"!document.querySelector('dialog[open]')");
+    await until('only C continued',async()=>stateOf(await currentBatch())[2]==='succeeded');
+    await bt('reload');
+    await until('receipt retained after browser reload',()=>read("document.querySelector('#codex-send-receipt')?.textContent.includes('2/3')"));
+    const persisted = await ownerRead(), after = await stats(), batch = await currentBatch();
+    assert.deepEqual(stateOf(batch), ['succeeded','unknown','succeeded']);
+    assert.equal(batch.id,original.id);
+    assert.deepEqual(batch.items.slice(0,2),original.items.slice(0,2));
+    assert.deepEqual(counts(after),[1,1,1]);
+    assert.equal(persisted.accounts.find(a=>a.id===before.profiles.member1).operation.message_status,'unknown');
+    assert.equal(persisted.accounts.find(a=>a.id===before.profiles.member2).operation.message_status,'succeeded');
+    if (args.facade) assert.equal(after.forwarded['POST /api/codex-accounts/batch-retry'],1);
+    console.log('Codex owner kept A complete and B unknown after disconnect. Only C sent after explicit release and confirmation.');
+    return;
+  }
   assert.equal(ownerBefore.accounts.length,10);
   assert.equal(ownerBefore.accounts.filter(a=>a.disabled).length,1);
   assert.equal(ownerBefore.upstream_pause.source.profile_id,id);
@@ -435,7 +470,8 @@ async function inView(selector) {
 async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortSignal.timeout(3000)})).json(); }
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
-  const command = args['failed-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--failed-send',args['failed-send-only'],...(args.facade?['--facade']:[])] :
+  const command = args['native-clients-only'] ? [path.join(repo,'tests/fixtures/client_accounts_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] :
+    args['failed-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--failed-send',args['failed-send-only'],...(args.facade?['--facade']:[])] :
     args['send-recovery-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--send-recovery',...(args.facade?['--facade']:[])] :
     args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
     args['network-only'] ? [path.join(repo,'tests/fixtures/network_cache_ui.py'),'--artifacts',root] : (args['quota-comparison-only'] || args['quota-settings-only'] || args['automatic-egress-only'] || args['peer-coverage-only']) ? [path.join(repo,'tests/fixtures/quota_settings_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor'), ...(args['quota-comparison-only'] ? ['--comparison'] : args['automatic-egress-only'] ? ['--automatic-egress'] : args['peer-coverage-only'] ? ['--peer-coverage'] : ['--periodic-use'])] : args['dashboard-only'] ? [path.join(repo,'tests/fixtures/local_network_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] : [path.join(repo,'tests/fixtures/account_egress_ui.py'),'--loopback',...(args.facade?['--facade']:[])];
@@ -478,9 +514,10 @@ const timer=setTimeout(()=>{
 },acceptanceBudgetMs);
 let failure;
 try {
-  if (args['quota-comparison-only']) console.log('Comparing nine accounts on the dashboard at three viewport widths.');
+  if (args['native-clients-only']) console.log('Checking native client accounts with synthetic provider responses on an isolated owner and a local dashboard.');
+  else if (args['quota-comparison-only']) console.log('Comparing nine accounts on the dashboard at three viewport widths.');
   else if (args['peer-coverage-only']) console.log('Checking current and expired peer coverage on the overview and settings pages.');
-  else if (args['failed-send-only']) console.log('Checking failed turn recovery on ten isolated synthetic profiles.');
+  else if (args['failed-send-only']) console.log('Checking failed turn recovery on isolated synthetic profiles.');
   else if (args['post-send-only']) console.log('Checking completed sends and bounded quota reads in the isolated account UI.');
   else console.log(args['automatic-egress-only'] ? 'Checking automatic-region skips on the full dashboard; provider execution is disabled.' : args['quota-settings-only'] ? 'Checking full dashboard quota settings with isolated accounts and provider execution disabled.' : args['dashboard-only'] ? 'Checking the full dashboard with isolated persisted account records; provider calls are disabled.' : args['network-only'] ? 'Checking synthetic system diagnostics in an isolated browser; provider calls are disabled by the fixture.' : 'Checking six synthetic accounts in an isolated browser; provider calls are disabled by the fixture.');
   await startFixture();
@@ -494,7 +531,10 @@ try {
   await browserCommand(['get','url'],false,false);
   assert.equal((await bt('get','url')).data.url,new URL(url).href,'pinned fixture origin');
   console.log('Isolated browser opened the local fixture.');
-  if (args['failed-send-only']) {
+  if (args['native-clients-only']) {
+    const {verifyNativeClients} = await import('./accept_native_clients.mjs');
+    await verifyNativeClients({url, stats, read, bt, click, until});
+  } else if (args['failed-send-only']) {
     await verifyFailedSend();
   } else if (args['send-recovery-only']) {
     const {original,currentBatch,firstIncident,baselineFile,incident} = await originalSend();

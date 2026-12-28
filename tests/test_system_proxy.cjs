@@ -118,6 +118,65 @@ test('confirmed generation applies to dynamic auth origins without a 120-second 
   assert.match(changed.response, /confirmed_generation_changed/); changed.socket.destroy(); assert.equal(reached, 1);
 });
 
+test('strict service confirmation rejects unlisted origins, ports and route fallback before dialing', async t => {
+  let reached = 0, resolutions = 0;
+  const upstream = net.createServer(socket => {
+    reached++; socket.once('data', () => socket.write('HTTP/1.1 200 OK\r\n\r\n'));
+  });
+  const port = await listen(upstream); dispose(t, upstream);
+  let key = `PROXY 127.0.0.1:${port}`;
+  const proxy = await bridge(t, async () => { resolutions++; return key; });
+  const origins = ['https://service.example', 'https://login.service.example'];
+  const confirmed = await proxy.router.resolveOrigins(origins);
+  assert.equal(confirmed.strict_origins, true);
+  assert.deepEqual(Object.keys(confirmed.routes).sort(), [...origins].sort());
+  assert.equal(reached, 0);
+  for (const target of ['service.example:443', 'login.service.example:443']) {
+    const result = await tunnel(proxy.port, target, undefined, confirmed);
+    assert.match(result.response, /^HTTP\/1.1 200/); result.socket.destroy();
+  }
+  const before = resolutions;
+  for (const target of ['other.example:443', 'service.example:8443', '127.0.0.1:443']) {
+    const result = await tunnel(proxy.port, target, undefined, confirmed);
+    assert.match(result.response, /confirmed_origin_not_admitted/); result.socket.destroy();
+  }
+  assert.equal(resolutions, before, 'out-of-scope targets must be refused before resolution');
+  key = `PROXY 127.0.0.1:1; PROXY 127.0.0.1:${port}`;
+  const changed = await tunnel(proxy.port, 'service.example:443', undefined, confirmed);
+  assert.match(changed.response, /confirmed_route_changed/); changed.socket.destroy();
+  assert.equal(reached, 2, 'another candidate must not silently replace the confirmed route');
+  for (const origin of ['http://service.example', 'https://127.0.0.1', 'https://service.example:443',
+                        'https://service.example/path', 'https://name.local', 'https://name.localhost']) {
+    await assert.rejects(proxy.router.resolveOrigins([origin]), /invalid_target/);
+  }
+});
+
+test('automatic service admission pins each origin and cannot acquire Codex renewal permissions', async t => {
+  let reached = 0;
+  const upstream = net.createServer(socket => {
+    reached++; socket.once('data', () => socket.write('HTTP/1.1 200 OK\r\n\r\n'));
+  });
+  const port = await listen(upstream); dispose(t, upstream);
+  const key = `PROXY 127.0.0.1:${port}`;
+  let resolved = key;
+  const proxy = await bridge(t, async () => resolved);
+  const scope = 'auto-' + 'c'.repeat(32);
+  const auth = 'Basic ' + Buffer.from(`agent-monitor.${scope}:${token}`).toString('base64');
+  proxy.router.admit(scope, 0, [key], 120, {'https://service.example': key}, true);
+  const allowed = await tunnel(proxy.port, 'service.example:443', undefined, undefined, auth);
+  assert.match(allowed.response, /^HTTP\/1.1 200/); allowed.socket.destroy();
+  const refused = await tunnel(proxy.port, 'other.example:443', undefined, undefined, auth);
+  assert.match(refused.response, /automatic_origin_not_admitted/); refused.socket.destroy();
+  assert.throws(() => proxy.router.narrow(scope), /automatic_admission_invalid/);
+  assert.throws(() => proxy.router.transportReader(scope), /automatic_admission_invalid/);
+  assert.throws(() => proxy.router.admit('auto-' + 'd'.repeat(32), 0, ['DIRECT'], 120,
+    {'https://service.example': 'DIRECT'}, true), /automatic_admission_invalid/);
+  resolved = 'PROXY 127.0.0.1:1';
+  const changed = await tunnel(proxy.port, 'service.example:443', undefined, undefined, auth);
+  assert.match(changed.response, /automatic_route_unobserved/); changed.socket.destroy();
+  assert.equal(reached, 1);
+});
+
 test('recovery keeps only the confirmed path across a debug notification', async t => {
   let reached = 0;
   const peer = net.createServer(socket => {

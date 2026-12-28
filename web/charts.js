@@ -9,13 +9,15 @@
   window.ttWebCharts = charts;
   // Shared presentation label used by Overview and Collection diagnostics.
   function agentLabel(column) {
-    if (column === "claude-code") {
-      return "Claude Code";
-    }
-    if (column === "codex") {
-      return "Codex";
-    }
-    return column || "value";
+    return ({"claude-code": "Claude Code", codex: "Codex", grok: "Grok", kimi: "Kimi Code", agy: "Antigravity CLI"})[column] || column || "value";
+  }
+
+  function accountLabel(value) {
+    if (!value || value === "unknown") return "归属未知";
+    try {
+      const [agent, name, id] = JSON.parse(value);
+      return `${agentLabel(agent)} · ${name || id}${name && name !== id ? " · " + id : ""}`;
+    } catch (_) { return String(value); }
   }
 
   // Grouped thousands: a five-digit total without them ($46736.41) has to be
@@ -182,7 +184,7 @@
   }
 
   // Agent identity must survive page-specific ordering and single-agent filters.
-  const agentColors = new Map([["claude-code", palette[0]], ["codex", palette[1]]]);
+  const agentColors = new Map([["claude-code", palette[0]], ["codex", palette[1]], ["grok", palette[2]], ["kimi", palette[3]], ["agy", palette[4]]]);
 
   function dataset(label, data, index, extra) {
     const color = agentColors.get(extra?.agentId) || seriesColor(index);
@@ -321,5 +323,5 @@
     Object.values(charts).forEach(chart => chart.destroy());
     Object.keys(charts).forEach(key => delete charts[key]);
   }
-  return { excludedRollupText, agentLabel, money, moneyPrecise, costCoverageText, costReading, integer, pct, compactNumber, barValueLabels, shortText, chart, seriesColor, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts };
+  return { excludedRollupText, agentLabel, accountLabel, money, moneyPrecise, costCoverageText, costReading, integer, pct, compactNumber, barValueLabels, shortText, chart, seriesColor, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts };
 });

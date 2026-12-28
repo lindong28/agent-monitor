@@ -196,6 +196,24 @@ function validOrigins(routes) {
   return routes && Object.keys(routes).sort().join(',') === quotaOrigins.join(',')
     && Object.values(routes).every(key => typeof key === 'string' && key.length > 0 && key.length <= 512);
 }
+function validServiceOrigins(origins) {
+  return Array.isArray(origins) && origins.length > 0 && origins.length <= 16
+    && new Set(origins).size === origins.length && origins.every(origin => {
+      if (typeof origin !== 'string' || origin.length > 253) return false;
+      let url;
+      try { url = new URL(origin); } catch { return false; }
+      const host = url.hostname;
+      return origin === 'https://' + host && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(host)
+        && host.includes('.') && /^[a-z]+$/.test(host.split('.').at(-1))
+        && host.split('.').every(label => label && label.length <= 63 && !label.startsWith('-') && !label.endsWith('-'))
+        && !/\.(localhost|local|internal|localdomain)$/.test(host);
+    });
+}
+function validServiceRoutes(routes) {
+  return routes && typeof routes === 'object' && !Array.isArray(routes)
+    && validServiceOrigins(Object.keys(routes))
+    && Object.values(routes).every(key => typeof key === 'string' && key.length > 0 && key.length <= 512);
+}
 
 class Router {
   constructor(resolve, {timeout = 10000, now = Date.now, monotonic = () => performance.now(), recoveryDebug = false} = {}) {
@@ -275,22 +293,24 @@ class Router {
       throw new RouteError('automatic_admission_invalid');
     }
   }
-  admit(scope, generation, routes, seconds, origins = null) {
+  admit(scope, generation, routes, seconds, origins = null, strictOrigins = false) {
     this.checkNewScope(scope, this.automatic);
     if (generation !== this.generation || !Array.isArray(routes) || !routes.length || routes.length > 2
         || routes.some(key => typeof key !== 'string' || key.length > 512)
-        || (origins && (!validOrigins(origins) || !Object.values(origins).every(key => routes.includes(key))))
+        || (strictOrigins !== false && strictOrigins !== true)
+        || (strictOrigins && (!validServiceRoutes(origins) || routes.includes('DIRECT')))
+        || (origins && (!(strictOrigins ? validServiceRoutes(origins) : validOrigins(origins)) || !Object.values(origins).every(key => routes.includes(key))))
         || !Number.isFinite(seconds) || seconds <= 0 || seconds > 120) {
       throw new RouteError('automatic_admission_invalid');
     }
-    const value = {generation, origins, routes: new Set(routes), until: this.now() + seconds * 1000,
+    const value = {generation, origins, strictOrigins, routes: new Set(routes), until: this.now() + seconds * 1000,
       rejection: null, sockets: new Set()};
     value.timer = setTimeout(() => this.deny(scope, 'automatic_admission_expired'), seconds * 1000);
     value.timer.unref(); this.automatic.set(scope, value);
   }
   narrow(scope, quotaOnly = false) {
     const parent = this.automatic.get(scope);
-    if (!parent?.origins || parent.parent || this.rejection(scope)) throw new RouteError('automatic_admission_invalid');
+    if (!parent?.origins || parent.parent || parent.strictOrigins || this.rejection(scope)) throw new RouteError('automatic_admission_invalid');
     if (quotaOnly || !parent.child) {
       const child = 'auto-' + crypto.randomBytes(16).toString('hex');
       this.admit(child, parent.generation, [...parent.routes], (parent.until - this.now()) / 1000, parent.origins);
@@ -311,7 +331,7 @@ class Router {
   }
   transportReader(scope) {
     const parent = this.automatic.get(scope);
-    if (!parent || !validOrigins(parent.origins) || this.rejection(scope)) {
+    if (!parent || parent.strictOrigins || !validOrigins(parent.origins) || this.rejection(scope)) {
       throw new RouteError('automatic_admission_invalid');
     }
     const child = 'auto-' + crypto.randomBytes(16).toString('hex');
@@ -336,20 +356,24 @@ class Router {
     this.deny(scope, 'automatic_route_unobserved');
     return false;
   }
-  async readOrigins(ready = Promise.resolve()) {
+  async readOrigins(ready = Promise.resolve(), origins = quotaOrigins) {
     const generation = this.generation;
     const routes = {};
     let timer;
     try {
       await Promise.race([
-        ready.then(() => Promise.all(quotaOrigins.map(async origin => { routes[origin] = (await this.routes(origin + '/'))[0].key; }))),
+        ready.then(() => Promise.all(origins.map(async origin => { routes[origin] = (await this.routes(origin + '/'))[0].key; }))),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new RouteError('proxy_resolution_timeout')), this.timeout); }),
       ]);
     } finally { clearTimeout(timer); }
     if (generation !== this.generation) throw new RouteError('confirmed_generation_changed');
     return {generation, routes};
   }
-  async resolveOrigins() {
+  async resolveOrigins(origins = null) {
+    if (origins !== null) {
+      if (!validServiceOrigins(origins)) throw new RouteError('invalid_target');
+      return {...await this.readOrigins(Promise.resolve(), origins), strict_origins: true};
+    }
     if (this.recoveryCheck) await this.recoveryCheck;
     const result = await this.readOrigins();
     if (this.recoveryGeneration !== null) {
@@ -385,7 +409,7 @@ class Router {
     let reason = this.rejection(scope);
     if (!reason) {
       const value = this.automatic.get(scope);
-      if (!value.routes.has(route.key) || (value.parent && value.origins[target.url.origin] !== route.key)) {
+      if (!value.routes.has(route.key) || ((value.parent || value.strictOrigins) && value.origins[target.url.origin] !== route.key)) {
         reason = 'automatic_route_unobserved';
       }
     }
@@ -400,6 +424,9 @@ class Router {
   requireConfirmation(confirmation, target, route) {
     if (!confirmation) return;
     const key = confirmation.routes[target.url.origin];
+    if (confirmation.strict_origins && !Object.hasOwn(confirmation.routes, target.url.origin)) {
+      throw new RouteError('confirmed_origin_not_admitted');
+    }
     const recovery = recoveryActions.has(confirmation.recovery_action);
     if ((!recovery || !key) && confirmation.generation !== this.generation) {
       throw new RouteError('confirmed_generation_changed');
@@ -431,7 +458,7 @@ class Router {
   }
   async connectUsing(target, tunnel, signal, scope, policyScope, confirmation, client) {
     const admission = this.automatic.get(policyScope);
-    if (admission?.parent && !Object.hasOwn(admission.origins, target.url.origin)) {
+    if ((admission?.parent || admission?.strictOrigins) && !Object.hasOwn(admission.origins, target.url.origin)) {
       // An auxiliary client request is outside this capability. Refuse it
       // before resolution without revoking the two independently pinned origins.
       const reason = this.rejection(scope) || 'automatic_origin_not_admitted';
@@ -546,8 +573,10 @@ function confirmedRoute(req) {
     if (typeof encoded !== 'string' || encoded.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(encoded)) throw new Error();
     const value = JSON.parse(Buffer.from(encoded, 'base64url').toString());
     if (!Number.isSafeInteger(value.generation) || value.generation < 0 || !value.routes
-        || !validOrigins(value.routes)) throw new Error();
+        || !(value.strict_origins === true ? validServiceRoutes(value.routes) : validOrigins(value.routes))) throw new Error();
+    if (Object.hasOwn(value, 'strict_origins') && value.strict_origins !== true) throw new Error();
     if (Object.hasOwn(value, 'recovery_action') || Object.hasOwn(value, 'recovery_generation')) {
+      if (value.strict_origins) throw new Error();
       if (!recoveryActions.has(value.recovery_action) || !Number.isSafeInteger(value.recovery_generation)
           || value.recovery_generation < 0) throw new Error();
     }
@@ -585,7 +614,7 @@ function createBridge(resolve, token, options) {
           if (body.length > 4096) throw new RouteError('automatic_admission_invalid');
         }
         const value = JSON.parse(body);
-        router.admit(value.scope, value.generation, value.routes, value.seconds, value.origins);
+        router.admit(value.scope, value.generation, value.routes, value.seconds, value.origins, value.strict_origins);
         res.writeHead(201, {'content-type': 'application/json'}); res.end('{"admitted":true}');
       } catch {
         res.writeHead(409); res.end();
@@ -612,10 +641,11 @@ function createBridge(resolve, token, options) {
           body += chunk;
           if (body.length > 4096) throw new RouteError('invalid_target');
         }
-        const {targets} = JSON.parse(body);
-        if (!Array.isArray(targets) || targets.length !== 2
-            || [...targets].sort().join(',') !== quotaOrigins.join(',')) throw new RouteError('invalid_target');
-        const result = await router.resolveOrigins();
+        const {targets, strict_origins: strictOrigins} = JSON.parse(body);
+        if (strictOrigins !== undefined && strictOrigins !== true) throw new RouteError('invalid_target');
+        if (strictOrigins ? !validServiceOrigins(targets) : (!Array.isArray(targets) || targets.length !== 2
+            || [...targets].sort().join(',') !== quotaOrigins.join(','))) throw new RouteError('invalid_target');
+        const result = await router.resolveOrigins(strictOrigins ? targets : null);
         res.writeHead(200, {'content-type': 'application/json'}); res.end(JSON.stringify(result));
       } catch { res.writeHead(409); res.end(); }
       return;

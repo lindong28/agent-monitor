@@ -29,6 +29,8 @@ POLL_SECONDS = 15
 CONTROL_SECONDS = CONNECT_SECONDS + POLL_SECONDS
 LEASE_SECONDS = CONTROL_SECONDS + 5
 OBSERVATION_CAPABILITY = "confirmed-route-v1"
+ORIGIN_CAPABILITY = "confirmed-origins-v1"
+LOCAL_ACCOUNT_CAPABILITY = "local-account-owner-v1"
 CONFIGURATION_CAPABILITY = "configuration-age-v1"
 BROWSER_CALLBACK_CAPABILITY = "codex-browser-callback-v1"
 RECOVERY_DEBUG_CAPABILITY = "manual-recovery-debug-v1"
@@ -46,16 +48,47 @@ class ConfirmationChanged(NetworkError):
     """The owning connector positively rejected an unused route confirmation."""
 
 
+def validated_origins(values):
+    """Validate an adapter-owned exact target set, never a browser URL input.
+
+    The account adapter owns the vendor allowlist. This transport rejects IPs,
+    local names, credentials, ports and URL suffixes before any resolution.
+    """
+    if not isinstance(values, (list, tuple)) or not 1 <= len(values) <= 16:
+        raise NetworkError("服务目标尚未核实。")
+    for origin in values:
+        if not isinstance(origin, str) or len(origin) > 253:
+            raise NetworkError("服务目标尚未核实。")
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            raise NetworkError("服务目标必须是已核实的 HTTPS 公共域名。") from None
+        host = parsed.hostname or ""
+        if (origin != "https://" + host or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host)
+                or "." not in host or not host.rsplit(".", 1)[1].isalpha()
+                or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") for label in host.split("."))
+                or host.endswith((".localhost", ".local", ".internal", ".localdomain"))):
+            raise NetworkError("服务目标必须是已核实的 HTTPS 公共域名。")
+    if len(set(values)) != len(values):
+        raise NetworkError("服务目标集合无效。")
+    return tuple(values)
+
+
 def confirmation(value):
     """Only route continuity goes into the transport capability; never account data."""
     if not isinstance(value, dict):
         raise NetworkError("设备出口尚未确认，请重新查看出口。")
     generation, routes = value.get("generation"), value.get("routes")
     if (type(generation) is not int or generation < 0 or not isinstance(routes, dict)
-            or set(routes) != set(PREVIEW_ORIGINS)
+            or (value.get("strict_origins") is not True and set(routes) != set(PREVIEW_ORIGINS))
             or any(not isinstance(key, str) or not key or len(key) > 512 for key in routes.values())):
         raise NetworkError("无法核实设备当前出口，请更新连接端并重新查看出口。")
     result = {"generation": generation, "routes": dict(routes)}
+    if "strict_origins" in value:
+        if value["strict_origins"] is not True or "recovery_action" in value or "recovery_generation" in value:
+            raise NetworkError("服务目标确认范围无效。")
+        validated_origins(list(routes))
+        result["strict_origins"] = True
     if "recovery_generation" in value:
         epoch = value["recovery_generation"]
         if type(epoch) is not int or not 0 <= epoch < 2**53:
@@ -72,7 +105,8 @@ def confirmation(value):
 def confirmation_current(expected, observed):
     current = confirmation(observed)
     axis = "recovery_generation" if "recovery_action" in expected else "generation"
-    return current.get(axis) == expected[axis] and current["routes"] == expected["routes"]
+    return (current.get(axis) == expected[axis] and current["routes"] == expected["routes"]
+            and current.get("strict_origins") == expected.get("strict_origins"))
 
 
 class ConfirmedRoute:
@@ -95,7 +129,7 @@ class ConfirmedRoute:
             self._confirmation.pop("recovery_generation", None)
         self.post_send_reread = preview.get("post_send_reread") is True
         self.approval_context = copy.deepcopy({key: preview[key] for key in
-            ("generation", "routes", "targets", "checked_host", "observed_at") if key in preview})
+            ("generation", "routes", "strict_origins", "probe_routes", "targets", "checked_host", "observed_at") if key in preview})
         payload = base64.urlsafe_b64encode(json.dumps(self._confirmation, separators=(",", ":")).encode()).decode().rstrip("=")
         signature = hmac.new(route.secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
         self._password = "confirmed." + payload + "." + signature
@@ -105,7 +139,8 @@ class ConfirmedRoute:
 
     def check_before_start(self):
         """Local admission only; callers run this before creating any RPC peer."""
-        observed = confirmation(self._route.observe(deadline=time.monotonic() + 2))
+        options = {"origins": tuple(self._confirmation["routes"])} if self._confirmation.get("strict_origins") else {}
+        observed = confirmation(self._route.observe(deadline=time.monotonic() + 2, **options))
         if not confirmation_current(self._confirmation, observed):
             raise ConfirmationChanged("设备出口确认已失效；本次未启动上游请求，请重新预览并确认。")
 
@@ -120,7 +155,8 @@ class ConfirmedRoute:
     def failure_observations(self, child_route, *, deadline):
         from agent_monitor import diagnostics
         scope = self._child_scope(child_route)
-        observed = self._route.observe(scope, deadline=deadline)
+        options = {"origins": tuple(self._confirmation["routes"])} if self._confirmation.get("strict_origins") else {}
+        observed = self._route.observe(scope, deadline=deadline, **options)
         facts = diagnostics.safe_network({"coverage": "recent_connections_only", "events": observed["events"]})
         facts["generation"] = observed["generation"]
         for event in facts["events"]:
@@ -129,7 +165,8 @@ class ConfirmedRoute:
 
     def check_reread_route(self, child_route, deadline, cancelled):
         self._child_scope(child_route)
-        observed = self._route.observe(deadline=deadline, cancelled=cancelled)
+        options = {"origins": tuple(self._confirmation["routes"])} if self._confirmation.get("strict_origins") else {}
+        observed = self._route.observe(deadline=deadline, cancelled=cancelled, **options)
         if not confirmation_current(self._confirmation, observed):
             raise NetworkError("设备网络配置或目标域名的代理路径已变化")
 
@@ -239,12 +276,13 @@ def relay(left, right, stopped):
 
 
 class Pending:
-    def __init__(self, target, scope, *, kind="connect", confirmed=None):
+    def __init__(self, target, scope, *, kind="connect", confirmed=None, origins=None):
         self.id = secrets.token_hex(16)
         self.target, self.scope = target, scope
         self.ready, self.done = threading.Event(), threading.Event()
         self.socket = None
         self.kind, self.confirmation = kind, confirmed
+        self.origins = origins
         self.observation = None
         self.error = None
 
@@ -266,6 +304,7 @@ class Route:
         self.egress_cache, self.egress_lock = {}, threading.Lock()
         self.capabilities = set(capabilities)
         self.preview_context = None
+        self.account_owner_origin = None
         self.quota_machine = None
         self.quota_report = None
         self.facts = {"policy": "chromium-system", "coverage": "unavailable", "events": []}
@@ -357,12 +396,12 @@ class Route:
         except (ValueError, UnicodeError, NetworkError):
             raise ValueError("invalid proxy capability") from None
 
-    def enqueue(self, target, scope, sock=None, *, kind="connect", confirmed=None):
+    def enqueue(self, target, scope, sock=None, *, kind="connect", confirmed=None, origins=None):
         with self.guard:
             self.require()
             if len(self.pending) >= 16:
                 raise NetworkError("设备转发连接已满，请等待当前操作结束。", 503)
-            item = Pending(target, scope, kind=kind, confirmed=confirmed)
+            item = Pending(target, scope, kind=kind, confirmed=confirmed, origins=origins)
             try:
                 self.queue.put_nowait(item)
             except queue.Full:
@@ -381,20 +420,24 @@ class Route:
                 close_socket(item.socket)
             item.done.set()
 
-    def observe(self, scope=None, *, deadline=None, cancelled=None):
+    def observe(self, scope=None, *, deadline=None, cancelled=None, origins=None):
         """Ask the owning connector now; async report tails are not current evidence."""
-        return self._observation("observe", scope, deadline, cancelled)
+        return self._observation("observe", scope, deadline, cancelled, origins=origins)
 
     def configuration(self):
         if CONFIGURATION_CAPABILITY not in self.capabilities:
             raise NetworkError("此连接端版本尚不支持读取网络配置记录。")
         return self._observation("configuration", None, time.monotonic() + 5, None)
 
-    def _observation(self, kind, scope, deadline, cancelled):
+    def _observation(self, kind, scope, deadline, cancelled, *, origins=None):
         self.require()
+        if origins is not None:
+            origins = validated_origins(origins)
+            if ORIGIN_CAPABILITY not in self.capabilities:
+                raise NetworkError("设备连接端尚不支持此服务的目标确认，请更新连接端。")
         if kind == "observe" and OBSERVATION_CAPABILITY not in self.capabilities:
             raise NetworkError("设备连接端版本不支持出口确认，请更新并重新连接；不会切换出口。")
-        item = self.enqueue(None, scope, kind=kind)
+        item = self.enqueue(None, scope, kind=kind, origins=origins)
         try:
             deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + CONNECT_SECONDS)
             while time.monotonic() < deadline:
@@ -473,6 +516,9 @@ class Route:
                 return
             try:
                 data = confirmation(value)
+                origins = getattr(item, "origins", None)
+                if origins is not None and (data.get("strict_origins") is not True or set(data["routes"]) != set(origins)):
+                    raise NetworkError("设备未确认所选服务的完整目标集合。")
                 if not isinstance(value.get("events"), list):
                     raise NetworkError("设备观察结果无效。")
                 item.observation = dict(data, events=value["events"][-64:])
@@ -512,6 +558,8 @@ class Route:
                     return {"type": item.kind, "channel": item.id, "quota": item.confirmation}
                 if item.kind in {"observe", "configuration"}:
                     value["type"] = item.kind
+                if getattr(item, "origins", None) is not None:
+                    value["origins"] = item.origins
                 if item.confirmation:
                     value["confirmation"] = item.confirmation
                 return value
@@ -559,7 +607,8 @@ class Route:
         if preview is None:
             return self
         confirmed = ConfirmedRoute(self, preview, action=action)
-        if not confirmation_current(confirmed._confirmation, self.observe()):
+        options = {"origins": tuple(confirmed._confirmation["routes"])} if confirmed._confirmation.get("strict_origins") else {}
+        if not confirmation_current(confirmed._confirmation, self.observe(**options)):
             raise NetworkError("设备网络已变化，出口确认失效；请重新查看出口并确认。")
         return confirmed
 
@@ -622,6 +671,18 @@ class Hub:
         return route
 
     def browser_route(self, connection):
+        route = self._browser_route(connection)
+        if route.account_owner_origin is not None:
+            raise NetworkError("此连接只允许本机账号操作，请重新连接所选服务。", 403)
+        return route
+
+    def local_browser_route(self, connection, origin):
+        route = self._browser_route(connection)
+        if not origin or route.account_owner_origin != origin:
+            raise NetworkError("本机账号操作需要本机专属连接，请重新连接本机网络。", 403)
+        return route
+
+    def _browser_route(self, connection):
         if not isinstance(connection, dict):
             raise NetworkError("请先连接浏览器所在设备的网络。", 403)
         return self.get(connection.get("id"), connection.get("capability"))
@@ -656,7 +717,17 @@ def handle(handler):
             capabilities = data.get("capabilities", [])
             if not isinstance(capabilities, list) or len(capabilities) > 8 or any(not isinstance(x, str) for x in capabilities):
                 raise NetworkError("连接端能力标识无效。", 400)
+            local_origin = None
+            if "account_owner" in data or "owner_origin" in data or LOCAL_ACCOUNT_CAPABILITY in capabilities:
+                local_origin = "http://127.0.0.1:" + str(handler.server.server_port)
+                allowed = {OBSERVATION_CAPABILITY, CONFIGURATION_CAPABILITY, ORIGIN_CAPABILITY, LOCAL_ACCOUNT_CAPABILITY}
+                if (data.get("account_owner") != "local" or data.get("owner_origin") != local_origin
+                        or handler.client_address[0] != "127.0.0.1"
+                        or handler.headers.get("Host") != local_origin[7:]
+                        or set(capabilities) != allowed or data.get("recovery_device_key") or data.get("quota_machine")):
+                    raise NetworkError("本机专属连接只能由同机连接端登记。", 403)
             route = hub.register(data.get("label"), capabilities, data.get("recovery_device_key"))
+            route.account_owner_origin = local_origin
             if isinstance(data.get("quota_machine"), str) and data.get("recovery_device_key"):
                 from agent_monitor.quota import device_recovery
                 device_recovery.accept_registration(data["quota_machine"], route)

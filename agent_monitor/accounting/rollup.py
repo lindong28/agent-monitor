@@ -42,7 +42,7 @@ DEFAULT_DB_PATH = ROOT / "state" / "rollup.db"
 DEFAULT_WINDOW_DAYS = 28
 from agent_monitor.contracts.calendar import RANGE_DAYS, range_window, calendar_date_bounds as _calendar_date_bounds
 TIME_DIMS = {"day", "week", "month"}
-ALL_DIMS = TIME_DIMS | {"project", "model", "agent", "machine"}
+ALL_DIMS = TIME_DIMS | {"project", "model", "agent", "machine", "account"}
 METRICS = {"cost", "input", "output", "cache_read", "cache_creation", "total", "messages", "unknown_cost"}
 TOP_DIMENSION_THRESHOLD = 15
 TOP_DIMENSION_LIMIT = 12
@@ -738,6 +738,7 @@ def query_pivot(
     calendar_days=None,
     db_path=None,
     source_machine=None,
+    accounts=None,
 ):
     _validate(x_dim, group_dim, metric)
     _validate_machine_source(x_dim, group_dim, machines, db_path, source_machine)
@@ -746,17 +747,16 @@ def query_pivot(
         "project": set(projects or []),
         "model": set(models or []),
         "machine": set(machines or []),
+        "account": set(accounts or []),
     }
     use_usage_rollup = _use_usage_rollup(
         x_dim, group_dim, filters["project"]
     )
-    rows = _daily_rows(
-        db_path,
-        time_range,
-        calendar_days=calendar_days,
-        source_machine=source_machine,
-        usage=use_usage_rollup,
-    )
+    account_query = x_dim == "account" or group_dim == "account" or bool(accounts)
+    rows = (_account_daily_rows(db_path, time_range, source_machine, calendar_days)
+            if account_query else _daily_rows(
+                db_path, time_range, calendar_days=calendar_days,
+                source_machine=source_machine, usage=use_usage_rollup))
     filtered, exclusion = _selected_rows(rows, filters)
     x_values, x_map = _dimension_reduction(filtered, x_dim, metric)
     column_values, group_map = _dimension_reduction(filtered, group_dim, metric)
@@ -812,6 +812,8 @@ def query_pivot(
             include_machine=db_path is None or source_machine is not None,
         ),
     }
+    if account_query:
+        result["totals_provenance"]["basis"] = "retained_session_usage"
     if metric == "cost":
         result["cost_coverage"] = _cost_coverage(filtered)
     return result
@@ -854,7 +856,7 @@ def period_summary(time_range):
 
 
 def query_grouped(dimensions, metric, agents=None, projects=None, models=None,
-                  machines=None, time_range=None, db_path=None, source_machine=None):
+                  machines=None, time_range=None, db_path=None, source_machine=None, accounts=None):
     """Return actual joint groups; presentation limits belong to the chart."""
     dimensions = list(dimensions)
     if (len(set(dimensions)) != len(dimensions)
@@ -868,11 +870,13 @@ def query_grouped(dimensions, metric, agents=None, projects=None, models=None,
         machines, db_path, source_machine,
     )
     filters = {"agent": set(agents or []), "project": set(projects or []),
-               "model": set(models or []), "machine": set(machines or [])}
+               "model": set(models or []), "machine": set(machines or []),
+               "account": set(accounts or [])}
     usage = "project" not in dimensions and not filters["project"]
-    filtered, exclusion = _selected_rows(_daily_rows(
-        db_path, time_range, source_machine=source_machine, usage=usage,
-    ), filters)
+    account_query = "account" in dimensions or bool(accounts)
+    rows = (_account_daily_rows(db_path, time_range, source_machine) if account_query
+            else _daily_rows(db_path, time_range, source_machine=source_machine, usage=usage))
+    filtered, exclusion = _selected_rows(rows, filters)
     buckets = {}
     for row in filtered:
         key = tuple(_row_dim(row, dim) for dim in dimensions)
@@ -891,12 +895,17 @@ def query_grouped(dimensions, metric, agents=None, projects=None, models=None,
         result.sort(key=lambda row: (row["key"][time_index], row["key"]))
     else:
         result.sort(key=lambda row: (-(row["value"] or 0), row["key"]))
-    return {**exclusion, "dimensions": dimensions, "rows": result, "totals_provenance":
-            _totals_provenance(filtered, usage, db_path is None or source_machine is not None),
+    provenance = _totals_provenance(filtered, usage, db_path is None or source_machine is not None)
+    if account_query:
+        provenance["basis"] = "retained_session_usage"
+    return {**exclusion, "dimensions": dimensions, "rows": result, "totals_provenance": provenance,
             **({"cost_coverage": _cost_coverage(filtered)} if metric == "cost" else {})}
 
 
 def _totals_provenance(rows, use_usage_rollup, include_machine):
+    if any(row.get("_totals_source") == "retained_session_usage" for row in rows):
+        return {"basis": "retained_session_usage", "legacy_fallback_bucket_count": 0,
+                "bucket_dimensions": ["date", "machine", "agent", "account", "project", "model"]}
     dimensions = ["date"]
     if include_machine:
         dimensions.append("machine")
@@ -943,6 +952,7 @@ def filter_options(
         raise ValueError("source_machine is only valid with an explicit db_path")
     project_rows = []
     usage_rows = []
+    account_values = set()
     if db_path is not None:
         project_rows, usage_rows = _filter_rows_from_db(
             db_path,
@@ -970,6 +980,13 @@ def filter_options(
                     row["host"] = generation.host
                 project_rows.extend(generation_project_rows)
                 usage_rows.extend(generation_usage_rows)
+                current = getattr(generation, "_source", None)
+                if current is not None:
+                    from agent_monitor.snapshots import statistics_snapshot
+                    from .session_usage import account_key
+                    # The cursor is not consumed: only session identities are read.
+                    with statistics_snapshot.admitted_usage_rows(current) as (_, sessions, _rows):
+                        account_values.update(account_key(row["agent_id"], row.get("account")) for row in sessions)
     values = {"agent": set(), "project": set(), "model": set(), "machine": set()}
     for row in usage_rows:
         values["agent"].add(row["agent_id"])
@@ -978,6 +995,8 @@ def filter_options(
             values["machine"].add(row["host"])
     for row in project_rows:
         values["project"].add(row["project"])
+    if account_values or usage_rows:
+        values["account"] = account_values | {"unknown"}
     return {key: sorted(items) for key, items in values.items()}
 
 
@@ -1555,6 +1574,30 @@ def _validate_rollup_table(table_name):
         raise ValueError("unsupported rollup table: %s" % table_name)
 
 
+def _account_daily_rows(db_path, time_range, source_machine, calendar_days=None):
+    from agent_monitor.snapshots import statistics_snapshot
+    from agent_monitor.contracts.usage import LoadedEntries
+    from .session_usage import daily_rows, datetime_window
+    window = time_range
+    if calendar_days is not None:
+        raise ValueError("account queries require a contiguous time_range")
+    if db_path is not None:
+        snapshot = statistics_snapshot.read_snapshot(db_path)
+        if snapshot.get("state") != "available":
+            raise ValueError("account queries require retained session usage")
+        entries = LoadedEntries(snapshot["usage_entries"], session_metadata=snapshot.get("session_metadata", ()))
+        return daily_rows(entries, source_machine, window)
+    rows = []
+    with _admitted_generation_snapshot() as generations:
+        for current in generations:
+            source = getattr(current, "_source", None)
+            if source is None:
+                raise ValueError("account queries require an admitted statistics snapshot")
+            entries = statistics_snapshot.read_admitted_usage(source, time_range=datetime_window(window))
+            rows.extend(daily_rows(entries, current.host, window, _generation_aliases(current)))
+    return rows
+
+
 def _daily_rows(
     db_path=None,
     time_range=None,
@@ -1813,6 +1856,8 @@ def _row_included(row, filters):
         return False
     if filters["machine"] and row.get("host") not in filters["machine"]:
         return False
+    if filters.get("account") and row.get("account") not in filters["account"]:
+        return False
     return True
 
 
@@ -1872,6 +1917,8 @@ def _row_dim(row, dim):
         return row["agent_id"]
     if dim == "machine":
         return row["host"]
+    if dim == "account":
+        return row["account"]
     raise ValueError("Unsupported dimension: %s" % dim)
 
 

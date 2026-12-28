@@ -36,6 +36,49 @@ class AutomaticEgressTests(unittest.TestCase):
                 self.assertEqual(probe.call_count, 2)
                 self.admit.assert_not_called()
 
+    def test_service_automatic_without_explicit_representation_never_probes(self):
+        origins = ('https://vendor.example',)
+        for mapping in (None, {}, {origins[0]: 'https://unobserved.example'}):
+            with self.subTest(mapping=mapping), self.probe(('US', 'US')) as probe:
+                batch = gate.Batch(origins=origins, representative_origins=mapping)
+                with self.assertRaises(gate.Skipped):
+                    batch.environment()
+                self.assertEqual(probe.call_count, 0)
+                self.admit.assert_not_called()
+
+    def test_service_automatic_binds_same_proxy_and_rejects_direct_mismatch_or_change(self):
+        origins = ('https://vendor.example', 'https://auth.vendor.example')
+        representatives = {origin: 'https://chatgpt.com' for origin in origins}
+        for key, generation, allowed in [('PROXY fixture:80', 4, True), ('DIRECT', 4, False),
+                                         ('PROXY other:80', 4, False), ('PROXY fixture:80', 5, False)]:
+            gate._cache = None
+            self.admit.reset_mock()
+            resolved = {'generation': generation, 'strict_origins': True, 'routes': dict.fromkeys(origins, key)}
+            with self.subTest(key=key, generation=generation), self.probe(('US', 'US')), \
+                    mock.patch.object(network_policy, 'resolve_origins', return_value=resolved):
+                batch = gate.Batch(origins=origins, representative_origins=representatives)
+                if not allowed:
+                    with self.assertRaises(gate.Skipped):
+                        batch.environment()
+                    self.admit.assert_not_called()
+                else:
+                    env = batch.environment()
+                    self.assertIn('agent-monitor.auto-', env[network_policy.INTERNAL])
+                    self.assertEqual(self.admit.call_args.kwargs,
+                                     {'origins': resolved['routes'], 'strict_origins': True})
+                    self.assertIsNone(batch.renewal_environment())
+                    self.assertIsNone(batch.transport_environment(env))
+
+    def test_service_automatic_direct_representation_is_not_geography_proof(self):
+        origins = ('https://vendor.example',)
+        with mock.patch.object(gate, '_observed_probe', side_effect=lambda host, route:
+                ({'host': host, 'country_code': 'US'}, {'route': 'DIRECT', 'generation': 4})), \
+                mock.patch.object(network_policy, 'resolve_origins', return_value={
+                    'generation': 4, 'strict_origins': True, 'routes': {origins[0]: 'DIRECT'}}):
+            with self.assertRaises(gate.Skipped):
+                gate.Batch(origins=origins, representative_origins={origins[0]: 'https://chatgpt.com'}).environment()
+            self.admit.assert_not_called()
+
     def test_quota_only_requires_complete_evidence_bridge_support_and_current_route(self):
         for countries, supported, ready, reason in [
                 (('US', None), True, True, 'unknown'),

@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--post-send", action="store_true")
     parser.add_argument("--send-recovery", action="store_true",
                         help="Start with an interrupted send batch, its original device disconnected, and a separate quota hold.")
-    parser.add_argument("--failed-send", choices=("legacy", "stream", "preflight", "again", "plain", "plain-alt"),
+    parser.add_argument("--failed-send", choices=("legacy", "stream", "preflight", "again", "plain", "plain-alt", "disconnect"),
                         help="Start with two successes, one failed turn, six unsent members and one disabled profile.")
     parser.add_argument("--facade", action="store_true", help="Open the browser on a client that forwards actions to the owner.")
     args = parser.parse_args()
@@ -106,11 +106,11 @@ def main():
         if args.send_recovery or args.failed_send:
             from tests.test_codex_accounts import seed_auth
             manager.start_interval = 0
-            for index in range(9 if args.failed_send else 8):
+            for index in range(3 if args.failed_send == "disconnect" else 9 if args.failed_send else 8):
                 member = manager.add(f"member{index}@example.test", f"member-{index}")
                 profiles[f"member{index}"] = member["id"]
                 seed_auth(manager, member)
-            if args.failed_send:
+            if args.failed_send and args.failed_send != "disconnect":
                 disabled = manager.add("disabled@example.test", "disabled")
                 seed_auth(manager, disabled)
                 manager.set_disabled(disabled["id"], True, None)
@@ -168,7 +168,9 @@ def main():
                 reply = json.dumps({"reading": dataclasses.asdict(reading)})
                 return [sys.executable, "-c", "import sys; sys.stdin.read(); print(" + repr(reply) + ")"]
             quota_refresh.module_command = command
-            if args.failed_send:
+            if args.failed_send == "disconnect":
+                scenarios["member1@example.test"] = "disconnect"
+            elif args.failed_send:
                 scenarios["member2@example.test"] = {"legacy": "failed_turn", "plain": "terminal_plain",
                     "plain-alt": "terminal_plain_alt"}.get(args.failed_send, "terminal_stream")
             else:
@@ -275,6 +277,11 @@ def main():
                             failure["error_context"] = context_saved.pop("value")
                         manager.save(directory, record)
                     return self._send_json({"changed": True})
+                if self.path == "/fixture/release/" + str(original_pause) and args.failed_send == "disconnect":
+                    # The operator's ordinary upstream-holds resume action on this
+                    # isolated owner releases the shared hold, never a model turn.
+                    manager.controls.resume("codex", original_pause)
+                    return self._send_json({"released": True})
                 if self.path == "/fixture/stabilize" and args.send_recovery:
                     fixture_network["stable"] = True
                     return self._send_json({"stable": True})
@@ -286,6 +293,8 @@ def main():
                 else:
                     self.send_error(404)
 
+        original_pause = (manager.controls.read("codex")["pause"]["id"]
+                          if args.failed_send == "disconnect" else None)
         http = server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         owner_origin = f"http://127.0.0.1:{http.server_port}"
         facade = None

@@ -1,0 +1,196 @@
+// Full-page browser acceptance. The CLI launcher and fixture lifetime belong
+// to accept_device_connection.mjs. No test-only controls ship in the Web UI.
+import assert from 'node:assert/strict';
+
+export async function verifyNativeClients({url, stats, read, bt, click, until}) {
+  const state = await stats();
+  const ids = state.ids;
+  const visible = selector => '!!document.querySelector(' + JSON.stringify(selector) + ')?.checkVisibility()';
+  const exists = selector => '!!document.querySelector(' + JSON.stringify(selector) + ')';
+  const selector = '#client-account-owner';
+  const dialog = 'dialog[open] button.btn-primary:not([hidden]):not(:disabled)';
+  const title = owner => 'document.querySelector("#client-accounts-grok h2")?.innerText.includes("由 ' + owner + ' 管理")';
+  const probe = async () => {
+    // Simulate only the local browser popup. Validate the actual nonce, owner
+    // and page origin, then let the regular device validation run over HTTP.
+    assert.equal(await read('(' + function() {
+      window.confirm = message => {
+        window.fixtureConfirmation = message;
+        return message.includes('不会重发');
+      };
+      window.open = address => {
+        const u = new URL(address);
+        if (u.origin !== 'http://127.0.0.1:39002' || u.pathname !== '/pair' ||
+            u.searchParams.get('origin') !== window.location.origin) throw Error('wrong pairing origin');
+        const nonce = u.searchParams.get('nonce');
+        const owner = u.searchParams.get('account_owner') || 'hub';
+        const frame = document.createElement('iframe');
+        frame.hidden = true;
+        document.body.append(frame);
+        const popup = frame.contentWindow;
+        fetch('/fixture/'+owner).then(r=>r.json()).then(connection=>window.dispatchEvent(new MessageEvent('message',{
+          origin:u.origin,source:popup,data:{type:'agent-monitor-network',nonce,connection}
+        })));
+        return popup;
+      };
+      return true;
+    }.toString() + ')()'), true);
+  };
+  async function selectOwner(owner) {
+    await bt('select', selector, owner);
+    await until(owner+' selected', () => read(title(owner)));
+    assert.equal(await read('new URL(location.href).searchParams.get("account_owner")'),owner === 'local' ? 'local' : null);
+  }
+  async function verify(agent, owner) {
+    const section = '#client-accounts-'+agent;
+    const [a,b,c] = ids[owner][agent];
+    const checkbox = id => section+' article[data-id="'+id+'"] input[data-client-select]';
+    const send = section+' .account-list-toolbar button.btn-primary';
+    const resume = section+' [data-client-resume="send"]';
+    const release = section+' > .quota-scope > button';
+    for (const id of [a,b,c]) {
+      await click(checkbox(id), exists(checkbox(id)+':checked'));
+    }
+    await click(send,visible(dialog));
+    const confirmation = await read('document.querySelector("dialog[open]").innerText');
+    assert(confirmation.includes('provider.invalid') && confirmation.includes('Fixture '+owner),confirmation);
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until(agent+' interruption on the account page',()=>read(visible(release)));
+    const interrupted = (await stats()).batches[owner][agent];
+    assert.deepEqual(interrupted.items.map(item=>item.operation.status),['completed','unknown','not_sent']);
+    assert.deepEqual(interrupted.remaining, [c]);
+    assert.equal(await read(exists(resume+':disabled')),true);
+    await bt('reload');
+    await until('persisted interruption',()=>read(title(owner)+' && '+visible(release)));
+    await probe();
+    await click(release,exists(resume+':enabled'));
+    assert.equal(await read(exists(section+' article[data-id="'+c+'"] [data-client-action="send"]:disabled')),true);
+    assert.equal(await read(exists(section+' [data-client-close="send"]:enabled')),true);
+    const continuation = await read('document.querySelector("'+section+' .client-account-receipts").innerText');
+    assert(continuation.includes('本次继续：C'),continuation);
+    await click(resume,visible(dialog));
+    const accounts = await read('document.querySelector("dialog[open]").innerText');
+    assert(!accounts.includes(owner+'-A') && !accounts.includes(owner+'-B') && accounts.includes(owner+'-C'),accounts);
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until('original batch exhausted',()=>read('!'+exists(resume)));
+    const after = await stats();
+    const final = after.batches[owner][agent];
+    assert.equal(final.id,interrupted.id);
+    assert.deepEqual(final.items.map(item=>item.operation.status),['completed','unknown','completed']);
+    assert.deepEqual(final.items.slice(0,2).map(i=>i.operation.id),interrupted.items.slice(0,2).map(i=>i.operation.id));
+    assert.equal(final.items[2].operation.continues,interrupted.items[2].operation.id);
+    assert.deepEqual(after.calls[owner][agent].filter(([action])=>action==='send').map(([,name])=>name),['A','B','C']);
+    console.log('Verified '+owner+'/'+agent+': persisted A completed, B unknown, C resumed once, same original batch.');
+  }
+  async function enroll(owner) {
+    const parent = '#client-accounts-kimi';
+    const form = parent+' .client-account-add';
+    const name = form+' input[name="name"]';
+    const region = form+' select[name="region"]';
+    const submit = form+' button[type="submit"]';
+    await click(parent+' details:has(> .client-account-add) > summary',visible(name));
+    await bt('fill',name,'D');
+    await bt('fill',form+' input[name="model"]','incorrect-alias');
+    await bt('select',region,'mainland-cn');
+    await click(submit,exists(parent+' [aria-label="启用 D"]'));
+    const find = async () => Object.values((await stats()).kimi[owner]).find(p=>p.name==='D');
+    const p = await find();
+    assert(p && !p.bound && !p.automatic && p.region==='mainland-cn');
+    const card = parent+' article[data-id="'+p.id+'"]';
+    const login = card+' button[data-client-action="login"]';
+    const quota = card+' button[data-client-action="quota"]';
+    const toggle = card+' [data-client-toggle]';
+    await click(card+' > details > summary',visible(login));
+    await click(login,visible(dialog));
+    assert((await read('document.querySelector("dialog[open]").innerText')).includes('Fixture '+owner));
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until('official device code in initiating page',()=>read(visible(card+' a[href^="https://auth.kimi.com/activate"]')));
+    assert(!JSON.stringify(await stats()).includes('FIXTURE'));
+    assert.equal((await fetch(url+'/fixture/complete/'+owner,{method:'POST'})).status,200);
+    await until('confirmed identity and launch command',()=>read(visible(card+' code')+' && '+exists(quota+':enabled')));
+    const command = 'agent-monitor client kimi '+p.id;
+    assert.equal(await read('document.querySelector(\''+card+' code\').innerText'),command);
+    assert.equal((await find()).identity.account_id,'verified-'+owner);
+    const editor = card+' .client-model-edit';
+    await click(card+' details:has(> .client-model-edit) > summary',visible(editor+' input'));
+    assert.equal(await read('document.querySelector('+JSON.stringify(editor+' input')+').value'),'incorrect-alias');
+    await bt('fill',editor+' input','');
+    await click(editor+' button','!document.querySelector('+JSON.stringify(card)+').textContent.includes("incorrect-alias")');
+    assert.equal((await find()).model,'');
+    assert.equal((await find()).identity.account_id,'verified-'+owner);
+    assert.equal((await find()).quota,null);
+    await click(quota,visible(dialog));
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until('quota received',async()=>!!(await find()).quota);
+    const automatic = card+' button[data-client-action="auto"]';
+    await until('automatic settings available',()=>read(exists(automatic+':enabled')));
+    await click(automatic,visible(dialog));
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until('separate quota enrollment',async()=>(await find()).automatic);
+    await read('window.confirm = msg => msg.includes("停用") || msg.includes("启用");true');
+    await click(toggle,exists(toggle+'[aria-checked="false"]'));
+    assert.equal((await find()).automatic,false);
+    await bt('reload');
+    await until('disabled after reload',()=>read(exists(toggle+'[aria-checked="false"]')));
+    await read('window.confirm = msg => msg.includes("启用");true');
+    await click(toggle,exists(toggle+'[aria-checked="true"]'));
+    const restored = await find();
+    assert(restored.bound && !restored.disabled && !restored.automatic && restored.quota.windows[0].remaining===23);
+    assert.deepEqual((await stats()).calls[owner].kimi.filter(([,n])=>n==='D'),[['login','D'],['quota','D']]);
+    await probe();
+    console.log('Verified '+owner+' registration, login challenge, launch command, quota enrollment, disable and re-enable without sending.');
+  }
+  async function previousBatch(owner) {
+    const parent = '#client-accounts-kimi';
+    const toolbar = parent+' .account-list-toolbar button';
+    const check = parent+' article:has([aria-label="启用 D"]) input[data-client-select]';
+    const refresh = toolbar+':nth-of-type(2)';
+    let first;
+    for (let i=0; i<2; ++i) {
+      await click(toolbar+':first-of-type','!'+exists(parent+' [data-client-select]:checked'));
+      await click(check,exists(refresh+':enabled'));
+      await click(refresh,visible(dialog));
+      await click(dialog,'!document.querySelector("dialog[open]")');
+      await until('saved quota batch '+i,()=>read(exists('#client-batch-kimi-quota')+' && '+exists(refresh+':enabled')));
+      if (i===0) first = await read('document.querySelector("#client-batch-kimi-quota").textContent');
+    }
+    await bt('reload');
+    await until('retained history link',()=>read(title(owner)+' && '+exists(parent+' [data-client-history="quota"]')));
+    await click(parent+' [data-client-history="quota"]',visible(parent+' [id^="client-history-"]'));
+    const previous = await read('document.querySelector("#client-accounts-kimi [id^=client-history-]").textContent');
+    assert(previous.includes(first.match(/批次 ([0-9a-f]{32})/)[1]));
+    assert(previous.includes('D') && previous.includes('已完成'));
+    await probe();
+    console.log('Verified '+owner+' older quota batch read after reload.');
+  }
+  try {
+    await bt('open',url+'/accounts');
+    await until('both account owners',()=>read(title('hub')+' && '+visible(selector)));
+    await probe();
+    for (const agent of ['grok','kimi','agy']) await verify(agent,'hub');
+    const hubState = await stats();
+    assert.equal(hubState.forwarded['POST /api/client-accounts/start'],6);
+    await selectOwner('local');
+    await verify('kimi','local');
+    const localState = await stats();
+    assert.equal(localState.forwarded['POST /api/client-accounts/start'],6);
+    assert.deepEqual(hubState.batches.hub,localState.batches.hub);
+    await enroll('local');
+    await previousBatch('local');
+    await selectOwner('hub');
+    await enroll('hub');
+    await previousBatch('hub');
+    for (const width of [390,1366]) {
+      await bt('set','viewport',String(width),'844');
+      await until('account layout at '+width,()=>read('innerWidth === '+width));
+      const result = await read('Array.from(document.querySelectorAll(".client-account-provider")).map(e=>[e.clientWidth,e.scrollWidth])');
+      assert.equal(result.length,3);
+      assert(result.every(([w,s])=>w && s<=w+1), JSON.stringify(result));
+    }
+    console.log('Verified separate local selection, Hub forwarding counts and narrow/desktop layouts.');
+  } catch (error) {
+    const data = await read('({page:location.pathname,heading:document.querySelector("#client-accounts-grok h2")?.innerText,notice:document.querySelector("#client-account-notice")?.textContent,connection:document.querySelector("#client-device-status")?.textContent,dialog:document.querySelector("dialog[open]")?.innerText?.slice(0,500)})').catch(()=>null);
+    console.error('Synthetic account UI state',data);
+    throw error;
+  }
+}

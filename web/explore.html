@@ -128,6 +128,10 @@
               </select>
             </div>
             <div class="field">
+              <label for="account-filter">账号归属</label>
+              <select id="account-filter" data-filter-control="account" aria-label="账号归属"><option value="">全部账号归属</option></select>
+            </div>
+            <div class="field">
               <label for="model-filter">模型</label>
               <select id="model-filter" data-filter-control="model" aria-label="模型">
                 <option value="">全部模型</option>
@@ -149,6 +153,7 @@
                   <label class="group-option"><input type="checkbox" data-group-dim="project">会话目录</label>
                   <label class="group-option"><input type="checkbox" data-group-dim="model">模型</label>
                   <label class="group-option"><input type="checkbox" data-group-dim="machine">机器</label>
+                  <label class="group-option"><input type="checkbox" data-group-dim="account">账号归属</label>
                   <div class="group-time"><label for="time-dim">时间单位</label>
                     <select id="time-dim">
                       <option value="none">不按时间</option>
@@ -167,8 +172,10 @@
           <p id="date-error" class="error" role="alert" hidden></p>
         <p id="unknown-cost-note" class="scope-note" hidden>未知成本包含缺少价格或用量不完整的已观测记录；已知零成本不在其中。历史汇总可能早于保留会话明细，追查到的条目数不保证与汇总相同。</p>
         <p id="spend-coverage" class="scope-note" hidden></p>
+          <p id="account-usage-scope" class="scope-note" hidden>按账号统计仅包含仍留存的用量明细；较早的日汇总无法反推账号，不计入此结果。未提供用量的会话可在会话页查看。</p>
           <details class="note-disclosure">
             <summary>分组、金额与用量事件怎么算</summary>
+            <p>账号归属来自会话记录，不使用当前登录身份回填；无身份依据的用量显示为归属未知。</p>
             <p><strong>会话目录：</strong>按启动目录归类，可能显示其 Git 仓库标识；同一会话中的跨项目工作不拆分费用。</p>
             <p><strong>模型含义：</strong>Codex 模型名来自请求或配置，实际处理请求的模型未知。</p>
             <p><strong>金额来源：</strong>金额来自日志记录或按配置价格估算。估算使用计算时的价格，不代表历史实际费率。</p>

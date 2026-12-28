@@ -1,5 +1,9 @@
 # Long-term goals
 
+## Use the selected account in the project
+
+Someone choosing a client and account in Monitor should be able to launch that same identity in their project, return later and see the new usage and any unfinished actions on the owning machine. Preserve ordinary native use and historical attribution. Check the [client-specific support boundaries](public-usage.md#native-client-accounts) before acting. Revisit Grok when the current identity, daemon route and retry behavior can be verified. Revisit agy when supported isolation can keep the other signed-in surfaces unchanged. Confirm any switch to separate operating system users or devices before adoption. Verify each new capability with an A/B/A restart, overlapping work, an interrupted batch and the next normal collection. A listed account or successful test alone cannot establish this outcome.
+
 ## Account recovery
 
 ### Resume the right work after an interrupted send

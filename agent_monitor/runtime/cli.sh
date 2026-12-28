@@ -39,6 +39,7 @@ if [ "${1:-}" = local ]; then
 fi
 
 usage() {
+  echo "Managed client in this project: agent-monitor client AGENT PROFILE_ID"
   echo "Saved bundle content: agent-monitor bundle-read --help"
   echo "Offline catalog projection: agent-monitor catalog-export --help"
   echo "Archive maintenance: agent-monitor archive [stats|compact --backup NEW_PERSISTENT_PATH] [--archive PATH] [--rollup-db PATH] [--budget-seconds N] [--json]"
@@ -282,6 +283,10 @@ if [ -z "$LOCAL_WEB" ]; then
 fi
 
 case "${1:-}" in
+  client)
+    shift
+    exec "${PYTHON_MODULE[@]}" agent_monitor.cli.client "$@"
+    ;;
   archive)
     shift
     exec "${PYTHON_MODULE[@]}" agent_monitor.cli.archive_maintenance "$@"

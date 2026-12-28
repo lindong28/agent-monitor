@@ -13,15 +13,16 @@ from agent_monitor.views.conversation_cache import ConversationCache
 from agent_monitor.contracts.session import SessionIndex
 from agent_monitor.contracts.project import canonical_project
 from agent_monitor.accounting import rollup
+from agent_monitor.accounting.session_usage import entry_account
 from .time_ranges import first, session_window
 from .projections import (filter_time, filter_values, conversation_stats,
-                          group_execution_sessions, session_stats, entry_json, session_sort_key)
+                          group_execution_sessions, session_stats, metadata_stats, entry_json, session_sort_key)
 
 
 def _project_comparison(current, time_range, query):
     """Compare the same admitted day buckets shown by the two Explore groupings."""
     dates = tuple(value.astimezone(rollup.BUCKET_TIMEZONE).date() for value in time_range) if time_range else None
-    filters = {"agents": query.get("agent"), "models": query.get("model"), "time_range": dates}
+    filters = {"agents": query.get("agent"), "models": query.get("model"), "accounts": query.get("account"), "time_range": dates}
     with rollup.use_admitted_generations([current]):
         usage = rollup.query_grouped([], "cost", **filters)
         if usage["totals_provenance"]["basis"] not in ("project_independent_usage", "no_data"):
@@ -63,10 +64,10 @@ class SessionsView:
         now = self.clock()
         time_range = session_window(query, now)
         sessions = []
-        options = {key: set() for key in ("machine", "agent", "project", "model")}
+        options = {key: set() for key in ("machine", "agent", "project", "model", "account")}
         with_filters = first(query, "with_filters", "") == "1"
 
-        def collect(entries, machine=None, aliases=None, *, index=None, projects=None, with_offset=False):
+        def collect(entries, machine=None, aliases=None, *, index=None, projects=None, with_offset=False, include_metadata=True, metadata_keys=None):
             source_sessions = []
             source_options = {key: set() for key in options}
             index = index if index is not None else SessionIndex(getattr(entries, "session_metadata", ()))
@@ -95,10 +96,9 @@ class SessionsView:
                     source_options["agent"].add(entry.agent_id)
                     source_options["project"].add(entry.project)
                     source_options["model"].add(entry.model)
-            source_options = {key: sorted(values) for key, values in source_options.items()}
-            if first(query, "machine", "") not in ("", machine):
-                return source_sessions, source_options, None
-            visible = filter_values(in_window, display_query)
+                    source_options["account"].add(entry_account(entry, index))
+            machine_matches = first(query, "machine", "") in ("", machine)
+            visible = filter_values(in_window, display_query, index) if machine_matches else []
             if cost_status == "unknown":
                 visible = [entry for entry in visible if entry.cost_usd is None]
             for key, items in index.group(visible).items():
@@ -106,7 +106,27 @@ class SessionsView:
                 if machine:
                     row["machine"] = machine
                 source_sessions.append(row)
-            return source_sessions, source_options, offsets[id(visible[0])] if with_offset and visible else None
+            if include_metadata:
+                observed_roots = {index.root((entry.agent_id, entry.session_id)) for entry in entries}
+                for key in index.metadata:
+                    if metadata_keys is not None and key not in metadata_keys:
+                        continue
+                    if index.root(key) != key or key in observed_roots:
+                        continue
+                    row = metadata_stats(key, index, aliases)
+                    if not _metadata_in_window(row, time_range):
+                        continue
+                    if with_filters:
+                        if machine:
+                            source_options["machine"].add(machine)
+                        for name, field in (("agent", "agent_id"), ("project", "project"), ("account", "account_key")):
+                            source_options[name].add(row[field])
+                    if not machine_matches or not _metadata_matches(row, display_query):
+                        continue
+                    if machine:
+                        row["machine"] = machine
+                    source_sessions.append(row)
+            return source_sessions, {key: sorted(values) for key, values in source_options.items()}, offsets[id(visible[0])] if with_offset and visible else None
 
         def merge(result):
             rows, filters = result[:2]
@@ -124,8 +144,9 @@ class SessionsView:
                     if result is None:
                         aliases = (getattr(current, "meta", None) or {}).get("aliases")
                         grouped = self.conversation_cache.read(current, query, time_range,
-                            lambda entries, index, projects: collect(entries, current.host, aliases,
-                                index=index, projects=projects, with_offset=True))
+                            lambda entries, index, projects, missing=None: collect(entries, current.host, aliases,
+                                index=index, projects=projects, with_offset=True,
+                                include_metadata=missing is not None, metadata_keys=missing))
                         if grouped is None:
                             entries = self.snapshots.read_admitted_usage(
                                 current, time_range=time_range, query=None if with_filters else
@@ -174,6 +195,7 @@ class SessionsView:
                 aliases = (getattr(current, "meta", None) or {}).get("aliases")
         else:
             entries = session_entries(self.usage_source.load_all_entries())
+            machine = machine or self.machines.load_machine_config().self_machine.name
         index = SessionIndex(getattr(entries, "session_metadata", ()))
         keys = {(entry.agent_id, entry.session_id) for entry in entries if entry.session_id == session_id and (not agent or entry.agent_id == agent)}
         keys.update(key for key in index.metadata if key[1] == session_id and (not agent or key[0] == agent))
@@ -189,11 +211,17 @@ class SessionsView:
             display_query = dict(query)
             if query.get("project"):
                 display_query["project"] = [canonical_project(value, aliases) for value in query["project"]]
-            entries = filter_values(filter_time(entries, window), display_query)
+            entries = filter_values(filter_time(entries, window), display_query, index)
             if first(query, "cost_status", "") == "unknown":
                 entries = [entry for entry in entries if entry.cost_usd is None]
         entries.sort(key=lambda entry: entry.timestamp)
         if not entries:
+            if root in index.metadata:
+                meta = metadata_stats(root, index, aliases)
+                if (scope == "all" or (_metadata_in_window(meta, window) and _metadata_matches(meta, display_query))):
+                    meta["machine"] = machine
+                    meta["executions"] = []
+                    return {"meta": meta, "entries": [], "scope": scope}
             return {"meta": None, "entries": [], "scope": scope}
         meta = conversation_stats(entries, root, index, aliases)
         meta["machine"] = machine
@@ -212,6 +240,7 @@ class SessionsView:
         comparisons = []
 
         def collect(entries, machine, aliases=None):
+            index = SessionIndex(getattr(entries, "session_metadata", ()))
             projects = [canonical_project(value, aliases) for value in query.get("project", [])]
             for entry in filter_time(entries, time_range):
                 if entry.cost_usd is not None:
@@ -221,6 +250,8 @@ class SessionsView:
                 if query.get("agent") and entry.agent_id not in query["agent"]:
                     continue
                 if query.get("model") and entry.model not in query["model"]:
+                    continue
+                if query.get("account") and entry_account(entry, index) not in query["account"]:
                     continue
                 reason = (entry.cost_provenance or {}).get("reason") or "unrecorded"
                 counts[(machine, entry.agent_id, entry.model, reason)] += 1
@@ -249,3 +280,18 @@ class SessionsView:
         if comparisons:
             result["project_comparisons"] = comparisons
         return result
+
+
+def _metadata_in_window(row, window):
+    # Bare ancestry stubs do not establish another listable conversation.
+    if not row.get("created_at"):
+        return window is None and bool(row.get("title") or row["project"] != "unknown")
+    stamp = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+    return window is None or window[0] <= stamp <= window[1]
+
+
+def _metadata_matches(row, query):
+    if query.get("model") or query.get("cost_status") == ["unknown"]:
+        return False
+    return all(not query.get(name) or row[field] in query[name]
+               for name, field in (("agent", "agent_id"), ("project", "project"), ("account", "account_key")))
