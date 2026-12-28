@@ -110,7 +110,7 @@ async function render(changes={}, error=false) {
       const member = {...base.account, quota_updates:[peer]};
       const recovery = await render({pause:{...transportPause,at:now-60},...policy(grant,state)});
       recovery.updateCollectionAccounts([member]);
-      assert.match(visibleText(recovery),/出口检查后跳过.*沿用其他机器.*仍需等原机器/s);
+      assert.match(visibleText(recovery),/出口检查后跳过.*沿用其他机器.*普通查询.*定时复查.*原机器/s);
       for (const other of [{account_label:"other"},{account_id:"other"},
         {quota_updates:[{...peer,machine:"other"}]},{quota_updates:[{...peer,native:false}]},
         {quota_updates:[peer,peer]}, {quota_updates:[{...peer,query_state:"succeeded"}]}]) {

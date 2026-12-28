@@ -201,6 +201,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             return provider, query_state(provider, account, block)
         from agent_monitor.runtime import hub as runtime_hub
         early = False
+        covered_pause_id = None
         if schedule:
             due = schedule.native_due(provider, account, regular_native, cached.get(provider) or {})
             if not due and schedule.claim and account:
@@ -243,7 +244,14 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 if peer:
                     native_policy.update(eligible=False, usage_pending=False, update_reason="peer_covered", peer_coverage=peer)
                     due = False
-        if not due:
+                    # The peer settles an ordinary read (including use on a standby
+                    # login). Only the fixed collector can still owe a local probe.
+                    if not since and not early:
+                        from agent_monitor.accounts.upstream_controls import Controls
+                        pause = Controls(root / "state/upstream_controls").read("codex").get("pause")
+                        if pause:
+                            covered_pause_id = pause["id"]
+        if not due and not covered_pause_id:
             block = rate_limit_block(passive(), account)
             if block is None and account is None:
                 # The one case that has to stop returning None. A machine with no
@@ -320,9 +328,14 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 from agent_monitor.quota import quota_unavailable
                 if not early:
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
-                        accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True)
+                        accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True,
+                        expected_pause_id=covered_pause_id)
                     if recovered is not None:
+                        if covered_pause_id:
+                            native_policy.clear()
                         return provider, recovered
+                    if covered_pause_id:
+                        raise quota_refresh.ObservedHold("原暂停已变化，本轮使用其他机器的读数。")
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
             if provider == "codex" and scheduled and automatic_batch:
                 value = _scheduled_reading(value, None)

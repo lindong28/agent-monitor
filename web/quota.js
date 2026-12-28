@@ -1359,7 +1359,7 @@
     if (update.update_reason === "peer_covered" && update.eligible === false && currentPeerCoverage(update)
         && peer.observed_at >= pause.at) {
       facts.push("最近采集沿用其他机器的同账号读数，覆盖至 " + coverageExpiry(update)
-        + "。覆盖期间不重复查询，仍需等原机器轮到此账号。");
+        + "。本轮省去普通查询，定时复查仍需等原机器核对条件。");
     }
     return facts.join("");
   }

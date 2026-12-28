@@ -110,6 +110,7 @@ def quota_check(command, read, deadline, renderer):
                 reason = "required content did not appear"
             raise CheckError(f"{provider or 'quota'} {name}: {reason}")
         if name != "accounts":
+            command("scrollintoview", "[data-release-link]")
             command("click", "[data-release-link]")
         return count
 

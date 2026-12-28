@@ -255,12 +255,15 @@ def recent_success(state, account):
             == quota_refresh.account_fingerprint("codex", account))
 
 
-def scheduled(root, account, profile, auth, records, batch, *, native=False):
+def scheduled(root, account, profile, auth, records, batch, *, native=False, expected_pause_id=None):
     """Called only by a due, enrolled local collector after its exclusions check."""
     from agent_monitor.quota import quota_service
     controls = Controls(root / "state/upstream_controls")
     state = controls.read("codex")
     pause = state.get("pause")
+    if expected_pause_id is not None and (pause or {}).get("id") != expected_pause_id:
+        return None
+
     def saved_block():
         snapshot = quota_service.read_cache(root / "state/quota_snapshot.json").get("codex") or {}
         rows = snapshot.get("managed_accounts", []) if profile else [snapshot]
@@ -274,6 +277,9 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False):
         return saved_block() if recent_success(state, account) else None
     try:
         allowed = not state.get("active") and eligible(pause, account, profile, auth, root)
+        if allowed and native and not profile:
+            disabled, unavailable = quota_settings.disabled_status(root)
+            allowed = not unavailable and (account.account_id, str(account.label).casefold()) not in disabled
         if allowed and profile:
             from parsers import codex_activity
             selection = quota_settings.read(root, include_activity=False)

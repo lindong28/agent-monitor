@@ -1,9 +1,11 @@
 """Run the scheduled reader and official wire format against a local fixture peer."""
 import base64
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -163,6 +165,22 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         state["pause"]["at"] -= 601
         self.controls._save("codex", state)
 
+    def offer_peer_balance(self):
+        from agent_monitor.quota import quota_coordination
+        # A missing local index would make usage unknown and reject the offer.
+        with closing(sqlite3.connect(self.auth.parent / "state_5.sqlite")) as db:
+            db.execute("CREATE TABLE threads(id, rollout_path, creator_account_id, creator_user_id,"
+                       " updated_at INTEGER, model_provider TEXT)")
+        host = "host-v1:" + "a"*64
+        for patch in (mock.patch.object(hub_config, "account_quota_coordination", return_value=True),
+                      mock.patch.object(quota_coordination, "_host_identity", return_value=host)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        key = quota_coordination.identity(self.account.account_id, self.account.label)
+        now = time.time()
+        offer = {"target": host, "readings": {key: [now - 60, now + 300]}}
+        quota_coordination.receive(json.dumps(offer), host, self.root)
+
     def source_evidence(self):
         from agent_monitor.quota import quota_recovery
         from agent_monitor.snapshots import exporter, generation
@@ -218,6 +236,23 @@ runpy.run_module(sys.argv[0], run_name="__main__")
 
 
 class RecheckTests(ScheduledReaderFixture):
+    def test_peer_covers_ordinary_read_but_not_authorized_503_recovery(self):
+        state = self.initial()
+        self.due(state)
+        self.offer_peer_balance()
+        self.successful_response()
+        self.batch.reset_mock()
+        self.assertEqual(self.tick()["quota_update"]["update_reason"], "peer_covered")
+        self.assertNotIn("probe_attempt", self.controls.read("codex")["pause"])
+        self.assertEqual(self.count(), 1)
+        self.batch.environment.assert_not_called()
+        policy.change(self.root, "enable")
+        result = self.tick()
+        self.assertEqual(result["query_state"], "succeeded")
+        self.assertEqual(self.count(), 2)
+        request = self.controls.read("codex")["last_recovery"]["request"]
+        self.assertEqual((request["mode"], request["pause_id"]), ("temporary_quota_503", state["pause"]["id"]))
+
     def test_due_once_then_save_and_resume(self):
         state = self.initial()
         self.assertFalse(policy.change(self.root, "status"))
@@ -625,6 +660,102 @@ class TransportRecheckTests(ScheduledReaderFixture):
         self.assertEqual(quota_routes, ["agent-monitor.auto-" + "c"*32, "agent-monitor.auto-" + "b"*32])
         self.assertEqual(self.tick()["five_hour_pct"], 17)
         self.assertEqual(self.count(), 2)
+
+    def test_peer_does_not_starve_fixed_native_transport_recovery(self):
+        client = json.loads(self.client.read_text())
+        client["initialize"]["userAgent"] = "agent_monitor/0.166.0 (fixture)"
+        self.client.write_text(json.dumps(client))
+        policy.change_transport(self.root, "enable")
+        self.assertEqual(self.tick()["query_state"], "paused")
+        state = self.controls.read("codex")
+        self.assertEqual(self.count(), 2)
+        self.successful_response()
+        self.offer_peer_balance()
+        self.batch.reset_mock()
+        waiting = self.tick()
+        self.assertEqual(waiting["quota_update"]["update_reason"], "peer_covered")
+        self.assertEqual(waiting["refresh_pause"]["id"], state["pause"]["id"])
+        self.batch.environment.assert_not_called()
+        self.assertEqual(self.count(), 2)
+        self.due(state)
+        before = self.source_evidence()
+        result = self.tick()
+        self.assertEqual(result["query_state"], "succeeded", result.get("refresh_error"))
+        self.assertEqual(result["quota_update"]["update_reason"], "native_schedule")
+        self.assertNotIn("peer_coverage", result["quota_update"])
+        self.check_source_result(before)
+        self.assertEqual(self.count(), 3)
+        saved = self.controls.read("codex")
+        self.assertNotIn("pause", saved)
+        self.assertIs(saved["last_recovery"]["automatic"], True)
+        self.assertEqual(saved["last_recovery"]["request"]["mode"], "temporary_quota_transport")
+        self.assertEqual(self.tick()["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 3)
+
+    def test_covered_read_never_follows_a_changed_pause_or_falls_back(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.offer_peer_balance()
+        self.successful_response()
+        scheduled = policy.scheduled
+        for replacement in (None, dict(state["pause"], id="different")):
+            with self.subTest(replaced=bool(replacement)):
+                self.controls._save("codex", state)
+                def change(*args, **kwargs):
+                    self.controls._save("codex", dict(state, pause=replacement))
+                    return scheduled(*args, **kwargs)
+                self.batch.reset_mock()
+                with mock.patch.object(policy, "scheduled", side_effect=change) as check:
+                    result = self.tick()
+                check.assert_called_once()
+                self.assertEqual(self.count(), 1)
+                self.batch.environment.assert_not_called()
+                self.assertEqual(result["quota_update"]["update_reason"], "peer_covered")
+                self.assertEqual(self.controls.read("codex").get("pause"), replacement)
+
+    def test_covered_pause_keeps_grant_selection_and_spent_probe_limits(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.offer_peer_balance()
+        self.batch.reset_mock()
+        policy.change_transport(self.root, "revoke")
+        self.assert_still_paused(state)
+        policy.change_transport(self.root, "enable")
+        operator = self.root / "state/codex-accounts/member/profile.json"
+        operator.parent.mkdir(parents=True)
+        operator.write_text(json.dumps({"account_id": self.account.account_id,
+                                        "email": self.account.label.upper(), "disabled": True}))
+        self.assert_still_paused(state)
+        operator.unlink()
+        quota_service.rate_limits(refresh=True, scheduled=True, automatic=True, root=self.root,
+                                  blocked_accounts={"codex": ["*"]})
+        self.assertEqual(self.count(), 1)
+        self.assertNotIn("probe_attempt", self.controls.read("codex")["pause"])
+        self.batch.environment.assert_not_called()
+        self.assert_still_paused(state, reads=2)
+        spent = self.controls.read("codex")["pause"]["probe_attempt"]["id"]
+        self.successful_response()
+        self.assert_still_paused(state, reads=2)
+        self.assertEqual(self.controls.read("codex")["pause"]["probe_attempt"]["id"], spent)
+
+    def test_covered_standby_use_does_not_wake_a_paused_reader(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.offer_peer_balance()
+        self.successful_response()
+        self.batch.reset_mock()
+        now = time.time()
+        since = datetime.fromtimestamp(now - 300, timezone.utc).isoformat()
+        used = datetime.fromtimestamp(now - 120, timezone.utc).isoformat()
+        snapshot = self.root / "state/quota_snapshot.json"
+        saved = json.loads(snapshot.read_text())
+        saved["codex"]["quota_update"].update(follow_used=True, last_used_at=used)
+        snapshot.write_text(json.dumps(saved))
+        with mock.patch.object(hub_config, "configuration", return_value={"native_codex_quota_after_use_since": since}):
+            self.assertEqual(self.tick()["quota_update"]["update_reason"], "peer_covered")
+            self.assert_still_paused(state)
+        self.batch.environment.assert_not_called()
+        self.assertNotIn("probe_attempt", self.controls.read("codex")["pause"])
 
     def test_transport_without_original_permission_cannot_be_retroactively_admitted(self):
         self.assertFalse(policy.change_transport(self.root, "status"))

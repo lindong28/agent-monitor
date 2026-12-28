@@ -99,6 +99,8 @@ QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
       if (mode === "hidden-history") table.querySelector(".quota-past-toggle").hidden = true;
     }
     if (mode === "redraw") {
+      // The quota table can sit below the overview charts on a real dashboard.
+      table.style.marginTop = "200vh";
       const observer = new MutationObserver(() => {
         if (!table.querySelector("[data-release-link]")) return;
         observer.disconnect();
