@@ -138,7 +138,8 @@ def run_check(url, agent_browser, chrome, root, sockets, *, quota=False):
     script = PROBE.with_name("quota_release_probe.js") if quota else PROBE
     renderer = quota_renderer() if quota else None
     arguments = [url, renderer] if quota else [url]
-    probe.write_text("(" + script.read_text() + ")(..." + json.dumps(arguments) + ");")
+    reader = PROBE.with_name("release_reads.js").read_text()
+    probe.write_text("(" + script.read_text() + ")(..." + json.dumps(arguments) + ",(" + reader + "));")
 
     # The public CLI owns the browser when domain restrictions are active.
     # Capture only the process started by this private launcher.
@@ -212,12 +213,11 @@ def run_check(url, agent_browser, chrome, root, sockets, *, quota=False):
                     capture_error = True
             if capture_error and sys.exc_info()[1] is None:
                 raise CheckError("private browser process identity unavailable")
-        if quota:
-            # A static asset runs no dashboard bootstrap. Require the init script
-            # on a clean navigation before giving this browser any live page.
-            command("open", url + "/web/quota.js")
-            if read("window.releaseReadGuard?.()") is not True:
-                raise CheckError("quota read guard unavailable")
+        # A static asset runs no dashboard bootstrap. Require the init script
+        # on a clean navigation before giving this browser any live page.
+        command("open", url + "/web/quota.js")
+        if read("window.releaseReadGuard?.()") is not True:
+            raise CheckError("dashboard read guard unavailable")
         command("open", url + "/?range=7d")
         if quota:
             return quota_check(command, read, started + 120, renderer)

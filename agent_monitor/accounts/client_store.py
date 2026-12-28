@@ -188,10 +188,12 @@ class Store:
             self.save(state)
         return state
 
-    def snapshot(self):
+    def snapshot(self, *, observed=False):
         state = self.read()
         if state.get("active") or any(p.get("last", {}).get("send", {}).get("status") == "unknown"
                                       for p in state["profiles"].values()):
+            if observed:
+                raise ActionError("客户端操作仍需核实，未更改已有回执。", 409)
             try:
                 guard = self.acquire()
             except ActionError as exc:

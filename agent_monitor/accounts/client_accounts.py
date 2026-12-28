@@ -52,14 +52,14 @@ class Manager:
     def root(self):
         return self._root or registry.root_path()
 
-    def _view_provider(self, client, owner, receipts):
+    def _view_provider(self, client, owner, receipts, *, observed=False):
         store = Store(self.root, client, owner)
         runtime = self.runtime(store)
-        state = store.snapshot()
+        state = store.snapshot(observed=observed)
         rows, reasons = [], {}
         for p in state["profiles"].values():
             row = copy.deepcopy(p)
-            if not receipts and not p["managed"]:
+            if not (receipts or observed) and not p["managed"]:
                 current = runtime.discover(p)
                 if current:
                     try:
@@ -81,12 +81,14 @@ class Manager:
                 "accounts": rows, "batches": {a: _batch_view(state, a, reasons) for a in ("send", "quota")},
                 "pause": state["pause"], "busy": bool(state.get("active"))}
 
-    def view(self, owner, *, receipts=False):
+    def view(self, owner, *, receipts=False, observed=False):
         providers = []
         for client in registry.CLIENTS.values():
             try:
-                providers.append(self._view_provider(client, owner, receipts))
+                providers.append(self._view_provider(client, owner, receipts, observed=observed))
             except (ActionError, OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                if observed:
+                    raise
                 logger.warning("Profile inventory unavailable: agent=%s type=%s", client.id, type(exc).__name__)
                 providers.append({"id": client.id, "label": client.label, "installed": False, "busy": False,
                                   "accounts": [], "batches": {}, "pause": None,

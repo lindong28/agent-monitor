@@ -305,6 +305,29 @@ class ManagedAccounts(unittest.TestCase):
         self.assertEqual(self.wait()["accounts"][2]["last"]["quota"]["status"], "completed")
         self.assertEqual(self.calls.count(("send", "B")), 1)
 
+    def test_observed_accounts_read_saved_profiles_without_reconciliation(self):
+        with patch.object(Fake, "discover", side_effect=AssertionError), \
+                patch.object(Store, "acquire", side_effect=AssertionError):
+            empty = self.manager.view(self.owner, observed=True)
+            self.assertFalse(self.root.exists())
+            self.assertTrue(empty["providers"])
+        profile = self.add("Reader")
+        self.assertEqual(self.manager.view(self.owner, observed=True), self.manager.view(self.owner, receipts=True))
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        initial = store.read()
+        self.assertIn(profile, initial["profiles"])
+        with self.assertRaises(ActionError):
+            self.manager.view("different-owner", observed=True)
+        for change in ("interrupted", "unknown"):
+            state = store.read()
+            state["active"] = {"action": "send"} if change == "interrupted" else None
+            if change == "unknown":
+                state["profiles"][profile]["last"]["send"] = {"status": "unknown"}
+            store.save(state)
+            with patch.object(Store, "acquire", side_effect=AssertionError), self.assertRaises(ActionError):
+                self.manager.view(self.owner, observed=True)
+            self.assertEqual(store.read(), state)
+
     def test_interruption_before_after_dispatch_and_existing_locks(self):
         a, b, c = self.enroll("A", "B", "C")
         store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)

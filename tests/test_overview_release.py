@@ -8,11 +8,24 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from scripts import verify_overview_release as verifier
+
+
+CLIENTS = '''<script>
+// These reads run alongside the main page, and the dashboard tolerates
+// unavailable receipts. The verifier must still notice a late failure.
+const suffix = location.pathname === "/accounts" ? "" : "/receipts";
+for (const prefix of ["client-accounts", "local-client-accounts"]) {
+  fetch("/api/" + prefix + suffix, {headers: {"X-Agent-Monitor": "action"}})
+    .then(r => r.json()).catch(() => {});
+}
+if (MODE === "client-query") fetch("/api/client-accounts/receipts?other=1").catch(() => {});
+</script>'''
 
 
 PAGE = '''<meta charset=utf-8><select id=range><option value=7d>7</option><option value=30d>30</option></select>
@@ -136,6 +149,48 @@ QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
   }
 })();
 </script>'''
+
+
+class ReaderTests(unittest.TestCase):
+    def test_request_guard_for_both_readers(self):
+        # The default suite runs without Chrome. Exercise the same guard the
+        # two public verifier modes install before dashboard navigation.
+        reader = (verifier.PROJECT / "scripts/release_reads.js").read_text()
+        test = r'''
+const assert = require("node:assert/strict");
+const origin = "http://127.0.0.1:39001";
+global.location = new URL(origin);
+global.document = {querySelector: () => null};
+(async function() {
+  for (const pages of [new Set(["/"]), new Set(["/", "/collection", "/accounts"])]) {
+    const sent = [], failures = [];
+    global.window = {fetch: async (url, options) => {
+      assert.equal(options.redirect, "error");
+      sent.push(url.pathname + url.search);
+      return Response.json({management_machine: "owner", providers: [{id: "client", accounts: []}]});
+    }};
+    const guard = installReleaseReads(origin, pages, error => failures.push(error));
+    const read = (path, method) => guard.fetch(new Request(new URL(path, origin), {method}));
+    await read("/api/overview?range=7d");
+    await read("/api/codex-accounts");
+    await read("/api/quota-recovery?machine=self&summary=1");
+    await read("/api/client-accounts/receipts");
+    await read("/api/local-client-accounts");
+    assert.deepEqual(sent, ["/api/overview/observed?range=7d&sync=0", "/api/codex-accounts/observed",
+      "/api/quota-recovery/incident?machine=self", "/api/client-accounts/observed", "/api/local-client-accounts/observed"]);
+    assert.equal(failures.length, 0);
+    for (const path of ["/api/client-accounts/send", "/api/local-client-accounts/receipts?extra=1",
+        "/api/overview?force=1", "/api/refresh", "http://127.0.0.1:39002/api/client-accounts"]) {
+      await assert.rejects(read(path));
+    }
+    await assert.rejects(read("/api/client-accounts", "POST"));
+    assert.equal(sent.length, 5);
+    assert.equal(failures.length, 6);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(["node", "-e", reader + test], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class RangeTests(unittest.TestCase):
@@ -294,6 +349,7 @@ class RangeTests(unittest.TestCase):
 class BrowserTests(unittest.TestCase):
     def run_dashboard(self, mode, *, quota=False):
         requests = []
+        clients = []
         ready = threading.Event()
 
         class Fixture(BaseHTTPRequestHandler):
@@ -316,8 +372,19 @@ class BrowserTests(unittest.TestCase):
                     return
                 if quota and url.path in ("/", "/collection", "/accounts"):
                     body, kind = QUOTA_PAGE.replace("MODE", json.dumps(mode)).encode(), "text/html"
-                elif quota and url.path == "/web/quota.js":
+                elif url.path == "/web/quota.js":
                     body, kind = (verifier.PROJECT / "web/quota.js").read_bytes(), "text/javascript"
+                elif url.path in ("/api/client-accounts/observed", "/api/local-client-accounts/observed"):
+                    clients.append((url.path, self.headers.get("X-Agent-Monitor"), urlsplit(self.headers.get("Referer", "")).path))
+                    if "local-" in url.path and mode in ("client-old", "client-invalid"):
+                        time.sleep(0.5)
+                        if mode == "client-old":
+                            self.send_error(404)
+                            return
+                        body, kind = b"{}", "application/json"
+                    else:
+                        body = json.dumps({"management_machine": "fixture", "providers": [{"id": "test", "accounts": []}]}).encode()
+                        kind = "application/json"
                 elif quota and url.path in ("/api/overview/observed", "/api/collection/observed"):
                     if mode == "old":
                         self.send_error(404)
@@ -359,7 +426,7 @@ class BrowserTests(unittest.TestCase):
                     body, kind = PAGE, "text/html"
                     if url.path == "/other":
                         body = body.replace(b"'/?range='", b"'/other?range='")
-                elif url.path == "/api/overview":
+                elif url.path == "/api/overview/observed":
                     window = int(parse_qs(url.query)["range"][0][:-1])
                     end = datetime.now(verifier.BUCKET_ZONE).date()
                     start = end - timedelta(days=window - 1)
@@ -374,6 +441,8 @@ class BrowserTests(unittest.TestCase):
                 else:
                     self.send_error(404)
                     return
+                if kind == "text/html":
+                    body += CLIENTS.replace("MODE", json.dumps(mode)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", kind)
                 self.end_headers()
@@ -412,14 +481,32 @@ class BrowserTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertFalse(any(method == "POST" for method, _ in requests), requests)
-        if quota:
-            for _, path in requests:
-                self.assertNotIn("force=", path)
-                if path.startswith("/api/"):
-                    self.assertTrue(urlsplit(path).path.endswith("/observed"), path)
-        elif mode != "redirect":
+        for _, path in requests:
+            url = urlsplit(path)
+            self.assertNotIn("force=", path)
+            if path.startswith("/api/"):
+                self.assertTrue(url.path.endswith("/observed"), path)
+            if url.path == "/api/overview/observed":
+                self.assertEqual(parse_qs(url.query).get("sync"), ["0"])
+            if "client-accounts" in url.path:
+                self.assertFalse(url.query)
+        if mode == "normal":
+            pages = ("/", "/collection", "/accounts") if quota else ("/",)
+            self.assertEqual(set(clients), {(f"/api/{prefix}client-accounts/observed", "action", page)
+                                            for page in pages for prefix in ("", "local-")})
+        if not quota and mode not in ("redirect", "client-old", "client-invalid", "client-query"):
             self.assertTrue(any("range=30d" in path for _, path in requests), result.stderr)
         return result
+
+    def test_both_readers_refuse_missing_invalid_and_unexpected_client_reads(self):
+        for quota in (False, True):
+            for mode in ("client-old", "client-invalid", "client-query"):
+                with self.subTest(quota=quota, mode=mode):
+                    result = self.run_dashboard(mode, quota=quota)
+                    self.assertNotEqual(result.returncode, 0)
+                    expected = ("non-reader request" if quota else "outside the dashboard reads") if mode == "client-query" else "observed endpoint unavailable"
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn("fixture", result.stderr)
 
     def test_quota_reader(self):
         result = self.run_dashboard("normal", quota=True)

@@ -16,6 +16,7 @@ CLIENT_POSTS = frozenset('/api/client-accounts/' + name for name in (
 POST_PATHS = frozenset('/api/codex-accounts/' + name for name in ACCOUNT_ACTIONS) | CLIENT_POSTS | {
     '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-settings', '/api/refresh'}
 GET_PATHS = frozenset(('/api/client-accounts', '/api/client-accounts/receipts',
+                       '/api/client-accounts/observed',
                        '/api/codex-accounts', '/api/codex-accounts/receipts',
                        '/api/codex-accounts/observed', '/api/quota-recovery',
                        '/api/quota-recovery/incident', '/api/quota-settings'))

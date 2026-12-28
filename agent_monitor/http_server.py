@@ -597,7 +597,10 @@ class Handler(BaseHTTPRequestHandler):
                 if endpoint in ("egress-preview", "challenge", "network-status", "batch-history"):
                     self._send_json(extra)
                     return
-            result = client_accounts.manager.view(owner, receipts=parsed.path.endswith("/receipts"))
+            if path == "/api/client-accounts/observed":
+                result = client_accounts.manager.view(owner, observed=True)
+            else:
+                result = client_accounts.manager.view(owner, receipts=parsed.path.endswith("/receipts"))
             if not local and not post:
                 from agent_monitor.snapshots import client_quota
                 try:

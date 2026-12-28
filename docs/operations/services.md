@@ -34,7 +34,9 @@ Run from the release checkout with access to the existing local account manageme
 
 Read `member_details` for the number of current members checked per provider. If a provider has only identified historical accounts, the check opens **历史账号** or **已停用与历史账号** and verifies a saved account and its displayed source. That provider appears in `history_only` with zero machine details. A saved account may still name a source machine or show an account action. A disabled current account cannot qualify as historical. At least one current machine detail is required overall.
 
-This mode reads existing data. It directs the pages' overview, collection and account list reads to their respective `/observed` paths and recovery reads to the existing incident endpoint. The same Hub and account read permissions apply. Old installations with no such path must be updated first. The check cannot establish whether ordinary reads persist state, an upstream is reachable or a particular automatic recheck ran. For the latter, follow the [member incident procedure](#check-a-codex-quota-incident-by-member) when the event occurs naturally.
+Both browser checks verify the read guard on a static page before opening the dashboard. They direct overview, collection and account reads to the corresponding `/observed` paths and recovery reads to the incident endpoint. Client directories and receipts stay on their original owners. The Hub and local views use `/api/client-accounts/observed` and `/api/local-client-accounts/observed` with the usual access checks. Neither view discovers identities or settles interrupted operations.
+
+If a required observed endpoint is unavailable, check that the dashboard and its owners are updated together and check for unsettled operations on the owner. Do not substitute a regular account read to complete the check. A pass cannot establish whether ordinary reads persist state, an upstream is reachable or a particular automatic recheck ran. For the latter, follow the [member incident procedure](#check-a-codex-quota-incident-by-member) when the event occurs naturally.
 
 ### Compare Hub snapshots
 

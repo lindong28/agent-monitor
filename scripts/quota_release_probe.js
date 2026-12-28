@@ -1,6 +1,6 @@
 // This script runs only in the release verifier's disposable browser. Compare
 // the rendered identities with the responses the page used, never print them.
-function installReleaseQuota(origin, expectedFactory) {
+function installReleaseQuota(origin, expectedFactory, installReads) {
   if (location.origin !== origin) {
     // A redirect to another local port must not fall back to ordinary reads.
     window.fetch = async () => { throw new Error('Blocked unexpected origin'); };
@@ -15,12 +15,9 @@ function installReleaseQuota(origin, expectedFactory) {
   const fail = reason => { sessionStorage.setItem('release-error', reason); };
   addEventListener('error', e => { if (e instanceof ErrorEvent) fail('page script error'); });
   addEventListener('unhandledrejection', () => fail('page request failed'));
-  const api = new Set(['/api/overview', '/api/collection', '/api/codex-accounts']);
-  const support = new Set(['/api/runtime-context', '/api/timezone', '/api/health',
-    '/api/sync-status', '/api/cost-diagnostics', '/api/quota-settings', '/api/quota-recovery']);
   const pages = new Set(['/', '/collection', '/accounts']);
   const data = new Map();
-  const send = window.fetch.bind(window);
+  const reader = installReads(origin, pages, fail);
   // The overview and account requests run concurrently. Observe the
   // directory actually consumed by this page, even when the response
   // arrives well before the renderer applies it.
@@ -40,33 +37,14 @@ function installReleaseQuota(origin, expectedFactory) {
     return directory;
   }
   const ready = () => Array.isArray(applied) && directory?.accounts === applied;
-  let preflight = false;
   window.fetch = async (input, options) => {
     const request = new Request(input, options);
     const url = new URL(request.url);
     const path = url.pathname;
-    if (request.method !== 'GET' || url.origin !== origin || url.searchParams.has('force')
-        || (!api.has(path) && !support.has(path) && !pages.has(path) && !path.startsWith('/web/'))) {
-      fail('page attempted a non-reader request');
-      throw new Error('Blocked during quota verification');
-    }
-    if (preflight && path === '/web/quota.js') {
-      preflight = false;
-      return new Response(null, {status: 204});
-    }
-    const inspect = api.has(path);
-    if (inspect) {
-      url.pathname += '/observed';
-      if (path === '/api/overview') url.searchParams.set('sync', '0');
-    } else if (path === '/api/quota-recovery') {
-      url.pathname += '/incident';
-      url.searchParams.delete('summary');
-    }
     const merge = path === '/api/codex-accounts' && location.pathname === '/' && !url.searchParams.has('scope')
       ? observeDirectory(window.AgentMonitor) : null;
-    const response = await send(url, {method: 'GET', headers: request.headers,
-      credentials: request.credentials, signal: request.signal, cache: 'no-store', redirect: 'error'});
-    if (inspect && !url.searchParams.has('scope')) {
+    const response = await reader.fetch(request);
+    if (reader.views.has(path) && !url.searchParams.has('scope')) {
       if (!response.ok) fail('observed endpoint unavailable');
       else if (merge) {
         const read = response.json.bind(response);
@@ -78,14 +56,6 @@ function installReleaseQuota(origin, expectedFactory) {
       } else data.set(path, await response.clone().json());
     }
     return response;
-  };
-
-  // Domain restrictions can wrap our fetch. Check passage through this
-  // guard rather than relying on the identity of the outer function.
-  window.releaseReadGuard = async () => {
-    preflight = true;
-    await window.fetch('/web/quota.js');
-    return !preflight;
   };
 
   const key = (provider, a) => JSON.stringify([provider, a.account_id, a.account_label, 'known', null]);
@@ -260,7 +230,7 @@ function installReleaseQuota(origin, expectedFactory) {
     const path = {source: '/', back: '/', detail: '/collection', diagnostics: '/collection', accounts: '/accounts'}[step];
     if (!pages.has(location.pathname) || location.origin !== origin) return failure('unexpected quota page');
     if (document.hidden) return failure('hidden page');
-    if (location.pathname !== path) return;
+    if (location.pathname !== path || !reader.ready()) return;
     if (typeof window.AgentMonitorModules?.quota !== 'function') return;
     if (await digest(Function.prototype.toString.call(window.AgentMonitorModules.quota)) !== expectedFactory)
       return failure('loaded quota renderer differs from release');

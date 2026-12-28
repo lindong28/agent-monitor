@@ -54,6 +54,24 @@ class HubActionsTests(unittest.TestCase):
         self.assertEqual(self.request("/api/codex-accounts/observed", "GET"), (200, self.value))
         self.assertEqual(self.request("/api/codex-accounts/observed", "POST", {})[0], 405)
 
+    def test_observed_client_accounts_preserve_owner_and_permissions(self):
+        path = "/api/client-accounts/observed"
+        local = "/api/local-client-accounts/observed"
+        self.value = {"providers": [], "management_machine": "remote"}
+        self.assertEqual(self.request(path, "GET"), (200, self.value))
+        self.assertEqual(self.receipts[0][1], path)
+        from agent_monitor.accounts import client_accounts
+        value = dict(self.value, management_machine="local")
+        with mock.patch.object(client_accounts.manager, "view", return_value=value) as view, \
+                mock.patch.object(server.hub, "local_machine", return_value="local"):
+            self.assertEqual(self.request(local, "GET")[1]["management_machine"], "local")
+            for address in (path, local):
+                self.assertEqual(self.request(address, "POST", {})[0], 405)
+                self.assertEqual(self.request(address, "GET", headers={"X-Agent-Monitor": "wrong"})[0], 403)
+                self.assertGreaterEqual(self.request(address+"?force=1", "GET")[0], 400)
+            view.assert_called_once_with("local", observed=True)
+        self.assertEqual(len(self.receipts), 1)
+
     def close(self):
         for http in (self.facade, self.owner): http.shutdown(); http.server_close()
         for t in self.threads: t.join(3)

@@ -138,7 +138,8 @@ def challenge(line: str) -> dict | None:
                     or url.username is not None or url.password is not None
                     or url.port not in (None, 443) or url.fragment):
                 continue
-            query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
+            # Older Python releases reject an empty string in strict mode.
+            query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True) if url.query else {}
         except ValueError:
             continue
         if set(query) - {"user_code"}:

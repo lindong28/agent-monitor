@@ -1,24 +1,17 @@
 // Installed before navigation in the verifier's private browser. Observe the
 // payload consumed by this page without issuing a second statistics request.
-function installReleaseOverview(expectedOrigin) {
-  const reads = new Set(['/api/runtime-context', '/api/timezone', '/api/health',
-    '/api/overview', '/api/sync-status', '/api/codex-accounts', '/api/quota-settings',
-    '/api/quota-recovery']);
+function installReleaseOverview(expectedOrigin, installReads) {
   const responses = new Map();
-  let blocked = false, pageError = false;
+  let problem, pageError = false;
   addEventListener('error', event => { if (event instanceof ErrorEvent) pageError = true; });
   addEventListener('unhandledrejection', () => { pageError = true; });
-  const fetchPage = window.fetch.bind(window);
+  const reader = installReads(expectedOrigin, new Set(['/']), reason => {
+    problem = reason === 'page attempted a non-reader request' ? 'page attempted an action outside the dashboard reads' : reason;
+  });
   window.fetch = async (input, options) => {
     const request = new Request(input, options);
     const url = new URL(request.url);
-    if (location.origin !== expectedOrigin || location.pathname !== '/' || url.origin !== expectedOrigin || request.method !== 'GET'
-        || (url.pathname.startsWith('/api/') && !reads.has(url.pathname))
-        || url.searchParams.has('force')) {
-      blocked = true;
-      throw new Error('Release verification permits only dashboard reads');
-    }
-    const response = await fetchPage(request, {redirect: 'error'});
+    const response = await reader.fetch(request);
     if (url.pathname === '/api/overview') {
       const range = url.searchParams.get('range');
       const record = {status: response.status};
@@ -42,12 +35,13 @@ function installReleaseOverview(expectedOrigin) {
       const failure = reason => ({failure: reason});
       if (location.origin !== expectedOrigin || location.pathname !== '/') return failure('unexpected dashboard location');
       const record = responses.get(range);
-      if (blocked) return failure('page attempted an action outside the dashboard reads');
+      const ready = reader.ready();
+      if (problem) return failure(problem);
       if (pageError) return failure('dashboard JavaScript error');
       if (document.querySelector('#overview-load-error')) return failure('dashboard reported a load error');
       if (record && record.status !== 200) return failure('overview HTTP ' + record.status);
       if (record?.invalid) return failure('overview returned invalid JSON');
-      if (!record?.trend) return null;
+      if (!record?.trend || !ready) return null;
       const table = document.querySelector('#daily-cost-data table');
       const days = Number.parseInt(range, 10);
       if (document.querySelector('#range')?.value !== range ||
