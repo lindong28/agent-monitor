@@ -214,13 +214,18 @@ def _saved_reading_evidence(root, account, profile, *, include_schedule=True):
                 clock = max((quota_service.check_timestamp(item) for item in [cache, *rows]
                              if quota_identity("codex", item.get("account_id"), item.get("account_label")) == member), default=0)
             else:
+                from agent_monitor.quota import egress_recheck
                 try:
-                    clock = hub.native_quota_last_check(root=root)
-                except OSError:
+                    clock = egress_recheck.native_check_time(
+                        root, "codex", account, row, hub.native_quota_last_check(root=root),
+                        details.get("current_interval_seconds", interval))
+                except (OSError, AttributeError, TypeError, ValueError):
                     clock = 0  # The scheduling clock cannot hide an independently saved quota reading.
             details["interval_seconds"] = interval
             if 0 < clock <= datetime.now(timezone.utc).timestamp():
                 details["schedule_checked_at"] = clock
+                if not profile:
+                    details["schedule_clock_scope"] = "native_login"
         observation = quota_applicability.observation(row.get("quota_observation")) or {}
         observed = quota_applicability.timestamp(observation.get("observed_at"))
         if (observation.get("source") == "active_query" and observed and row.get("query_state") == "succeeded"

@@ -131,6 +131,43 @@ def _native_clocks(state):
     return clocks if isinstance(clocks, dict) else {}
 
 
+def _bound_time(clock, provider, account):
+    at = quota_applicability.timestamp(clock.get("at"))
+    if at and account and clock.get("source") == _binding(provider, account):
+        return at
+
+
+def _surviving_check(previous, account, now, interval):
+    receipt = previous.get("egress_recheck") or {}
+    if (account and receipt.get("outcome") in ("admitted", "china", "unknown", "route_changed")
+            and (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label)):
+        stamp = (previous.get("refresh_skip") or {}).get("checked_at") or previous.get("refresh_attempted_at")
+        at = quota_applicability.timestamp(stamp)
+        if at and 0 <= now - at < interval:
+            return stamp
+
+
+def _held(claim, provider, account, now, interval):
+    at = quota_applicability.timestamp(claim.get("at"))
+    members = claim.get("members")
+    return bool(at and now - at < interval and isinstance(members, list)
+                and quota_refresh.account_fingerprint(provider, account) in members)
+
+
+def native_check_time(root, provider, account, previous, shared, interval):
+    """Read the owner's ordinary schedule without claiming a pending recheck."""
+    state = _read(Path(root) / "state/quota-egress-recheck.json")
+    now = time.time()
+    claim = state.get("claimed")
+    if isinstance(claim, dict) and _held(claim, provider, account, now, interval):
+        return 0  # An interrupted check cannot establish the next ordinary deadline.
+    clock = _native_clocks(state).get(provider)
+    if isinstance(clock, dict):
+        return _bound_time(clock, provider, account) or shared
+    stamp = _surviving_check(previous, account, now, interval)
+    return max(shared, quota_applicability.timestamp(stamp)) if stamp else shared
+
+
 def due(root, now=None):
     """Read-only scheduler hint. The issuer's claim and dispatch checks decide."""
     current = time.time() if now is None else now
@@ -181,10 +218,7 @@ class Collection:
             self.claim = None  # No durable reservation, no early dispatch.
 
     def held(self, provider, account):
-        at = quota_applicability.timestamp(self.interrupted.get("at"))
-        members = self.interrupted.get("members")
-        return bool(at and self.started - at < self.interval and isinstance(members, list)
-                    and quota_refresh.account_fingerprint(provider, account) in members)
+        return _held(self.interrupted, provider, account, self.started, self.interval)
 
     def native_due(self, provider, account, regular, previous):
         # Rescheduling one native provider must neither shift its sibling nor
@@ -196,17 +230,13 @@ class Collection:
             # A lost local schedule must not turn a surviving early read
             # into a second send at the old machine deadline. A snapshot
             # can only postpone a regular read, never issue a recheck.
-            receipt = previous.get("egress_recheck") or {}
-            if (regular and account and receipt.get("outcome") in ("admitted", "china", "unknown", "route_changed")
-                    and (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label)):
-                stamp = (previous.get("refresh_skip") or {}).get("checked_at") or previous.get("refresh_attempted_at")
-                at = quota_applicability.timestamp(stamp)
-                if at and 0 <= self.started - at < self.interval:
-                    self.changed_clocks[provider] = dict(source=_binding(provider, account), at=stamp)
-                    return False
+            stamp = _surviving_check(previous, account, self.started, self.interval) if regular else None
+            if stamp:
+                self.changed_clocks[provider] = dict(source=_binding(provider, account), at=stamp)
+                return False
             return regular
-        at = quota_applicability.timestamp(clock.get("at"))
-        if not at or not account or clock.get("source") != _binding(provider, account):
+        at = _bound_time(clock, provider, account)
+        if not at:
             self.changed_clocks[provider] = None
             return regular
         if self.started - at < self.interval:

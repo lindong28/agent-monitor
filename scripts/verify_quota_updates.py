@@ -564,6 +564,8 @@ def source_incident(status, machine, scope=None, profile=""):
                 interval_seconds=status.get("interval_seconds"),
                 current_interval_seconds=status.get("current_interval_seconds"),
                 schedule_checked_at=status.get("schedule_checked_at"),
+                schedule_clock_scope=("native_login" if source_kind == "native" and
+                                      status.get("schedule_clock_scope") == "native_login" else None),
                 recovery=dict(ok=last.get("ok") is True, machine=machine if owner == machine else None,
                               member=member(request), pause=digest(request.get("pause_id")),
                               original=digest(original.get("id")), profile=digest(request.get("profile")),
@@ -670,6 +672,7 @@ def read_source(args, baseline=None):
                     saved_at=selected["saved_at"], checked_at=selected["checked_at"],
                     scheduled_at=selected["scheduled_at"], interval_seconds=selected["interval_seconds"],
                     current_interval_seconds=selected["current_interval_seconds"], schedule_checked_at=selected["schedule_checked_at"],
+                    schedule_clock_scope=selected["schedule_clock_scope"],
                     blocked=bool(selected["active"] or selected["pause"] or selected["blocked"]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException):
         return {"machine": args.source_machine, "scope": scope or "machine",
@@ -698,6 +701,14 @@ def hub_source_update(overview, source, management_machine):
 
 def source_selection(source):
     return {k: source.get(k) for k in ("machine", "host", "scope", "profile", "member", "pause")}
+
+
+def _schedule_clock(source):
+    # An older native source could report a sibling's machine tick. It
+    # remains a valid witness for recovery and readings, but not timing.
+    if not source.get("profile") and source.get("schedule_clock_scope") != "native_login":
+        return None
+    return source.get("schedule_checked_at")
 
 
 def incident_progress(report, baseline, checkpoints=()):
@@ -743,7 +754,7 @@ def incident_progress(report, baseline, checkpoints=()):
     # A checkpoint can attest a reading indefinitely. A deadline also needs the
     # scheduler configuration and enrollment on this owner at the current check.
     interval = source.get("current_interval_seconds") if points[-1][0] is report else None
-    current_clock = source.get("schedule_checked_at")
+    current_clock = _schedule_clock(source)
     can_date = (type(interval) is int and interval > 0 and type(current_clock) in (int, float)
                 and 0 < current_clock <= source["checked_at"])
     policies = [previous, *(observed for _, observed in points)]
@@ -757,7 +768,12 @@ def incident_progress(report, baseline, checkpoints=()):
             continue
         if point.get("hub_source_observed_at") == recovered:
             result["hub_recovery"] = "confirmed"
-        clock = observed.get("schedule_checked_at")
+        clock = _schedule_clock(observed)
+        # A newer manual check can invalidate a forecast. Keep an older
+        # deadline only if its expiry was witnessed before the newer tick.
+        if (stable and point is not report and not source.get("profile") and clock != current_clock
+                and type(clock) in (int, float) and clock + interval > min(observed["checked_at"], current_clock)):
+            clock = None
         if stable and type(clock) in (int, float) and 0 < clock <= observed["checked_at"]:
             expires = clock + interval
             if clock <= observed["recovery"]["completed_at"] and result["due_at"] is None:
@@ -765,7 +781,7 @@ def incident_progress(report, baseline, checkpoints=()):
                 result["due_bound"] = "exact"
             elif expires <= source["checked_at"]:
                 elapsed_bound = expires if elapsed_bound is None else min(elapsed_bound, expires)
-            before_clock = previous.get("schedule_checked_at")
+            before_clock = _schedule_clock(previous)
             if (previous.get("interval_seconds") == interval and type(before_clock) in (int, float)
                     and 0 < before_clock <= previous["checked_at"] and before_clock <= clock):
                 earliest = before_clock + interval
@@ -865,7 +881,7 @@ def main():
             parser.error("Repeat --incident --source-machine NAME and the original hold selection")
         checkpoints = [json.loads(path.read_text()) for path in args.checkpoint]
         machines = {m: read(args.port, "quota-settings?" + urlencode({"machine": m})) for m in set(args.machine)}
-        overview = read(args.port, "overview?sync=0")
+        overview = read(args.port, "overview/observed?sync=0")
         report = inspect(overview, machines, previous, checkpoints)
         findings = []
         source_problems = []

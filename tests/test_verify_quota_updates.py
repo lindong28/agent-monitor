@@ -137,7 +137,7 @@ class QuotaResultsTests(unittest.TestCase):
                     patch("sys.argv", ["verify_quota_updates.py", "--incident"]), patch("builtins.print"):
                 self.assertEqual(verify.main(), expected)
                 self.assertEqual([c.args[1] for c in read.call_args_list],
-                                 ["overview?sync=0", "codex-accounts/receipts"])
+                                 ["overview/observed?sync=0", "codex-accounts/receipts"])
 
     def test_preflight_of_a_separate_test_has_its_own_recovery(self):
         batch = dict(member="account", operation="original", message="failed", stage="failed",
@@ -631,6 +631,11 @@ class QuotaResultsTests(unittest.TestCase):
         findings, read = compare()
         self.assertEqual(findings, [])
         self.assertEqual(read.call_args.args[1], "quota-recovery/incident?machine=laptop&pause_scope=account&profile=" + profile)
+        default = dict(cleared, last_recovery=receipt, schedule_clock_scope="native_login", schedule_checked_at=123)
+        with patch.object(verify, "read", side_effect=[default, dict(selected, schedule_checked_at=456)]):
+            current = verify.read_source(args, {"source_incident": legacy})
+        self.assertIsNone(current["schedule_clock_scope"])
+        self.assertEqual(verify._schedule_clock(current), 456)
         self.assertTrue(compare(recovery=dict(request, operation_id="33333333-3333-4333-8333-333333333333"))[0])
         self.assertTrue(compare(recovery=dict(request, pause_id="b" * 32))[0])
         self.assertTrue(compare(source=dict(managed, source_kind="profile"))[0])
@@ -657,7 +662,7 @@ class QuotaResultsTests(unittest.TestCase):
         paths = []
         def read(port, path):
             paths.append(path)
-            return {"overview?sync=0":{"rate_limits":{"codex":{"accounts":[row]}}},
+            return {"overview/observed?sync=0":{"rate_limits":{"codex":{"accounts":[row]}}},
                     "codex-accounts/receipts":hub,
                     "quota-settings?machine=laptop":{"accounts":[], "machine":"laptop", "follow_used":False},
                     "quota-recovery/incident?machine=laptop":source,
@@ -703,6 +708,7 @@ class QuotaResultsTests(unittest.TestCase):
         row["quota_updates"][0].update(profile=None, native=True)
         observed = dict(machine="laptop", source_host_identity="fixture-install", active=False,
                         observed_at=when(-299), interval_seconds=600, current_interval_seconds=600, schedule_checked_at=now-400,
+                        schedule_clock_scope="native_login",
                         account=dict(target, quota_profile=""), pause=dict(
                             id="original", failure=dict(account_fingerprint=member), source={}))
         sync = dict(quota_refresh={}, machines=[dict(name="hub", this_machine=True), dict(name="laptop")])
@@ -710,7 +716,7 @@ class QuotaResultsTests(unittest.TestCase):
         receipts = dict(pause=None, origin=None, action=None, operation=None,
                         management_machine="hub", active=False, batch=None, items=[])
         def read(port, path):
-            return {"overview?sync=0": overview, "codex-accounts/receipts": receipts,
+            return {"overview/observed?sync=0": overview, "codex-accounts/receipts": receipts,
                     "quota-recovery/incident?machine=laptop": observed}[path]
         def run(previous=None, checkpoint=None, human=False):
             args = ["verify", "--incident", "--source-machine", "laptop"]
@@ -741,6 +747,47 @@ class QuotaResultsTests(unittest.TestCase):
         self.assertEqual(progress["due_at"], now+200)
         self.assertEqual(progress["still_outstanding"], [verify.key(peer)])
         self.assertEqual(progress["hub"], "unverified")
+        # A pre-upgrade checkpoint can attest recovery but use the other
+        # provider's shared tick. Keep the reading and use the live source clock.
+        for shared_age, login_age, phase in ((680, 220, "not_due"), (220, 680, "due_unverified")):
+            with self.subTest(shared=shared_age, login=login_age):
+                with patch.dict(observed, schedule_checked_at=now-shared_age, observed_at=when(-50),
+                                schedule_clock_scope=None):
+                    legacy = run(before)
+                    legacy["source_incident"].pop("schedule_clock_scope", None)
+                with patch.dict(observed, schedule_checked_at=now-login_age):
+                    current = run(before)
+                    for checkpoint in (None, legacy, current):
+                        state = run(before, checkpoint)["incident_progress"]
+                        self.assertEqual((state["recovery"], state["next_cycle"], state["due_bound"]),
+                                         ("confirmed", phase, "exact"))
+                        self.assertAlmostEqual(state["due_at"], now-login_age+600, places=4)
+                    message = run(before, legacy, human=True)[1]
+                    self.assertIn("Wait for normal collection." if phase == "not_due" else "No later scheduled reading verified.", message)
+                    with patch.dict(observed, schedule_checked_at=None):
+                        unresolved = run(before, legacy)["incident_progress"]
+                        self.assertEqual((unresolved["recovery"], unresolved["next_cycle"]), ("confirmed", "unverified"))
+        # Relative to recovery, a check at -220 projects +380. A manual
+        # refresh can invalidate that forecast but cannot undo observed expiry.
+        for checked, refreshed, phase in ((20, 100, "unverified"), (390, 395, "due_unverified")):
+            with self.subTest(checked=checked, refreshed=refreshed), patch.object(verify, "datetime", wraps=datetime) as clock:
+                origin = now - 89
+                original = dict(before, time=now-110, source_incident=dict(before["source_incident"], schedule_checked_at=now-680))
+                original["source_incident"].pop("schedule_clock_scope", None)
+                clock.now.return_value = datetime.fromtimestamp(origin + checked, timezone.utc)
+                with patch.dict(observed, schedule_checked_at=origin-220, observed_at=when(checked-89)):
+                    snapshot = run(original)
+                clock.now.return_value = datetime.fromtimestamp(origin + 400, timezone.utc)
+                with patch.dict(observed, schedule_checked_at=origin+refreshed, observed_at=when(400-89),
+                                saved_active_observed_at=when(refreshed-89)):
+                    after = run(original, snapshot)["incident_progress"]
+                    self.assertEqual((after["next_cycle"], after["scheduled_at"]), (phase, None))
+                    if checked >= 380:
+                        self.assertAlmostEqual(after["due_at"], origin+380, places=4)
+                        self.assertIn("No later scheduled reading verified.", run(original, snapshot, human=True)[1])
+                    for record in (observed, snapshot["source_incident"]):
+                        with patch.dict(record, schedule_clock_scope="other"):
+                            self.assertEqual(run(original, snapshot)["incident_progress"]["next_cycle"], "unverified")
         # Current configuration changes before either stored projection. Use the
         # existing incident read only; an old exact checkpoint cannot date the edit.
         update = row["quota_updates"][0]
@@ -794,6 +841,14 @@ class QuotaResultsTests(unittest.TestCase):
         self.assertEqual(later["hub"], "unverified")
         observed.update(scheduled_observed_at=None, saved_active_observed_at=when(-2))
         self.assertEqual(run(before, joined)["incident_progress"]["hub"], "confirmed")
+        with patch.dict(observed, schedule_checked_at=now-220):
+            legacy = dict(joined, source_incident=dict(joined["source_incident"]))
+            del legacy["source_incident"]["schedule_clock_scope"]
+            for snapshot in (joined, legacy):
+                prior = run(before, snapshot)["incident_progress"]
+                self.assertEqual((prior["next_cycle"], prior["hub"], prior["scheduled_at"]),
+                                 ("confirmed", "confirmed", joined["incident_progress"]["scheduled_at"]))
+                self.assertAlmostEqual(prior["due_at"], now+380, places=4)
         self.assertIn("Verify the visible row in the browser", run(before, joined, human=True)[1])
         alternate = dict(before, source_incident=dict(before["source_incident"], scope="native"))
         self.assertEqual(run(alternate, joined)["incident_progress"]["next_cycle"], "unverified")
@@ -818,9 +873,9 @@ class QuotaResultsTests(unittest.TestCase):
         observed["last_recovery"]["request"]["pause_id"] = "other-pause"
         self.assertEqual(run(before)["incident_progress"]["recovery"], "unverified")
 
-    def test_read_uses_only_local_non_syncing_overview_by_default(self):
+    def test_read_uses_only_local_observed_overview_by_default(self):
         row = account("member", 3000, 2000)
         with patch.object(verify, "read", return_value={"rate_limits": {"codex": {"accounts": [row]}}}) as read, \
                 patch("sys.argv", ["verify_quota_updates.py"]), patch("builtins.print"):
             self.assertEqual(verify.main(), 1)
-            read.assert_called_once_with(39001, "overview?sync=0")
+            read.assert_called_once_with(39001, "overview/observed?sync=0")

@@ -170,6 +170,10 @@ print(json.dumps(dict(reading=dict(five_hour_pct=12, seven_day_pct=34,
         self.tick()
         self.assertEqual(self.sent()[10:], list("defg"))
 
+    def native_incident_clock(self):
+        from agent_monitor.quota import quota_recovery
+        return quota_recovery._saved_reading_evidence(self.root, self.native, None).get("schedule_checked_at")
+
     def test_native_early_read_has_its_own_next_tick(self):
         self.native = accounts.Account("native", "native@example.test")
         self.claude = accounts.Account("claude")
@@ -178,17 +182,28 @@ print(json.dumps(dict(reading=dict(five_hour_pct=12, seven_day_pct=34,
         self.assertEqual(self.sent(), [])
         for provider in ("codex", "claude"):
             self.assertEqual(first[provider]["refresh_skip"]["dispatch"], "not_started")
+        self.assertEqual(self.native_incident_clock(), self.now)
         self.later(600)
         self.assertTrue(hub.quota_due())
+        schedule = self.root / "state/quota-egress-recheck.json"
+        pending = schedule.read_bytes()
+        self.assertEqual(self.native_incident_clock(), hub.native_quota_last_check())
+        self.assertEqual(schedule.read_bytes(), pending)
         self.tick()
         self.assertCountEqual(self.sent(), ["native", "claude"])
+        rechecked = self.now
+        self.assertEqual(self.native_incident_clock(), rechecked)
+        with mock.patch.object(accounts, "CODEX_AUTH", self.root / "other/auth.json"):
+            self.assertEqual(self.native_incident_clock(), hub.native_quota_last_check())
         self.later(3000)
         self.tick()
         self.assertEqual(len(self.sent()), 2)
+        self.assertEqual(self.native_incident_clock(), rechecked)
         self.later(600)
         self.assertTrue(hub.quota_due())
         self.tick()
         self.assertCountEqual(self.sent(), ["native", "claude"] * 2)
+        self.assertEqual(self.native_incident_clock(), self.now)
 
     def test_restarted_concurrent_collectors_cannot_reopen_a_spent_opportunity(self):
         self.manage("a")
@@ -216,6 +231,8 @@ print(json.dumps(dict(reading=dict(five_hour_pct=12, seven_day_pct=34,
         self.tick()
         self.assertEqual(self.sent(), ["native"])
         (self.root / "state/quota-egress-recheck.json").unlink()
+        self.assertEqual(self.native_incident_clock(), self.now)
+        self.assertFalse((self.root / "state/quota-egress-recheck.json").exists())
         self.later(3000)
         self.assertTrue(hub.native_quota_due())
         self.tick()
@@ -522,6 +539,7 @@ print(json.dumps(dict(reading=dict(five_hour_pct=12, seven_day_pct=34,
             with self.assertRaisesRegex(OSError, "interrupted"):
                 self.tick()
         self.assertEqual(self.sent(), ["native"])
+        self.assertIsNone(self.native_incident_clock())
         self.later(100)
         self.tick()
         self.assertEqual(self.sent(), ["native"])

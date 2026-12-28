@@ -26,6 +26,7 @@ QUOTA_TESTS = (
     "test_verify_quota_updates",
     "test_quota_503.RecheckTests.test_due_once_then_save_and_resume",
     "test_quota_503.TransportRecheckTests.test_transport_succeeds_once_at_normal_interval_and_saves",
+    "test_quota_503.TransportRecheckTests.test_incident_deadline_follows_the_recovered_login_not_its_sibling",
     "test_quota_503.TransportRecheckTests.test_peer_does_not_starve_fixed_native_transport_recovery",
     "test_quota_503.RecheckTests.test_peer_covers_ordinary_read_but_not_authorized_503_recovery",
     "test_quota_503.TransportRecheckTests.test_covered_read_never_follows_a_changed_pause_or_falls_back",

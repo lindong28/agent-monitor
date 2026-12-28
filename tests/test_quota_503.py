@@ -661,6 +661,43 @@ class TransportRecheckTests(ScheduledReaderFixture):
         self.assertEqual(self.tick()["five_hour_pct"], 17)
         self.assertEqual(self.count(), 2)
 
+    def test_incident_deadline_follows_the_recovered_login_not_its_sibling(self):
+        from agent_monitor.quota import egress_recheck
+        from agent_monitor.runtime import hub
+        from scripts import verify_quota_updates as verifier
+
+        def report():
+            source = self.source_evidence()
+            return dict(source_incident=source, accounts={source["member"]: dict(active=True, pending=None)},
+                        incident=dict(management_machine="reader"), outstanding=[], missing=[], time=source["checked_at"])
+
+        self.due(self.eligible_transport_pause())
+        self.successful_response()
+        now = time.time()
+        hub.mark_quota_collected(root=self.root, now=now - 780)
+        before = report()
+        saved = self.tick()
+        self.assertEqual(saved["query_state"], "succeeded")
+        clock = egress_recheck.Collection(self.root)
+        stamp = datetime.fromtimestamp(now - 220, timezone.utc).isoformat()
+        clock.native_checked("codex", self.account, False, dict(refresh_attempted_at=stamp))
+        clock.finish()
+        for age in (605, 5):
+            with self.subTest(shared_age=age):
+                hub.mark_quota_collected(root=self.root, now=now - age)
+                current = report()
+                self.assertEqual(current["source_incident"].get("schedule_clock_scope"), "native_login")
+                progress = verifier.incident_progress(current, before)
+                self.assertEqual((progress["recovery"], progress["next_cycle"], progress["due_bound"]),
+                                 ("confirmed", "not_due", "exact"))
+                self.assertAlmostEqual(progress["due_at"], now + 380, places=4)
+                for offset, due in ((379, False), (381, True)):
+                    run = egress_recheck.Collection(self.root)
+                    run.started = now + offset
+                    shared = hub.native_quota_due(root=self.root, now=run.started)
+                    self.assertIs(run.native_due("codex", self.account, shared, saved), due)
+        self.assertEqual(self.count(), 2)
+
     def test_peer_does_not_starve_fixed_native_transport_recovery(self):
         client = json.loads(self.client.read_text())
         client["initialize"]["userAgent"] = "agent_monitor/0.166.0 (fixture)"
