@@ -302,12 +302,28 @@ runpy.run_module(sys.argv[0], run_name="__main__")
             self.assertIn("original_source_recovery_unverified",
                           {item["reason"] for item in verifier.source_findings(wrong, report, baseline)})
 
-    def check_resume_after_disable(self, state, *, unrelated=False):
+    def restore_registration(self, workspace):
+        from agent_monitor.accounts import account_metadata
+        from agent_monitor.accounts.account_restore import Restore, selections
+        previous = self.root / "previous"
+        (previous / "state").mkdir(parents=True)
+        entry = dict(account_label=self.account.label, account_id=workspace, account_state="known")
+        with mock.patch.object(hub_config, "local_machine", return_value=None), \
+                mock.patch.object(hub_config, "enabled", return_value=False):
+            source = account_metadata.local_source("old", root=previous, catalog=[entry])
+            snapshot = account_metadata.snapshot([source], datetime.now(timezone.utc))
+            key, = [k for k, (_, agent, _) in selections(snapshot).items() if agent == "codex"]
+            plan = Restore(snapshot, key, root=self.root)
+            kind, confirmation = plan.preview()
+            self.assertEqual(kind, "add")
+            return plan.apply(confirmation)
+
+    def check_release_after_exclusion(self, state, *, unrelated=False, restore=False):
         from agent_monitor.accounts.codex_accounts import Manager
         manager = Manager(self.root / "state/codex-accounts")
         self.addCleanup(manager.close)
-        target = ("other@example.test", "other") if unrelated else (self.account.label, self.account.account_id)
-        profile = manager.add(*target)
+        target = (self.account.label, "other") if unrelated else (self.account.label, self.account.account_id)
+        profile = None if restore else manager.add(*target)
         self.due(state)
         self.offer_peer_balance()
         self.successful_response()
@@ -315,14 +331,17 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         saved = []
         resume = Controls.resume
 
-        def disable_before_lock(controls, *args, **kwargs):
+        def exclude_before_lock(controls, *args, **kwargs):
             # The read has been saved and checked. The operator wins the
             # same lock just before the separate decision to release.
             saved.append(quota_service.read_cache(cache)["codex"])
-            manager.set_disabled(profile["id"], True, None)
+            if restore:
+                self.restore_registration(target[1])
+            else:
+                manager.set_disabled(profile["id"], True, None)
             return resume(controls, *args, **kwargs)
 
-        with mock.patch.object(Controls, "resume", disable_before_lock):
+        with mock.patch.object(Controls, "resume", exclude_before_lock):
             result = self.tick()
         self.assertEqual(len(saved), 1)
         self.assertEqual(saved[0]["five_hour_pct"], 17)
@@ -339,7 +358,8 @@ runpy.run_module(sys.argv[0], run_name="__main__")
             self.assertNotIn("quota_rechecked_at", current["pause"])
             self.assertEqual(result["query_state"], "paused")
             spent = current["pause"]["probe_attempt"]["id"]
-            manager.set_disabled(profile["id"], False, None)
+            if not restore:
+                manager.set_disabled(profile["id"], False, None)
             self.tick()
             self.assertEqual(self.controls.read("codex")["pause"]["probe_attempt"]["id"], spent)
             self.assertEqual(self.count(), 2)
@@ -445,6 +465,55 @@ class RecheckTests(ScheduledReaderFixture):
             self.assertEqual(self.count(), 1)
             self.assertEqual(block["query_state"], "succeeded")
             self.assertTrue(block["refresh_attempted_at"])
+
+    def test_restored_native_registration_waits_for_login(self):
+        from agent_monitor.runtime import hub
+        self.restore_registration(self.account.account_id)
+        self.successful_response()
+        result, collected = hub.scheduled_quota(self.root, use_cache=False)
+        self.assertTrue(collected)
+        self.assertFalse(result["codex"]["quota_update"]["eligible"])
+        self.assertIn("登录", result["codex"]["quota_update"]["eligibility_error"])
+        self.assertFalse(result["codex"].get("refresh_attempted_at"))
+        self.batch.environment.assert_not_called()
+        self.assertFalse((self.auth.parent / "calls").exists())
+
+    def test_other_workspace_does_not_block_native_read(self):
+        self.restore_registration("other")
+        self.successful_response()
+        self.assertEqual(self.tick()["query_state"], "succeeded")
+        self.assertEqual(self.count(), 1)
+
+    def test_registration_restored_during_native_preparation(self):
+        self.batch.check.side_effect = lambda: self.restore_registration(self.account.account_id)
+        self.successful_response()
+        result = self.tick()
+        self.batch.check.assert_called()
+        self.assertFalse((self.auth.parent / "calls").exists())
+        self.assertFalse(result.get("refresh_attempted_at"))
+
+    def check_native_exclusion(self, change, **flags):
+        folder = self.root / "state/codex-accounts/member"
+        folder.mkdir(parents=True)
+        record = dict(account_id=self.account.account_id, email=self.account.label.upper(), **flags)
+        switch = self.auth.parent / ("change-on-" + change.replace("/", "-"))
+        switch.write_text(json.dumps((str(folder / "profile.json"), json.dumps(record))))
+        self.successful_response()
+        result = self.tick()
+        self.assertFalse(switch.exists())
+        sent = change == "account/rateLimits/read"
+        self.assertEqual(self.count(), int(sent))
+        self.assertEqual(bool(result.get("refresh_attempted_at")), sent)
+        self.assertFalse(result["quota_update"]["eligible"])
+
+    def test_native_restored_at_initialize(self):
+        self.check_native_exclusion("initialize", restore_login=True, login_required=True)
+
+    def test_native_disabled_at_initialize(self):
+        self.check_native_exclusion("initialize", disabled=True)
+
+    def test_native_restored_after_send(self):
+        self.check_native_exclusion("account/rateLimits/read", restore_login=True, login_required=True)
 
     def test_last_peer_covers_native(self):
         self.check_last_peer()
@@ -885,11 +954,15 @@ class RecheckTests(ScheduledReaderFixture):
 
     def test_disable_after_readback_blocks_release(self):
         policy.change(self.root, "enable")
-        self.check_resume_after_disable(self.initial())
+        self.check_release_after_exclusion(self.initial())
 
     def test_unrelated_disable_after_readback_allows_release(self):
         policy.change(self.root, "enable")
-        self.check_resume_after_disable(self.initial(), unrelated=True)
+        self.check_release_after_exclusion(self.initial(), unrelated=True)
+
+    def test_restored_after_readback_blocks_release(self):
+        policy.change(self.root, "enable")
+        self.check_release_after_exclusion(self.initial(), restore=True)
 
     def test_peer_covers_ordinary_read_but_not_authorized_503_recovery(self):
         state = self.initial()
@@ -1397,10 +1470,16 @@ class TransportRecheckTests(ScheduledReaderFixture):
         self.assertEqual(self.count(), 1)
 
     def test_disable_after_readback_blocks_release(self):
-        self.check_resume_after_disable(self.eligible_transport_pause())
+        self.check_release_after_exclusion(self.eligible_transport_pause())
 
     def test_unrelated_disable_after_readback_allows_release(self):
-        self.check_resume_after_disable(self.eligible_transport_pause(), unrelated=True)
+        self.check_release_after_exclusion(self.eligible_transport_pause(), unrelated=True)
+
+    def test_restored_after_readback_blocks_release(self):
+        self.check_release_after_exclusion(self.eligible_transport_pause(), restore=True)
+
+    def test_other_workspace_restored_after_readback_allows_release(self):
+        self.check_release_after_exclusion(self.eligible_transport_pause(), unrelated=True, restore=True)
 
     def test_changed_source_after_readback_blocks_release(self):
         self.check_changed_evidence_after_readback(self.eligible_transport_pause(), "source")

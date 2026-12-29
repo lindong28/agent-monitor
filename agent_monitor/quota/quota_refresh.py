@@ -91,10 +91,10 @@ class ScheduleChanged(LocalUnavailable):
     """The scheduled query was superseded before its first account request."""
 
 
-def check_query_schedule(schedule):
+def check_query_schedule(schedule, account):
     if schedule:
         from agent_monitor.quota import quota_unavailable
-        reason = quota_unavailable.schedule_block(schedule)
+        reason = quota_unavailable.schedule_block(schedule, account)
         if reason:
             raise ScheduleChanged(reason)
 
@@ -224,7 +224,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     # and enrollment locks used at dispatch through the claim.
                     claim.enter_context(quota_unavailable.dispatch(root, account, auth_path, temporary_503))
                     if temporary_503["native"]:
-                        check_query_schedule(temporary_503)
+                        check_query_schedule(temporary_503, account)
                         if before_claim:
                             before_claim()
 
@@ -314,10 +314,10 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     raise ScheduleChanged(reason)
                 raise LocalUnavailable(reason)
         reader_stage = "initial_check"
-        check_query_schedule(query_schedule)
+        check_query_schedule(query_schedule, account)
         env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
         reader_stage = "preparation"
-        check_query_schedule(query_schedule)
+        check_query_schedule(query_schedule, account)
         if scheduled_file:
             from agent_monitor.quota import codex_quota, quota_settings
             if quota_settings.renewal_authorized(root, account_profile, account, auth_path, activity_records=scheduled_records):
@@ -369,7 +369,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         # enforces admission for each connection once the process starts.
         if ordinary:
             automatic_batch.check()
-        check_query_schedule(query_schedule)
+        check_query_schedule(query_schedule, account)
         if ordinary and query_schedule:
             _check_scheduled_identity(auth_path, account)
         if ordinary and coverage:
@@ -1033,7 +1033,7 @@ def _codex(account, *, recovery=None, on_windows=None):
         if account.get("renew_auth"):
             if account.get("managed_auth"):
                 arguments += ["-c", 'forced_login_method="chatgpt"']
-        check_query_schedule(query_schedule)
+        check_query_schedule(query_schedule, identity)
         process = subprocess.Popen(arguments,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, env=env)
@@ -1171,7 +1171,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                         if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
                             raise LocalUnavailable("原配额凭据已变化，未发出复查请求。")
                         if context["native"]:
-                            check_query_schedule(context)
+                            check_query_schedule(context, identity)
                         send({"id": sequence, "method": method, "params": params})
                 elif replacement:
                     from agent_monitor.quota import quota_settings
@@ -1195,7 +1195,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                     with admission or nullcontext(), _query_selection(query_schedule):
                         if query_schedule:
                             try:
-                                check_query_schedule(query_schedule)
+                                check_query_schedule(query_schedule, identity)
                                 _check_scheduled_identity(auth_path, identity)
                             except ScheduleChanged as exc:
                                 if sequence == 2:
@@ -1224,7 +1224,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                 retry = {"original_digest": original_digest, "deadline": deadline, "client_info": client_info}
                 if query_schedule:
                     from agent_monitor.quota import quota_unavailable
-                    retry["check_context"] = lambda: quota_unavailable.schedule_block(query_schedule)
+                    retry["check_context"] = lambda: quota_unavailable.schedule_block(query_schedule, identity)
                 options = ({"renew_auth": True, "recovery": recovery} if account.get("renew_auth") else
                            {"retry": retry} if not account.get("recovery_probe") else {})
                 if initial_source:

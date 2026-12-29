@@ -360,7 +360,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                                        scheduled_records=codex_activity.observe(profile)["_records"])
                         break
                 from agent_monitor.quota import quota_unavailable
-                options["query_schedule"] = quota_unavailable.native_schedule(since)
+                options["query_schedule"] = quota_unavailable.native_schedule(root, since)
                 if not early:
                     recovery_attempt = {}
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
@@ -1613,6 +1613,9 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                     except codex_quota.ReadingError as exc:
                         raise quota_refresh.LocalUnavailable("登录身份已变化，原账号读数已保存，暂停保留。",
                                                              failure=exc.failure) from None
+                    reason = quota_unavailable.member_block(root, account)
+                    if reason:
+                        raise quota_refresh.LocalUnavailable(f"{reason}读数已保存，暂停保留。")
                     if account_holds.blocked(root / "state", account.account_id, account.label, auth_path=auth):
                         raise quota_refresh.LocalUnavailable("原账号已停用或仍受本机保护，读数已保存，暂停保留。")
 

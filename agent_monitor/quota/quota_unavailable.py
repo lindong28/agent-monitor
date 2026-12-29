@@ -154,11 +154,19 @@ def binding_matches(pause, account, profile, auth, root, transport):
                              failure["transport_credential_sha256"] == codex_quota.credential_digest(auth))
 
 
+def member_block(root, account):
+    """Apply the local operator decision to this workspace and member only."""
+    identity = account.account_id, str(account.label).casefold()
+    disabled, error = quota_settings.query_eligibility(root)(identity)
+    if error:
+        return error
+    return "此账号已由用户停用。" if disabled else None
+
+
 def _native_selected(root, account, auth):
     """A login that became a profile cannot inherit an independent reader's grant."""
     from agent_monitor.quota import quota_service
-    disabled, unavailable = quota_settings.disabled_status(root)
-    if unavailable or (account.account_id, str(account.label).casefold()) in disabled:
+    if member_block(root, account):
         return False
     try:
         return quota_service._native_registration(auth, account)[1] is None
@@ -275,13 +283,13 @@ def recent_success(state, account):
             == quota_refresh.account_fingerprint("codex", account))
 
 
-def native_schedule(since):
+def native_schedule(root, since):
     # Reader subprocesses must use the same selected override as the collector.
-    return {"hub_config_path": str(hub_config.CONFIG_PATH.absolute()),
+    return {"root": str(root.absolute()), "hub_config_path": str(hub_config.CONFIG_PATH.absolute()),
             "native_since": quota_applicability.timestamp(since)}
 
 
-def schedule_block(schedule):
+def schedule_block(schedule, account):
     """A changed selection affects only requests that have not been sent."""
     try:
         if "fixed_key" in schedule:
@@ -293,7 +301,7 @@ def schedule_block(schedule):
         return "无法核实本机自动查询设置，已停止后续请求。"
     if quota_applicability.timestamp(config.get("native_codex_quota_after_use_since")) != schedule["native_since"]:
         return "本机自动查询设置已变化，等待下一轮按新设置判断。"
-    return None
+    return member_block(Path(schedule["root"]), account)
 
 
 def scheduled(root, account, profile, auth, records, batch, *, native=False, native_since=None,
@@ -341,14 +349,14 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, nat
     context = {"root": str(root.absolute()), "profile": profile, "native": native, "records": records,
                "source_digest": failure["source_digest"], "installation": failure["quota_installation_sha256"]}
     if native:
-        context.update(native_schedule(native_since))
+        context.update(native_schedule(root, native_since))
     if transport_failure(failure):
         context.update(policy="transport", transport_credential_sha256=failure["transport_credential_sha256"],
                        transport_client_version=failure["transport_client_version"])
     try:
         with dispatch(root, account, auth, context):
             if native:
-                quota_refresh.check_query_schedule(context)
+                quota_refresh.check_query_schedule(context, account)
     except codex_quota.ReadingError as exc:
         raise quota_refresh.LocalUnavailable("配额复查无法核实原账号或凭据来源，保留暂停。",
                                             failure=exc.failure) from None

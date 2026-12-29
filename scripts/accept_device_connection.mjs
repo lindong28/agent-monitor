@@ -698,8 +698,17 @@ try {
     await click(button('read'),`document.querySelector('${panel} h3').innerText==='已检测到此账号的新凭据'`);
     assert.deepEqual((await stats()).recoveries,[]);
     await click(button('probe'),"!!document.querySelector('dialog.account-egress-dialog[open] .btn-primary:not(:disabled)')");
-    await click('dialog.account-egress-dialog button:not(.btn-primary)',"!document.querySelector('dialog[open]')");
-    assert.deepEqual((await stats()).recoveries,[]);
+    // Cancelling closes the dialog before the original panel finishes its status read.
+    await click('dialog.account-egress-dialog button:not(.btn-primary)',
+      `!document.querySelector('dialog[open]') &&
+       document.querySelector('${panel}')?.getAttribute('aria-busy')==='false' &&
+       document.querySelector('${panel}').innerText.includes('已取消检查') &&
+       document.querySelector('${button('probe')}:enabled')?.checkVisibility()`);
+    assert.equal(await read(`document.querySelector('${panel} .recovery-target').innerText`),
+      '检查对象：fixture-hub · fixture1@example.test');
+    const cancelled = await stats();
+    assert.equal(cancelled.scoped_reads.at(-1),'monitor-team');
+    assert.deepEqual(cancelled.recoveries,[]);
     await click(button('probe'),"!!document.querySelector('dialog.account-egress-dialog[open] .btn-primary:not(:disabled)')");
     assert.match(await read("document.querySelector('dialog.account-egress-dialog[open] .account-egress-identities').innerText"), /fixture1@example\.test.*配置 monitor-team/);
     await click('dialog.account-egress-dialog .btn-primary',`document.querySelector('${panel} h3')?.innerText==='此账号当前没有配额暂停'`);
