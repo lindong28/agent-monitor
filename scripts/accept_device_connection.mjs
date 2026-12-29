@@ -26,7 +26,23 @@ if (args.help) {
   process.exit(0);
 }
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const tool = args['agent-browser'] || path.join(repo,'node_modules/.bin/agent-browser');
+function installedBrowserTool() {
+  const shim = path.join(repo,'node_modules/.bin/agent-browser');
+  // On macOS the pinned npm launcher starts Node for each of hundreds of
+  // commands, then runs this same binary. Keep custom launchers intact.
+  if (process.platform !== 'darwin') return shim;
+  const bin = path.join(repo,'node_modules/agent-browser/bin');
+  const native = path.join(bin,`agent-browser-darwin-${process.arch}`);
+  try {
+    if (fs.realpathSync(shim) !== path.join(bin,'agent-browser.js') ||
+        fs.realpathSync(native) !== native || !fs.statSync(native).isFile()) return shim;
+    fs.accessSync(native,fs.constants.X_OK);
+    return native;
+  } catch {
+    return shim;
+  }
+}
+const tool = args['agent-browser'] || installedBrowserTool();
 assert.ok(path.isAbsolute(tool) && fs.existsSync(tool), 'Run npm ci first, or supply --agent-browser /absolute/path/to/agent-browser');
 assert.ok(args.browser && path.isAbsolute(args.browser) && fs.existsSync(args.browser), 'Supply --browser /absolute/path/to/Chrome (see CONTRIBUTING.md)');
 const python = args.python || path.join(repo,'.venv/bin/python');
@@ -1061,8 +1077,12 @@ try {
       assert.doesNotMatch(await read(`document.querySelector('${near}').innerText`), /已用/);
       const balance=near+' [data-window="seven_day"] .quota-window-value';
       await bt('focus',balance);
-      assert.match(await read(`document.getElementById(document.querySelector('${balance}').getAttribute('aria-describedby')).innerText`), /余量 89\.75% · 已用 10\.25%/);
+      const detail=`document.getElementById(document.querySelector('${balance}').getAttribute('aria-describedby'))`;
+      assert.match(await read(`${detail}.checkVisibility() && ${detail}.innerText`), /余量 89\.75% · 已用 10\.25%/);
       await bt('press','Escape');
+      await until('Escape dismisses only the quota detail',()=>read(`!document.hidden &&
+        document.activeElement === document.querySelector('${balance}') &&
+        document.activeElement.getAttribute('aria-expanded') === 'false' && !${detail}.checkVisibility()`));
       assert.match(await read(`document.querySelector('${candidate}').innerText`), /100%/);
       assert.match(await read(`document.querySelector('${candidate}').innerText`), /Codex/);
       assert(!await read(`document.querySelector('${candidate} details').open`));
@@ -1530,12 +1550,91 @@ try {
   } else if (args['dashboard-only']) {
     await until('overview data',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));
     assert.doesNotMatch(await read('document.body.innerText'),/前往 Hub|到 Hub|统计来自 Hub/);
+    const control = mode => {
+      const target = path.join(root, 'control.json');
+      fs.writeFileSync(target + '.tmp', JSON.stringify({mode}));
+      fs.renameSync(target + '.tmp', target);
+    };
+    control('delayed_overview');
+    try {
+      await bt('open', url);
+      await until('independent overview', async () => {
+        const state = await stats();
+        return state.timezone_wait && state.context_wait && state.quota_wait && await read(`
+          document.querySelector('#range-cost').innerText.includes('56') &&
+          document.querySelectorAll('#daily-cost-data tbody tr').length === 2 &&
+          document.querySelector('#overview-quota-status').innerText.includes('正在读取')`);
+      });
+    } finally { control('ready'); }
+    await until('local dependency errors', () => read(`
+      document.querySelector('#overview-context-status').innerText.includes('时区') &&
+      document.querySelector('#overview-quota-status').innerText.includes('失败') &&
+      !document.querySelector('#overview-load-error')`));
+    await read("window.dispatchEvent(new Event('focus'))");
+    await until('automatic overview recovery', () => read(`
+      document.querySelector('#overview-context-status').hidden &&
+      document.querySelector('#overview-quota-status').hidden &&
+      !!document.querySelector('.quota-past-toggle')`));
+    control('range_error');
+    try {
+      await bt('select', '#range', '7d');
+      await until('selected range unavailable', () => read(`
+        document.querySelector('.overview-cost #overview-load-error')?.checkVisibility() &&
+        document.querySelector('#range-cost').innerText === '—' &&
+        !document.querySelector('#daily-cost-plot').checkVisibility() &&
+        !document.querySelector('#daily-cost-data').checkVisibility()`));
+    } finally { control('ready'); }
+    await read("window.dispatchEvent(new Event('focus'))");
+    await until('same range recovers', () => read(`
+      !document.querySelector('#overview-load-error') && document.querySelector('#range').value === '7d' &&
+      document.querySelector('#range-cost').innerText === '$7.00' &&
+      document.querySelector('#daily-cost-plot').checkVisibility()`));
+    assert.equal((await stats()).refresh, 0, 'background recovery cannot submit a refresh action');
+    console.log('PASS: costs and trend available during dependency waits. Focus restored support reads and the selected range without an action.');
+    control('source_notice');
+    const warningVisible = () => read(`
+      document.querySelector('#quota-machine-notice').checkVisibility() &&
+      document.querySelector('#quota-machine-notice').innerText.includes('96%')`);
+    let staleWarning;
+    try {
+      await read("window.dispatchEvent(new Event('focus'))");
+      await until('machine reading on original source', warningVisible);
+      control('changed_source');
+      await read("window.dispatchEvent(new Event('focus'))");
+      await until('changed source with mismatched quota', () => read(
+        "document.querySelector('#overview-quota-status').innerText.includes('未对齐')"));
+      staleWarning = await warningVisible();
+    } finally { control('ready'); }
+    await bt('open', url);
+    await until('matching quota after source change', () => read("!!document.querySelector('.quota-past-toggle')"));
     await click('a[data-nav][href^="/accounts"]',"!!document.querySelector('#codex-account-actions')");
     await until('account controls',()=>read("!!document.querySelector('#codex-account-list') && document.querySelector('#codex-account-list').innerText.includes('尚无可操作账号')"));
     await click('#accounts-return',"!!document.querySelector('.quota-past-toggle')");
     await click('.quota-past-toggle',"!document.querySelector('#quota-past-accounts').hidden");
     assert.match(await read("document.querySelector('#quota-past-accounts').innerText"),/fixture-history@example.test/);
     await click('#quota-past-accounts .quota-observation-details > summary',"document.querySelector('#quota-past-accounts .quota-observation-details').open");
+    control('restore_reader');
+    const summary = "document.querySelector('#quota-past-accounts .quota-observation-details > summary')";
+    let beforeReload;
+    try {
+      beforeReload = await read(`(() => {
+        const node = ${summary};
+        node.focus({preventScroll:true});
+        node.scrollIntoView({block:'center',behavior:'instant'});
+        setTimeout(() => window.AgentMonitor.reloadPreservingReaderState(), 100);
+        return window.scrollY;
+      })()`);
+      await until('statistics ready before restored quota', async () => (await stats()).restore_wait &&
+        await read("document.querySelector('#today-cost')?.innerText.includes('12') && !document.querySelector('.quota-past-toggle')"));
+    } finally { control('ready'); }
+    await until('delayed history returned', () => read(`!!${summary}`));
+    const reading = await read(`({
+      expanded: !document.querySelector('#quota-past-accounts').hidden,
+      open: ${summary}.parentElement.open, focused: document.activeElement === ${summary},
+      scroll: Math.abs(window.scrollY - ${beforeReload}) <= 1
+    })`);
+    assert.deepEqual({...reading, staleWarning}, {expanded:true, open:true, focused:true, scroll:true, staleWarning:false});
+    console.log('PASS: warning follows its quota snapshot and late history restores disclosure, focus and scroll.');
     await bt('scrollintoview','.quota-account-remove');
     await bt('click','.quota-account-remove');
     assert.match(JSON.stringify(await bt('dialog','status')),/fixture-history@example.test/);

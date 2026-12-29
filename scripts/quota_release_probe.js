@@ -44,7 +44,7 @@ function installReleaseQuota(origin, expectedFactory, installReads) {
     const merge = path === '/api/codex-accounts' && location.pathname === '/' && !url.searchParams.has('scope')
       ? observeDirectory(window.AgentMonitor) : null;
     const response = await reader.fetch(request);
-    if (reader.views.has(path) && !url.searchParams.has('scope')) {
+    if (reader.views.has(path) && (!url.searchParams.has('scope') || path === '/api/overview')) {
       if (!response.ok) fail('observed endpoint unavailable');
       else if (merge) {
         const read = response.json.bind(response);
@@ -53,7 +53,10 @@ function installReleaseQuota(origin, expectedFactory, installReads) {
           merge.accounts = value.accounts;
           return value;
         };
-      } else data.set(path, await response.clone().json());
+      } else {
+        const value = await response.clone().json();
+        if (path !== '/api/overview' || value.rate_limits) data.set(path, value);
+      }
     }
     return response;
   };

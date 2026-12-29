@@ -410,6 +410,12 @@ State remains in the existing owning machine's `state/codex-accounts`: one lates
 
 ## Runtime performance diagnostics
 
+For a slow Overview, first time the initial cost and the populated trend table at the reader's usual URL. Repeat during ordinary synchronization and a Sessions query. Note the selected range, machine coverage and collection times under **费用范围与计价**. Compare them with the statistics response for that selection. A newer sync poll may describe a different snapshot. Use [the read-only checks](#read-only-post-release-overview-check) to verify the recorded trend, then [compare source times](#compare-hub-snapshots) across completed rounds. A successful connection alone tells you little about the age of the data.
+
+Compare both the client and the Hub. `dispatch_seconds` measures the interval from handing an accepted socket to the worker until that worker starts. Only the first request on a connection can have this field. Kernel backlog and header parsing are outside this measurement. Client `hub_read` includes forwarding and waiting for the response. Hub stages include `overview_admission`, `overview_status`, `overview_statistics`, `overview_quota` and the local `quota_identity` probe when needed. Delivery separates `json_encode`, `response_compression` and `response_body_write`. Each recorded stage accumulates elapsed `seconds` and `thread_cpu_seconds` within one request. Nested timings overlap. An absent stage supplies no measurement.
+
+High elapsed time with little thread CPU can reflect I/O, scheduling or contention. Compare active stages with the worker's runnable time, active processors and background load during the same window. A display or load change alone cannot establish causality. If only quota is delayed, check identity and quota publication before changing timeouts. A client timeout can leave a server reader running. Keep other readers and their snapshot leases intact. Let passive reads recover after the dependency returns. Check the original receipt before resuming any explicit action.
+
 `GET /api/diagnostics` reports the serving process's active operations, recent completions, cumulative counts, coverage and source freshness. Read it at the actual address printed by `./agent-monitor status`; it does not acquire the query-view or sync lock. The observer also writes `state/diagnostics/current.json` and bounded `events.jsonl` files. Inspect these locally when HTTP is unresponsive, and sanitize paths/account data before sharing any logs.
 
 ```bash

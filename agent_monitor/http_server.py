@@ -339,7 +339,18 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
             network=NetworkReport(state_path=ROOT / 'state' / 'network_report.json'))
         self.routes = create_routes(self.views)
         self.local_network = LocalNetwork()
+        self.worker = threading.local()
         super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # ThreadingMixIn passes its second argument straight to the new
+        # worker. Restore the real address before any handler sees it.
+        super().process_request(request, (client_address, time.monotonic()))
+
+    def process_request_thread(self, request, dispatch):
+        client_address, started = dispatch
+        self.worker.dispatch_seconds = time.monotonic() - started
+        super().process_request_thread(request, client_address)
 
     def service_actions(self):
         service_logs.maintain()
@@ -363,6 +374,12 @@ class Handler(BaseHTTPRequestHandler):
         self._response_complete = False
         try:
             return super().handle_one_request()
+        except ConnectionResetError:
+            # A departed reader can reset a keep-alive socket before there
+            # is a next request. Don't hide a reset inside a business call.
+            if self._request_started is not None:
+                raise
+            self.close_connection = True
         finally:
             if self._diagnostic_token is not None:
                 status = self._response_status
@@ -374,11 +391,13 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         accepted = super().parse_request()
         self._request_started = time.monotonic()
+        worker = getattr(self.server, "worker", None)
+        dispatch = vars(worker).pop("dispatch_seconds", None) if worker is not None else None
         if accepted:
             path = urlparse(self.path).path
             if path.startswith("/api/"):
                 label = path if path in ROUTES else "/api/session/:id" if path.startswith("/api/session/") else "/api/other"
-                self._diagnostic_token = diagnostics.monitor.begin(self.command + " " + label)
+                self._diagnostic_token = diagnostics.monitor.begin(self.command + " " + label, dispatch_seconds=dispatch)
                 diagnostics.monitor.local.token = self._diagnostic_token
         return accepted
 
@@ -1181,8 +1200,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({'error': 'Hub 配置形成循环；请核对机器角色与 Hub 地址。'}, status=502, send_body=send_body)
                 return
             try:
-                self._send_json(hub_reads.read(parsed.path, parse_qs(parsed.query), target=target),
-                                send_body=send_body, compress=True)
+                with diagnostics.monitor.stage("hub_read"):
+                    result = hub_reads.read(parsed.path, parse_qs(parsed.query), target=target)
+                self._send_json(result, send_body=send_body, compress=True)
             except Exception as exc:
                 logger.warning('Hub read failed: %s', type(exc).__name__)
                 message = (str(exc) if isinstance(exc, hub_reads.HubConnectTimeout) else
@@ -1269,7 +1289,8 @@ class Handler(BaseHTTPRequestHandler):
     def _send_json_bytes(self, data, status=200, send_body=True, compress=False):
         encoded = False
         if compress:
-            data, encoded = asset_delivery.encode(data, self.headers)
+            with diagnostics.monitor.stage("response_compression"):
+                data, encoded = asset_delivery.encode(data, self.headers)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         if compress:
@@ -1278,10 +1299,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if send_body:
-            with diagnostics.monitor.stage("response_body_write"):
-                self.wfile.write(data)
+        try:
+            self.end_headers()
+            if send_body:
+                with diagnostics.monitor.stage("response_body_write"):
+                    self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # Preserve the incomplete diagnostic. A second response would
+            # both misreport a handler failure and write to the same peer.
+            self.close_connection = True
+            return
         self._response_complete = True
 
     def _serve_static(self, path, send_body=True):

@@ -1,5 +1,9 @@
 # Dashboard presentation
 
+When adding an Overview card, decide which reading it represents and whether it follows the date selector. Use the existing `web/overview.js` load for that reading. Put a date-dependent value in `renderOverview` and clear its previous range in `clearOtherRange`. Use the independent quota renderer for current balances. Keep optional account and timezone reads outside the path to first spend. Use the shared bounded read for passive dependencies and the existing confirmation flow for actions.
+
+Only the selected range's current response can set its value or clear its error. While retrying the same range, identify retained values as previous readings. Keep collection times attached to the totals they describe even when a progress poll already sees a new generation. Hide a quota result when it cannot be matched to the same service and admitted generations. Follow the [Overview checks](../CONTRIBUTING.md#explicit-browser-and-connector-acceptance) before release.
+
 Overview, Explore and Sessions keep the same client identities and colors when filters or data order change. Show a session with missing usage as incomplete. Preserve unknown account and price states. Group additional quota readings by client, machine and actual unit. Keep the observation time and source visible. Do not rank a count, a monthly share and a weekly percentage on one scale.
 
 On Accounts, keep the native client rows, machine selector, action details and original batch separate from Codex selections. Display active restrictions before registration and beside the affected action. Changing the owner invalidates the selection. Keep a completed send visible when its quota follow-up fails. The recovery control names only the eligible unstarted members and requires a new connection confirmation.

@@ -31,24 +31,67 @@
   // to the browser's local zone.
   let serverTimeZone = null;
   let runtime = null, runtimePromise = null;
+
+  // Bound the entire passive read, including the response body. Some fetch
+  // adapters don't settle on abort. Never retry or cancel a submitted action.
+  async function boundedRead(read, parent) {
+    const controller = new AbortController();
+    const timers = window.setTimeout ? window : globalThis;
+    let timer, cancel;
+    const stopped = new Promise((_, reject) => {
+      cancel = () => {
+        reject(new DOMException("页面已离开", "AbortError"));
+        controller.abort();
+      };
+      timer = timers.setTimeout?.(() => {
+        reject(new Error("读取超时"));
+        controller.abort();
+      }, 30000);
+    });
+    try {
+      if (parent?.aborted) cancel();
+      else parent?.addEventListener("abort", cancel, {once: true});
+      return await Promise.race([stopped, parent?.aborted ? stopped : read(controller.signal)]);
+    } finally {
+      timers.clearTimeout?.(timer);
+      parent?.removeEventListener("abort", cancel);
+    }
+  }
+
+  async function readJSON(url, options) {
+    const response = await fetch(url, options);
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      throw new Error(detail.error || `${response.status} ${response.statusText}`);
+    }
+    return response.json();
+  }
+
   function runtimeContext() {
-    if (!runtimePromise) runtimePromise = fetch(new URL('/api/runtime-context', window.location.origin))
-      .then(response => response.ok ? response.json() : {})
-      .then(value => { runtime = value; return value; }).catch(() => ({}));
+    if (!runtimePromise) runtimePromise = boundedRead(signal =>
+      readJSON(new URL('/api/runtime-context', window.location.origin), {signal}))
+      .then(value => {
+        if (value?.statistics_source !== 'local' && !(value?.statistics_source === 'hub' && value.hub_url)) {
+          throw new Error('统计服务位置未确认');
+        }
+        runtime = value;
+        return value;
+      }).catch(() => { runtimePromise = null; return {}; });
     return runtimePromise;
   }
   const hubUrl = () => runtime?.statistics_source === 'hub' ? runtime.hub_url : null;
   let _timezonePromise = null;
   function ensureTimezone() {
     if (!_timezonePromise) {
-      _timezonePromise = fetch(new URL("/api/timezone", window.location.origin))
-        .then((response) => (response.ok ? response.json() : null))
+      _timezonePromise = boundedRead(signal =>
+        readJSON(new URL("/api/timezone", window.location.origin), {signal}))
         .then((json) => {
-          if (json && typeof json.timezone === "string") {
-            serverTimeZone = json.timezone;
-          }
+          if (!json?.timezone || typeof json.timezone !== "string") throw new Error("时区未确认");
+          new Intl.DateTimeFormat("zh-CN", {timeZone: json.timezone});
+          serverTimeZone = json.timezone;
+          return serverTimeZone;
         })
-        .catch(() => {});
+        .catch(() => { _timezonePromise = null; return null; });
     }
     return _timezonePromise;
   }
@@ -292,9 +335,12 @@
     return module.previewEgress(request, targets, signal, payload);
   }
 
-  async function api(path, query) {
-    await runtimeContext();
-    const tzReady = ensureTimezone();
+  async function api(path, query, signal) {
+    // The overview loads these separately. Its calendar days are already
+    // bucketed by the service and the dashboard routes data on the server.
+    const projection = path === "/api/overview" && ["statistics", "quota"].includes(query?.scope);
+    if (!projection) await runtimeContext();
+    const tzReady = projection ? null : ensureTimezone();
     const approvalDialogSupported = document.body && typeof document.createElement === "function"
       && typeof document.createElement("dialog").showModal === "function";
     if (path === "/api/refresh" && approvalDialogSupported) {
@@ -313,14 +359,11 @@
       }
     });
     const action = path === "/api/refresh" || (path === "/api/network" && query?.force === "1");
-    const response = await fetch(url, action ? {
-      method: "POST", headers: { "X-Agent-Monitor": "action" },
-    } : undefined);
-    if (!response.ok) {
-      const detail = await response.json().catch(() => ({}));
-      throw new Error(detail.error || `${response.status} ${response.statusText}`);
-    }
-    const json = await response.json();
+    const json = projection || path === "/api/sync-status"
+      ? await boundedRead(signal => readJSON(url, {signal}), signal)
+      : await readJSON(url, action ? {
+        method: "POST", headers: { "X-Agent-Monitor": "action" },
+      } : undefined);
     await tzReady;
     return json;
   }
@@ -436,7 +479,7 @@
   }
 
   // Collection owns the shared status reading; shell owns server identity/lifetime.
-  const collection = modules.collection({ excludedRollupText, platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, moneyPrecise, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance: (id) => { if (!hubUrl()) pageServerInstance = id; } });
+  const collection = modules.collection({ excludedRollupText, platform, qs, qsa, params, getRange, api, bindShell, pageScope, watchPageData, GUIDE_ROUTES, integer, moneyPrecise, agentLabel, formatDate, escapeHtml, renderQuotaMachineRecords, renderQuotaSignedOut, onServerInstance: id => { statisticsInstance = id; } });
   const { initCollection: initCollectionPage, renderSyncStatus, waitForSyncTerminal, snapshotFingerprint, refreshStatistics, renderCostDiagnostics, costDiagnosticsQuery } = collection;
 
   async function initGuidePage() {
@@ -508,7 +551,9 @@
     }
   }
 
-  const overview = modules.overview({ excludedRollupText, platform, assetVersion, qs, qsa, params, getRange, api, runtimeContext, hubUrl, bindShell, pageScope, onPageCleanup, watchPageData, money, integer, compactNumber, barValueLabels, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costReading, costTableReading, renderChartTable, agentLabel, escapeHtml, restoreQuotaFilter: quota.restoreQuotaFilter, resetQuotaReadings, renderQuotaAccounts, renderSyncStatus, waitForSyncTerminal });
+  const overview = modules.overview({ excludedRollupText, platform, assetVersion, qs, qsa, params, getRange, api, runtimeContext, ensureTimezone, boundedRead, snapshotFingerprint, bindShell, pageScope, onPageCleanup, watchPageData, money, integer, compactNumber, barValueLabels, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costReading, costTableReading, renderChartTable, agentLabel, escapeHtml, restoreQuotaFilter: quota.restoreQuotaFilter, resetQuotaReadings, renderQuotaAccounts, renderSyncStatus, waitForSyncTerminal,
+    quotaSnapshot: quota.quotaSnapshot, renderSpendCoverage: collection.renderSpendCoverage,
+    renderQuotaRefreshStatus: collection.renderQuotaRefreshStatus });
   const { initOverview: initOverviewPage, renderOverview, renderRangeCost, showOverviewLoadError } = overview;
 
   const sessions = modules.sessions({ platform, qs, qsa, params, getRange, setParam, copyText, api, bindShell, moneyPrecise, integer, agentLabel, accountLabel, codexSessionAccountLabel, collectionUrl, renderSyncStatus, waitForSyncTerminal, refreshStatistics, formatDate, dayKey, timeOfDay, escapeHtml, pageScope, watchPageData, replaceCurrentUrl });
@@ -530,6 +575,7 @@
   // phone on the Tailnet that never went through `agent-monitor open`.
   let pageWebSignature = assetVersion || null;
   let pageServerInstance = null;
+  let statisticsInstance = null;
   const READER_STATE_KEY = "agent-monitor:reader-state";
 
   function readerStateKey(node) {
@@ -563,6 +609,7 @@
     return {
       route: window.location.pathname + window.location.search,
       detailCount: qsa("details").length,
+      quotaHistory: qs("#quota-past-accounts")?.hidden === false,
       scrollX: Number.isFinite(window.scrollX) ? window.scrollX : 0,
       scrollY: Number.isFinite(window.scrollY) ? window.scrollY : 0,
       openDetails: qsa("details[open]").map(readerStateKey).filter(Boolean),
@@ -579,7 +626,7 @@
     window.location.reload();
   }
 
-  function restoreReaderState() {
+  function takeReaderState() {
     let state;
     try {
       const raw = window.sessionStorage?.getItem(READER_STATE_KEY);
@@ -590,7 +637,11 @@
       return false;
     }
     const route = window.location.pathname + window.location.search;
-    if (state.route && state.route !== route) return false;
+    return state && (!state.route || state.route === route) ? state : null;
+  }
+
+  function restoreReaderState(state = takeReaderState()) {
+    if (!state || (state.route && state.route !== window.location.pathname + window.location.search)) return false;
     const details = qsa("details");
     (state.openDetails || []).forEach((key) => {
       if (key.key.startsWith?.("index:") && details.length !== state.detailCount) return;
@@ -615,7 +666,24 @@
     restoreReaderState();
   }
 
-  async function initOverview() { return initWithReaderState(initOverviewPage); }
+  async function initOverview() {
+    const state = takeReaderState();
+    if (!state) return initOverviewPage();
+    // Quota details arrive independently. Restore the first available content
+    // now and finish once, unless the reader has already moved on.
+    const pending = new AbortController();
+    const cancel = () => pending.abort();
+    onPageCleanup(cancel);
+    for (const type of ["keydown", "pointerdown", "wheel", "touchstart"]) {
+      window.addEventListener(type, cancel, {signal: pending.signal, passive: true});
+    }
+    const restore = () => { if (!pending.signal.aborted) restoreReaderState(state); };
+    await initOverviewPage({
+      rememberedExpanded: state.quotaHistory,
+      onQuotaReady() { restore(); cancel(); },
+    });
+    restore();
+  }
   async function initCollection() { return initWithReaderState(initCollectionPage); }
   async function initNetwork() { return initWithReaderState(initNetworkPage); }
   async function initSessions() { return initWithReaderState(initSessionsPage); }
@@ -636,9 +704,15 @@
         return;
       }
       pageWebSignature = json.web_signature || pageWebSignature;
-      if (pageServerInstance && json.instance_id && json.instance_id !== pageServerInstance) {
+      // Statistics can arrive before the runtime context. A Hub identity is
+      // independent of the process serving this client's health check.
+      const source = statisticsInstance && (runtime || await runtimeContext());
+      const localStatistics = source?.statistics_source === 'local' && statisticsInstance;
+      if (json.instance_id && ((pageServerInstance && json.instance_id !== pageServerInstance)
+          || (localStatistics && json.instance_id !== localStatistics))) {
+        const current = pageScope();
         const status = await api("/api/sync-status");
-        renderSyncStatus(status);
+        if (current()) renderSyncStatus(status);
       }
       pageServerInstance = json.instance_id || pageServerInstance;
       if (json && json.stale) {

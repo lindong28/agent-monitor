@@ -8,7 +8,7 @@
   function sourceScanIncomplete(machine) {
     return machine.statistics?.scan_complete === false;
   }
-  function renderSyncStatus(status) {
+  function renderSyncStatus(status, {overviewSnapshot = false} = {}) {
     renderQuotaRefreshStatus(status?.quota_refresh);
     if (!status) return;
     if (status.instance_id) onServerInstance(status.instance_id);
@@ -29,7 +29,9 @@
         delete refreshStatus.dataset.pending;
       }
     }
-    renderSpendCoverage(status.machines || []);
+    // A sync poll can already be on the next generation. Only the payload
+    // behind the visible totals may change their coverage and observation time.
+    if (overviewSnapshot || !qs("#overview-source-time")) renderSpendCoverage(status.machines || []);
     const coverageElement = qs("#sync-coverage");
     const summaryElement = qs("#sync-summary");
     const machineList = qs("#sync-machines");
@@ -98,7 +100,16 @@
     if (!note) return;
     const selected = ["/explore", "/collection"].includes(window.location.pathname) ? params().getAll("machine") : [];
     const admitted = machines.filter(machine => machine.admitted && (!selected.length || selected.includes(machine.name)));
-    const behind = admitted.filter(machine => machine.stale || machine.availability === "unreachable");
+    const sourceTimes = qs("#overview-source-time");
+    if (sourceTimes) {
+      const times = admitted.map(machine => {
+        const observed = machine.statistics?.observed_at;
+        return `${machine.name} ${observed ? formatDate(observed) : '采集时间未知'}`;
+      });
+      sourceTimes.textContent = times.length ? "本次计入的快照采集时间 · " + times.join(" · ") : "";
+    }
+    const behind = admitted.filter(machine => machine.stale || machine.availability === "unreachable"
+      || machine.last_attempt_outcome === "collector_busy");
     const outdated = behind.map((machine) => {
       const observedAt = machine.statistics?.observed_at || machine.generated_at;
       return observedAt ? `${machine.name}（数据截至 ${formatDate(observedAt)}）` : machine.name;
@@ -753,5 +764,5 @@
     await load();
   }
 
-  return { initCollection, renderSyncStatus, waitForSyncTerminal, snapshotFingerprint, refreshStatistics, renderCostDiagnostics, costDiagnosticsQuery };
+  return { initCollection, renderSyncStatus, renderSpendCoverage, renderQuotaRefreshStatus, waitForSyncTerminal, snapshotFingerprint, refreshStatistics, renderCostDiagnostics, costDiagnosticsQuery };
 });

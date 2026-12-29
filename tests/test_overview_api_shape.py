@@ -84,6 +84,17 @@ class OverviewApiShapeTests(unittest.TestCase):
         self.assertIn("claude", result["rate_limits"])
         self.assertIn("tokens_over_time", result)
 
+    def test_quota_view_does_not_repeat_aggregation_or_schedule_a_refresh(self):
+        routes = server.create_routes(server.create_views())
+        with mock.patch.object(server.rollup, "query_pivot", side_effect=AssertionError("duplicate statistics")), \
+                mock.patch.object(server.QUOTA_VIEW.memory, "upsert_epoch", side_effect=AssertionError):
+            for path in ("/api/overview", "/api/overview/observed"):
+                result = routes[path]({"scope": ["quota"], "sync": ["1"]})
+                self.assertEqual(set(result), {"sync", "rate_limits"})
+                self.assertIn("codex", result["rate_limits"])
+        self.sync_trigger.assert_not_called()
+        self.assertEqual(server.QUOTA_VIEW.rate_limits.call_count, 1)
+
     def test_rate_limits_are_grouped_by_account_under_each_provider(self):
         claude_limits = RateLimits(
             five_hour_pct=12.5,

@@ -13,6 +13,7 @@ from pathlib import Path
 import pwd
 import sys
 import threading
+import time
 from unittest import mock
 from urllib.parse import urlsplit, parse_qs
 
@@ -68,6 +69,12 @@ def main():
                           updated_at=observed, five_hour_used_pct=20)
     memory.upsert({'codex': {'accounts': [record_account]}}, expected_delete_epoch=0)
     counts = dict(refresh=0, remove=0, probes=0)
+    def delayed_read(handler, key):
+        counts[key] = counts.get(key, 0) + 1
+        deadline = time.monotonic() + 15
+        while mode() == 'delayed_overview' and time.monotonic() < deadline:
+            time.sleep(.1)
+        send(handler, {'error': 'fixture dependency unavailable'}, 503)
     sync = dict(instance_id='fixture-hub', machines=[], all_machines=[], coverage={'admitted': 0, 'declared': 0}, syncing=False, terminal=True)
     overview = dict(today={'cost_usd': 12}, week={'cost_usd': 34}, range={'cost_usd': 56, 'total_tokens': 100},
                     rate_limits={'claude': {'accounts': []}, 'codex': {'accounts': []}},
@@ -78,9 +85,35 @@ def main():
             url = urlsplit(self.path)
             record(dict(side='hub', method='GET', path=url.path, query=parse_qs(url.query)))
             if mode() == 'hub_down': return send(self, {'error': 'fixture Hub offline'}, 503)
+            if url.path == '/api/timezone' and mode() == 'delayed_overview':
+                return delayed_read(self, 'timezone_wait')
             if url.path == '/api/overview':
+                params = parse_qs(url.query)
+                if params.get('scope') == ['statistics']:
+                    if mode() == 'range_error' and params.get('range') == ['7d']:
+                        return send(self, {'error': 'fixture range error'}, 503)
+                    result = {k: v for k, v in overview.items() if k != 'rate_limits'}
+                    if mode() == 'changed_source':
+                        result['sync'] = dict(sync, instance_id='next-hub')
+                    if params.get('range') == ['7d']:
+                        result['range'] = {'cost_usd': 7}
+                    result['tokens_over_time'] = {'columns': ['codex'], 'rows': [
+                        {'x': '2026-10-29', 'values': {'codex': 101}},
+                        {'x': '2026-10-31', 'values': {'codex': 203}}]}
+                    return send(self, result)
+                if params.get('scope') == ['quota'] and mode() == 'delayed_overview':
+                    return delayed_read(self, 'quota_wait')
+                if params.get('scope') == ['quota'] and mode() == 'restore_reader':
+                    counts['restore_wait'] = counts.get('restore_wait', 0) + 1
+                    deadline = time.monotonic() + 15
+                    while mode() == 'restore_reader' and time.monotonic() < deadline:
+                        time.sleep(.05)
                 overview['rate_limits']['codex']['accounts'] = [dict(record_account, presence='remembered',
                     updated_at=observed, last_observation={'recorded_at': observed, 'five_hour_used_pct': 20})] if memory.read()[1]['accounts'] else []
+                if mode() == 'source_notice':
+                    overview['rate_limits']['codex']['accounts'].append(dict(
+                        account_state='unstamped', account_id=None, account_label=None,
+                        presence='in_use', machines=['former'], updated_at=observed, five_hour_used_pct=96))
                 if args.reset_credits:
                     from datetime import datetime, timezone
                     from agent_monitor.contracts.usage import RateLimits
@@ -105,6 +138,8 @@ def main():
                         entry = quota_view.account_entry(block, ['fixture-node'], reading_from='fixture-node')
                         overview['rate_limits']['codex']['accounts'].append(dict(entry, presence='in_use'))
                     overview['rate_limits']['claude']['accounts'] = [dict(record_account, account_id='fixture-claude', presence='in_use')]
+                if params.get('scope') == ['quota']:
+                    return send(self, {'sync': sync, 'rate_limits': overview['rate_limits']})
                 return send(self, overview)
             if url.path == '/api/codex-accounts': return send(self, {'accounts': []})
             if url.path == '/api/timezone': return send(self, {'timezone': 'UTC'})
@@ -137,6 +172,8 @@ def main():
             path = urlsplit(self.path).path
             record(dict(side='local', method='GET', path=path))
             if path == '/fixture/stats': return send(self, counts)
+            if path == '/api/runtime-context' and mode() == 'delayed_overview':
+                return delayed_read(self, 'context_wait')
             if path.startswith('/web/vendor/'):
                 name = path.rsplit('/', 1)[-1]
                 raw = (args.vendor / name).read_bytes()

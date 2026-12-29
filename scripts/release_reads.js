@@ -52,7 +52,9 @@ function installReleaseReads(origin, pages, fail) {
     try {
       const response = await send(url, {method: 'GET', headers: request.headers,
         credentials: request.credentials, signal: request.signal, cache: 'no-store', redirect: 'error'});
-      if (views.has(path) && !response.ok && !url.searchParams.has('scope')) fail('observed endpoint unavailable');
+      if (views.has(path) && !response.ok && (path === '/api/overview' || !url.searchParams.has('scope'))) {
+        fail('observed endpoint unavailable');
+      }
       if (client) {
         const data = response.ok && await response.clone().json();
         if (!data?.management_machine || !Array.isArray(data.providers) || !data.providers.length

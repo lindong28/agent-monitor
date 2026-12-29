@@ -123,7 +123,8 @@ class AsyncRefreshTests(unittest.TestCase):
 const fs = require('fs');
 global.window = {location: {origin:'http://example.test',pathname:'/',search:''},history:{replaceState(){}}};
 global.document = {readyState:'loading',addEventListener(){},querySelector(){return null},querySelectorAll(){return []}};
-global.setTimeout = cb => { cb(); return 1; };
+const schedule = global.setTimeout;
+global.setTimeout = (callback, ms) => ms === 2000 ? (callback(), 1) : schedule(callback, ms);
 let calls = 0;
 let background = false;
 global.fetch = async url => {
@@ -152,7 +153,8 @@ window.AgentMonitor.waitForSyncTerminal({instance_id:'hub',refresh_request:1,ref
 const fs = require('fs'), assert = require('assert');
 global.window = {location:{origin:'http://example.test',pathname:'/',search:''},history:{replaceState(){}}};
 global.document = {readyState:'loading',addEventListener(){},querySelector(){return null},querySelectorAll(){return []}};
-global.setTimeout = cb => { cb(); return 1; };
+const schedule = global.setTimeout;
+global.setTimeout = (callback, ms) => ms === 2000 ? (callback(), 1) : schedule(callback, ms);
 const base = {instance_id:'hub',refresh_request:1,refresh_requested:1,refresh_completed:0,syncing:true,
   machines:[{name:'node-c',admitted:true,generation_id:'unchanged'}],quota_refresh:{revision:0}};
 let polls=0, progress=[];

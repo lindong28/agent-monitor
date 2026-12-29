@@ -39,12 +39,6 @@
         ? "自周一 00:00"
         : "本周";
     }
-    renderQuotaAccounts(data.rate_limits, {sync:data.sync});
-    window.AgentMonitor.refreshQuotaMachineStates?.(data.rate_limits);
-    // After the quota table, and guarded: a cached copy of the older HTML has no
-    // #range-label, and an unguarded write here would throw before the table,
-    // charts and sync panel rendered — turning "one card is missing" into a
-    // blank page, which is exactly the skew initOverview already handles.
     renderRangeCost(data.range, selectedRange || getRange(), data.rollup_coverage);
     latestTrend = { data, selectedRange: selectedRange || getRange() };
     renderTrend();
@@ -228,9 +222,8 @@
   }
 
   function renderTrend() {
-    if (!latestTrend) return;
-    const { data, selectedRange } = latestTrend;
-    const trendMetric = preferredTrendMetric !== "cost" && data.tokens_over_time ? "total" : "cost";
+    const { data, selectedRange } = latestTrend || {data: {}, selectedRange: getRange()};
+    const trendMetric = preferredTrendMetric !== "cost" && (!latestTrend || data.tokens_over_time) ? "total" : "cost";
     const tokens = trendMetric === "total";
     const costHistory = tokens ? data.tokens_over_time : data.cost_over_time || legacyCostHistory(data.daily_cost_30d || []);
     const title = tokens ? "Token 趋势" : "成本趋势";
@@ -242,8 +235,10 @@
     if (costNotes) costNotes.hidden = tokens;
     qsa("[data-trend-metric]").forEach(button => {
       button.setAttribute("aria-pressed", String(button.dataset.trendMetric === trendMetric));
-      button.disabled = button.dataset.trendMetric === "total" && !data.tokens_over_time;
+      if (latestTrend) button.disabled = button.dataset.trendMetric === "total" && !data.tokens_over_time;
     });
+    updateTrendLink(trendMetric);
+    if (!latestTrend) return;
     if (!costHistory) return;
     function trendReading(value, coverage) {
       if (tokens) return chartReading(value, "tokens");
@@ -290,6 +285,10 @@
         coverage.textContent = "";
       }
     }
+  }
+
+  function updateTrendLink(trendMetric) {
+    const tokens = trendMetric === "total";
     const costLink = qs("#cost-over-time-link");
     if (costLink) {
       const url = new URL(costLink.href, window.location.origin);
@@ -300,7 +299,7 @@
 
   }
 
-  async function initOverview() {
+  async function initOverview({rememberedExpanded, onQuotaReady} = {}) {
     preferredTrendMetric = null;
     latestTrend = null;
     qsa("[data-trend-metric]").forEach(button => {
@@ -310,37 +309,45 @@
       });
     });
     const initializationCurrent = pageScope();
-    await dependencies.runtimeContext?.();
-    if (!initializationCurrent()) return;
+    const { runtimeContext, ensureTimezone, boundedRead, snapshotFingerprint } = dependencies;
     const restored = params();
     restoreQuotaFilter(restored);
     let restoreQuotaReading = true;
-    resetQuotaReadings({rememberedExpanded: restored.get("quota_history") === "true"});
+    resetQuotaReadings({rememberedExpanded: rememberedExpanded ?? (restored.get("quota_history") === "true")});
     onPageCleanup(resetQuotaReadings);
     const profileController = new AbortController();
     onPageCleanup(() => profileController.abort());
     let profileGeneration = 0;
     let clientGeneration = 0;
-    async function loadClientSnapshot() {
+    async function loadClientSnapshot(context) {
       const container = qs('#client-quota-accounts');
       if (!container) return;
       const ticket = ++clientGeneration;
       const current = () => initializationCurrent() && ticket === clientGeneration;
       try {
-        const module = await import('/web/client-accounts.js' + (assetVersion ? `?v=${encodeURIComponent(assetVersion)}` : ''));
-        if (!current()) return;
-        await module.loadPassive(container, {fetcher: (...args) => platform.fetch(...args),
-          signal: profileController.signal, current, document, returnTo: '/#quota-explorer'});
+        await boundedRead(async signal => {
+          const runtime = await context;
+          if (!runtime?.statistics_source) throw new Error('账号来源待确认');
+          const module = await import('/web/client-accounts.js' + (assetVersion ? `?v=${encodeURIComponent(assetVersion)}` : ''));
+          if (!current() || signal.aborted) return;
+          await module.loadPassive(container, {fetcher: (...args) => platform.fetch(...args),
+            signal, runtime, current: () => current() && !signal.aborted, document, returnTo: '/#quota-explorer'});
+        }, profileController.signal);
+        if (current()) note('#client-quota-status', '');
       } catch (error) {
-        if (current() && error.name !== 'AbortError') container.textContent = 'Grok / Kimi Code / Antigravity CLI 额度记录未取得，可前往账号管理查看。';
+        if (current() && error.name !== 'AbortError') {
+          note('#client-quota-status', 'Grok / Kimi Code / Antigravity CLI 额度记录未更新，页面将自动重试。');
+        }
       }
     }
     async function loadAccountSnapshot() {
       const generation = ++profileGeneration;
       try {
-        const response = await platform.fetch('/api/codex-accounts', {headers:{'X-Agent-Monitor':'codex-accounts'}, signal:profileController.signal});
-        if (!response.ok) throw new Error('账号状态未取得');
-        const data = await response.json();
+        const data = await boundedRead(async signal => {
+          const response = await platform.fetch('/api/codex-accounts', {headers:{'X-Agent-Monitor':'codex-accounts'}, signal});
+          if (!response.ok) throw new Error('账号状态未取得');
+          return response.json();
+        }, profileController.signal);
         if (!initializationCurrent() || generation !== profileGeneration) return;
         window.AgentMonitor.updateCodexQuotaReadings(data.accounts, data.upstream_pause || null, data.operator_checked_at);
         const notice = qs('#quota-profile-status');
@@ -374,8 +381,67 @@
       }
     }
     let overviewGeneration = 0;
-    let renderedOverviewGeneration = 0;
-    const pageCurrent = pageScope();
+    const pageCurrent = initializationCurrent;
+    let shownRange, shownSync, shownQuota, quotaRequest, confirmedZone;
+    let quotaGeneration = 0;
+    function note(selector, text) {
+      const element = qs(selector);
+      if (!element) return;
+      element.textContent = text;
+      element.hidden = !text;
+    }
+    function source(status) {
+      if (!status?.instance_id || !Array.isArray(status.machines) ||
+          status.machines.some(row => !row.name || typeof row.admitted !== 'boolean' ||
+            (row.admitted && !row.generation_id))) return null;
+      return JSON.stringify([status.instance_id, snapshotFingerprint(status, false)]);
+    }
+    function readContext() {
+      const context = runtimeContext();
+      loadClientSnapshot(context);
+      const ticket = clientGeneration;
+      let runtime, timezone;
+      function update() {
+        if (!pageCurrent() || ticket !== clientGeneration) return;
+        note('#overview-context-status', [
+          runtime && !runtime.statistics_source && '统计服务位置暂未确认',
+          !confirmedZone && !timezone && '服务时区暂未取得，记录时间暂按浏览器时区显示',
+        ].filter(Boolean).join('。'));
+        if (timezone && timezone !== confirmedZone) {
+          confirmedZone = timezone;
+          if (shownSync) dependencies.renderSpendCoverage(shownSync.machines || []);
+          if (shownQuota && shownQuota === source(shownSync)) {
+            const current = dependencies.quotaSnapshot();
+            if (current) renderQuotaAccounts(current);
+          }
+        }
+      }
+      update();
+      context.then(value => { runtime = value; update(); });
+      ensureTimezone().then(value => { timezone = value; update(); });
+    }
+
+    function clearOtherRange(selectedRange) {
+      if (shownRange === selectedRange) return;
+      shownRange = null;
+      latestTrend = null;
+      toggleTrendData(false);
+      note('#cost-over-time-meta', rangeSummaryLabel(selectedRange));
+      note('#cost-over-time-coverage', '');
+      note('#comparison-result', '正在读取两个周期…');
+      const label = qs('#range-label');
+      if (label) label.textContent = `${rangeSummaryLabel(selectedRange)}成本`;
+      const value = qs('#range-cost');
+      if (value) value.textContent = '—';
+      note('#range-pricing', '');
+      note('#range-context', '正在读取…');
+    }
+    function toggleTrendData(visible) {
+      for (const id of ['#daily-cost-plot', '#daily-cost-data']) {
+        const element = qs(id);
+        if (element) element.hidden = !visible;
+      }
+    }
     let activeLoads = 0;
     async function load(force, background = false) {
       if (background && activeLoads) return;
@@ -384,10 +450,10 @@
     }
     async function loadOverview(force) {
       if (!pageCurrent()) return;
-      loadAccountSnapshot();
-      loadClientSnapshot();
       let generation = force === true ? overviewGeneration : ++overviewGeneration;
       const selectedRange = getRange();
+      loadAccountSnapshot();
+      readContext();
       if (force === true) {
         try {
           const receipt = await api("/api/refresh", { ack: "1" });
@@ -409,23 +475,72 @@
       }
       let data;
       try {
-        data = await api("/api/overview", { range: selectedRange, compare: qs("#period-comparison")?.open ? "1" : undefined });
+        clearOtherRange(selectedRange);
+        data = await readStatistics(generation, selectedRange);
       } catch (error) {
-        if (generation === overviewGeneration) {
-          showOverviewLoadError(error);
+        if (pageCurrent() && generation === overviewGeneration) {
+          if (!shownRange) note('#range-context', '此区间暂未取得');
+          showOverviewLoadError(error, {retryRead: true});
         }
         return;
       }
-      if (!pageCurrent() || generation < renderedOverviewGeneration) {
+      if (data?.sync?.refresh_pending) {
+        observeRefresh(data.sync, generation, selectedRange).catch((error) => {
+          if (pageCurrent() && generation === overviewGeneration) {
+            renderSyncStatus({...shownSync, polling_error: error.message || String(error)});
+          }
+        });
+      }
+    }
+    async function readStatistics(generation, selectedRange, sync) {
+      const data = await api("/api/overview", {scope: "statistics", range: selectedRange, sync,
+        compare: qs("#period-comparison")?.open ? "1" : undefined}, profileController.signal);
+      if (!pageCurrent() || generation !== overviewGeneration || selectedRange !== getRange()) return;
+      toggleTrendData(true);
+      renderOverview(data, selectedRange);
+      shownRange = selectedRange;
+      shownSync = data.sync;
+      renderSyncStatus(data.sync, {overviewSnapshot: true});
+      qs("#overview-load-error")?.remove();
+      loadQuota(data, generation);
+      return data;
+    }
+    async function loadQuota(statistics, generation) {
+      const ticket = ++quotaGeneration;
+      const current = () => pageCurrent() && generation === overviewGeneration && ticket === quotaGeneration;
+      const identity = source(statistics.sync);
+      const section = qs('#quota-snapshot');
+      const retain = identity && shownQuota === identity;
+      if (section) section.hidden = !retain;
+      if (!retain) note('#overview-quota-status', '正在读取配额…');
+      try {
+        // A rolling upgrade can still return the legacy combined response.
+        let data = statistics;
+        if (!data.rate_limits) {
+          if (!identity) throw new Error("统计来源未确认");
+          if (quotaRequest?.identity !== identity) {
+            const request = api("/api/overview", {scope: "quota", sync: "0"}, profileController.signal)
+              .finally(() => { if (quotaRequest?.request === request) quotaRequest = null; });
+            quotaRequest = {identity, request};
+          }
+          data = await quotaRequest.request;
+          if (!current()) return;
+          if (source(data.sync) !== identity || !data.rate_limits) {
+            throw new Error('配额与统计快照未对齐');
+          }
+        }
+        if (section) section.hidden = false;
+        renderQuotaAccounts(data.rate_limits, {sync: data.sync});
+        window.AgentMonitor.refreshQuotaMachineStates?.(data.rate_limits);
+        shownQuota = identity;
+        note('#overview-quota-status', '');
+        if (data.sync?.quota_refresh) {
+          dependencies.renderQuotaRefreshStatus(data.sync.quota_refresh);
+        }
+      } catch (error) {
+        if (current()) note('#overview-quota-status', `配额更新失败，${retain ? '保留上次读数，' : ''}将自动重试。${error.message || error}`);
         return;
       }
-      renderedOverviewGeneration = generation;
-      const error = qs("#overview-load-error");
-      if (error) {
-        error.remove();
-      }
-      renderOverview(data, selectedRange);
-      renderSyncStatus(data.sync);
       if (restoreQuotaReading) {
         restoreQuotaReading = false;
         const open = new Set(restored.getAll("quota_observation"));
@@ -448,15 +563,7 @@
             onPageCleanup(() => observer.disconnect());
           }
         }
-      }
-      if (data.sync && data.sync.refresh_pending) {
-        // The click acknowledges a refresh request; this observer owns background
-        // progress and must not keep the button waiting for remote collectors.
-        observeRefresh(data.sync, generation, selectedRange).catch((error) => {
-          if (pageCurrent() && generation === overviewGeneration) {
-            renderSyncStatus(Object.assign({}, data.sync, { polling_error: error.message || String(error) }));
-          }
-        });
+        onQuotaReady?.();
       }
     }
     async function observeRefresh(status, generation, selectedRange) {
@@ -465,12 +572,15 @@
           const terminalStatus = await waitForSyncTerminal(status, {
             waitForIdle: true,
             isCurrent: () => pageCurrent() && generation === overviewGeneration,
-            onProgress: async () => {
-              const fresh = await api("/api/overview", { range: selectedRange, sync: "0", compare: qs("#period-comparison")?.open ? "1" : undefined });
-              if (!pageCurrent() || generation !== overviewGeneration) return;
-              renderOverview(fresh, selectedRange);
-              renderSyncStatus(fresh.sync);
-              qs("#overview-load-error")?.remove();
+            onProgress: async next => {
+              // A final read follows the terminal poll. A quota-only revision
+              // should not recompute the trend while the generation is pinned.
+              if (!next.syncing && !next.queued_refresh) return;
+              if (source(next) && source(next) === source(shownSync)) {
+                loadQuota({sync: shownSync}, generation);
+              } else {
+                await readStatistics(generation, selectedRange, "0");
+              }
             },
           });
           if (terminalStatus.polling_error) {
@@ -480,13 +590,7 @@
         if (!pageCurrent() || generation !== overviewGeneration) {
           return;
         }
-        const finalData = await api("/api/overview", { range: selectedRange, sync: "0", compare: qs("#period-comparison")?.open ? "1" : undefined });
-        if (!pageCurrent() || generation !== overviewGeneration) {
-          return;
-        }
-        renderOverview(finalData, selectedRange);
-        renderSyncStatus(finalData.sync);
-        qs("#overview-load-error")?.remove();
+        await readStatistics(generation, selectedRange, "0");
     }
     qs("#period-comparison")?.addEventListener("toggle", () => {
       if (qs("#period-comparison").open) {
@@ -499,7 +603,7 @@
     await load(false);
   }
 
-  function showOverviewLoadError(error) {
+  function showOverviewLoadError(error, {retryRead = false} = {}) {
     const refreshStatus = qs("#refresh-status");
     if (refreshStatus?.dataset.pending === "true") {
       refreshStatus.textContent = "更新未完成，请查看下方提示";
@@ -519,9 +623,12 @@
       message = document.createElement("p");
       message.id = "overview-load-error";
       message.className = "error";
-      main.appendChild(message);
+      const coverage = qs('#spend-coverage');
+      if (coverage?.before) coverage.before(message);
+      else main.prepend(message);
     }
-    message.textContent = `总览刷新失败：${error.message || error}`;
+    message.setAttribute?.('role', 'status');
+    message.textContent = `总览刷新失败，已有数字为上次读数。${retryRead ? "页面将自动重试读取。" : ""}${error.message || error}`;
   }
 
   return { initOverview, renderOverview, renderRangeCost, showOverviewLoadError };

@@ -1,6 +1,9 @@
 """Dashboard overview aggregation over an admitted usage snapshot."""
-from agent_monitor.contracts.calendar import calendar_date_bounds
+from contextlib import ExitStack
 from datetime import datetime, timedelta
+
+from agent_monitor import diagnostics
+from agent_monitor.contracts.calendar import calendar_date_bounds
 
 from .time_ranges import RANGE_DAYS, first, auto_time_dim, start_of_week
 
@@ -13,22 +16,33 @@ class OverviewView:
         self.clock = clock or (lambda: datetime.now().astimezone())
 
     def read(self, query, *, observed=False):
-        completed_before = self.collection.snapshot()["completed_at"]
-        sync_started = False if observed else self.collection.request(query)
-        with self.collection.admission() as admission:
-            with self.rollups.use_admitted_generations(admission.admitted):
-                return self.render(query, admission, completed_before=completed_before,
-                                   sync_started=sync_started, observed=observed)
+        # An unscoped request remains a single, coherent overview for API readers.
+        # The dashboard can read its two independent projections separately.
+        scope = first(query, "scope", "")
+        with ExitStack() as contexts:
+            with diagnostics.monitor.stage("overview_admission"):
+                completed_before = self.collection.snapshot()["completed_at"]
+                sync_started = False if observed or scope == "quota" else self.collection.request(query)
+                admission = contexts.enter_context(self.collection.admission())
+                now = self.clock()
+            with diagnostics.monitor.stage("overview_status"):
+                status = dict(self.collection.status(now=now, admission=admission,
+                                                     include_quota=scope != "statistics"))
+                status["refresh_pending"] = bool(
+                    sync_started or status["syncing"] or status.get("completed_at") != completed_before
+                )
+            result = {"sync": status}
+            if scope != "quota":
+                with self.rollups.use_admitted_generations(admission.admitted), \
+                        diagnostics.monitor.stage("overview_statistics"):
+                    result.update(self._statistics(query, now))
+            if scope != "statistics":
+                read_quotas = self.quota_view.observed if observed else self.quota_view.rate_limits
+                with diagnostics.monitor.stage("overview_quota"):
+                    result["rate_limits"] = read_quotas(admission=admission, sync_status=status)
+            return result
 
-    def render(self,
-        query,
-        admission,
-        *,
-        completed_before,
-        sync_started,
-        observed=False,
-    ):
-        now = self.clock()
+    def _statistics(self, query, now):
         range_value = first(query, "range", "30d")
         rollup_range_window = self.rollups.range_window(range_value, now)
         cost_granularity = auto_time_dim(range_value)
@@ -45,19 +59,7 @@ class OverviewView:
             "end": now.isoformat(),
         }
 
-        sync_status = dict(self.collection.status(now=now, admission=admission))
-        sync_status["refresh_pending"] = bool(
-            sync_started
-            or sync_status["syncing"]
-            or sync_status.get("completed_at") != completed_before
-        )
-        read_quotas = self.quota_view.observed if observed else self.quota_view.rate_limits
         result = {
-            "rate_limits": read_quotas(
-                admission=admission,
-                sync_status=sync_status,
-            ),
-            "sync": sync_status,
             "today": self.summary(today_window),
             "week": week_summary,
             "range": self.summary(rollup_range_window),

@@ -833,7 +833,7 @@ class AccountMemoryTests(unittest.TestCase):
             )
         )
 
-        for entrypoint in ("overview", "sync"):
+        for entrypoint in ("overview", "quota", "sync"):
             with self.subTest(entrypoint=entrypoint):
                 self.write_memory({target_key: target})
                 before_derivation = threading.Event()
@@ -847,15 +847,17 @@ class AccountMemoryTests(unittest.TestCase):
 
                 def load_overview():
                     try:
-                        server.create_views().overview.read({})
+                        query = {"scope": ["quota"]} if entrypoint == "quota" else {}
+                        server.create_views().overview.read(query)
                     except BaseException as exc:
                         errors.append(exc)
 
-                def delayed_overview(_query, admission, **_kwargs):
+                def delayed_status(*, admission, **_kwargs):
+                    # Pin the admission before deletion. Let the real overview
+                    # choose when to derive and remember its quota candidates.
+                    self.assertIs(admission, post_delete)
                     wait_before_derivation()
-                    return {
-                        "rate_limits": server.QUOTA_VIEW.rate_limits(admission=admission)
-                    }
+                    return {"syncing": False, "machines": []}
 
                 @contextlib.contextmanager
                 def delayed_sync_snapshot():
@@ -868,7 +870,7 @@ class AccountMemoryTests(unittest.TestCase):
                     except BaseException as exc:
                         errors.append(exc)
 
-                if entrypoint == "overview":
+                if entrypoint in ("overview", "quota"):
                     patches = (
                         mock.patch(
                             "agent_monitor.http_server.COLLECTION.snapshot",
@@ -884,9 +886,10 @@ class AccountMemoryTests(unittest.TestCase):
                             side_effect=lambda _admitted: contextlib.nullcontext(),
                         ),
                         mock.patch(
-                            "agent_monitor.views.overview.OverviewView.render",
-                            side_effect=delayed_overview,
+                            "agent_monitor.http_server.COLLECTION.status",
+                            side_effect=delayed_status,
                         ),
+                        mock.patch("agent_monitor.views.overview.OverviewView._statistics", return_value={}),
                     )
                     action = load_overview
                 else:

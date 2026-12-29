@@ -1316,7 +1316,8 @@ global.document = {
 };
 global.fetch = async u => {
   calls.push(String(u));
-  return { ok: true, json: async () => String(u).includes("/api/timezone")
+  return { ok: true, json: async () => String(u).includes("/api/runtime-context")
+    ? {statistics_source: "local"} : String(u).includes("/api/timezone")
     ? {timezone: "UTC"} : String(u).includes("/api/refresh")
     ? {machines: [], refresh_requested: 1, refresh_completed: 1, syncing: false}
     : {entries: []} };
@@ -2665,14 +2666,6 @@ const provider = { key: "claude", label: "Claude", pill: "agent-claude-code", wi
         """The QUOTA_PROVIDERS entry for one provider, as source text."""
         start = js.index('key: "%s"' % key)
         return js[start : js.index("]", start)]
-
-    def test_overview_keeps_the_latest_successful_response(self):
-        js = app_source()
-
-        self.assertIn("overviewGeneration", js)
-        self.assertIn("renderedOverviewGeneration", js)
-        self.assertIn("generation < renderedOverviewGeneration", js)
-        self.assertIn("overview-load-error", js)
 
     def test_new_javascript_removes_the_visible_legacy_codex_card(self):
         js = app_source()

@@ -53,6 +53,8 @@ function fixture() {
     top_projects_week: [], model_mix_month: [],
     rate_limits: {}, sync: status};
   const payloads = {
+    '/api/runtime-context': {statistics_source: 'local'},
+    '/api/codex-accounts': {accounts: []},
     '/api/timezone': {timezone: 'UTC'}, '/api/overview': overview,
     '/api/collection': {sync: status, rate_limits: {}}, '/api/cost-diagnostics': {groups: []},
     '/api/sync-status': status, '/api/sessions': {sessions: [], filters: {}},
@@ -77,6 +79,11 @@ function fixture() {
       }
       if (/\bdata-preserve-range\b/.test(match[2])) node.dataset.preserveRange = '';
       node.parentElement = main;
+      node.before = child => {
+        if (!child.id) return;
+        nodes.set('#' + child.id, child);
+        child.remove = () => nodes.delete('#' + child.id);
+      };
       nodes.set('#' + node.id, node);
     }
     if (nodes.has('#pivot-chart')) {
@@ -290,7 +297,210 @@ function checkQuotaDeparture(destinationPath, expectedHash, credits = true) {
   assert.equal(env.window.location.href, back.href, 'browser Back must restore the same comparison');
 }
 
+async function checkOverviewRecovery() {
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const [before, after] of [['30d', '7d'], ['7d', '30d']]) {
+    const env = fixture();
+    Object.assign(globalThis, {window: env.window, document: env.document, Chart: env.window.Chart});
+    const ui = createApp(env);
+    const select = ui.qs('#range');
+    select.value = before;
+    const requests = [];
+    env.payloads['/api/overview'] = url => new Promise((resolve, reject) => {
+      requests.push({range: url.searchParams.get('range'), resolve, reject});
+    });
+    const original = ui.initOverview();
+    await flush();
+    select.value = after;
+    select.listeners.change();
+    await flush();
+    assert.deepEqual(requests.map(row => row.range), [before, after]);
+    requests[1].reject(new Error('current failure'));
+    await flush();
+    requests[0].resolve(env.overview);
+    await original;
+    assert.match(ui.qs('#overview-load-error').textContent, /current failure/);
+    const [cost, token] = ui.qsa('[data-trend-metric]');
+    for (const button of [cost, token]) {
+      button.listeners.click();
+      assert.equal(button['aria-pressed'], 'true');
+      assert.equal(ui.qs('#trend-token-note').hidden, button !== token);
+      assert.equal(ui.qs('#trend-cost-notes').hidden, button === token);
+      assert.equal(new URL(ui.qs('#cost-over-time-link').href, env.window.location).searchParams.get('metric'),
+        button.dataset.trendMetric);
+    }
+    assert.equal(ui.qs('#range-cost').textContent, '—');
+    assert.equal(ui.qs('#daily-cost-data').hidden, true);
+    const again = [...env.intervals][0].handler();
+    await flush();
+    requests[2].resolve(env.overview);
+    await again;
+    assert.equal(ui.qs('#overview-load-error'), null);
+    assert.equal(ui.qs('#range-cost').textContent, '$4.00');
+    assert.equal(ui.qs('#daily-cost-data').hidden, false);
+    select.value = before;
+    select.listeners.change();
+    assert.equal(ui.qs('#range-cost').textContent, '—', 'no previous value beside a new selection');
+    assert.equal(ui.qs('#daily-cost-plot').hidden, true);
+    select.value = after;
+    select.listeners.change();
+    await flush();
+    requests[4].resolve({...env.overview, range: {cost_usd: 8}});
+    await flush();
+    requests[3].reject(new Error('old failure'));
+    await flush();
+    assert.equal(ui.qs('#overview-load-error'), null);
+    assert.equal(ui.qs('#range-cost').textContent, '$8.00');
+  }
+
+  const env = fixture();
+  Object.assign(globalThis, {window: env.window, document: env.document, Chart: env.window.Chart});
+  const timers = new Set();
+  env.window.setTimeout = callback => { timers.add(callback); return callback; };
+  env.window.clearTimeout = callback => timers.delete(callback);
+  const expire = async () => { for (const callback of [...timers]) callback(); await flush(); };
+  const hang = () => new Promise(() => {});
+  const originalFetch = env.fetch;
+  let blockBody = true;
+  env.fetch = async (url, options) => {
+    const response = await originalFetch(url, options);
+    if (blockBody && url.pathname === '/api/timezone') response.json = hang;
+    return response;
+  };
+  env.payloads['/api/runtime-context'] = hang;
+  const ui = createApp(env);
+  const {rate_limits, ...base} = env.overview;
+  const sync = {...base.sync, coverage: {admitted: 2, declared: 2}, machines: [
+    {name: 'north', admitted: true, generation_id: 'a', last_attempt_outcome: 'collector_busy',
+      statistics: {observed_at: '2026-11-18T10:00:00Z'}},
+    {name: 'south', admitted: true, generation_id: 'b'}]};
+  const statistics = {...base, sync};
+  let quota = hang;
+  env.payloads['/api/overview'] = url => {
+    const scope = url.searchParams.get('scope');
+    if (scope === 'statistics') return statistics;
+    assert.equal(scope, 'quota');
+    assert.equal(url.searchParams.get('sync'), '0');
+    return quota();
+  };
+  const initial = ui.initOverview();
+  await flush();
+  assert.equal(ui.qs('#range-cost').textContent, '$4.00', 'hanging support reads must not delay statistics');
+  assert.match(ui.qs('#spend-coverage').textContent, /north.*2026/);
+  assert.match(ui.qs('#overview-context-status').textContent, /时区/);
+  const displayedTime = ui.qs('#overview-source-time').textContent;
+  assert.match(displayedTime, /north.*2026/);
+  ui.renderSyncStatus({...sync, machines: [{name: 'other', admitted: true, generation_id: 'c'}]});
+  assert.equal(ui.qs('#overview-source-time').textContent, displayedTime, 'live progress is not snapshot time');
+  assert.match(ui.qs('#spend-coverage').textContent, /north.*2026/);
+  await expire();
+  await initial;
+  assert.match(ui.qs('#overview-context-status').textContent, /位置.*时区/);
+  assert.match(ui.qs('#overview-quota-status').textContent, /失败/);
+  assert.equal(ui.qs('#overview-quota-status').textContent.split('自动重试').length, 2);
+  assert.equal(ui.qs('#quota-snapshot').hidden, true);
+  const reload = [...env.intervals][0].handler;
+  blockBody = false;
+  env.payloads['/api/runtime-context'] = {statistics_source: 'hub', hub_url: 'http://hub.test'};
+  quota = () => ({rate_limits, sync: {...sync, machines: [...sync.machines].reverse()}});
+  await reload();
+  await flush();
+  assert.equal(ui.hubUrl(), 'http://hub.test');
+  env.payloads['/api/health'] = {instance_id: 'local-client', stale: false};
+  const previousPolls = env.requests.filter(url => url.pathname === '/api/sync-status').length;
+  await ui.pollFreshness();
+  await ui.pollFreshness();
+  assert.equal(env.requests.filter(url => url.pathname === '/api/sync-status').length, previousPolls,
+    'the Hub identifier is not the local client process');
+  assert.equal(ui.qs('#overview-context-status').hidden, true);
+  assert.equal(ui.qs('#overview-quota-status').hidden, true);
+  assert.equal(ui.qs('#quota-snapshot').hidden, false);
+  assert.equal(env.requests.filter(url => url.pathname === '/api/timezone').length, 2);
+  const prior = sync.machines;
+  statistics.sync = {...sync, machines: [{...prior[0], generation_id: 'c'}, prior[1]]};
+  statistics.range = {cost_usd: 9};
+  await reload();
+  await flush();
+  assert.equal(ui.qs('#range-cost').textContent, '$9.00');
+  assert.equal(ui.qs('#quota-snapshot').hidden, true);
+  assert.match(ui.qs('#overview-quota-status').textContent, /未对齐/);
+  quota = () => ({rate_limits, sync: statistics.sync});
+  await reload();
+  await flush();
+  assert.equal(ui.qs('#quota-snapshot').hidden, false);
+  const saved = env.payloads['/api/overview'];
+  env.payloads['/api/overview'] = hang;
+  const stalled = reload();
+  await flush();
+  await expire();
+  await stalled;
+  assert.match(ui.qs('#overview-load-error').textContent, /超时/);
+  env.payloads['/api/overview'] = saved;
+  await reload();
+  await flush();
+  assert.equal(ui.qs('#overview-load-error'), null);
+  assert.equal(timers.size, 0);
+  env.payloads['/api/sync-status'] = hang;
+  const status = ui.api('/api/sync-status');
+  await flush();
+  const deadline = assert.rejects(status, error => /超时/.test(error.message) && !/自动重试/.test(error.message));
+  await expire();
+  await deadline;
+  assert(!env.requests.some(url => url.pathname === '/api/refresh' || url.searchParams.has('force')));
+  console.log('overview: delayed reads, superseded ranges, dependency recovery and generation changes');
+}
+
+async function checkOverviewProgress() {
+  const env = fixture();
+  Object.assign(globalThis, {window: env.window, document: env.document, Chart: env.window.Chart});
+  const ui = createApp(env);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  let resolveZone;
+  env.payloads['/api/timezone'] = () => new Promise(resolve => { resolveZone = resolve; });
+  const idle = env.overview.sync;
+  const busy = {...idle, syncing: true, quota_refresh: {revision: 0}};
+  const progressing = {...busy, quota_refresh: {revision: 1, running: true}};
+  env.payloads['/api/refresh'] = busy;
+  env.payloads['/api/sync-status'] = progressing;
+  let progress = idle;
+  const {rate_limits, ...statistics} = env.overview;
+  env.payloads['/api/overview'] = url => url.searchParams.get('scope') === 'quota'
+    ? {sync: progress, rate_limits} : statistics;
+  await ui.initOverview();
+  await flush();
+  assert.equal(ui.quotaSnapshot(), rate_limits);
+  // A successful removal replaces the quota snapshot while timezone is pending.
+  const remaining = {codex: {accounts: []}};
+  ui.renderQuotaAccounts(remaining);
+  resolveZone({timezone:'Asia/Singapore'});
+  await flush();
+  assert.equal(ui.quotaSnapshot(), remaining, 'timezone redraw must use the post-removal snapshot');
+  progress = progressing;
+  const previous = global.setTimeout;
+  const polls = [];
+  global.setTimeout = (fn, ms) => ms === 2000 ? polls.push(fn) : previous(fn, ms);
+  try {
+    await ui.qs('#refresh').listeners.click();
+    const receipt = ui.qs('#refresh-status');
+    assert.equal(receipt.dataset.pending, 'true');
+    polls.shift()();
+    await flush();
+    assert.equal(receipt.dataset.pending, 'true', 'a quota revision is not a completed statistics refresh');
+    assert.match(receipt.textContent, /后台更新中/);
+    assert.equal(env.requests.filter(url => url.searchParams.get('scope') === 'statistics').length, 1);
+    assert.equal(env.requests.filter(url => url.searchParams.get('scope') === 'quota').length, 2);
+    progress = env.payloads['/api/sync-status'] = idle;
+    polls.shift()();
+    await flush();
+    assert.equal(receipt.dataset.pending, undefined);
+    assert.match(receipt.textContent, /已结束/);
+    assert.equal(env.requests.filter(url => url.pathname === '/api/refresh').length, 1);
+  } finally { global.setTimeout = previous; }
+}
+
 async function run() {
+  await checkOverviewProgress();
+  await checkOverviewRecovery();
   checkQuotaDeparture('/accounts#account-query', '#account-query');
   checkQuotaDeparture('/collection#quota-diagnostics', '#quota-diagnostics', false);
   const env = fixture();

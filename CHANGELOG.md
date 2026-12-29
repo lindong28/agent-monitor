@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 
+- Overview can show spend and trends while quota or timezone reads are pending. A failed date change keeps the new selection and its error together. The dashboard retries passive reads automatically and shows the collection times behind the visible totals.
 - Selecting a client in Sessions skips full decoding of other clients’ usage while keeping all filter choices. Client dashboards allow a 90-second read timeout for session lists that include those choices.
 - When native Codex checks depend on local use, the pause notice and recovery card explain what can trigger a check. Letting a peer reading expire does not create new use.
 - A single manual refresh for a managed Kimi account can now include one optional identity recheck if its authentication directories change. The option starts off and applies to one confirmation. A change during a running terminal session can still affect the next request.

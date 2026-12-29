@@ -409,11 +409,13 @@ class Monitor:
         self.event_handler = None
         self.incidents = set()
 
-    def begin(self, operation):
+    def begin(self, operation, *, dispatch_seconds=None):
         with self.lock:
             self.started += 1
             token = {"id": self.started, "operation": operation[:80],
                      "started_at": time.time(), "start": self.clock(), "phase": "running"}
+            if dispatch_seconds is not None:
+                token["dispatch_seconds"] = dispatch_seconds
             if len(self.active) < self.limit:
                 self.active[token["id"]] = token
             else:
@@ -493,11 +495,22 @@ class Monitor:
         previous = token["phase"] if token else None
         if token:
             self.phase(token, name)
+            start, cpu = self.clock(), time.thread_time()
         try:
             yield
         finally:
             if token:
-                self.phase(token, previous)
+                wall, used = max(0., self.clock() - start), max(0., time.thread_time() - cpu)
+                # Repeated stages accumulate. Nested stages are inclusive.
+                # Replace the mapping so an in-flight snapshot stays immutable.
+                with self.lock:
+                    stages = token.get("stages", {})
+                    old = stages.get(name, {})
+                    token["stages"] = {**stages, name: {
+                        "seconds": old.get("seconds", 0.) + wall,
+                        "thread_cpu_seconds": old.get("thread_cpu_seconds", 0.) + used,
+                    }}
+                    token["phase"] = previous
 
     def set_sources(self, sources, *, interval, stale_seconds, error=None):
         # Caller supplies only configured machine names and observation times.

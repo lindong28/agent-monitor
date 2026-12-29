@@ -152,6 +152,62 @@ QUOTA_PAGE = '''<meta charset=utf-8><script src="/web/quota.js"></script>
 
 
 class ReaderTests(unittest.TestCase):
+    def test_visible_trend_follows_requested_statistics_including_late_reads(self):
+        probe = (verifier.PROJECT / "scripts/overview_release_probe.js").read_text()
+        test = r'''
+const assert = require('node:assert/strict');
+const origin = 'http://127.0.0.1:39001';
+global.addEventListener = () => {};
+global.window = {};
+global.location = new URL(origin);
+const pending = [];
+installReleaseOverview(origin, () => ({ready: () => true,
+  fetch: () => new Promise(resolve => pending.push(body => resolve(Response.json(body))))}));
+const next = () => new Promise(resolve => setImmediate(resolve));
+(async () => {
+  for (const [range, dates, columns] of [
+      ['7d', ['2026-11-25', '2026-11-29'], ['a', 'b']],
+      ['30d', ['2026-11-04', '2026-11-19', '2026-11-29'], ['b', 'a']]]) {
+    location.search = '?range=' + range;
+    const table = {rows: [], getBoundingClientRect: () => ({height: 30})};
+    const nodes = {'#range': {value: range}, '#daily-cost-data': {open: true},
+      '#range-label': {textContent: '近 ' + parseInt(range) + ' 天成本'},
+      '#daily-cost-data table': {tBodies: [table]}};
+    global.document = {querySelector: key => nodes[key]};
+    const body = delta => ({
+      rollup_coverage: {range_start: dates[0]}, attribution_windows: {week: {end: dates.at(-1)}},
+      daily_cost_30d: dates.map(date => ({date})),
+      tokens_over_time: {columns, rows: dates.map((x, i) => ({x, values: {a: 5 + i + delta, b: 8 + i}}))},
+    });
+    function display(delta) {
+      table.rows = body(delta).tokens_over_time.rows.map(({x, values}) => ({
+        cells: [x, ...columns.map(c => values[c] + ' tokens')].map(textContent => ({textContent})),
+      }));
+    }
+    const read = () => window.fetch(origin + '/api/overview?scope=statistics&range=' + range);
+    const result = () => window.releaseOverview.result(range, true);
+    const first = read(), second = read();
+    display(0);
+    assert.equal(result(), null);
+    pending[1](body(1));
+    await second;
+    pending[0](body(0));
+    await first;
+    pending.length = 0;
+    const quota = window.fetch(origin + '/api/overview?scope=quota');
+    pending.shift()({rate_limits: {}});
+    await quota;
+    await next();
+    assert.equal(result(), null, 'old rows must not match a late superseded reference');
+    display(1);
+    for (let i = 0; i < 10 && !result(); i++) await next();
+    assert.deepEqual(result().dates, dates);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(["node", "-e", probe + test], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_request_guard_for_both_readers(self):
         # The default suite runs without Chrome. Exercise the same guard the
         # two public verifier modes install before dashboard navigation.
@@ -176,15 +232,18 @@ global.document = {querySelector: () => null};
     await read("/api/quota-recovery?machine=self&summary=1");
     await read("/api/client-accounts/receipts");
     await read("/api/local-client-accounts");
+    await read("/api/overview?scope=statistics&range=30d");
+    await read("/api/overview?scope=quota");
     assert.deepEqual(sent, ["/api/overview/observed?range=7d&sync=0", "/api/codex-accounts/observed",
-      "/api/quota-recovery/incident?machine=self", "/api/client-accounts/observed", "/api/local-client-accounts/observed"]);
+      "/api/quota-recovery/incident?machine=self", "/api/client-accounts/observed", "/api/local-client-accounts/observed",
+      "/api/overview/observed?scope=statistics&range=30d&sync=0", "/api/overview/observed?scope=quota&sync=0"]);
     assert.equal(failures.length, 0);
     for (const path of ["/api/client-accounts/send", "/api/local-client-accounts/receipts?extra=1",
         "/api/overview?force=1", "/api/refresh", "http://127.0.0.1:39002/api/client-accounts"]) {
       await assert.rejects(read(path));
     }
     await assert.rejects(read("/api/client-accounts", "POST"));
-    assert.equal(sent.length, 5);
+    assert.equal(sent.length, 7);
     assert.equal(failures.length, 6);
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

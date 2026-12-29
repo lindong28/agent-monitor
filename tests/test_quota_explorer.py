@@ -50,6 +50,14 @@ const buttons = ['all','claude','codex'].map(p=> {const b=node('button'); b.data
 nodes['#quota-explorer'].children=buttons;
 function descendants(n) {return [n,...n.children.flatMap(descendants)];}
 function field(row,label) {return descendants(row).find(node=>node.dataset.label===label || node.dataset.quotaField===label);}
+function dismiss(cell) {
+  let consumed = 0;
+  const escape = {key:'Escape',preventDefault:()=>{ consumed++; }};
+  cell.listeners.keydown(escape);
+  assert.equal(consumed,1,'Escape dismisses the open detail only');
+  cell.listeners.keydown(escape);
+  assert.equal(consumed,1,'a closed detail leaves Escape to the browser');
+}
 global.window={location:{origin:'http://fixture.test',pathname:'/fixture',search:''},history:{replaceState(){}}};
 global.document={readyState:'loading',body:node(),addEventListener(){},querySelector(s){return nodes[s]||descendants(nodes['#quota-accounts']).find(n=>'#'+n.id===s)||null;},
   querySelectorAll(){return [];},createElement:node,createTextNode(t){const n=node();n.textContent=t;return n;}};
@@ -117,14 +125,14 @@ for (const [value, label, detail] of [
   assert.equal(popup.hidden,true);
   button.click();
   assert.equal(popup.hidden,false,'touch/click fallback opens details');
-  cell.listeners.keydown({key:'Escape'});
+  dismiss(cell);
   assert.equal(popup.hidden,true);
 }
 const closedCreditRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='reset-credit');
 const closedCreditButton=field(closedCreditRow,'额外重置次数').children[0];
 closedCreditButton.focus();
 assert.equal(field(closedCreditRow,'额外重置次数').children[1].hidden,false);
-field(closedCreditRow,'额外重置次数').listeners.keydown({key:'Escape'});
+dismiss(field(closedCreditRow,'额外重置次数'));
 ui.renderQuotaAccounts({codex:{accounts:[account('reset-credit')]}});
 const restoredCreditRow=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='reset-credit');
 assert.equal(document.activeElement,field(restoredCreditRow,'额外重置次数').children[0]);
@@ -141,7 +149,7 @@ for (const label of ['5 小时余量', '5 小时重置', '7 天余量', '7 天�
   assert.equal(detail.hidden,true);
   trigger.focus();
   assert.equal(detail.hidden,false);
-  cell.listeners.keydown({key:'Escape'});
+  dismiss(cell);
   assert.equal(detail.hidden,true);
   document.activeElement=null;
 }
@@ -633,6 +641,15 @@ for (const state of ['unstamped', 'signed_out', 'known']) {
       ui.renderQuotaAccounts(readings);
       assert(!nodes['#quota-machine-notice'].hidden);
       assert(nodes['#quota-machine-notice'].textContent.includes('96%'));
+      let zone = 'browser-time';
+      const notice = node();
+      const renderer = require('./web/quota.js')({platform:{document,window}, qs:()=>notice,
+        formatDate:()=>zone, currentPageUrl:()=>'/fixture', collectionUrl:()=>'/collection'});
+      renderer.renderQuotaMachineNotice(readings);
+      assert(notice.textContent.includes(zone));
+      zone = 'service-time';
+      renderer.renderQuotaMachineNotice(readings);
+      assert(notice.textContent.includes(zone), 'unchanged machine evidence needs the confirmed timezone');
       const normal = JSON.parse(JSON.stringify(readings));
       normal.codex.accounts.forEach(account => {account.five_hour_used_pct=0;account.seven_day_used_pct=null;});
       ui.renderQuotaAccounts(normal);

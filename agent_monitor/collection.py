@@ -515,21 +515,21 @@ class CollectionCoordinator:
                 self._state["known_machines"] = current_machines
 
 
-    def status(self, now=None, admission=None):
+    def status(self, now=None, admission=None, *, include_quota=True):
         current_time = aware_now(now)
         if admission is None:
             with self.admission() as loaded:
                 runtime = self.snapshot(
                     record.machine.name for record in loaded.records
                 )
-                return self._status_from_admission(loaded, current_time, runtime)
+                return self._status_from_admission(loaded, current_time, runtime, include_quota=include_quota)
         runtime = self.snapshot(
             record.machine.name for record in admission.records
         )
-        return self._status_from_admission(admission, current_time, runtime)
+        return self._status_from_admission(admission, current_time, runtime, include_quota=include_quota)
 
 
-    def _status_from_admission(self, admission, current_time, runtime):
+    def _status_from_admission(self, admission, current_time, runtime, *, include_quota=True):
         machine_rows = []
         admitted_names = {current.host for current in admission.admitted}
         for record in admission.records:
@@ -608,7 +608,7 @@ class CollectionCoordinator:
         return {
             "instance_id": self.instance_id,
             "scheduled_sync": self._scheduler is not None and self._scheduler.is_alive() and not self._stop.is_set(),
-            "quota_refresh": self.quota_refresh.status() if hub.enabled() else None,
+            "quota_refresh": self.quota_refresh.status() if include_quota and hub.enabled() else None,
             "refresh_requested": runtime.get("refresh_requested", 0),
             "refresh_completed": runtime.get("refresh_completed", 0),
             "queued_refresh": runtime.get("queued_refresh", False),

@@ -1733,7 +1733,8 @@ global.document = {
   querySelector(selector) { return nodes[selector] || null; },
   querySelectorAll() { return []; },
 };
-global.setTimeout = (callback) => { callback(); return 1; };
+const schedule = global.setTimeout;
+global.setTimeout = (callback, ms) => ms === 2000 ? (callback(), 1) : schedule(callback, ms);
 let resolveOldPoll;
 global.fetch = (url) => {
   const path = new URL(String(url), window.location.origin).pathname;
@@ -1797,7 +1798,8 @@ global.document = {
   querySelector(selector) { return nodes[selector] || null; },
   querySelectorAll() { return []; },
 };
-global.setTimeout = (callback) => { callback(); return 1; };
+const schedule = global.setTimeout;
+global.setTimeout = (callback, ms) => ms === 2000 ? (callback(), 1) : schedule(callback, ms);
 global.fetch = () => Promise.reject(new Error("connection reset"));
 require('./web/app.js')();
 const initial = {

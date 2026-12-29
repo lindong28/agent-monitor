@@ -3053,7 +3053,12 @@
       try { button.focus?.({preventScroll:true}); }
       finally { restoringFocus = false; }
     };
-    cell.addEventListener("keydown", (event) => { if (event.key === "Escape") hide(); });
+    cell.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !isOpen()) return;
+      // One Escape dismisses the detail. Leave the next one to the browser.
+      event.preventDefault();
+      hide();
+    });
     cell.appendChild(button);
     cell.appendChild(detail);
     return cell;
@@ -4202,13 +4207,14 @@
       .flatMap(account => account.machines || []));
     const paused = [...machines].filter(machine => quotaMachineStates.get(machine)?.pause);
     notice.hidden = !warnings.length && !paused.length;
-    const signature = JSON.stringify([entries, paused]) + currentPageUrl();
+    const observed = warnings.map(({worst}) => worst.updatedAt ? formatDate(worst.updatedAt) : "时间未知");
+    const signature = JSON.stringify([entries, paused, observed]) + currentPageUrl();
     if (notice.dataset.readings === signature) return;
     notice.dataset.readings = signature;
     notice.textContent = "";
-    warnings.forEach(({provider, worst}) => {
+    warnings.forEach(({provider, worst}, index) => {
       if (worst) notice.appendChild(quotaBandPill(worst.band,
-        `${provider.label} · ${worst.machine} · ${worst.spec.key} 已用 ${worst.used}%（${worst.band === "critical" ? "即将用尽" : "余量偏低"}；机器观测 ${worst.updatedAt ? formatDate(worst.updatedAt) : "时间未知"}，不代表当前可用账号）`));
+        `${provider.label} · ${worst.machine} · ${worst.spec.key} 已用 ${worst.used}%（${worst.band === "critical" ? "即将用尽" : "余量偏低"}；机器观测 ${observed[index]}，不代表当前可用账号）`));
     });
     if (warnings.length) {
       const link = document.createElement("a");

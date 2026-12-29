@@ -11,11 +11,14 @@ function installReleaseOverview(expectedOrigin, installReads) {
   window.fetch = async (input, options) => {
     const request = new Request(input, options);
     const url = new URL(request.url);
+    const statistics = url.pathname === '/api/overview' && url.searchParams.get('scope') !== 'quota';
+    const record = {};
+    // The latest request for a range owns its reference, even when a
+    // slower predecessor finishes after it.
+    if (statistics) responses.set(url.searchParams.get('range'), record);
     const response = await reader.fetch(request);
-    if (url.pathname === '/api/overview') {
-      const range = url.searchParams.get('range');
-      const record = {status: response.status};
-      responses.set(range, record);
+    if (statistics) {
+      record.status = response.status;
       if (response.ok) {
         // Keep the account data inside the page; retain only the trend being verified.
         response.clone().json().then(data => {
@@ -39,7 +42,7 @@ function installReleaseOverview(expectedOrigin, installReads) {
       if (problem) return failure(problem);
       if (pageError) return failure('dashboard JavaScript error');
       if (document.querySelector('#overview-load-error')) return failure('dashboard reported a load error');
-      if (record && record.status !== 200) return failure('overview HTTP ' + record.status);
+      if (record?.status !== undefined && record.status !== 200) return failure('overview HTTP ' + record.status);
       if (record?.invalid) return failure('overview returned invalid JSON');
       if (!record?.trend || !ready) return null;
       const table = document.querySelector('#daily-cost-data table');

@@ -46,6 +46,7 @@ Follow [where new code belongs](docs/public-architecture.md#where-new-code-belon
 | Purpose | Command / guide | Scope |
 | --- | --- | --- |
 | Full regression suite | `.venv/bin/python scripts/run_checks.py full` | Runs `python -m unittest discover -s tests` after preflight. Includes JavaScript checks invoked by Python wrappers. Browser acceptance is separate. |
+| Overview cards, trends and delayed reads | Run the full suite and the [browser command](#explicit-browser-and-connector-acceptance) with `--dashboard-only` | [Keep each card with its source](docs/design.md#dashboard-presentation). Compare the deployed [trend and snapshot times](docs/operations/services.md#read-only-post-release-overview-check) separately. |
 | Hub restart, SSH and collection diagnosis | [Compare every configured machine](docs/operations/services.md#compare-hub-snapshots) and [check the next normal login](docs/public-usage.md#optional-multi-machine-collection) | `full` covers socket inheritance, refused noninteractive signing, retained snapshots, progress and final results, and independent recovery. Verify real login and scheduled collection separately. |
 | Quota comparison and notices (配额比较、配额提示) | `.venv/bin/python scripts/run_checks.py quota` | [Check sorting, waits, skips, access restrictions and real exceptions before publishing](#quota-comparison-and-notices) |
 | One affected Python test module | `.venv/bin/python -m unittest discover -s tests -p 'test_machine_config.py'` | Replace the pattern with the affected module from the map |
@@ -87,6 +88,8 @@ For a dashboard change, use the [browser prerequisites below](#explicit-browser-
 
 The browser checks cover sorting (`--quota-comparison-only`), waits and skips alongside real exceptions (`--automatic-egress-only`), peer coverage and expiry (`--peer-coverage-only`), and access restrictions on both pages (`--quota-actions-only`). Each flag can still be used separately with `scripts/accept_device_connection.mjs`. Supply `--vendor /path/to/web/vendor` or `--agent-browser /absolute/path/to/agent-browser` to reuse installed dependencies. A failed stage makes the command exit nonzero even if other stages pass. Without `--browser`, the runner reports only Python and Node results. These fixtures do not verify provider access or deployed data.
 
+On macOS the default acceptance runner uses the native executable from the pinned local agent-browser package when it recognizes the npm launcher. This avoids starting Node for every browser command. Other installations keep their normal launcher. An explicit `--agent-browser` always wins. For slow runs, check the fixture's `commands.jsonl` for time spent on each command.
+
 For changes to scheduled quota, grants or recovery, also run these scenarios with the [same browser prerequisites](#explicit-browser-and-connector-acceptance).
 
 ```bash
@@ -97,6 +100,10 @@ node scripts/accept_device_connection.mjs --browser /absolute/path/to/Chrome --p
 They check separate permission for the native login, retained settings and cancellation, a changed collection interval through Overview, Collection and the read-only verifier, and exact source recovery through the client forwarding handler. Omit `--facade` for a direct owner. The fixtures use synthetic identities and observations. For a live incident, [retain the original owner and source baselines](docs/operations/services.md#check-a-codex-quota-incident-by-member) before any authorized recovery.
 
 ## Explicit browser and connector acceptance
+
+Use `--dashboard-only` with the browser command below for Overview. The fixture opens a client backed by a separate Hub. It holds runtime, timezone and quota responses, checks that spend and a sparse trend appear, then releases them and returns focus. It also fails a date change and checks the next passive read. Recovery must leave the selected range and account operations intact. The same run exercises the existing confirmed action and its saved receipt in isolation.
+
+The default suite and CI both discover `test_query_view`, `test_overview_release` and the `test_web_static` wrapper for `tests/web_routes.cjs`. Keep the tests sensitive to a wrong value after a source change, a late response in either direction, a slow identity check and an abandoned reader while a session query and a snapshot refresh are in progress. Vary date density and column or machine order. Compare to the response the page consumed, without requiring a particular number of rows or accounts.
 
 Use `--failed-send-only disconnect --facade` for a three-member Codex send. The local RPC fixture disconnects after receiving the second request. The browser reopens the saved batch on a client, the synthetic owner acknowledges the matching hold using the ordinary operator control and the browser confirms only the third member. The middle result stays unknown.
 

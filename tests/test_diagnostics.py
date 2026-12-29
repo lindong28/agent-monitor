@@ -148,6 +148,24 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertLessEqual(len(list(monitor.path.glob("events.jsonl*"))), 3)
             self.assertTrue((monitor.path / "events.jsonl.2").exists())
 
+    def test_stage_durations_survive_completion_without_mutating_earlier_samples(self):
+        clock = [0.]
+        monitor = diagnostics.Monitor(clock=lambda: clock[0])
+        with monitor.operation("overview"):
+            with monitor.stage("overview_quota"):
+                with monitor.stage("quota_identity"):
+                    clock[0] += 2
+                snapshot = monitor.snapshot()["active"][0]
+                with monitor.stage("quota_identity"):
+                    clock[0] += 3
+                clock[0] += 1
+        row = monitor.snapshot()["recent"][0]
+        self.assertEqual(snapshot["stages"]["quota_identity"]["seconds"], 2)
+        self.assertEqual(row["stages"]["quota_identity"]["seconds"], 5)
+        self.assertEqual(row["stages"]["overview_quota"]["seconds"], 6)
+        self.assertGreaterEqual(row["stages"]["overview_quota"]["thread_cpu_seconds"], 0)
+        self.assertEqual(row["duration_seconds"], 6)
+
     def test_http_diagnostics_progress_while_business_route_is_blocked(self):
         monitor = diagnostics.Monitor(long_seconds=.01)
         entered, release = threading.Event(), threading.Event()
@@ -186,3 +204,7 @@ class DiagnosticsTests(unittest.TestCase):
                 httpd.server_close()
             self.assertEqual(monitor.snapshot()["counts_since_start"]["completed"], 2)
             self.assertFalse(monitor.snapshot()["active"])
+            row = next(item for item in monitor.snapshot()["recent"] if "fixture_wait" in item["stages"])
+            self.assertGreaterEqual(row["dispatch_seconds"], 0)
+            self.assertIn("response_body_write", row["stages"])
+            self.assertIn("json_encode", row["stages"])

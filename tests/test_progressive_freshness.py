@@ -59,7 +59,8 @@ window.AgentMonitorPivot = require('./web/pivot.js')(global.AgentMonitor || wind
 const fs = require("fs");
 global.window = {location: {origin: "http://test"}};
 global.document = {readyState: "loading", addEventListener() {}, querySelector() {return null;}};
-global.setTimeout = fn => fn();
+const schedule = global.setTimeout;
+global.setTimeout = (fn, ms) => ms === 2000 ? (fn(), 1) : schedule(fn, ms);
 let replies = [];
 global.fetch = async url => ({ok: true, json: async () =>
   url.pathname === "/api/runtime-context" ? {statistics_source: "local"} :
@@ -247,7 +248,8 @@ function status(quota, gen, syncing) {return {instance_id: "one", syncing,
 const fs = require("fs");
 global.window = { location: { origin: "http://test" } };
 global.document = { readyState: "loading", addEventListener() {}, querySelector() { return null; } };
-global.setTimeout = (fn) => { fn(); };
+const schedule = global.setTimeout;
+global.setTimeout = (fn, ms) => ms === 2000 ? (fn(), 1) : schedule(fn, ms);
 let replies = [];
 global.fetch = async url => ({ok: true, json: async () =>
   url.pathname === "/api/runtime-context" ? {statistics_source: "local"} :
@@ -278,7 +280,8 @@ function status(id, running) { return {instance_id: "one", syncing: running,
 const fs = require("fs");
 global.window = {location: {origin: "http://test"}};
 global.document = {readyState: "loading", addEventListener() {}, querySelector() {return null;}};
-global.setTimeout = fn => fn();
+const schedule = global.setTimeout;
+global.setTimeout = (fn, ms) => ms === 2000 ? (fn(), 1) : schedule(fn, ms);
 global.fetch = async url => {
   if (url.pathname === "/api/sync-status") throw Error("network failure");
   return {ok: true, json: async () => ({instance_id: "one", syncing: true,
@@ -298,7 +301,13 @@ qs("#sort").value = "cost";
 let timer, count = 101, statusReads = 0;
 const timeouts = [], reads = [];
 window.setInterval = (fn, ms) => { timer = fn; return 1; };
-global.setTimeout = (fn, ms) => {timeouts.push(ms); fn();};
+const schedule = global.setTimeout;
+global.setTimeout = (fn, ms) => {
+  if (ms !== 2000) return schedule(fn, ms);
+  timeouts.push(ms);
+  fn();
+  return 1;
+};
 global.fetch = async url => {
   let payload = {};
   if (url.pathname === "/api/sessions") {

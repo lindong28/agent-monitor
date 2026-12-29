@@ -346,11 +346,11 @@ class Manager:
             current = next((item for item in admission.admitted if item.host == machine.name), None)
             if current is None or current.meta["source_host_identity"] != expected_source:
                 raise ValueError("重新授权后的配额来源已变化，未发布读数。")
+            check = self._check_self_source(current, machine)
             with self.condition:
-                limits = self.merge(current, machine)
+                limits = self._merge_checked(current, machine, check)
                 existing = (limits.get("codex") or {}).get("managed_accounts", [])
-                registered = self._local_monitor_member(machine, profile, block,
-                    source_verified=self._self_source_matches(current, machine))
+                registered = self._local_monitor_member(machine, profile, block, source_verified=check[0])
                 published = any(row.get("account_profile") == profile
                            and quota_identity("codex", row.get("account_id"), row.get("account_label"))
                            == quota_identity("codex", block.get("account_id"), block.get("account_label"))
@@ -468,19 +468,20 @@ class Manager:
         if self.on_complete is not None and not self.stopping:
             self.on_complete()
 
-    def _self_source_matches(self, current, machine):
+    @staticmethod
+    def _check_self_source(current, machine):
         if not machine or not machine.is_self:
-            return False
+            return False, None
         from agent_monitor.snapshots import generation
         try:
-            matches = generation.self_certified_host_identity() == current.meta.get("source_host_identity")
+            with diagnostics.monitor.stage("quota_identity"):
+                matches = generation.self_certified_host_identity() == current.meta.get("source_host_identity")
         except (OSError, ValueError, generation.GenerationError, subprocess.SubprocessError) as exc:
-            self.local_cache_error = "本机身份暂无法确认，未采纳本机配额补充结果。"
             diagnostics.monitor.record_failure("profile_read", exc)
-            return False
+            return False, "本机身份暂无法确认，未采纳本机配额补充结果。"
         if not matches:
-            self.local_cache_error = "本机身份与当前配额来源不一致，未采纳本机配额补充结果。"
-        return matches
+            return False, "本机身份与当前配额来源不一致，未采纳本机配额补充结果。"
+        return True, None
 
     def _local_monitor_member(self, machine, profile, block, *, source_verified=False):
         from agent_monitor.quota.quota_service import monitor_profile_matches
@@ -492,44 +493,63 @@ class Manager:
         with self.condition:
             if not machine or not machine.is_self:
                 return self._merge(current, machine)
-            from agent_monitor.quota.quota_service import read_cache, monitor_profile_record, _merge_managed_accounts
-            try:
-                cache = read_cache(self.path.parent / "quota_snapshot.json").get("codex") or {}
-            except OSError as exc:
-                self.local_cache_error = "本机已保存配额暂不可读；保留已发布读数，请检查本地缓存。"
-                diagnostics.monitor.record_failure("profile_read", exc)
-                cache = {}
-            else:
-                self.local_cache_error = None
-            cached_rows = cache.get("managed_accounts")
-            cached_rows = [row for row in cached_rows if isinstance(row, dict)] if isinstance(cached_rows, list) else []
-            published = self.records.get(current.host) or {}
-            payload = published.get("payload") or {}
-            incoming = (payload.get("rate_limits", {}).get("codex") or {}).get("managed_accounts")
-            incoming = [row for row in incoming if isinstance(row, dict)] if isinstance(incoming, list) else []
-            mismatch = bool(published and (published.get("ssh_host") != machine.ssh_host
-                or payload and payload.get("source_host_identity") != current.meta.get("source_host_identity")))
-            has_monitor = any(isinstance(row.get("account_profile"), str) and row["account_profile"].startswith("monitor-")
-                for row in [*cached_rows, *incoming])
-            verified = bool(has_monitor and not mismatch and self._self_source_matches(current, machine))
-            result = self._merge(current, machine)
-            if not verified:
-                return result
-            rows = []
-            for row in cached_rows:
-                record = monitor_profile_record(row.get("account_profile"), row.get("account_id"), row.get("account_label"),
-                    profile_root=self.path.parent / "codex-accounts")
-                observation = quota_applicability.observation(row.get("quota_observation")) or {}
-                if (record and not (record.get("operation") or {}).get("recovery")
-                        and observation.get("source") == "active_query"
-                        and observation.get("observed_at")
-                        and observation["observed_at"] == (record.get("last_quota") or {}).get("observed_at")):
-                    rows.append(row)
-            if rows:
-                codex = dict(result.get("codex") or {})
-                codex["managed_accounts"] = _merge_managed_accounts(codex.get("managed_accounts"), rows)
-                result["codex"] = codex
+            if not self._cache_candidates(current, machine)[1]:
+                return self._merge(current, machine)
+        # The OS probe can stall for seconds. Do not block status, publication
+        # or another reader. Re-read mutable inputs under the publication lock.
+        check = self._check_self_source(current, machine)
+        with self.condition:
+            return self._merge_checked(current, machine, check)
+
+    def _cache_candidates(self, current, machine):
+        from agent_monitor.quota.quota_service import read_cache
+        try:
+            cache = read_cache(self.path.parent / "quota_snapshot.json").get("codex") or {}
+        except OSError as exc:
+            self.local_cache_error = "本机已保存配额暂不可读；保留已发布读数，请检查本地缓存。"
+            diagnostics.monitor.record_failure("profile_read", exc)
+            cache = {}
+        else:
+            self.local_cache_error = None
+        cached_rows = cache.get("managed_accounts")
+        cached_rows = [row for row in cached_rows if isinstance(row, dict)] if isinstance(cached_rows, list) else []
+        published = self.records.get(current.host) or {}
+        payload = published.get("payload") or {}
+        incoming = (payload.get("rate_limits", {}).get("codex") or {}).get("managed_accounts")
+        incoming = [row for row in incoming if isinstance(row, dict)] if isinstance(incoming, list) else []
+        mismatch = bool(published and (published.get("ssh_host") != machine.ssh_host
+            or payload and payload.get("source_host_identity") != current.meta.get("source_host_identity")))
+        has_monitor = any(isinstance(row.get("account_profile"), str) and row["account_profile"].startswith("monitor-")
+            for row in [*cached_rows, *incoming])
+        return cached_rows, has_monitor and not mismatch
+
+    def _merge_checked(self, current, machine, check):
+        from agent_monitor.quota.quota_service import monitor_profile_record, _merge_managed_accounts
+        result = self._merge(current, machine)
+        if not machine or not machine.is_self:
             return result
+        cached_rows, eligible = self._cache_candidates(current, machine)
+        verified, error = check
+        if not eligible:
+            return result
+        if not verified:
+            self.local_cache_error = error
+            return result
+        rows = []
+        for row in cached_rows:
+            record = monitor_profile_record(row.get("account_profile"), row.get("account_id"), row.get("account_label"),
+                profile_root=self.path.parent / "codex-accounts")
+            observation = quota_applicability.observation(row.get("quota_observation")) or {}
+            if (record and not (record.get("operation") or {}).get("recovery")
+                    and observation.get("source") == "active_query"
+                    and observation.get("observed_at")
+                    and observation["observed_at"] == (record.get("last_quota") or {}).get("observed_at")):
+                rows.append(row)
+        if rows:
+            codex = dict(result.get("codex") or {})
+            codex["managed_accounts"] = _merge_managed_accounts(codex.get("managed_accounts"), rows)
+            result["codex"] = codex
+        return result
 
     def _merge(self, current, machine):
         result = copy.deepcopy(current.meta.get("rate_limits") or {})
