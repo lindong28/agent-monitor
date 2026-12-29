@@ -534,10 +534,29 @@ def check_managed(binary):
         print("A running terminal used the switched identity. One 51-token step remained unattributed after A returned.")
         print("Same-user renewal used one extra identity check and one quota read. No model call was made.")
 
+        # A fresh binding needs to survive a real TUI start and the next
+        # ordinary usage scan, not only the quota response.
+        known = {s["session_id"] for s in native_sources.discover([]).sessions}
+
+        def still_verified():
+            source, = [s for s in client_registry.usage_sources() if s.profile_id == pids["A"]]
+            assert source.account and source.account["account_id"] == "A"
+            assert len(calls) == 9
+
+        native("A", project, on_ready=still_verified)
+        assert len(calls) == 10 and calls[-1][0] == "A" and not unexpected
+        for _ in range(2):
+            scan = native_sources.discover([])
+            row, = [s for s in scan.sessions if s["session_id"] not in known]
+            assert row["account"]["account_id"] == "A"
+            step, = [e for path in scan.files for e in scan.parse(path, []) if e.session_id == row["session_id"]]
+            assert step.project == str(project) and step.input_tokens + step.output_tokens == 51
+        print("Immediately after renewal, the same managed command completed one project turn for A.")
+
         subject = "B"
         failure = 429
         perform("send")
-        assert len(calls) == 10 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
+        assert len(calls) == 11 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
         assert store.snapshot()["pause"]
         print("Managed Kimi rate limit caused one attempt and a durable pause without automatic replay.")
 

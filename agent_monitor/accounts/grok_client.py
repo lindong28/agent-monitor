@@ -4,8 +4,8 @@ Evidence: bundled user-guide/02-authentication.md (device login),
 14-headless-mode.md (JSON result and model retries), 17-sessions.md (usage),
 26-config-reference.md (shared daemon), and ``grok usage/login --help``.
 No credential file is read. An exit status does not establish account identity.
-The documented retry knobs do not bound hosted inference or idle resubmission,
-so this adapter does not enable automatic test sends.
+The 1.0.122 guide bounds idle resubmission separately from max_retries.
+Neither setting verifies total hosted attempts, so test sends stay disabled.
 """
 
 from __future__ import annotations
@@ -26,12 +26,12 @@ ORIGINS: dict[str, tuple[str, ...]] = {
 }
 
 REGISTRATION_NOTICE = (
-    "可以登记账号名称。Grok 1.0.116 未提供已核实的账号身份读数，"
+    "可以登记账号名称。Monitor 尚不能核实 Grok 当前使用的账号和服务，"
     "暂不启动受管登录、额度查询或试发。请在 Grok 交互终端输入 /usage 查看套餐用量。"
 )
 _SEND_LIMIT = (
-    "Grok 的服务端调用及空闲重提尚无已核实的重试上限，不能自动试发；"
-    "可用该账号的原生终端继续工作，自动试发需先核实实际服务和重试控制。"
+    "Grok 等待响应超时后可能重新提交请求。Monitor 尚不能核实服务端总尝试次数，"
+    "暂不自动试发。请在该账号的 Grok 终端继续工作。"
 )
 _QUOTA_LIMIT = (
     "请在 Grok 交互终端输入 /usage 查看套餐用量。独立命令 grok usage 需要支持额度查询的后台服务。"

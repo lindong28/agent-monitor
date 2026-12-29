@@ -134,14 +134,41 @@ def disabled_status(root=None):
         return set(), '账号停用状态无法核实；未据此允许自动查询。'
 
 
-def disabled_accounts(root=None):
-    disabled = set()
+def _query_exclusions(root):
+    disabled, awaiting_login = set(), set()
     for record in _operator_profiles(root):
         if record is None:
             raise ValueError('账号停用记录无法读取。')
+        identity = record.get('account_id'), str(record.get('email', '')).casefold()
         if record.get('disabled'):
-            disabled.add((record.get('account_id'), str(record.get('email', '')).casefold()))
-    return disabled
+            disabled.add(identity)
+        if record.get('restore_login'):
+            awaiting_login.add(identity)
+    return disabled, awaiting_login
+
+
+def disabled_accounts(root=None):
+    # Existing admission checks need every exclusion. A restored account
+    # awaiting login has no query grant, even when its profile is enabled.
+    disabled, awaiting_login = _query_exclusions(root)
+    return disabled | awaiting_login
+
+
+def query_eligibility(root):
+    """Use one directory read to distinguish operator state from fresh login."""
+    try:
+        disabled, awaiting_login = _query_exclusions(root)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return lambda identity: (None, '账号停用状态无法核实；未据此允许自动查询。')
+
+    def eligibility(identity):
+        if identity in disabled:
+            return True, None
+        if identity in awaiting_login:
+            return None, '已恢复登记，请先在账号管理中重新登录。'
+        return False, None
+
+    return eligibility
 
 
 def _operator_profiles(root):
@@ -181,7 +208,7 @@ def catalog(*, activity_records=False, include_activity=True, root=None):
     from agent_monitor.quota import quota_service, quota_applicability
     cached = quota_service.read_cache(Path(root or PROJECT_ROOT) / 'state/quota_snapshot.json').get('codex') or {}
     observations = [cached, *cached.get('managed_accounts', [])]
-    disabled, eligibility_error = disabled_status(root)
+    eligibility = query_eligibility(root)
     result = []
     for profile in codex_profiles.discover():
         if not profile.account:
@@ -210,8 +237,7 @@ def catalog(*, activity_records=False, include_activity=True, root=None):
         if coverage and coverage >= (last_use or 0) and activity['usage_pending_reason'] == 'after_use':
             activity['usage_pending_reason'] = 'legacy_task_exit'
         activity['usage_pending'] = activity['usage_pending_reason'] is not None
-        activity['disabled'] = None if eligibility_error else (account['account_id'], account['email'].casefold()) in disabled
-        activity['eligibility_error'] = eligibility_error
+        activity['disabled'], activity['eligibility_error'] = eligibility((account['account_id'], account['email'].casefold()))
         if activity['disabled'] is False and not activity.get('usage_error'):
             from agent_monitor import hub_config
             from agent_monitor.quota import quota_coordination

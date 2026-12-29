@@ -1,4 +1,5 @@
 """Durable account observations and deletion/upsert serialization."""
+import fcntl
 import json
 import logging
 import math
@@ -204,6 +205,37 @@ class AccountMemory:
         self._active_upsert_epochs = defaultdict(int)
         self._deleted_at_epoch = {}
 
+    @contextmanager
+    def _writer(self):
+        # Web owns the in-process observation epochs. An offline or same-host
+        # restore must serialize with the complete read/modify/replace, too.
+        with self._lock:
+            parent = self.path.parent
+            if not parent.exists():
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                file_io.fsync_directory(parent.parent)
+            lock = parent / ("." + self.path.name + ".lock")
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "a+") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                yield
+
+    def restore_identity(self, email, workspace, captured_at, prepare):
+        """Remember an observed identity only. Never manufacture a quota reading."""
+        record = dict(provider="codex", account_label=email, account_id=workspace,
+                      account_plan=None, observed_at=captured_at, **dict.fromkeys(NUMERIC_FIELDS))
+        key = account_key("codex", record)
+        with self._writer():
+            state, payload = self._load()
+            if (self.path.is_symlink() or state == "unreadable_or_unsupported"
+                    or key in payload["accounts"]):
+                raise ValueError("账号目录已变化或不可读，未覆盖记录。")
+            payload["accounts"][key] = record
+            if not valid_account_memory(payload):
+                raise ValueError("无法确认账号身份清单版本。")
+            prepare()
+            self._write(payload)
+
     def read(self):
         with self._lock:
             return self._load()
@@ -254,7 +286,7 @@ class AccountMemory:
         if not candidates:
             return False
 
-        with self._lock:
+        with self._writer():
             state, payload = self._load()
             if state == "unreadable_or_unsupported":
                 return False
@@ -299,7 +331,7 @@ class AccountMemory:
 
     def remove(self, provider, account_id, observed_at, live_rate_limits, *,
                                account_label=UNSPECIFIED_ACCOUNT_LABEL):
-        with self._lock:
+        with self._writer():
             provider_limits = live_rate_limits.get(provider)
             entries = (
                 provider_limits.get("accounts", ())

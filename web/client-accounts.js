@@ -18,7 +18,7 @@ function node(document, tag, text, className) {
 function identityText(account) {
   const identity = account.identity;
   return identity?.account_id ? [...new Set([account.name, identity.email, identity.account_id].filter(Boolean))].join(" · ")
-    : `${account.name || account.id} · 登录身份未核实`;
+    : [account.name || account.id, account.expected_identity, "登录身份未核实"].filter(Boolean).join(" · ");
 }
 export function accountBinding(machine, agent, account) {
   const identity = account.identity;
@@ -261,7 +261,7 @@ export function createAccountController({root, document, window, fetcher, curren
   const reload = root.querySelector("#client-accounts-reload");
   const views = new Map(), drafts = new Map(), challenges = new Map();
   let snapshot = null, reading = null, timer = null, actionBusy = false, readVersion = 0;
-  let draftWarning = "";
+  let draftWarning = "", actionFailure = "";
   const draftKey = `${DRAFT_KEY}:${ownerKey}`;
   const alive = () => current() && !controller.signal.aborted;
   const notify = message => { if (alive()) notice.textContent = message; };
@@ -307,8 +307,21 @@ export function createAccountController({root, document, window, fetcher, curren
     if (reading) return reading;
     const version = ++readVersion;
     reading = (async () => {
-      try { const data = await request("", undefined, {passive}); if (alive() && version === readVersion) { update(data); if (!actionBusy) notify(draftWarning); } }
-      catch (error) { if (error.name !== "AbortError" && version === readVersion) notify(`${error.message}${snapshot ? " 仍显示上次记录；操作前将重新核对。" : ""}`); }
+      try {
+        const data = await request("", undefined, {passive});
+        if (alive() && version === readVersion) {
+          update(data);
+          // A rejected start has no receipt. Background reads must not erase
+          // the only explanation the owner can see.
+          if (!passive) actionFailure = "";
+          if (!actionBusy) notify([actionFailure, draftWarning].filter(Boolean).join(" "));
+        }
+      } catch (error) {
+        if (error.name !== "AbortError" && version === readVersion) {
+          const message = error.message + (snapshot ? " 仍显示上次记录；操作前将重新核对。" : "");
+          notify([actionFailure, message].filter(Boolean).join(" "));
+        }
+      }
       finally { reading = null; if (alive()) { reload.disabled = false; schedule(); } }
     })();
     return reading;
@@ -321,12 +334,16 @@ export function createAccountController({root, document, window, fetcher, curren
   function run(work) {
     if (actionBusy || !alive()) return Promise.resolve();
     actionBusy = true;
+    if (actionFailure) { actionFailure = ""; notify(draftWarning); }
     // Invoke work synchronously, preserving the click's popup gesture.
     let promise;
     try { promise = work(); } catch (error) { promise = Promise.reject(error); }
     refreshControls();
     return Promise.resolve(promise).catch(error => {
-      if (error.name !== "AbortError") notify(error.message);
+      if (error.name !== "AbortError") {
+        actionFailure = error.message;
+        notify(actionFailure);
+      }
     }).finally(() => { actionBusy = false; if (alive()) { refreshControls(); schedule(); } });
   }
   function updateAction(data) {

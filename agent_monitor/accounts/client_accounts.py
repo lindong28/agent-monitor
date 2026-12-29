@@ -91,6 +91,9 @@ class Manager:
             if "launch" in row["unavailable"]:
                 row.pop("launch", None)
             if not row["bound"]:
+                if p.get("restore_source"):
+                    expected = policy.identity(p.get("identity")) or {}
+                    row["expected_identity"] = expected.get("email") or expected.get("account_id") or p.get("restored_email")
                 row["identity"] = None
                 if client.id == "agy" and p["id"] == "native" and not row["conflict"]:
                     row["quota"], notice = agy_terminal.observation(store)

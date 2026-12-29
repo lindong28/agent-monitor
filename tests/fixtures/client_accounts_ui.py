@@ -93,8 +93,12 @@ def main():
         outcomes = {("send", "B"): lost, ("login", "D"): login}
         return NativeFixture(store, calls[store.owner][store.client.id], outcomes)
 
+    from agent_monitor.accounts.account_metadata import snapshot
+    from agent_monitor.accounts.account_restore import Restore, selections
+
     for machine in calls:
-        manager = client_accounts.Manager(args.artifacts / machine, runtime=fake, spacing=0)
+        target = args.artifacts / machine
+        manager = client_accounts.Manager(target / "state/client-accounts", runtime=fake, spacing=0)
         managers[machine] = manager
         profile_ids[machine] = {}
         for aid, client in client_registry.CLIENTS.items():
@@ -119,6 +123,15 @@ def main():
         if not agy_terminal.save(store, agy_terminal.parse(json.dumps(sample), datetime.now(timezone.utc))):
             raise RuntimeError("Missing terminal fixture")
         role.facade = machine == "local"
+        expected = {"account_id": machine + "-previous", "region": "mainland-cn"}
+        previous = dict(name="Lost", id="d"*32, identity=expected, region="mainland-cn",
+                        restricted=False, observed_email=None, disabled=False)
+        data = snapshot([dict(owner=machine, version=1, codex=[],
+                              clients=dict(kimi=[previous], grok=None, agy=None))], datetime.now(timezone.utc))
+        key, = selections(data)
+        action = Restore(data, key, root=target)
+        assert action.owner == machine
+        action.apply(action.preview()[1])
         limits = client_quota.attach({}, manager.root)
         snapshots.append(SimpleNamespace(host=machine, meta={"rate_limits": limits}))
         role.facade = False

@@ -34,6 +34,8 @@ def _finish_timer(result):
         # Registered accounts only, under their separate automatic grants and
         # per-account interval. No action ever follows from loading a page.
         refresh_scheduled(PROJECT_ROOT)
+    from agent_monitor.runtime.account_backup import after_collection
+    after_collection(PROJECT_ROOT)
 
 
 def main():

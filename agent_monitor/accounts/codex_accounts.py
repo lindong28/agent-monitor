@@ -1229,6 +1229,8 @@ class Manager:
         lock = lock_file(directory / ".lock")
         try:
             record = self.read(directory)
+            if record.get("restore_login") and (not login_only or verify_saved):
+                raise ActionError("找回的账号需要重新登录。请先在原账号行完成官方授权。", 409, "needsLogin")
             original_record = copy.deepcopy(record)
             record.pop("last_recovery_refusal", None)
             recovery = None
@@ -2076,6 +2078,7 @@ class Manager:
             raise ActionError("无法读取或保护此账号的登录文件，请核对本机文件权限。", 409, "loginIdentityUnverified") from None
         record["account_id"] = credential.account_id
         record.pop("login_required", None)
+        record.pop("restore_login", None)
         self.save(directory, record)
         return True
 
@@ -2199,8 +2202,8 @@ class Manager:
                 except (OSError, ValueError):
                     raise ActionError("已确认的登录身份、来源或凭据已变化；未继续复验。", 409, "locallyPaused") from None
             check_account_hold()
-            force_login = bool(record["operation"].get("login_only") and
-                account_holds.rejected_credential(self.root.parent, directory / "codex/auth.json"))
+            force_login = bool(record["operation"].get("login_only") and (record.get("restore_login")
+                or account_holds.rejected_credential(self.root.parent, directory / "codex/auth.json")))
             login_digest = codex_quota.credential_digest(directory / "codex/auth.json") if force_login else None
             if not record["operation"].get("login_only") and not (directory / "codex/auth.json").is_file():
                 raise ActionError("本页尚未保存登录态。请单独登录；授权完成后需重新点击发送或刷新。", 409, "needsLogin")
@@ -2380,6 +2383,8 @@ class Manager:
                     self.login_slot.release()
                     login_slot = False
                 rpc.diagnostics["login_completion"] = {"success": True}
+                if record.get("restore_login") and login_digest == codex_quota.credential_digest(directory / "codex/auth.json"):
+                    raise ActionError("未确认新的登录凭据，仍须重新登录。", 409, "loginIdentityUnverified")
                 if not permit_dispatch(lambda: self.identity(rpc, directory, record)):
                     raise ActionError("授权已完成，官方客户端仍未返回此账号的登录态。", 502, "loginIdentityUnverified")
                 if force_login and login_digest == codex_quota.credential_digest(directory / "codex/auth.json"):

@@ -75,6 +75,36 @@ class HubTests(unittest.TestCase):
             hub.collect()
         save.assert_called_once_with()
 
+    def test_manual_quota_request_during_directory_backup(self):
+        self.marker.write_text("node-c")
+        (self.root / "state").mkdir()
+        started, handled = threading.Event(), threading.Event()
+        nonce = "a" * 32
+
+        def slow_backup(root):
+            self.assertEqual(root, self.root)
+            started.set()
+            self.assertTrue(handled.wait(4), "manual quota request starved behind backup")
+
+        def request():
+            if started.is_set() and not handled.is_set():
+                return {"nonce": nonce, "version": "-v2", "blocked_accounts": {}}
+
+        def receipt(path, data):
+            self.assertEqual(data["nonce"], nonce)
+            self.assertEqual(path.name, "quota-refresh-receipt-v2.json")
+            handled.set()
+
+        with mock.patch.object(hub, "ROOT", self.root), mock.patch.object(hub, "quota_due", return_value=False), \
+                mock.patch("agent_monitor.accounting.rollup.run", return_value={}), \
+                mock.patch("agent_monitor.runtime.account_backup.after_collection", side_effect=slow_backup), \
+                mock.patch.object(hub, "_pending_quota_request", side_effect=request), \
+                mock.patch.object(hub, "_write_quota_message", side_effect=receipt), \
+                mock.patch.object(quota_service, "rate_limits", return_value={}) as query:
+            hub.collect()
+        query.assert_called_once()
+        self.assertFalse(query.call_args.kwargs["automatic"])
+
     def test_hub_respects_pausing_aliases_and_retirement(self):
         self.marker.write_text("node-d")
         path = self.root / "machines.json"

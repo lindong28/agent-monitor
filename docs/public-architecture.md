@@ -206,6 +206,12 @@ Backend work should inspect the actual affected consumer: aggregate preparation,
 
 See [usage and operations](public-usage.md), [contributing](../CONTRIBUTING.md) and the module tests before changing these boundaries.
 
+### Account directory backups
+
+The operator CLI reads allowlisted registrations from their owners. A client uses the existing SSH route to the Hub, which reads its own Codex directory and fetches the other members in parallel. No live profile file is copied. The designated host validates every source, encrypts a versioned envelope locally and sends ciphertext to a dedicated private Shanghai COS bucket. Only this optional CLI process loads the cloud and encryption packages. A normal collection can invoke it after data locks have been released. Local progress in `state/account-backup/settings.json` records the destination, pending object, digest and last verified batch. The recovery key stays in a separate, private file.
+
+A pending write is read back before another upload. Rotation depends on a newer readable batch. Offline restore validates the filename and content, previews a single registration and rechecks the target under the normal owner locks. A restored identity is an expectation for the next login. It cannot authorize work. The current owner remains authoritative for surviving accounts, restrictions and subsequent changes. See [account directory recovery](public-usage.md#account-directory-recovery).
+
 ## Implementation constraints and tradeoffs
 
 HTTP binding does not perform reverse DNS. Browser action admission accepts the existing IP and local-hostname cases without reverse DNS; other hostname aliases still use the host's FQDN lookup. Origin, action-header and cross-site checks remain required. A slow resolver can still delay requests using those other aliases.

@@ -263,7 +263,7 @@ def request_quota_refresh(*, timeout=QUOTA_REQUEST_TIMEOUT, blocked_accounts=Non
 
 
 def collect():
-    """One bounded scheduled job. No dependency on the central server or SSH."""
+    """Save local statistics independently of any optional backup transfer."""
     from agent_monitor.accounting import rollup
     from agent_monitor.accounts import settled_resume
     from agent_monitor.accounts.upstream_controls import Controls
@@ -314,6 +314,10 @@ def collect():
     worker.start()
     try:
         result = rollup.run()
+        # The optional transfer can outlast the deadline of a GUI quota
+        # request. Keep serving that independent channel until it returns.
+        from agent_monitor.runtime.account_backup import after_collection
+        after_collection(ROOT)
     finally:
         stopping.set()
         worker.join()

@@ -33,7 +33,7 @@ To change the name on the card, open the account on its managing machine, choose
 | Client | Available actions and prerequisites |
 | --- | --- |
 | Kimi Code 2.11.0 | The managed flow requires the official macOS executable, the system sandbox, a verified device connection and the correct service region. On other hosts you can still review collected data. |
-| Grok 1.0.116 | You can register and disable local names. The client has device login and a plan query, but the owner cannot establish a stable current subject, service and bounded retries. Use the original terminal for work. Check `/usage` inside Grok. The shell command `grok usage` also needs a running daemon. Monitor leaves active account actions unavailable. |
+| Grok 1.0.116 | You can register and disable local names. The client has device login and a plan query, but the owner cannot establish a stable current subject, service and bounded retries. Use the original terminal for work. Check `/usage` inside Grok. The shell command `grok usage` also needs a running daemon. On 1.0.122 a terminal leader alone did not establish a usable daemon in isolated tests. Monitor leaves active account actions unavailable. |
 | Antigravity CLI 1.6.4 | You can register and disable local names. The native client shares OS authentication with other Antigravity surfaces. A separate data directory or embedded server cannot establish account isolation. Monitor leaves the shared login unchanged. |
 
 To show the latest agy quota, open the native account on the machine that runs agy. Choose **复制本次同步额度的命令** and run `agent-monitor client agy native` in the project directory. The [optional session](adr/20261229-c669-agy-terminal-quota.md) uses agy's embedded server and stacks a local reader with the built-in status line. Your native login stays shared. Use `agy` for a normal session without this reader, including when you already have a custom status line. The launcher leaves existing settings in place.
@@ -57,6 +57,53 @@ Keep existing Codex accounts and legacy Claude Code data in place. For a multi-m
 To correct a test model, open the managed account, select **修改测试模型**, clear the value to restore the default and choose **保存测试模型**. This keeps the identity and receipts and invalidates an older preview. Confirm any subsequent test separately.
 
 If a member still awaits a test, use the continuation on its original batch. To leave those members unsent, choose **结束余下操作** and confirm the listed names. That stops continuation of this batch without changing any receipt. A new test requires a new confirmation. Use **查看更早的发测试消息批次** or **查看更早的刷新额度批次** to open previous results one batch at a time.
+
+## Account directory recovery
+
+Use `agent-monitor account-backup` to keep an encrypted list of the accounts you can see from the configured owners. This is optional and starts off. It preserves labels, identifiers, observed email, workspace, region, disabled or restricted status and native registration choices when available. It leaves usage, conversations, balances, receipts, tokens, login directories, queued work and sending permissions out. Anyone who can decrypt the list can see personal details. A recovered registration still needs identity verification.
+
+### Prepare one backup machine
+
+Choose one installation that can reach the Hub by its existing SSH configuration. The Hub must also reach its other members without a prompt. Upgrade all members before taking a snapshot. Only the backup or recovery machine needs the optional dependencies. From that installation's checkout, install them for the current runtime. Repeat after changing Python versions. Keep the package directory private.
+
+```sh
+umask 077
+py="$PWD/.venv/bin/python"
+tag=$("$py" -c 'import sys; print(sys.implementation.cache_tag)')
+uv pip install --python "$py" --target "$HOME/.local/share/agent-monitor/account-backup/$tag" -r requirements-account-backup.txt
+agent-monitor account-backup status
+```
+
+Store a fresh Fernet key as `AGENT_MONITOR_ACCOUNT_BACKUP_KEY` in a private, owner-only file. It is a URL-safe base64 encoding of 32 random bytes with padding. Keep it retrievable independently of every monitored device. If you use an encrypted repository, verify the remote encrypted version and keep its separate unlock material accessible elsewhere. Losing this key can make every retained batch unreadable. Use plain `NAME=value` lines for the key and your own `TENCENTCLOUD_SECRET_ID`, `TENCENTCLOUD_SECRET_KEY` and optional `TENCENTCLOUD_SESSION_TOKEN`. Monitor reads these fields without running the file. Never put their values on the command line.
+
+The following commands create a dedicated private Tencent COS bucket in Shanghai and upload one encrypted batch. Storage, requests and retrieval can incur charges. Check the account, region and your independent key before proceeding. Replace `PRIVATE_FILE` with an absolute path. Do this once on the designated machine.
+
+```sh
+agent-monitor account-backup configure --secrets-file PRIVATE_FILE --create-private-bucket
+agent-monitor account-backup save --key-saved
+agent-monitor account-backup verify
+```
+
+If interrupted, check `status` and use `verify` to inspect the reserved bucket or the original upload. Do not repeat creation or upload on an uncertain result. Check permissions, the reported stage and the latest readable batch. If the original object is confirmed missing, resolve the problem before taking a new snapshot. An incomplete owner set cannot replace the previous batch. If bucket creation was interrupted, run `verify` first. Only after confirming that no bucket was created, use `agent-monitor account-backup resume-setup RESERVED_BUCKET` with the exact name from `status`. It checks the list and the specific bucket before attempting that same name. An uncertain result still requires inspection.
+
+After testing retrieval and decryption independently, opt in with `agent-monitor account-backup enable --rotate`. This allows a daily copy on a normal collection cycle and removal of verified batches at least 30 days old only after a newer successful copy. Keep the last readable batch. Use `enable` without `--rotate` to leave older copies alone. An hourly retry limit applies after a failed attempt. While collection is stopped no new copy is taken. Check the last verified timestamp with `status`. Use `agent-monitor account-backup off` to stop future automatic uploads and rotation without deleting copies. Stop the old writer before transferring responsibility.
+
+### Restore one registration
+
+On a new installation supply the private COS file to find the unique dedicated Shanghai bucket. The original machine's local backup settings are unnecessary. Use a private terminal and an existing private download directory. Keep the exact filename. Offline inspection and restore need only the recovery key. Omit `--secrets-file` for those two commands to enter it at the hidden prompt.
+
+```sh
+agent-monitor account-backup list --secrets-file PRIVATE_FILE
+agent-monitor account-backup download BATCH --directory PRIVATE_DIR --secrets-file PRIVATE_FILE
+agent-monitor account-backup inspect PRIVATE_DIR/BATCH
+agent-monitor account-backup restore PRIVATE_DIR/BATCH --row ROW
+```
+
+Choose the last verified batch for a replacement machine, or a batch from before an accidental deletion. Check the source machine, client, identity, workspace, target and action. For Codex use the machine that owns the account directory. Run the same preview command with the displayed `--confirm` value only for the entry you intend to recover. If existing data needs `--relist` or `--rebuild`, inspect remaining restrictions and unfinished work before including that flag. A changed destination requires a new preview. Restoring one entry does not replace later edits or other deletions.
+
+Open **账号管理** on the target and select its local owner. Verify the registration and sign in again through the official client when supported. Check **刷新额度** for a new reading. A native entry still uses that machine's login. Review restrictions and verify the identity before re-enabling an account. No old send or recovery authorization is imported.
+
+To transfer backup duties, first disable the old writer or revoke its access. If you cannot establish that, use read-only retrieval. After restoring the original machine roles, checking the latest batch and verifying the owner set, run `agent-monitor account-backup attach BATCH --secrets-file PRIVATE_FILE --previous-writer-stopped` on the replacement. This connects the existing series to the new installation without uploading, rotating or enabling scheduled writes. Recheck the recovered accounts before the next manual save. A stale writer stops when its last batch no longer matches the cloud directory.
 
 ## Configuration and retained data
 

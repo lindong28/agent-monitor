@@ -43,6 +43,7 @@ usage() {
   echo "Share this native agy session's quota: agent-monitor client agy native"
   echo "Saved bundle content: agent-monitor bundle-read --help"
   echo "Offline catalog projection: agent-monitor catalog-export --help"
+  echo "Encrypted account directory: agent-monitor account-backup --help"
   echo "Archive maintenance: agent-monitor archive [stats|compact --backup NEW_PERSISTENT_PATH] [--archive PATH] [--rollup-db PATH] [--budget-seconds N] [--json]"
   echo "Service management: agent-monitor service {status|restart local-web|restart hub|restart collector|restart connector|deploy [--new] [--expect SHA]|release {status|resume|abandon}|rebuild-runtime --python /absolute/python}"
   echo "Local dashboard: agent-monitor local {start|stop|restart|status|open}"
@@ -287,6 +288,10 @@ case "${1:-}" in
   client)
     shift
     exec "${PYTHON_MODULE[@]}" agent_monitor.cli.client "$@"
+    ;;
+  account-backup)
+    shift
+    exec "${PYTHON_MODULE[@]}" agent_monitor.cli.account_backup "$@"
     ;;
   archive)
     shift

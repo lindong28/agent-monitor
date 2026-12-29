@@ -94,6 +94,38 @@ const button = (root, text) => buttons(root).find(item => item.textContent === t
 const notice = f => f.root.querySelector('#client-account-notice').textContent;
 const card = (f, id) => f.root.querySelectorAll('article').find(item => item.dataset.id === id);
 
+test('passive reads keep a rejected action visible without ever submitting it again', async () => {
+  for (const agent of ['kimi', 'grok', 'agy']) {
+    let disconnect = true, reading = true;
+    const f = fixture(snapshot(agent), {fetcher: async url => {
+      if (disconnect && url.endsWith('/start'))
+        return {ok:false, status:409, json:async()=>({error:'浏览器所在设备的连接已断开。'})};
+      if (!reading && url.endsWith('/receipts')) throw Error('读回失败');
+    }});
+    await f.ui.load();
+    await f.ui.start(agent, 'quota', ['A']);
+    assert.match(notice(f), /已断开/);
+    await f.ui.load(true);
+    assert.match(notice(f), /已断开/);
+    reading = false;
+    await f.ui.load(true);
+    assert.match(notice(f), /已断开/);
+    assert.match(notice(f), /读回失败/);
+    reading = true;
+    await f.ui.load(true);
+    assert.match(notice(f), /已断开/);
+    assert.doesNotMatch(notice(f), /读回失败/);
+    assert.equal(f.calls.filter(c => c.body?.confirmation).length, 1);
+    if (agent === 'kimi') await f.ui.load();
+    else {
+      disconnect = false;
+      await f.ui.start(agent, 'quota', ['B']);
+    }
+    assert.doesNotMatch(notice(f), /已断开/);
+    f.dispose();
+  }
+});
+
 test('Kimi recheck is scoped to the selected manual quota refresh', async () => {
   const f = fixture(snapshot('kimi'));
   await f.ui.load();

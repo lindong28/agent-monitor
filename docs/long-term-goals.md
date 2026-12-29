@@ -6,6 +6,10 @@ Someone choosing a client and account in Monitor should be able to launch that s
 
 ## Account recovery
 
+### Recover only the intended registrations
+
+Use [account directory recovery](public-usage.md#account-directory-recovery) to get back a selected account on a replacement machine or after an accidental deletion. Judge recovery by the registration on the target, a fresh official login and a new quota reading where supported. Verify the latest retained batch and a previous batch from an independent installation. Keep later changes and intentional deletions. See the [recovery decision](adr/20261229-b987-account-directory-recovery.md). Never recover a pending send from a directory copy.
+
 ### Resume the right work after an interrupted send
 
 A person returning to Accounts after following a recovery instruction should be able to tell whether a message went out, which restriction changed, which members remain unsent and what can safely happen next. An operator joining after a second failure should be able to check the same result at the owning installation. Verify this using [the original account actions](public-usage.md) and [the incident baseline for the failed attempt](operations/services.md#paused-codex-quota-queries).

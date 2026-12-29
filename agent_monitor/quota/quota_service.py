@@ -462,8 +462,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     native_codex = result.get('codex')
     if native_codex and native_codex.get('account_id'):
         from agent_monitor.quota import quota_settings
-        disabled_accounts, eligibility_error = quota_settings.disabled_status(root)
-        disabled = None if eligibility_error else (native_codex['account_id'], str(native_codex.get('account_label', '')).casefold()) in disabled_accounts
+        identity = native_codex['account_id'], str(native_codex.get('account_label', '')).casefold()
+        disabled, eligibility_error = quota_settings.query_eligibility(root)(identity)
         native_codex['quota_update'] = {
             'profile': None, 'native': True, 'last_used_at': None, 'usage_pending': None,
             'usage_error': None, 'fixed': False, 'follow_used': False, 'follow_running': False,

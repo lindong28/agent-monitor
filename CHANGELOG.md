@@ -6,6 +6,8 @@
 - When native Codex checks depend on local use, the pause notice and recovery card explain what can trigger a check. Letting a peer reading expire does not create new use.
 - A single manual refresh for a managed Kimi account can now include one optional identity recheck if its authentication directories change. The option starts off and applies to one confirmation. A change during a running terminal session can still affect the next request.
 - Antigravity CLI statistics can settle an incomplete step when a compatible final record arrives. A damaged line in a Kimi or Antigravity transcript no longer hides neighboring valid lines.
+- Added optional encrypted account directory backups and single-entry recovery. Account actions remain unavailable until the required identity checks pass.
+- A rejected account request stays visible across background updates so you can check the reason before trying again.
 
 ## 2026-12-27
 

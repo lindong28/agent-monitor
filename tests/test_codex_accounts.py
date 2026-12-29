@@ -740,6 +740,40 @@ class AccountActionsTests(unittest.TestCase):
         self.assertTrue(self.wait(account["id"])["login_required"])
         self.assertEqual(self.spawned, [], "known invalid credentials must be rejected locally")
 
+    def test_restored_profile_must_sign_in_before_any_work_or_refresh(self):
+        for mode in ("absent", "replaced", "unchanged"):
+            account = self.account(account_id="office-" + mode, signed_in=mode != "absent")
+            directory = self.manager.directory(account["id"])
+            record = self.manager.read(directory)
+            if mode == "replaced":
+                auth = directory / "codex/auth.json"
+                data = json.loads(auth.read_text())
+                data["tokens"]["access_token"] = "synthetic-older-login"
+                auth.write_text(json.dumps(data))
+            record.update(login_required=True, restore_login=True)
+            self.manager.save(directory, record)
+            previous = len(self.spawned)
+            for flags in ({}, {"refresh_only": True}):
+                with self.assertRaises(ca.ActionError):
+                    self.manager.start(account["id"], **flags)
+                self.assertEqual(len(self.spawned), previous)
+            self.manager.start(account["id"], login_only=True)
+            result = self.wait(account["id"])
+            methods = [call.get("method") for call in self.calls(result)]
+            self.assertEqual(methods.count("account/login/start"), 1)
+            self.assertNotIn("turn/start", methods)
+            self.assertNotIn("account/rateLimits/read", methods)
+            if mode == "unchanged":
+                self.assertEqual(result["operation"]["stage"], "failed")
+                self.assertTrue(result["login_required"])
+                self.assertTrue(self.manager.read(directory)["restore_login"])
+                continue
+            self.assertEqual(result["operation"]["stage"], "succeeded", mode)
+            self.assertFalse(result["login_required"])
+            self.assertFalse(self.manager.read(directory).get("restore_login"))
+            self.manager.start(account["id"], refresh_only=True)
+            self.assertEqual(self.wait(account["id"])["operation"]["stage"], "succeeded")
+
     def test_relogin_clears_requirement_without_sending_or_querying(self):
         self.scenario = "expired_login"
         account = self.account()

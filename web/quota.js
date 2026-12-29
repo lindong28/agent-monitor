@@ -749,7 +749,8 @@
         label.appendChild(checkbox);
         const running = Number(row.running_tasks || 0);
         const activity = running ? `${running} 个任务运行中` : "未检测到运行任务";
-        const following = row.disabled === null ? " · 停用状态未核实，跳过" : row.disabled ? " · 已停用，跳过"
+        const following = row.eligibility_error ? " · " + row.eligibility_error
+          : row.disabled === null ? " · 停用状态未核实，跳过" : row.disabled ? " · 已停用，跳过"
           : currentPeerCoverage(row) ? " · 同账号在其他机器取得的读数可用至 " + coverageExpiry(row)
           : value.follow_running && running ? " · 自动跟随中"
           : row.usage_pending ? " · " + (pendingReason(row.usage_pending_reason) || "使用后的读数待更新") : "";
@@ -3827,7 +3828,7 @@
         if (update.usage_error) facts.push(update.usage_error);
         const diagnostic = update.reason && update.query_state !== "skipped";
         if (update.reason && !diagnostic && !update.eligible) facts.push("已记录的采集情况：" + update.reason);
-        if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号停用状态后等候正常采集");
+        if (update.disabled === null || update.eligibility_error) facts.push("请在原机器核对账号状态后等候正常采集");
         else if (update.disabled) facts.push("重新启用后才会恢复此账号查询");
         else if (update.query_state === "paused") {
           const reason = pendingReason(update.update_reason);

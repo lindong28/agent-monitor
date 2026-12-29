@@ -1,0 +1,4 @@
+# Optional. Install into the backup CLI's per-user Python directory.
+cryptography==51.0.1
+cos-python-sdk-v5==1.8.3
+crcmod==1.7

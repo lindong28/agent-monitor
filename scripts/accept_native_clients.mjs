@@ -216,6 +216,24 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.deepEqual(after.batches[owner].kimi.items[0].operation,batch.items[0].operation);
     console.log('Verified '+owner+' post-send quota interruption, independent refresh and continuation of C only.');
   }
+  async function verifyRestored(owner) {
+    const initial = await stats();
+    const profile = Object.values(initial.kimi[owner]).find(p => p.name === 'Lost');
+    assert(profile && !profile.bound && !profile.automatic && !Object.keys(profile.last).length);
+    const card = '#client-accounts-kimi article[data-id="'+profile.id+'"]';
+    const login = card+' [data-client-action="login"]';
+    await click(card+' > details > summary',visible(login));
+    const visibleText = await read('document.querySelector('+JSON.stringify(card)+').innerText');
+    assert(visibleText.includes(owner+'-previous') && visibleText.includes('登录身份未核实'), visibleText);
+    assert(!await read(exists(login+':disabled')));
+    for (const action of ['quota','send']) {
+      assert(!await read(exists(card+' [data-client-action="'+action+'"]:not(:disabled)')));
+    }
+    assert(!visibleText.includes('agent-monitor client kimi'));
+    await click(card+' > details > summary','!'+visible(login));
+    assert.deepEqual((await stats()).calls, initial.calls);
+    console.log('Verified '+owner+' single-row recovery shows the expected identity and requires login.');
+  }
   async function enroll(owner) {
     const parent = '#client-accounts-kimi';
     const form = parent+' .client-account-add';
@@ -334,11 +352,13 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await bt('open',url+'/accounts');
     await until('both account owners',()=>read(title('hub')+' && '+visible(selector)));
     await probe();
+    await verifyRestored('hub');
     await verifyTerminal('hub');
     for (const agent of ['grok','kimi','agy']) await verify(agent,'hub');
     const hubState = await stats();
     assert.equal(hubState.forwarded['POST /api/client-accounts/start'],6);
     await selectOwner('local');
+    await verifyRestored('local');
     await verifyTerminal('local',true);
     await verify('kimi','local');
     const localState = await stats();
