@@ -272,7 +272,20 @@ def recent_success(state, account):
             == quota_refresh.account_fingerprint("codex", account))
 
 
-def scheduled(root, account, profile, auth, records, batch, *, native=False, expected_pause_id=None, admitted_probe=None):
+def check_native_schedule(context):
+    """Only a pending request depends on the mode that selected this cycle."""
+    if not context["native"]:
+        return
+    try:
+        config = hub_config.configuration(context["hub_config_path"])
+    except (OSError, ValueError) as exc:
+        raise quota_refresh.LocalUnavailable("无法核实本机自动查询设置，本轮没有发出复查请求。") from exc
+    if quota_applicability.timestamp(config.get("native_codex_quota_after_use_since")) != context["native_since"]:
+        raise quota_refresh.LocalUnavailable("本机自动查询设置已变化，等待下一轮按新设置判断。")
+
+
+def scheduled(root, account, profile, auth, records, batch, *, native=False, native_since=None,
+              expected_pause_id=None, admitted_probe=None):
     """Called only by a due, enrolled local collector after its exclusions check."""
     from agent_monitor.quota import quota_service
     controls = Controls(root / "state/upstream_controls")
@@ -315,12 +328,17 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, exp
     failure = pause["failure"]
     context = {"root": str(root.absolute()), "profile": profile, "native": native, "records": records,
                "source_digest": failure["source_digest"], "installation": failure["quota_installation_sha256"]}
+    if native:
+        # The reader is a subprocess. Use the same selected override as the
+        # collector even if an operator adds another file during this cycle.
+        context.update(hub_config_path=str(hub_config.CONFIG_PATH.absolute()),
+                       native_since=quota_applicability.timestamp(native_since))
     if transport_failure(failure):
         context.update(policy="transport", transport_credential_sha256=failure["transport_credential_sha256"],
                        transport_client_version=failure["transport_client_version"])
     try:
         with dispatch(root, account, auth, context):
-            pass
+            check_native_schedule(context)
     except codex_quota.ReadingError as exc:
         raise quota_refresh.LocalUnavailable("配额复查无法核实原账号或凭据来源，保留暂停。",
                                             failure=exc.failure) from None

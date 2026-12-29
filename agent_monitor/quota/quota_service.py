@@ -331,7 +331,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     recovery_attempt = {}
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
                         accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True,
-                        expected_pause_id=covered_pause_id, admitted_probe=recovery_attempt)
+                        native_since=since, expected_pause_id=covered_pause_id, admitted_probe=recovery_attempt)
                     if recovered is not None:
                         if covered_pause_id:
                             native_policy.clear()

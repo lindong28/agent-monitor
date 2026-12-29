@@ -1091,6 +1091,107 @@ class TransportRecheckTests(ScheduledReaderFixture):
                 self.assertEqual(result["quota_update"]["update_reason"], "peer_covered")
             self.assert_still_paused(state)
 
+    def test_schedule_changes_before_claim(self):
+        self.check_schedule_change("prepare", peer=True)
+
+    def test_schedule_changes_before_wire_request(self):
+        self.check_schedule_change("claimed")
+
+    def test_unknown_schedule_before_wire_request(self):
+        self.check_schedule_change("claimed", peer=True, change="invalid")
+
+    def test_schedule_changes_after_successful_read(self):
+        self.check_schedule_change("read", peer=True)
+
+    def test_same_usage_threshold_allows_current_use(self):
+        self.check_schedule_change("claimed", change="equivalent")
+
+    def test_new_usage_threshold_requires_a_new_decision(self):
+        self.check_schedule_change("claimed", change="later")
+
+    def test_usage_mode_returns_to_fixed_during_preparation(self):
+        self.check_schedule_change("prepare", change="fixed")
+
+    def check_schedule_change(self, phase, *, peer=False, change="standby"):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        cache = self.root / "state/quota_snapshot.json"
+        previous = json.loads(cache.read_text())
+        prior = previous["codex"]["refresh_attempted_at"]
+        config = hub_config.configuration()
+        setting = "native_codex_quota_after_use_since"
+        config.pop(setting, None)
+        if peer:
+            self.offer_peer_balance()
+        if change in ("equivalent", "later", "fixed"):
+            config[setting] = "2020-01-01T00:00:00Z"
+            used = datetime.fromtimestamp(time.time() - 5, timezone.utc).isoformat()
+            previous["codex"]["quota_update"].update(follow_used=True, last_used_at=used)
+            cache.write_text(json.dumps(previous))
+        path = self.root / "schedule.json"
+        selected = json.dumps(config)
+        path.write_text(selected)
+
+        def update():
+            if change == "invalid":
+                path.write_text("{")
+                return
+            if change == "fixed":
+                del config[setting]
+            elif change == "equivalent":
+                config[setting] = "2020-01-01T08:00:00+08:00"
+            else:
+                config[setting] = datetime.now(timezone.utc).isoformat()
+            path.write_text(json.dumps(config))
+
+        original = quota_refresh.load_rate_limits
+
+        def read(*args, **kwargs):
+            if not kwargs.get("temporary_503"):
+                return original(*args, **kwargs)
+            try:
+                value = original(*args, **kwargs)
+            finally:
+                if change == "invalid":
+                    # Isolate a transient failure at dispatch. The later
+                    # managed-account scan reads this file independently.
+                    self.assertEqual(path.read_text(), "{")
+                    path.write_text(selected)
+            if phase == "read":
+                update()
+            return value
+
+        with mock.patch.object(hub_config, "CONFIG_PATH", path), mock.patch.object(quota_refresh, "load_rate_limits", read):
+            if phase != "read":
+                step = self.batch.environment if phase == "prepare" else quota_refresh.module_command
+                previous_step = step.side_effect
+
+                def switch(*args, **kwargs):
+                    step.side_effect = previous_step
+                    update()
+                    return previous_step(*args, **kwargs)
+                step.side_effect = switch
+            result = self.tick()
+        if change != "invalid":
+            self.assertNotEqual(path.read_text(), selected)
+        current = self.controls.read("codex")
+        if phase == "read" or change == "equivalent":
+            self.assertEqual(self.count(), 2)
+            self.assertEqual(result["query_state"], "succeeded")
+            self.assertNotIn("pause", current)
+            self.assertTrue(current["last_pause"]["probe_attempt"])
+            self.assertTrue(current["last_recovery"]["ok"])
+            return
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(current["pause"]["id"], state["pause"]["id"])
+        self.assertEqual(bool(current["pause"].get("probe_attempt")), phase == "claimed")
+        self.assertEqual(result["query_state"], "paused")
+        if phase == "prepare":
+            self.assertEqual(result["refresh_attempted_at"], prior)
+        else:
+            self.assertFalse(current["last_recovery"]["ok"])
+
     def test_covered_standby_use_does_not_wake_a_paused_reader(self):
         state = self.eligible_transport_pause()
         self.due(state)

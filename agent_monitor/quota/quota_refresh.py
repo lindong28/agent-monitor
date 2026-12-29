@@ -181,6 +181,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     # The provider lock now pins the pause. Keep the same grant
                     # and enrollment locks used at dispatch through the claim.
                     claim.enter_context(quota_unavailable.dispatch(root, account, auth_path, temporary_503))
+                    quota_unavailable.check_native_schedule(temporary_503)
 
                 options["before_probe"] = check_event
             elif provider == "codex" and automatic_batch and not probe_pause_id:
@@ -1105,6 +1106,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                                                     auth_path, context):
                         if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
                             raise LocalUnavailable("原配额凭据已变化，未发出复查请求。")
+                        quota_unavailable.check_native_schedule(context)
                         send({"id": sequence, "method": method, "params": params})
                 elif replacement:
                     from agent_monitor.quota import quota_settings
