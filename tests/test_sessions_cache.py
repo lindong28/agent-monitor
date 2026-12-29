@@ -209,6 +209,42 @@ class SessionsCacheTests(unittest.TestCase):
             changed = {**query, **extra}
             self.assert_uncached_equal(changed, self.view.list(changed))
 
+    def test_dated_agent_filters_read_only_selected_payloads_and_keep_window_options(self):
+        def event(agent, name, at, **kw):
+            return replace(self.base, agent_id=agent, session_id=name, project=name, timestamp=at,
+                           message_id=name, **kw)
+
+        def meta(sid):
+            return dict(codex_metadata(sid, "cli"), agent_id="grok", project="stale-" + sid,
+                        created_at=(NOW - timedelta(hours=2)).isoformat())
+
+        before_day = NOW - timedelta(hours=16)
+        start = NOW - timedelta(hours=15)
+        later = NOW + timedelta(minutes=1)
+        rows = [event("grok", "yesterday", before_day), event("kimi", "target", NOW),
+                event("grok", "at-start", start), event("agy", "at-end", NOW),
+                event("grok", "future", later), event("grok", "too-old", NOW - timedelta(days=4))]
+        self.currents = [self.publish("owner", LoadedEntries(rows,
+            session_metadata=[meta(k) for k in ("yesterday", "future", "missing", "too-old")])),
+            self.publish("peer", LoadedEntries([event("kimi", "remote", NOW)]))]
+        query = dict(self.query, range=["1d"], machine=["owner"], agent=["kimi"])
+        with mock.patch.object(statistics_snapshot, "_usage_entry", wraps=statistics_snapshot._usage_entry) as decode:
+            actual = self.view.list(query)
+            self.assertEqual(decode.call_count, 1)
+        self.assert_uncached_equal(query, actual)
+        self.assertEqual([row["project"] for row in actual["sessions"]], ["target"])
+        self.assertEqual(set(actual["filters"]["project"]),
+                         {"at-start", "at-end", "target", "remote", "stale-missing", "stale-too-old"})
+        Clock.value = later
+        updated = self.view.list(query)
+        self.assertIn("future", updated["filters"]["project"])
+        self.assert_uncached_equal(query, updated)
+        for options in ({"range": ["30d"]}, {"agent": ["grok", "agy"]}, {"machine": ["peer"]},
+                        {"agent": ["other"]}, {"agent": ["grok"], "project": ["at-start"]},
+                        {"range": ["custom"], "start": ["2026-10-19"], "end": ["2026-10-19"]}):
+            other = {**query, **options}
+            self.assert_uncached_equal(other, self.view.list(other))
+
     def test_new_generation_decodes_only_changed_conversation(self):
         self.view.list(self.query)
         self.currents[0] = self.publish("one", LoadedEntries([*self.entries,

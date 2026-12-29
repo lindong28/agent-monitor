@@ -362,6 +362,47 @@ def _admitted_meta(conn):
     return meta
 
 
+class SessionDimensions:
+    """Information needed from other agents on an admitted snapshot."""
+    def __init__(self):
+        self.choices = set()
+        self.observed = set()
+        self.future = False
+
+
+def _dated_session_rows(conn, selection, parameters, agents, window, dimensions):
+    """Stream selected conversations and project only selector fields for the rest.
+
+    All candidate rows suppress metadata-only fallback, even outside the exact
+    range. Only events in the exact range contribute choices. A future event
+    can change those choices on a moving window without a new generation.
+    """
+    match = ("json_extract(payload, '$.agent_id') IN (" + ",".join("?" for _ in agents) + ")"
+             if agents else "0")
+    sql = ("SELECT position, CASE WHEN " + match + " THEN payload END, "
+           "CASE WHEN " + match + " THEN json_extract(payload,'$.agent_id','$.session_id') "
+           "ELSE json_extract(payload,'$.agent_id','$.session_id','$.project','$.model') END, "
+           "json_extract(payload,'$.timestamp') FROM statistics_usage" + selection + " ORDER BY position")
+    decoded = {}
+    for position, payload, projected, stamp in conn.execute(sql, [*agents, *agents, *parameters]):
+        if payload is not None:
+            yield position, payload, projected
+            continue
+        # The same choice can occur on thousands of steps. Decode it only once.
+        choice = decoded.get(projected)
+        if choice is None:
+            choice = tuple(json.loads(projected))
+            if not all(isinstance(field, str) for field in choice):
+                raise ValueError("invalid usage identity")
+            decoded[projected] = choice
+            dimensions.observed.add(choice[:2])
+        at = _parse_timestamp(stamp)
+        if window[0] <= at <= window[1]:
+            dimensions.choices.add(choice)
+        elif at > window[1]:
+            dimensions.future = True
+
+
 def _other_session_dimensions(conn, agents, copies):
     """Only the selectors need entries outside a full-history agent selection."""
     conditions = []
@@ -408,7 +449,10 @@ def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None
             clauses.append("substr(json_extract(payload, '$.timestamp'), 1, 10) BETWEEN ? AND ?")
             parameters.extend(((start.astimezone(timezone.utc) - timedelta(days=1)).date().isoformat(),
                                (end.astimezone(timezone.utc) + timedelta(days=1)).date().isoformat()))
+        projected = other_dimensions is not None and time_range is not None
         for key, field in (("agent", "agent_id"), ("project", "project"), ("model", "model")):
+            if projected and key == "agent":
+                continue
             values = (query or {}).get(key, [])
             if values:
                 clauses.append(f"json_extract(payload, '$.{field}') IN ({','.join('?' for _ in values)})")
@@ -431,16 +475,22 @@ def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None
         # The outer primary-key lookup retains the original position order.
         selection = (" WHERE position IN (SELECT position FROM statistics_usage" + where + ")") if clauses else ""
         copies = table_exists(conn, "session_usage_copies")
-        if other_dimensions is not None:
-            if time_range is not None or session_id is not None or set(query) != {"agent"}:
-                raise ValueError("session dimensions require an all-history agent selection")
-            other_dimensions.extend(_other_session_dimensions(conn, query["agent"], copies))
+        if other_dimensions is not None and (session_id is not None or set(query) != {"agent"}
+                                             or not identities or account_totals):
+            raise ValueError("session dimensions require an agent selection")
+        if other_dimensions is not None and not projected:
+            other_dimensions.choices.update(_other_session_dimensions(conn, query["agent"], copies))
+            other_dimensions.observed.update((a, s) for a, s, _, _ in other_dimensions.choices)
             if not query["agent"]:
                 # An unselected machine contributes choices but no conversations.
                 yield meta, sessions, iter(())
                 return
         if copies:
             selection += (" AND " if selection else " WHERE ") + "position NOT IN (SELECT position FROM session_usage_copies)"
+        if projected:
+            yield meta, sessions, _dated_session_rows(conn, selection, parameters, query["agent"],
+                                                       time_range, other_dimensions)
+            return
         columns = ("position, payload, json_extract(payload, '$.agent_id', '$.session_id')"
                    if identities else "payload")
         if account_totals:

@@ -71,6 +71,19 @@ class PassiveFactsTests(unittest.TestCase):
 
 
 class HubReadTests(unittest.TestCase):
+    def test_only_the_sessions_selector_gets_the_long_read_window(self):
+        for path, filters, read_timeout in (
+            ('/api/sessions', '1', 90), ('/api/sessions', '0', 20), ('/api/sessions', None, 20),
+            ('/api/session/sample', '1', 20), ('/api/overview', '1', 20),
+        ):
+            with self.subTest(path=path, filters=filters):
+                session = mock.Mock(get=mock.Mock(return_value=mock.Mock(status_code=200, json=lambda: {})))
+                query = {'with_filters': [filters]} if filters is not None else {}
+                hub_reads.read(path, query, target='http://hub.test',
+                               session_factory=lambda: contextlib.nullcontext(session))
+                session.get.assert_called_once()
+                self.assertEqual(session.get.call_args.kwargs['timeout'], (3, read_timeout))
+
     def test_only_plain_session_lists_accept_an_array_from_the_hub(self):
         def read(path, query, value):
             response = mock.Mock(status_code=200, json=lambda: value)

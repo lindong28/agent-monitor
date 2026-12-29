@@ -46,10 +46,12 @@ def read(path, query, *, target=None, session_factory=None):
         path = '/api/session/' + quote(unquote(path[len('/api/session/'):]), safe='')
     # This is the project's existing system-proxy path, not a new personal proxy.
     url = target + path + '?' + urlencode(params, doseq=True)
+    # Selector choices span every admitted source even when only one client is visible.
+    with_choices = path == '/api/sessions' and (params.get('with_filters') or [''])[0] == '1'
     with (session_factory or network_policy.session)() as session:
         for attempt in (1, 2):
             response = session.get(url, headers={'X-Agent-Monitor-Read-Hop': '1'},
-                                   timeout=(3, 20), allow_redirects=False)
+                                   timeout=(3, 90 if with_choices else 20), allow_redirects=False)
             # The bridge strips this header from upstream responses. Its own
             # connection timeout occurs before it forwards the statistics GET.
             if response.status_code != 502 or response.headers.get('X-Agent-Monitor-Error') != 'proxy_connect_timeout':
@@ -60,7 +62,7 @@ def read(path, query, *, target=None, session_factory=None):
         if response.status_code != 200:
             raise ValueError(f'Hub 读取返回 HTTP {response.status_code}；未改用本机统计。')
         result = response.json()
-    if (path == '/api/sessions' and (params.get('with_filters') or [''])[0] != '1'
+    if (path == '/api/sessions' and not with_choices
             and isinstance(result, list) and all(isinstance(row, dict) for row in result)):
         return result
     if not isinstance(result, dict):

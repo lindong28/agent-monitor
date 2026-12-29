@@ -61,12 +61,12 @@ class ConversationCache:
         reader_query = None if (query.get("with_filters") or [""])[0] == "1" else {
             k: v for k, v in query.items() if k != "project"}
         other_dimensions = None
-        if reader_query is None and window is None and query.get("agent"):
+        if reader_query is None and query.get("agent"):
             # Agent boundaries cannot split a conversation. Other agents and
             # machines still supply every option in the original time scope.
             include = (query.get("machine") or [""])[0] in ("", current.host)
             reader_query = {"agent": query["agent"] if include else []}
-            other_dimensions = []
+            other_dimensions = statistics_snapshot.SessionDimensions()
         with self.snapshots.admitted_usage_rows(current, time_range=window,
                 query=reader_query, identities=True, other_dimensions=other_dimensions) as (meta, sessions, rows):
             if meta is None:
@@ -114,10 +114,14 @@ class ConversationCache:
                 for name, values in filters.items():
                     options.setdefault(name, set()).update(values)
             missing = {key for key in index.metadata if index.root(key) == key and key not in buckets}
-            if other_dimensions:
-                missing.difference_update(index.root((a, s)) for a, s, _, _ in other_dimensions)
-            if missing or other_dimensions:
-                metadata_rows, filters, _ = collect([], index, projects, missing, other_dimensions)
+            choices = None
+            if other_dimensions is not None:
+                missing.difference_update(index.root(key) for key in other_dimensions.observed)
+                choices = other_dimensions.choices
+                if moving and other_dimensions.future:
+                    reusable = False
+            if missing or choices:
+                metadata_rows, filters, _ = collect([], index, projects, missing, choices)
                 source_rows.extend((float("inf"), row) for row in metadata_rows)
                 for name, values in filters.items():
                     options.setdefault(name, set()).update(values)
