@@ -123,7 +123,25 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.deepEqual(final.items.slice(0,2).map(i=>i.operation.id),interrupted.items.slice(0,2).map(i=>i.operation.id));
     assert.equal(final.items[2].operation.continues,interrupted.items[2].operation.id);
     assert.deepEqual(after.calls[owner][agent].filter(([action])=>action==='send').map(([,name])=>name),['A','B','C']);
-    console.log('Verified '+owner+'/'+agent+': persisted A completed, B unknown, C resumed once, same original batch.');
+    await bt('reload');
+    const receipt = section+' .client-account-receipts details[id^="client-batch-"]';
+    await until('reopen original receipts',()=>read(title(owner)+' && '+exists(receipt)));
+    if (!(await read(exists(receipt+'[open]')))) await click(receipt+' > summary',exists(receipt+'[open]'));
+    const text = await read('document.querySelector('+JSON.stringify(receipt)+').innerText');
+    assert(text.includes('客户端暂停已于') && text.includes('解除') && text.includes('账号暂停仍生效'),text.slice(0,480));
+    const observed = await read('(' + async function(owner, agent) {
+      const base = owner === 'local' ? '/api/local-client-accounts' : '/api/client-accounts';
+      const r = await fetch(base + '/observed', {headers: {'X-Agent-Monitor':'action'}});
+      if (!r.ok) return {status:r.status};
+      const data = await r.json();
+      const batch = data.providers.find(p=>p.id===agent).batches.send;
+      return {owner:data.management_machine, id:batch.id, states:batch.items.map(i=>i.operation.status),
+        events:Object.values(batch.restriction_receipts).map(e=>e.state).sort()};
+    }.toString() + ')(' + JSON.stringify(owner) + ',' + JSON.stringify(agent) + ')');
+    assert.deepEqual(observed,{owner,id:final.id,states:['completed','unknown','completed'],events:['active','released']});
+    assert.deepEqual((await stats()).calls[owner][agent],after.calls[owner][agent]);
+    await probe();
+    console.log('Verified '+owner+'/'+agent+': persisted A completed, B unknown, C resumed once, same original batch. Released and active holds still visible.');
   }
   async function enroll(owner) {
     const parent = '#client-accounts-kimi';

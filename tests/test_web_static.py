@@ -659,6 +659,19 @@ assert.match(classified,/1 条<\/strong> · 同一请求/);
 assert.match(classified,/2 个来源的项目归属/);
 assert.match(classified,/agent-monitor rollup blockers/);
 assert.doesNotMatch(classified,/rollup --check|尚未提供原因分类/);
+const native=render({...base,statistics:{...base.statistics,source_error_count:6,
+  source_error_counts:{grok_usage:1,agy_usage:2,kimi_steps:2,kimi_cache:1}}});
+assert.match(native,/Grok 会话缺少原生用量/);
+assert.match(native,/agy 的记录未覆盖全部用量。已报告的计数仍保留/);
+assert.match(native,/Kimi Code 缺少可核实的逐步用量/);
+assert.match(native,/Kimi Code 未报告缓存读取明细/);
+assert.match(native,/6 条源诊断 · 来源变化后自动复查/);
+assert.doesNotMatch(native,/rollup --check|其他用量来源异常/);
+const identity=render({...base,statistics:{...base.statistics,source_error_count:2,
+  source_error_counts:{kimi_binding:1,agy_profile:1}}});
+assert.match(identity,/2 条源诊断 · 原机核对/);
+assert.match(identity,/原账号行刷新额度/);
+assert.match(identity,/agy 的配置无法核对/);
 const blockedOnly=render({...base,statistics:{...base.statistics,scan_complete:true,
   source_error_count:0,source_error_counts:{},blocked_source_count:2}});
 assert.match(blockedOnly,/项目归属待确认/);

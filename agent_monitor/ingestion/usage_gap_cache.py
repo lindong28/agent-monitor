@@ -21,11 +21,14 @@ _NATIVE_READER_SPLIT = "cc036ef56f50b293ca6bf47ca6f0f77c3fd3b96f7085b592fbfa385a
 # This reader only routes native session metadata through the archive's
 # profile checks. It leaves Codex and Claude source parsing unchanged.
 _NATIVE_LABELS = "afa25f04ec582c68e5259639c43a1c568078ffbc648cb163d35e41e8e9821581"
+# Read-only native previews now compare steps before merging profile labels.
+# This exact change leaves the two established raw readers unaffected.
+_NATIVE_CONTINUITY = "c5ab5ebc29838ceea2be6314d21b7a8128d2cb032ac62e5ee8bc423433e22c44"
 
 
 def compatible_fingerprint(fingerprint):
     if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT,
-                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT, _NATIVE_LABELS):
+                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT, _NATIVE_LABELS, _NATIVE_CONTINUITY):
         return _PREVIOUS_FINGERPRINT
     return fingerprint
 

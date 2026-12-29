@@ -12,13 +12,21 @@ import unittest
 from unittest.mock import patch
 
 from agent_monitor import client_registry
-from agent_monitor.accounts import client_accounts as accounts, client_policy
+from agent_monitor.accounts import client_accounts as accounts, client_policy, kimi_binding
 from agent_monitor.accounts.client_store import Store
 from agent_monitor.accounts.codex_accounts import ActionError
 from agent_monitor.cli.client import launch
 from agent_monitor.contracts.session import validate
 from agent_monitor.network import client_network
 from agent_monitor.snapshots import client_quota
+
+
+def kimi_context(home):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").touch()
+    for name in ("oauth", "credentials"):
+        (home / name).mkdir(exist_ok=True)
+    return kimi_binding.context(home)
 
 
 def synthetic_quota(amount=23):
@@ -85,7 +93,11 @@ class Fake:
         if result:
             return result
         if action == "login":
-            return {"status": "completed", "identity": {"account_id": p["id"], "region": p["region"]}}
+            result = {"status": "completed", "identity": {"account_id": p["id"], "region": p["region"]}}
+            if self.store.client.id == "kimi":
+                result["identity"]["service"] = "kimi-code"
+                result["verified_context"] = kimi_context(self.home(p))
+            return result
         return synthetic_quota() if action == "quota" else {"status": "completed", "attempts": 1,
             "request_id": "confirmed", "raw": "secret-must-not-persist"}
 
@@ -101,7 +113,8 @@ class ManagedAccounts(unittest.TestCase):
         self.manager = accounts.Manager(self.root, runtime=self.factory, spacing=0)
         self.addCleanup(self.manager.close)
         self.conn = Connection()
-        for ctx in (patch.object(client_network.hub, "browser_route", return_value=self.conn),
+        for ctx in (patch.object(client_quota.hub_config, "local_machine", return_value=self.owner),
+                    patch.object(client_network.hub, "browser_route", return_value=self.conn),
                     patch.object(accounts.account_egress, "preview", return_value={"targets": []})):
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -144,6 +157,161 @@ class ManagedAccounts(unittest.TestCase):
             self.assertNotIn("send", row["last"])
             result.append(pid)
         return result
+
+    def test_kimi_service_failures_keep_scope_without_dispatching_a_send(self):
+        from agent_monitor.accounts import client_process, client_runtime, kimi_client
+
+        checks = []
+
+        class Runtime(Fake):
+            def run(self, action, p, op, route, cancel, challenge, dispatched):
+                if p["name"] != "B" or action != failing_action:
+                    return super().run(action, p, op, route, cancel, challenge, dispatched)
+                dispatched("preflight" if action == "send" else "dispatch")
+
+                def local(adapter, address, kind, region):
+                    checks.append(kind)
+                    if kind == stage:
+                        return adapter.local_result(kind, code, {"message": "sensitive-value"})
+                    if kind == "identity":
+                        return {"status": "completed", "identity": p["identity"]}
+                    return {"status": "completed", "model": "fixture"}
+
+                with patch.object(client_process, "child") as child:
+                    child.return_value.__enter__.return_value.local.side_effect = local
+                    return client_runtime.Runtime._service(
+                        NS(adapter=kimi_client, binary=None), action, p, self.home(p), None, {}, 0, cancel, challenge)
+
+        def factory(store):
+            return Runtime(store, self.calls, self.outcomes)
+
+        for stage, failing_action, batch_action in (
+                ("identity", "send", "send"), ("model", "send", "send"), ("quota", "send", "send"),
+                ("identity", "quota", "quota"), ("identity", "quota", "send")):
+            for code in (403, 429, 200, 401):
+                with self.subTest(stage=stage, code=code, action=failing_action, batch=batch_action):
+                    checks.clear()
+                    self.root = self.root.parent / f"{stage}-{code}-{failing_action}-{batch_action}"
+                    self.manager = accounts.Manager(self.root, runtime=factory, spacing=0)
+                    self.addCleanup(self.manager.close)
+                    a, b, c = self.enroll("A", "B", "C")
+                    self.calls.clear()
+                    self.start(batch_action, [a, b, c], batch=True)
+                    self.wait()
+                    fresh = accounts.Manager(self.root, runtime=self.factory, spacing=0)
+                    snapshot = next(p for p in fresh.view(self.owner, receipts=True)["providers"]
+                                    if p["id"] == self.agent)
+                    batch = snapshot["batches"][batch_action]
+                    profile = next(p for p in snapshot["accounts"] if p["id"] == b)
+                    failed = profile["last"][failing_action]
+                    expected = kimi_client.local_result(stage, code, {})
+                    self.assertEqual(failed["status"], "not_sent")
+                    self.assertEqual((batch_action, "C") in self.calls, code == 401)
+                    self.assertEqual(failed["reason"], expected["reason"])
+                    self.assertNotIn("sensitive-value", json.dumps(snapshot))
+                    self.assertEqual(checks, ["identity", "model", "quota"][:checks.index(stage) + 1])
+                    sent = failing_action != batch_action
+                    self.assertEqual(profile["last"][batch_action]["status"], "completed" if sent else "not_sent")
+                    if code == 401:
+                        self.assertIsNone(snapshot["pause"])
+                        self.assertEqual(profile["hold"]["operation_id"], failed["id"])
+                        saved = Store(self.root, client_registry.CLIENTS["kimi"], self.owner).read()
+                        self.assertNotIn("verification", saved["profiles"][b])
+                        self.assertIn((batch_action, "C"), self.calls)
+                        self.do("release", profile_id=b, pause_id=profile["hold"]["id"])
+                    else:
+                        self.assertEqual(snapshot["pause"]["operation_id"], failed["id"])
+                        self.assertIsNone(profile["hold"])
+                        self.assertFalse(any(name == "C" for _, name in self.calls))
+                        self.assertEqual(batch["eligible"], [])
+                        self.do("release", pause_id=snapshot["pause"]["id"])
+                    remaining = ([] if sent else [b]) + ([] if code == 401 else [c])
+                    self.assertEqual(self.view()["batches"][batch_action]["eligible"], remaining)
+                    if remaining:
+                        self.manager.runtime = self.factory
+                        self.start(batch_action, remaining, batch=True, resume_id=batch["id"])
+                        self.assertFalse(self.wait()["batches"][batch_action]["remaining"])
+                    self.assertCountEqual([n for act, n in self.calls if act == batch_action], ["A", "B", "C"])
+
+    def test_service_preflight_keeps_account_conflict_model_and_capacity_distinct(self):
+        from agent_monitor.accounts import client_process, client_runtime, kimi_client
+
+        profile = {"identity": {"account_id": "A"}, "model": "selected", "region": "global",
+                   "bound": True, "automatic": True}
+        identity = {"status": "completed", "identity": profile["identity"]}
+        model = {"status": "completed", "model": "selected"}
+
+        observed = kimi_context(self.root)
+
+        def check(*data):
+            with patch.object(client_process, "child") as child:
+                local = child.return_value.__enter__.return_value.local
+                local.side_effect = data
+                result = client_runtime.Runtime._service(
+                    NS(adapter=kimi_client, binary=None), "send", profile, self.root, None, {}, 0, None, None)
+                self.assertEqual(local.call_count, len(data))
+                return result
+
+        self.assertEqual(check(identity, model, synthetic_quota(10)), dict(model, verified_context=observed))
+        for remaining in (0, None):
+            self.assertEqual(check(identity, model, synthetic_quota(remaining))["scope"], "none")
+        self.assertEqual(check(identity, dict(model, model="mismatch"))["scope"], "account")
+        self.assertTrue(profile["bound"])
+        mismatch = check(dict(identity, identity={"account_id": "B"}))
+        self.assertEqual((mismatch["scope"], mismatch["status"]), ("account", "not_sent"))
+        self.assertTrue(profile["conflict"])
+        self.assertFalse(profile["bound"] or profile["automatic"])
+
+    def test_scheduled_preflight_stops_the_client_until_explicit_release(self):
+        from agent_monitor.accounts import client_process, client_runtime, kimi_client
+
+        a, b = self.enroll("A", "B")
+        for pid in (a, b):
+            self.start("auto", [pid])
+        attempted = []
+
+        class Runtime(Fake):
+            def run(self, action, p, op, route, cancel, challenge, dispatched):
+                attempted.append((action, p["id"]))
+                dispatched()
+                with patch.object(client_process, "child") as child:
+                    child.return_value.__enter__.return_value.local.return_value = kimi_client.local_result(
+                        "identity", 200, {"code": 0, "data": {"kind": "error", "status": 429}})
+                    return client_runtime.Runtime._service(
+                        NS(adapter=kimi_client, binary=None), action, p, self.home(p), None, {}, 0, cancel, challenge)
+
+        self.manager.runtime = lambda store: Runtime(store, self.calls, self.outcomes)
+        for _ in range(2):
+            self.manager.scheduled(self.owner, 0, route_factory=lambda *_: self.conn)
+        self.assertEqual(len(attempted), 1)
+        self.assertEqual(attempted[0][0], "quota")
+        snapshot = self.view()
+        self.assertIsNotNone(snapshot["pause"])
+        self.do("release", pause_id=snapshot["pause"]["id"])
+        self.assertEqual(len(attempted), 1)
+        self.assertNotIn("send", [action for action, _ in self.calls])
+
+    def test_foreign_registry_does_not_supply_quota_or_account_assignments(self):
+        from agent_monitor import hub_config
+
+        for self.agent in client_registry.CLIENTS:
+            pid, = self.enroll("A")
+            self.start("quota", [pid])
+            self.wait()
+        with patch.object(hub_config, "local_machine", return_value=self.owner):
+            normal = client_quota.attach({}, self.root)
+            self.assertEqual(set(normal["client_accounts"]["providers"]), set(client_registry.CLIENTS))
+            self.assertEqual(sum(s.account is not None for s in client_registry.usage_sources(root=self.root)), 3)
+        with patch.object(hub_config, "local_machine", return_value="other"):
+            errors = []
+            sources = list(client_registry.usage_sources(errors, root=self.root))
+            self.assertEqual([(s.agent_id, s.profile_id) for s in sources],
+                             [(aid, "native") for aid in client_registry.CLIENTS])
+            self.assertEqual(len(errors), len(client_registry.CLIENTS))
+            from agent_monitor.contracts.source_errors import source_error_counts
+            self.assertEqual(source_error_counts(errors), {"grok_profile": 1, "kimi_profile": 1, "agy_profile": 1})
+            with self.assertLogs(client_quota.logger, "WARNING"):
+                self.assertEqual(client_quota.attach({}, self.root), {})
 
     def test_complete_unknown_unsent_restores_on_all_adapters_without_resending(self):
         for self.agent in client_registry.CLIENTS:
@@ -299,11 +467,283 @@ class ManagedAccounts(unittest.TestCase):
         self.assertEqual(sent["remaining"], [c])
         self.assertEqual(sent["items"][1]["operation"]["status"], "completed")
         self.assertIn("只需单独刷新", sent["items"][1]["operation"]["followup"])
+        event = sent["items"][1]["operation"]["restriction_events"][0]
+        self.assertEqual(event["action"], "quota")
+        self.assertEqual(event["operation_id"], snapshot["accounts"][2]["last"]["quota"]["id"])
         self.do("release", pause_id=snapshot["pause"]["id"])
         self.outcomes.clear()
         self.start("quota", [b])
         self.assertEqual(self.wait()["accounts"][2]["last"]["quota"]["status"], "completed")
         self.assertEqual(self.calls.count(("send", "B")), 1)
+
+    def test_passive_unknown_checks_other_members_and_actual_restriction_owner(self):
+        a, b, c = self.enroll("A", "B", "C")
+        self.outcomes["send", "B"] = {"status": "unknown", "scope": "shared", "reason": "fixture"}
+        self.start("send", [a, b, c], batch=True)
+        self.wait()
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        saved = store.read()
+        shared = saved["pause"]["id"]
+        self.manager.view(self.owner, observed=True)
+        for field, other in (("profile_id", c), ("action", "quota")):
+            with self.subTest(field=field):
+                with store.edit() as state:
+                    state["pause"][field] = other
+                self.assertEqual(self.view()["batches"]["send"]["restriction_receipts"][shared],
+                                 {"state": "unverified"})
+            store.save(saved)
+        for problem in ("running", "pending", "missing", "duplicate", "remaining", "action"):
+            with self.subTest(problem=problem):
+                with store.edit() as state:
+                    batch = state["batches"]["send"]
+                    item = batch["items"][2]
+                    if problem in ("pending", "running"):
+                        item["operation"]["status"] = problem
+                        state["profiles"][c]["last"]["send"]["status"] = problem
+                    elif problem == "remaining":
+                        batch["remaining"] = [b]
+                    elif problem == "missing":
+                        state["profiles"][c]["last"].pop("send")
+                    elif problem == "action":
+                        item["operation"]["action"] = "quota"
+                    else:
+                        batch["items"].append(item)
+                before = store.read()
+                with self.assertRaises(ActionError) as error:
+                    self.manager.view(self.owner, observed=True)
+                self.assertEqual(error.exception.status, 409)
+                self.assertEqual(store.read(), before)
+            store.save(saved)
+        self.manager.view(self.owner, observed=True)
+
+    def test_passive_archived_batch_reconciles_only_already_settled_peers(self):
+        a, b, c = self.enroll("A", "B", "C")
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        for name in ("A", "B"):
+            self.outcomes["send", name] = {"status": "unknown", "scope": "shared", "reason": "fixture"}
+        self.start("send", [a, b], batch=True)
+        first = self.wait()
+        batch_id = first["batches"]["send"]["id"]
+        self.do("release", pause_id=first["pause"]["id"])
+        self.start("send", [b], batch=True, resume_id=batch_id)
+        second = self.wait()
+        self.do("release", pause_id=second["pause"]["id"])
+        self.start("send", [c], batch=True)
+        self.wait()
+        self.manager.view(self.owner, observed=True)
+        prior = store.read_batch(batch_id)
+        op = prior["items"][1]["operation"]
+        receipt = dict(op, status="completed", agent_id=self.agent, session_id="confirmed")
+        store.archive(receipt)
+        with self.assertRaises(ActionError):
+            self.manager.view(self.owner, observed=True)
+        self.view()
+        saved = store.read()
+        self.assertEqual(saved["profiles"][a]["last"]["send"]["status"], "unknown")
+        self.assertEqual(saved["profiles"][b]["last"]["send"]["status"], "completed")
+        with patch.object(Store, "_settle", side_effect=AssertionError):
+            for wrong in (None, "model", "identity", "profile_id", "connection", "session_id", None):
+                with self.subTest(wrong=wrong):
+                    store.archive(dict(receipt, **{wrong: "other"}) if wrong else receipt)
+                    if wrong:
+                        with self.assertRaises(ActionError):
+                            self.manager.view(self.owner, observed=True)
+                    else:
+                        self.manager.view(self.owner, observed=True)
+                    self.assertEqual(store.read(), saved)
+                    self.assertEqual(store.read_batch(batch_id), prior)
+        result = self.do("batch-history", batch_id=batch_id)["batch"]
+        self.assertEqual([i["operation"]["status"] for i in result["items"]], ["unknown", "completed"])
+        for name in "ABC":
+            self.assertEqual(self.calls.count(("send", name)), 1)
+        # The already settled peer can start a fresh, explicitly approved send.
+        self.do("release", profile_id=b, pause_id=saved["profiles"][b]["hold"]["id"])
+        self.outcomes.pop(("send", "B"))
+        self.start("send", [b])
+        self.wait()
+        self.manager.view(self.owner, observed=True)
+        result = self.do("batch-history", batch_id=batch_id)["batch"]
+        self.assertEqual(result["items"][1]["operation"]["session_id"], "confirmed")
+        self.assertEqual(self.calls.count(("send", "A")), 1)
+        self.assertEqual(self.calls.count(("send", "B")), 2)
+
+    def test_reopened_batch_shows_both_scopes_and_passive_unknown_without_recovery(self):
+        a, b, c = self.enroll("A", "B", "C")
+        self.outcomes["send", "B"] = {"status": "unknown", "scope": "shared", "reason": "fixture"}
+        self.start("send", [a, b, c], batch=True)
+        initial = self.wait()
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        general = initial["pause"]["id"]
+        specific = initial["accounts"][2]["hold"]["id"]
+        batch = initial["batches"]["send"]
+        self.assertEqual(set(batch["restriction_receipts"]), {general, specific})
+        self.do("release", pause_id=general)
+        self.start("send", [c], batch=True, resume_id=batch["id"])
+        self.wait()
+        saved = store.read()
+        self.manager = accounts.Manager(self.root, runtime=self.factory, spacing=0)
+        self.addCleanup(self.manager.close)
+        with patch.object(Store, "acquire", side_effect=AssertionError), \
+                patch.object(Store, "_settle", side_effect=AssertionError), \
+                patch.object(Fake, "discover", side_effect=AssertionError):
+            result = self.manager.view(self.owner, observed=True)
+        self.assertEqual(store.read(), saved)
+        provider = next(p for p in result["providers"] if p["id"] == self.agent)
+        original = provider["batches"]["send"]
+        events = original["restriction_receipts"]
+        self.assertEqual(events, provider["accounts"][2]["restriction_receipts"])
+        self.assertEqual(events[general]["state"], "released")
+        self.assertTrue(events[general]["released_at"])
+        self.assertEqual(events[specific]["state"], "active")
+        self.assertEqual([i["operation"]["status"] for i in original["items"]], ["completed", "unknown", "completed"])
+        self.assertFalse(original["eligible"])
+        path = store.folder / "history" / (general + ".json")
+        event = json.loads(path.read_text())
+        for key in ("operation_id", "profile_id", "account_id", "owner", "agent_id", "created_at", "action"):
+            store.archive(dict(event, **{key: "foreign"}))
+            state = self.view()["batches"]["send"]
+            self.assertEqual(state["restriction_receipts"][general], {"state": "unverified"})
+        store.archive(event)
+        with store.acquire(), self.assertRaises(ActionError):
+            self.manager.view(self.owner, observed=True)
+        with store.edit() as state:
+            state["batches"]["send"]["items"][1]["operation"]["connection"] = "other"
+        with self.assertRaises(ActionError):
+            self.manager.view(self.owner, observed=True)
+        store.save(saved)
+        with store.edit() as state:
+            state["profiles"][b]["last"].pop("send")
+        with self.assertRaises(ActionError):
+            self.manager.view(self.owner, observed=True)
+        store.save(saved)
+        self.do("release", profile_id=b, pause_id=specific)
+        self.start("send", [a], batch=True)
+        self.wait()
+        old = self.do("batch-history", batch_id=batch["id"])["batch"]
+        self.assertEqual([r["state"] for r in old["restriction_receipts"].values()], ["released", "released"])
+        self.manager.view(self.owner, observed=True)
+        receipt = dict(old["items"][1]["operation"], agent_id=self.agent,
+                       status="completed", session_id="late-original")
+        store.archive(receipt)
+        with self.assertRaises(ActionError):
+            self.manager.view(self.owner, observed=True)
+        self.assertEqual(store.read()["profiles"][b]["last"]["send"]["status"], "unknown")
+        self.assertEqual(self.view()["accounts"][2]["last"]["send"]["status"], "completed")
+        self.manager.view(self.owner, observed=True)
+        old = self.do("batch-history", batch_id=batch["id"])["batch"]
+        self.assertEqual(old["items"][1]["operation"]["status"], "completed")
+        self.assertEqual(old["restriction_receipts"][general], events[general])
+        self.assertEqual(self.calls.count(("send", "B")), 1)
+
+    def _archived_legacy_release(self, action):
+        a, c = self.enroll("A", "C")
+        self.outcomes[action, "A"] = {"status": "unknown", "scope": "account", "reason": "fixture"}
+        self.start("send", [a], batch=True)
+        initial = self.wait()
+        batch_id = initial["batches"]["send"]["id"]
+        event = initial["accounts"][1]["hold"]["id"]
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        with store.edit() as state:
+            profile = state["profiles"][a]
+            for key in ("profile_id", "action"):
+                profile["hold"].pop(key)
+            for op in profile["last"].values():
+                op.pop("restriction_events", None)
+            state["batches"]["send"]["items"][0]["operation"].pop("restriction_events")
+        self.start("send", [c], batch=True)
+        self.wait()
+        before = store.read_batch(batch_id)
+        self.manager.view(self.owner, observed=True)
+        self.do("release", profile_id=a, pause_id=event)
+        saved = store.read()
+        self.manager.view(self.owner, observed=True)
+        self.assertEqual(self.view()["accounts"][1]["restriction_receipts"][event]["state"], "released")
+        old = self.do("batch-history", batch_id=batch_id)["batch"]
+        self.assertEqual(old["restriction_receipts"][event]["state"], "released")
+        self.assertEqual(old["items"][0]["operation"]["restriction_events"][0]["action"], action)
+        path = store.folder / "history" / (event + ".json")
+        release = json.loads(path.read_text())
+        path.unlink()
+        for missing in (True, False):
+            if not missing:
+                store.archive(dict(release, owner="other"))
+            self.assertEqual(self.view()["accounts"][1]["restriction_receipts"][event], {"state": "unverified"})
+            old = self.do("batch-history", batch_id=batch_id)["batch"]
+            self.assertEqual(old.get("restriction_receipts", {}).get(event), {"state": "unverified"})
+            if action == "send":
+                with self.assertRaises(ActionError):
+                    self.manager.view(self.owner, observed=True)
+        store.archive(release)
+        self.manager.view(self.owner, observed=True)
+        self.assertEqual(store.read_batch(batch_id), before)
+        self.assertEqual(store.read(), saved)
+        self.assertEqual(self.calls.count(("send", "A")), 1)
+        return store, a, before, event
+
+    def test_legacy_hold_on_archived_unknown_needs_the_exact_release(self):
+        store, a, batch, event = self._archived_legacy_release("send")
+        path = store.folder / "history" / (event + ".json")
+        release = json.loads(path.read_text())
+        for key in ("owner", "action", "profile_id", "operation_id", "created_at", "batch_id", "batch_operation_id"):
+            with self.subTest(key=key):
+                store.archive(dict(release, **{key: "other"}))
+                with self.assertRaises(ActionError):
+                    self.manager.view(self.owner, observed=True)
+        store.archive(release)
+        self.manager.view(self.owner, observed=True)
+        op = batch["items"][0]["operation"]
+        store.archive(dict(op, status="completed", agent_id=self.agent, session_id="confirmed"))
+        self.assertEqual(self.view()["accounts"][1]["last"]["send"]["status"], "completed")
+        self.outcomes.pop(("send", "A"))
+        self.start("send", [a])
+        self.wait()
+        old = self.do("batch-history", batch_id=batch["id"])["batch"]
+        self.assertEqual(old["restriction_receipts"][event]["state"], "released")
+        self.assertEqual(old["items"][0]["operation"]["session_id"], "confirmed")
+
+    def test_legacy_quota_hold_on_archived_send_survives_a_fresh_test(self):
+        _, a, batch, event = self._archived_legacy_release("quota")
+        self.outcomes.pop(("quota", "A"))
+        self.start("send", [a])
+        self.wait()
+        old = self.do("batch-history", batch_id=batch["id"])["batch"]
+        self.assertEqual(old["restriction_receipts"][event]["state"], "released")
+        self.assertEqual(old["items"][0]["operation"]["status"], "completed")
+
+    def test_release_earlier_version_hold_matches_exact_operation(self):
+        a, = self.enroll("A")
+        self.outcomes["send", "A"] = {"status": "unknown", "scope": "shared", "reason": "fixture"}
+        self.start("send", [a], batch=True)
+        event = self.wait()["pause"]["id"]
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        with store.edit() as state:
+            for key in ("profile_id", "action"):
+                state["pause"].pop(key)
+            state["profiles"][a]["last"]["send"].pop("restriction_events")
+            state["batches"]["send"]["items"][0]["operation"].pop("restriction_events")
+        self.do("release", pause_id=event)
+        view = self.view()
+        self.assertEqual(view["batches"]["send"]["restriction_receipts"][event]["state"], "released")
+        self.assertEqual(view["accounts"][1]["restriction_receipts"][event]["state"], "released")
+
+    def test_same_reason_different_pauses_and_previous_attempt_survive_continuation(self):
+        b, = self.enroll("B")
+        self.outcomes["send", "B"] = {"status": "not_sent", "scope": "shared", "reason": "same"}
+        self.start("send", [b], batch=True)
+        first = self.wait()
+        event = first["pause"]["id"]
+        batch = first["batches"]["send"]
+        self.do("release", pause_id=event)
+        self.start("send", [b], batch=True, resume_id=batch["id"])
+        second = self.wait()
+        other = second["pause"]["id"]
+        self.assertNotEqual(event, other)
+        saved = second["batches"]["send"]
+        self.assertEqual(saved["restriction_receipts"][event]["state"], "released")
+        self.assertEqual(saved["restriction_receipts"][other]["state"], "active")
+        with self.assertRaises(ActionError):
+            self.do("release", pause_id=event)
+        self.assertEqual(self.view()["pause"]["id"], other)
 
     def test_observed_accounts_read_saved_profiles_without_reconciliation(self):
         with patch.object(Fake, "discover", side_effect=AssertionError), \
@@ -537,6 +977,95 @@ class ManagedAccounts(unittest.TestCase):
         self.manager.scheduled(self.owner, 0, route_factory=lambda *_: self.conn)
         self.assertEqual(len(self.calls), 3)
         self.assertFalse(self.view()["accounts"][2]["automatic"])
+
+    def test_kimi_launch_checks_verified_directory_without_inspecting_credentials(self):
+        a, b = self.enroll("A", "B")
+        store = Store(self.root, client_registry.CLIENTS["kimi"], self.owner)
+        home = client_registry.profile_home(self.root, store.client, a)
+        before = store.read()["profiles"][a]
+        since = before["verification"]["since"]
+        called = []
+        def runner(*args, **kwargs):
+            called.append(True)
+            return NS(returncode=0)
+
+        with patch.object(client_registry.Client, "executable", return_value=Path("/fake/kimi")):
+            real = accounts.Manager(self.root)
+            self.addCleanup(real.close)
+            def read():
+                return next(p for p in real.view(self.owner, receipts=True)["providers"]
+                            if p["id"] == "kimi")["accounts"][1]
+            self.assertIn("launch", read())
+            self.assertNotIn("verification", read())
+            self.assertNotIn(before["verification"]["stamp"], json.dumps(self.manager.view(self.owner)))
+            self.assertEqual(launch(store, a, runner=runner), 0)
+            self.do("set-name", profile_id=a, expected="A", name="renamed")
+            self.assertEqual(launch(store, a, runner=runner), 0)
+            for mode in ("legacy", "different profile", "settings", "oauth", "credentials"):
+                with self.subTest(mode=mode):
+                    with store.edit() as state:
+                        row = state["profiles"][a]
+                        if mode == "legacy":
+                            row.pop("verification")
+                        elif mode == "different profile":
+                            row["verification"] = state["profiles"][b]["verification"]
+                        elif mode == "settings":
+                            (home / "config.toml").write_text("changed")
+                        else:
+                            (home / mode).touch()
+                    self.assertNotIn("launch", read())
+                    with self.assertRaisesRegex(ActionError, "原账号行刷新额度"):
+                        launch(store, a, runner=runner)
+                    self.assertEqual(len(called), 2)
+                    self.outcomes["quota", "renamed"] = dict(synthetic_quota(), identity=before["identity"],
+                                                             verified_context=kimi_binding.context(home))
+                    self.start("quota", [a])
+                    self.wait()
+                    verified = store.read()["profiles"][a]["verification"]
+                    self.assertNotEqual(verified["since"], since)
+                    since = verified["since"]
+                    self.assertIn("launch", read())
+            self.start("quota", [a])
+            self.wait()
+            self.assertEqual(store.read()["profiles"][a]["verification"]["since"], since)
+            self.assertEqual(launch(store, a, runner=runner), 0)
+            (home / "credentials").rename(home / "moved")
+            (home / "credentials").symlink_to(home / "moved", target_is_directory=True)
+            with self.assertRaisesRegex(ActionError, "原账号行刷新额度"):
+                launch(store, a, runner=runner)
+            self.assertEqual(len(called), 3)
+
+    def test_kimi_identity_changed_during_read_prevents_quota_and_dispatch(self):
+        from agent_monitor.accounts import client_process, client_runtime
+        a, = self.enroll("A")
+        store = Store(self.root, client_registry.CLIENTS["kimi"], self.owner)
+        profile = store.read()["profiles"][a]
+        runtime = client_runtime.Runtime(store)
+        home = runtime.home(profile)
+        def change(*args):
+            (home / "config.toml").write_text("changed during identity")
+            return {"status": "completed", "identity": profile["identity"]}
+        for operation in ("send", "quota"):
+            with patch.object(client_process, "child") as child:
+                local = child.return_value.__enter__.return_value.local
+                local.side_effect = change
+                result = runtime._service(operation, profile, home, None, {}, 0, None, None)
+                self.assertEqual(result["status"], "not_sent" if operation == "send" else "failed")
+                self.assertEqual(local.call_count, 1)
+                self.assertNotIn("verified_context", result)
+
+        def change_model(adapter, address, kind, region):
+            if kind == "identity":
+                return {"status": "completed", "identity": profile["identity"]}
+            self.assertEqual(kind, "model")
+            (home / "config.toml").write_text("different model")
+            return {"status": "completed", "model": "model"}
+        with patch.object(client_process, "child") as child:
+            local = child.return_value.__enter__.return_value.local
+            local.side_effect = change_model
+            result = runtime._service("send", profile, home, None, {}, 0, None, None)
+            self.assertEqual(result["status"], "not_sent")
+            self.assertEqual(local.call_count, 2)
 
     def test_native_selection_keeps_current_project_and_does_not_modify_other_account(self):
         a, b = self.enroll("A", "B")

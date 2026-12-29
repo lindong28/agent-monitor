@@ -157,7 +157,8 @@ def run_terminal(args, env, pass_fds, *, on_ready=None):
                     time.sleep(.3)
                     os.write(master, b"\r")
                     stage = 1
-                elif stage == 1 and b"WelcometoKimiCode" in text and b"context:" in text:
+                # The same disposable project can already be trusted on restart.
+                elif stage in (0, 1) and b"WelcometoKimiCode" in text and b"context:" in text:
                     if on_ready is not None:
                         on_ready()
                         assert process.poll() is None
@@ -187,6 +188,8 @@ def run_terminal(args, env, pass_fds, *, on_ready=None):
 
 def check_managed(binary):
     """Use Kimi's managed OAuth provider and two disposable subjects across restarts."""
+    if not os.environ.get("AGENT_MONITOR_TEST_PROTECTED") or sys.flags.optimize:
+        raise RuntimeError("Use the isolated test driver with assertions enabled.")
     from agent_monitor import client_registry
     from agent_monitor.accounts import client_accounts as accounts, kimi_client as client
     from agent_monitor.accounts.client_store import Store
@@ -260,9 +263,13 @@ def check_managed(binary):
                 return self.reply({}, 404)
             if self.path == "/coding/v1/me":
                 subjects.append(self.who())
+                if reject == "identity":
+                    return self.reply({"error": {"message": "fixture"}}, 429)
                 return self.reply({"user_id": self.who(), "region": "cn"})
             if self.path == "/coding/v1/usages":
                 reads.append(self.who())
+                if reject == "quota":
+                    return self.reply({"error": {"message": "fixture"}}, 403)
                 return self.reply({"usages": {"limit_5h": {"used_ratio": .1}, "limit_7d": {"used_ratio": .2}}})
             unexpected.append("unknown GET")
             self.reply({}, 404)
@@ -304,9 +311,10 @@ def check_managed(binary):
         stack.enter_context(mock.patch.object(client, "origins", return_value=approved))
         stack.enter_context(mock.patch.dict(client._REGION_ORIGINS, {region: (address, address)}))
         stack.enter_context(mock.patch.object(client_registry, "root_path", return_value=profiles))
+        stack.enter_context(mock.patch.object(client_registry.hub_config, "local_machine", return_value="local"))
         store = Store(profiles, client_registry.CLIENTS["kimi"], "local")
         pids, devices, subjects, reads, calls, unexpected = {}, [], [], [], [], []
-        failure = None
+        failure = reject = None
 
         def perform(action):
             manager = accounts.Manager(profiles, spacing=0)
@@ -331,11 +339,12 @@ def check_managed(binary):
             row = store.snapshot()["profiles"][pids[subject]]
             result = row["last"][action]
             assert result["id"] == operation["operation_id"]
-            assert result["status"] == ("unknown" if failure else "completed"), (
+            expected_status = "not_sent" if reject else ("unknown" if failure else "completed")
+            assert result["status"] == expected_status, (
                 action, result["status"], result.get("failure_type"), result.get("reason"))
             if action == "login":
                 assert saw_challenge and row["identity"]["account_id"] == subject
-            if action == "send" and not failure:
+            if action == "send" and expected_status == "completed":
                 assert row["last"]["quota"]["follows"] == result["id"]
                 assert [v["remaining"] for v in row["quota"]["windows"]] == [90, 80]
             return result.get("session_id")
@@ -418,9 +427,70 @@ def check_managed(binary):
             assert sorted(current.values()) == ["A", "B"] and len(usage) == 2
             assert all(e.project == str(project) and e.input_tokens + e.output_tokens == 51 for e in usage)
         print("Native B/A in the same project, selected subjects and two usage reads verified. Default unchanged.")
-        subject, failure = "B", 429
+        subject = "B"
+        for reject in ("identity", "quota"):
+            before_users, before_reads = len(subjects), len(reads)
+            perform("send")
+            saved = store.snapshot()
+            op = saved["profiles"][pids[subject]]["last"]["send"]
+            assert saved["pause"] and saved["pause"]["operation_id"] == op["id"], op["reason"]
+            assert len(calls) == 7 and not unexpected
+            assert subjects[before_users:] == ["B"], len(subjects) - before_users
+            assert reads[before_reads:] == (["B"] if reject == "quota" else []), len(reads) - before_reads
+            accounts.Manager(profiles).action("release", {"agent_id": "kimi", "pause_id": saved["pause"]["id"]}, "local")
+        print("Kimi identity 429 and quota 403 stopped the test before dispatch. One read each, no extra model call.")
+        reject = None
+
+        # Switch in the disposable A home, outside of Monitor's binding update.
+        # All client processes here are still restricted to the local peer.
+        import http.client
+        from agent_monitor.accounts.client_runtime import Runtime
+        from agent_monitor.accounts.codex_accounts import ActionError
+
+        runtime = Runtime(store)
+        work = root / "switch"
+        work.mkdir()
+        def switch(selected):
+            nonlocal subject
+            subject = selected
+            profile = store.snapshot()["profiles"][pids["A"]]
+            home = runtime.home(profile)
+            env = client_process.environment(home, work, client.environment(home, managed=True, region=region), Route())
+            with client_process.child(binary, client.service_command(), home, work, env,
+                                      time.monotonic()+20, threading.Event(), listen=True) as server:
+                port, headers = server.service(client)
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as conn:
+                    conn.request("POST", "/api/v1/oauth/logout", body=json.dumps({"provider": client.PROVIDER}),
+                                 headers={**headers, "Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    response.read()
+            runtime.selection("login", [profile])
+            result = runtime.run("login", profile, "d"*32, Route(), threading.Event(), lambda *_: None, lambda *_: None)
+            assert result["status"] == "completed" and result["identity"]["account_id"] == selected
+
+        switch("B")
+        start = (len(subjects), len(reads), len(calls))
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError) as forbidden:
+            try:
+                launch(store, pids["A"], runner=forbidden)
+            except ActionError as exc:
+                assert "原账号行刷新额度" in str(exc)
+            else:
+                raise AssertionError("stale login was admitted")
+            forbidden.assert_not_called()
+        assert start == (len(subjects), len(reads), len(calls))
+        assert not next(s for s in client_registry.usage_sources() if s.profile_id == pids["A"]).account
+        switch("A")
+        perform("quota")
+        assert reads[-1] == "A"
+        native("A", project)
+        assert len(calls) == 8 and calls[-1][0] == "A" and not unexpected
+        print("Managed Kimi launch after an A to B switch blocked without a request. Verified A and resumed the same command.")
+        subject = "B"
+        failure = 429
         perform("send")
-        assert len(calls) == 8 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
+        assert len(calls) == 9 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
         assert store.snapshot()["pause"]
         print("Managed Kimi rate limit caused one attempt and a durable pause without automatic replay.")
 

@@ -12,6 +12,7 @@ import os
 import uuid
 
 from agent_monitor import client_registry as registry
+from agent_monitor.accounts import client_receipts
 from agent_monitor.accounts.codex_accounts import ActionError, lock_file, now, private_dir, write_record
 
 
@@ -29,11 +30,15 @@ def pause(op, profile=None):
     result = {"id": uuid.uuid4().hex, "reason": op["reason"], "operation_id": op["id"], "created_at": now()}
     if profile:
         result["account_id"] = profile["id"]
+    result.update(profile_id=op["profile_id"], action=op["action"])
+    client_receipts.link_pause(op, result)
     return result
 
 
 def record_item(state, pid, op):
     state["profiles"][pid]["last"][op["action"]] = op
+    if op.get("follows") and op.get("restriction_events"):
+        client_receipts.link_followup(state, pid, op)
     if op.get("batch_id"):
         batch = state["batches"][op["action"]]
         if batch["id"] != op["batch_id"]:
@@ -62,6 +67,7 @@ def interrupt(state):
                 op.update(status="unknown", reason="执行中断，原机未保存终态。请核对原操作，勿重复提交。")
             if op["action"] == "login":
                 state["profiles"][item["profile_id"]].update(bound=False, automatic=False)
+                state["profiles"][item["profile_id"]].pop("verification", None)
             if not state["pause"]:
                 state["pause"] = pause(op)
         else:
@@ -87,13 +93,14 @@ class Store:
         self.folder = root / client.id
 
     def read(self):
-        value = registry.read_state(self.root, self.client)
+        try:
+            value = registry.read_state(self.root, self.client, owner=self.owner)
+        except registry.WrongOwner as exc:
+            raise ActionError(str(exc), 409) from None
         if value is None:
             return {"version": 1, "agent_id": self.client.id, "owner": self.owner, "revision": "initial",
                     "profiles": {"native": new_profile("native", "原生默认")},
                     "pause": None, "batches": {"send": None, "quota": None}, "active": None}
-        if value.get("owner") != self.owner:
-            raise ActionError("账号记录属于另一台机器。请在原机核对，恢复后再重新确认。", 409)
         return value
 
     def save(self, state):
@@ -116,10 +123,19 @@ class Store:
 
     def past_batch(self, batch_id):
         """Follow a saved batch link on demand, never a filename from the browser."""
+        state = self.read()
+        value = client_receipts.archived_batch(self, state, batch_id)
+        for item in value["items"]:
+            self._settle(item["operation"])
+        details = client_receipts.restrictions(self, state, (i["operation"] for i in value["items"]))
+        if details:
+            value["restriction_receipts"] = details
+        return value
+
+    def read_batch(self, batch_id):
         error = ActionError("无法读取该批次，请在原机核对历史回执。", 404)
         if not registry.valid_id(batch_id):
             raise error
-        self.read()  # Enforce owner and registry boundaries even on a historical read.
         path = self.folder / "history" / (batch_id + ".json")
         if path.parent.is_symlink() or path.is_symlink():
             raise error
@@ -131,35 +147,13 @@ class Store:
                 or value.get("owner") != self.owner or value.get("agent_id") != self.client.id
                 or value.get("action") not in ("send", "quota") or not isinstance(value.get("items"), list)):
             raise error
-        for item in value["items"]:
-            self._settle(item["operation"])
         return value
 
     def _settle(self, op):
-        """Only an exact, terminal owner receipt can turn uncertainty into success."""
-        if (not op or op.get("action") != "send" or op.get("status") != "unknown"
-                or not registry.valid_id(op.get("id")) or op.get("owner") != self.owner):
+        completed = client_receipts.completed_send(self, op)
+        if not completed:
             return False
-        path = self.folder / "history" / (op["id"] + ".json")
-        try:
-            if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
-                return False
-            receipt = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            return False
-        if (not isinstance(receipt, dict) or receipt.get("status") != "completed"
-                or receipt.get("agent_id") != self.client.id or not op.get("identity")
-                or any(receipt.get(k) != op.get(k) for k in (
-                    "id", "action", "batch_id", "owner", "profile_id", "identity", "model", "connection"))):
-            return False
-        from agent_monitor.accounts.client_policy import result_fields
-        verified = result_fields(receipt)
-        if not (verified.get("session_id") or verified.get("request_id")):
-            return False
-        op.update(verified, agent_id=self.client.id, recovered=True, status="completed",
-                  updated_at=receipt.get("updated_at") or op["updated_at"],
-                  reason="已从原机找回同一操作的完成回执。",
-                  followup="请核对配额更新时间，需要时单独刷新。")
+        op.update(completed)
         return True
 
     def _settle_index(self, state):
@@ -190,10 +184,16 @@ class Store:
 
     def snapshot(self, *, observed=False):
         state = self.read()
-        if state.get("active") or any(p.get("last", {}).get("send", {}).get("status") == "unknown"
-                                      for p in state["profiles"].values()):
-            if observed:
+        unknown = any(p.get("last", {}).get("send", {}).get("status") == "unknown"
+                      for p in state["profiles"].values())
+        if observed:
+            if state.get("active") is not None:
                 raise ActionError("客户端操作仍需核实，未更改已有回执。", 409)
+            batch = state["batches"].get("send")
+            if unknown or (batch and any(i["operation"]["status"] == "unknown" for i in batch["items"])):
+                return client_receipts.observe_unknowns(self, state)
+            return state
+        if state.get("active") or unknown:
             try:
                 guard = self.acquire()
             except ActionError as exc:
@@ -244,6 +244,8 @@ class Store:
                 previous = next(i["operation"] for i in old["items"] if i["profile_id"] == profile["id"])
                 self.archive(previous)
                 op["continues"] = previous["id"]
+                if previous.get("restriction_events"):
+                    op["restriction_events"] = copy.deepcopy(previous["restriction_events"])
             items.append({"profile_id": profile["id"], "name": profile["name"], "operation": op})
         if batch and not resume:
             self.archive(old)

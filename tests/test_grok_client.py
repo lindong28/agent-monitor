@@ -77,7 +77,11 @@ class GrokClientTests(unittest.TestCase):
     def test_quota_command_is_known_but_unknown_origin_prevents_execution(self):
         self.assertEqual(self.args("quota")[-2:], ("usage", "--json"))
         self.assertEqual(client.ORIGINS["quota"], ())
-        self.assertIsNotNone(client.unavailable("quota", self.home, managed=True))
+        for managed in (True, False):
+            problem = client.unavailable("quota", self.home, managed=managed)
+            self.assertIn("/usage", problem)
+            self.assertIn("后台服务", problem)
+            self.assertIn("无法同步", problem)
         self.assertEqual(client.ORIGINS["login"], ("https://auth.x.ai",))
 
     def test_automatic_send_is_not_unlocked_by_zero_retry_environment(self):

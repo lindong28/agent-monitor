@@ -5,8 +5,8 @@ import tempfile
 import time
 
 from agent_monitor import client_registry as registry
-from agent_monitor.accounts import client_policy as policy, client_process
-from agent_monitor.accounts.codex_accounts import LOGIN_SECONDS, SEND_SECONDS
+from agent_monitor.accounts import client_policy as policy, client_process, kimi_binding
+from agent_monitor.accounts.codex_accounts import LOGIN_SECONDS, SEND_SECONDS, now
 from agent_monitor.network import automatic_egress, network_policy
 
 
@@ -16,6 +16,20 @@ QUOTA_SECONDS = 90
 
 def _blocked(reason, *, scope="account"):
     return {"status": "not_sent", "reason": reason, "scope": scope}
+
+
+def _changed(action):
+    if action == "login":
+        return {"status": "unknown", "scope": "account", "reason": "登录状态在核实期间发生变化，请核对原账号。"}
+    if action == "quota":
+        return {"status": "failed", "scope": "account", "reason": kimi_binding.VERIFY}
+    return _blocked(kimi_binding.VERIFY)
+
+
+def _preflight_failure(result):
+    # A refused check is not a dispatched action. Preserve the adapter's
+    # restriction and safe reason so the next member cannot bypass a pause.
+    return _blocked(result["reason"], scope=result["scope"])
 
 
 class AutomaticRoute:
@@ -85,6 +99,9 @@ class Runtime:
                 problem = self.adapter.unavailable(action, home, managed=True)
         else:
             problem = self.adapter.unavailable(action, home, managed=p["managed"])
+        if (not problem and action == "launch" and self.client.id == "kimi" and p["managed"]
+                and p.get("bound") and not kimi_binding.valid_since(p, self.store.owner, kimi_binding.context(home))):
+            return kimi_binding.VERIFY
         if problem or action == "launch":
             return problem
         if not client_process.guard_available():
@@ -116,10 +133,16 @@ class Runtime:
             env = client_process.environment(home, work, self.adapter.environment(
                 home, managed=True, **self.options(profile)), route)
             model = profile["model"]
+            verified = None
             if hasattr(self.adapter, "service_command"):
                 dispatched("preflight" if action == "send" else "dispatch")
                 result = self._service(action, profile, home, work, env, deadline, cancelled, challenge)
-                if action != "send" or result.get("status") != "completed":
+                if result.get("status") != "completed":
+                    return result
+                verified = result.get("verified_context")
+                if not verified or verified != kimi_binding.context(home):
+                    return _changed(action)
+                if action != "send":
                     return result
                 model = result["model"]
                 route.check_before_start()
@@ -132,10 +155,21 @@ class Runtime:
                 self.adapter.prepare(action, home, work)
             args = self.adapter.command(action, home, model=model, message=MESSAGE,
                                         operation_id=operation_id, **self.options(profile))
+            if verified:
+                if verified != kimi_binding.context(home):
+                    return _blocked(kimi_binding.VERIFY)
+                # The first measured step may predate the follow-up quota read.
+                # Save this check in the same revision as the dispatch.
+                kimi_binding.confirm(profile, self.store.owner, verified, now())
             dispatched()
+            if verified and verified != kimi_binding.context(home):
+                return _blocked(kimi_binding.VERIFY)
             with client_process.child(self.binary, args, home, work, env, deadline, cancelled) as child:
                 output = child.read(self.adapter, challenge if action == "login" else None)
                 result = self.adapter.result(action, *output)
+            if verified and verified != kimi_binding.context(home):
+                result.update(status="unknown", scope="shared",
+                              reason="发送过程中登录或配置发生变化。请核实原回执，勿重复提交。")
             if action == "send" and result.get("status") != "completed":
                 result.update(status="unknown", scope="shared")
             if action == "login" and result.get("status") == "completed" and not result.get("identity"):
@@ -149,7 +183,12 @@ class Runtime:
             address = server.service(adapter)
 
             def call(kind):
-                return server.local(adapter, address, kind, p["region"])
+                result = server.local(adapter, address, kind, p["region"])
+                if result.get("needs_login"):
+                    # An explicit rejection invalidates earlier local evidence
+                    # even if no file timestamp changed.
+                    p.pop("verification", None)
+                return result
 
             if action == "login":
                 result = call("login")
@@ -161,26 +200,36 @@ class Runtime:
                     result = call("login_poll")
                 if result["status"] != "completed":
                     return result
+            before = kimi_binding.context(home)
             current = call("identity")
+            if current["status"] != "completed":
+                return current if action == "login" else _preflight_failure(current)
+            if not before or before != kimi_binding.context(home):
+                return _changed(action)
             if action == "login":
-                return current
+                return dict(current, verified_context=before)
             who = policy.subject(current.get("identity"))
             if not who or who != policy.subject(p["identity"]):
                 if who:
                     p.update(conflict=True, bound=False, automatic=False)
                     p.pop("enrollment", None)
+                    p.pop("verification", None)
                 return _blocked("当前身份与原账号不一致或无法确认，已停止操作。")
             if action == "quota":
                 result = call("quota")
-                result["identity"] = current["identity"]
-                return result
+                return dict(result, identity=current["identity"], verified_context=before)
             model = call("model")
-            if (model["status"] != "completed" or not model.get("model")
-                    or (p["model"] and model["model"] != p["model"])):
+            if model["status"] != "completed":
+                return _preflight_failure(model)
+            if not model.get("model") or (p["model"] and model["model"] != p["model"]):
                 return _blocked("所选模型与官方登录账号的模型不匹配，请先核实。")
+            if before != kimi_binding.context(home):
+                return _blocked(kimi_binding.VERIFY)
             reading = call("quota")
+            if reading["status"] != "completed":
+                return _preflight_failure(reading)
             rows = policy.windows(reading.get("windows"))
-            if (reading.get("status") != "completed" or not rows or reading.get("allowed") is False
+            if (not rows or reading.get("allowed") is False
                     or not all(row["remaining"] is not None and row["remaining"] > 0 for row in rows)):
                 return _blocked("未能核实可用额度，测试消息未派发。请单独刷新配额。", scope="none")
-            return model
+            return dict(model, verified_context=before)

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 
+from agent_monitor import hub_config
 from agent_monitor.paths import state_path
 
 
@@ -63,6 +64,17 @@ class UsageSource:
     account: dict | None = None
     rename_scope: str | None = None
     rename_fingerprints: tuple[str, ...] = ()
+    # Only managed Kimi profiles need separate evidence for the unchanged past.
+    historical_account: dict | None = None
+    verified_since: str | None = None
+    verified_context: str | None = None
+
+    def same_history(self, previous):
+        target = self.historical_account
+        return bool(previous and target and
+                    (previous == target or
+                     (dict(previous, name=target["name"]) == target and
+                      label_fingerprint(self.rename_scope, previous["name"]) in self.rename_fingerprints)))
 
     def renamed_account(self, previous):
         if (not self.account or not self.rename_scope or not previous
@@ -119,7 +131,11 @@ def profile_home(root, client, profile_id):
     return current.resolve()
 
 
-def read_state(root, client):
+class WrongOwner(ValueError):
+    """A valid registry copied to a different installation."""
+
+
+def read_state(root, client, *, owner):
     """The private record is replaced atomically. Missing and unreadable are distinct."""
     folder = root / client.id
     path = folder / "accounts.json"
@@ -137,6 +153,8 @@ def read_state(root, client):
             or any(not isinstance(p, dict) or p.get("id") != key or
                    (key != "native" and not valid_id(key)) for key, p in state["profiles"].items())):
         raise ValueError("需要恢复与本机客户端匹配的账号记录。")
+    if state.get("owner") != owner:
+        raise WrongOwner("账号记录属于另一台机器。请在原机核对，恢复后再重新确认。")
     return state
 
 
@@ -146,7 +164,8 @@ def usage_sources(source_errors=None, *, root=None):
     for client in CLIENTS.values():
         try:
             yield UsageSource(client.id, "native", client.native_home())
-            state = read_state(root, client)
+            owner = hub_config.local_machine() or "self"
+            state = read_state(root, client, owner=owner)
             if state is None:
                 continue
             subjects = Counter(p["identity"]["account_id"] for p in state["profiles"].values()
@@ -157,20 +176,31 @@ def usage_sources(source_errors=None, *, root=None):
                 home = profile_home(root, client, pid)
                 identity = profile.get("identity")
                 account = None
-                if identity and profile.get("bound") and not profile.get("conflict"):
-                    # A managed profile binds once. Re-authentication as another
-                    # subject quarantines attribution rather than relabeling history.
+                # A failed switch leaves the original identity in place. It can
+                # corroborate unchanged history, never newly collected work.
+                if identity and (client.id == "kimi" or (profile.get("bound") and not profile.get("conflict"))):
                     account = {"name": profile["name"], "account_id": identity["account_id"]}
                     if identity.get("email"):
                         account["email"] = identity["email"]
                 if (account and subjects[account["account_id"]] == 1
                         and profile.get("id") == pid and "region" in profile):
                     scope = rename_scope(client.id, profile)
-                    yield UsageSource(client.id, pid, home, account, scope, previous_labels(profile, scope))
+                    labels = previous_labels(profile, scope)
+                    if client.id == "kimi":
+                        from agent_monitor.accounts import kimi_binding
+                        active = state.get("active") or {}
+                        signing_in = active.get("action") == "login" and any(
+                            item["profile_id"] == pid for item in active["items"])
+                        observed = kimi_binding.context(home)
+                        since = None if signing_in else kimi_binding.valid_since(profile, owner, observed)
+                        yield UsageSource(client.id, pid, home, account if since else None, scope, labels,
+                                          account, since, observed if since else None)
+                    else:
+                        yield UsageSource(client.id, pid, home, account, scope, labels)
                 else:
-                    yield UsageSource(client.id, pid, home, account)
+                    yield UsageSource(client.id, pid, home, None if client.id == "kimi" else account)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if source_errors is not None:
                 from parsers.native_usage import error
                 error(source_errors, root / client.id, "profile inventory unavailable: "
-                      + type(exc).__name__, stage="account_attribution")
+                      + type(exc).__name__, stage="account_attribution", agent_id=client.id, category="inventory")

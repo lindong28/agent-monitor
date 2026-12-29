@@ -16,7 +16,7 @@ from agent_monitor.contracts.usage import (
     LoadedEntries, UsageEntry, USAGE_QUALITIES, usage_quality_counts, validate_usage_metadata,
 )
 from agent_monitor.contracts.session import SessionIndex, validate as validate_session
-from agent_monitor.contracts.source_errors import source_error_counts, validated_counts
+from agent_monitor.contracts.source_errors import legacy_counts, source_error_counts, validated_counts
 from agent_monitor.storage import table_exists
 
 
@@ -81,17 +81,25 @@ def _read_source_error_counts(conn, meta):
     # Strict v1-v5 statistics readers ignore extra rollup_meta keys.
     if not table_exists(conn, "rollup_meta"):
         return None
-    row = conn.execute("SELECT CAST(value AS BLOB) FROM rollup_meta WHERE key='source_error_counts_v1' "
-                       "AND length(CAST(value AS BLOB)) <= 512").fetchone()
-    if row is None:
-        return None
-    try:
-        receipt = json.loads(row[0])
-    except (TypeError, ValueError):
-        return None
-    if isinstance(receipt, dict) and receipt.get("observed_at") == meta["observed_at"]:
-        return validated_counts(receipt.get("counts"), meta["source_error_count"])
-    return None
+    rows = conn.execute("SELECT key, CAST(value AS BLOB) FROM rollup_meta "
+                        "WHERE key IN ('source_error_counts_v1', 'native_source_counts_v1') "
+                        "AND length(CAST(value AS BLOB)) <= 512")
+    base = detail = None
+    for key, payload in rows:
+        try:
+            receipt = json.loads(payload)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(receipt, dict) or receipt.get("observed_at") != meta["observed_at"]:
+            continue
+        legacy = key == "source_error_counts_v1"
+        counts = validated_counts(receipt.get("counts"), meta["source_error_count"], legacy=legacy)
+        if legacy:
+            base = counts
+        else:
+            detail = counts
+    # A breakdown may only refine "other" for this same observation.
+    return detail if detail and legacy_counts(detail) == base else base
 
 
 def _timestamp(value=None):
@@ -152,11 +160,15 @@ def _write_encoded_content(snapshot_path, meta, usage, sessions, *, source_count
     with closing(sqlite3.connect(str(snapshot_path))) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS rollup_meta (key TEXT PRIMARY KEY, value TEXT)")
         counts = validated_counts(source_counts, meta["source_error_count"])
-        if counts is None:
-            conn.execute("DELETE FROM rollup_meta WHERE key='source_error_counts_v1'")
-        else:
-            receipt = json.dumps({"observed_at": meta["observed_at"], "counts": counts})
-            conn.execute("INSERT OR REPLACE INTO rollup_meta VALUES ('source_error_counts_v1', ?)", (receipt,))
+        conn.execute("DELETE FROM rollup_meta WHERE key IN ('source_error_counts_v1', 'native_source_counts_v1')")
+        if counts is not None:
+            public = legacy_counts(counts)
+            receipts = {"source_error_counts_v1": public}
+            if public != counts:
+                receipts["native_source_counts_v1"] = counts
+            for key, values in receipts.items():
+                receipt = json.dumps({"observed_at": meta["observed_at"], "counts": values})
+                conn.execute("INSERT INTO rollup_meta VALUES (?, ?)", (key, receipt))
         for name in sorted(LEGACY_TABLES - TABLES):
             conn.execute(f"DROP TABLE IF EXISTS {name}")
         for name in sorted(TABLES):

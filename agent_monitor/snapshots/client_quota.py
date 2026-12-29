@@ -45,13 +45,8 @@ def attach(limits, root):
     block = {}
     for client in registry.CLIENTS.values():
         try:
-            if client.id == "agy":
-                store = Store(root, client, hub_config.local_machine() or "self")
-                state = store.read()
-            else:
-                state = registry.read_state(root, client)
-            if not state:
-                continue
+            store = Store(root, client, hub_config.local_machine() or "self")
+            state = store.read()
             rows = [row for p in state["profiles"].values() if p["bound"] and not p["conflict"]
                     and (row := _row(p, client))]
             if client.id == "agy":

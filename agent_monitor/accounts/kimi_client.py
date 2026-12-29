@@ -395,7 +395,7 @@ def challenge(line: str) -> dict | None:
 
 def _http_failure(code: object) -> dict:
     if code == 401:
-        return _out("failed", "Kimi 账号需要重新登录。", scope="account")
+        return _out("failed", "Kimi 账号需要重新登录。", scope="account", needs_login=True)
     if code == 403:
         return _out("failed", "Kimi 拒绝了请求，请核实账号与地区后再操作。", scope="shared")
     if code == 429:
@@ -414,6 +414,8 @@ def local_result(action: str, status_code: int, payload: object, *, region: str 
     if not isinstance(data, dict):
         return _unknown()
     if action == "model":
+        if data.get("kind") == "error":
+            return _http_failure(data.get("status"))
         return _model_result(data, region)
     if action in {"login", "login_poll"}:
         if data.get("provider") != PROVIDER or _safe_text(data.get("flow_id")) is None:

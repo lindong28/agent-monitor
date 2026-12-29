@@ -586,18 +586,25 @@ class CollectionCoordinator:
                 }
             )
         declared = len(admission.config.machines)
-        if hub.enabled():
-            from agent_monitor.snapshots import statistics_snapshot
-            details = {current.host: statistics_snapshot.read_metadata(current.db_path) for current in admission.admitted}
-            for row in machine_rows:
-                detail = details.get(row["name"], {"state": "not_collected"})
-                observed = parse_timestamp(detail.get("observed_at"))
-                if observed is not None:
-                    row["stale"] = (current_time - observed).total_seconds() >= STALE_AFTER_SECONDS
-                row["statistics"] = {key: detail.get(key) for key in (
-                    "state", "observed_at", "history_authoritative_from", "scan_complete",
-                    "source_error_count", "source_error_counts", "blocked_source_count", "usage_quality_counts",
-                )}
+        from agent_monitor.snapshots import statistics_snapshot
+        # A standalone timer publishes the same immutable statistics as a Hub
+        # collector. Read the admitted generation, never the mutable rollup.
+        central = hub.enabled()
+        paths = {current.host: getattr(current, "db_path", None) for current in admission.admitted}
+        for row in machine_rows:
+            path = paths.get(row["name"])
+            if not central and (not path or not path.is_file()):
+                continue
+            detail = statistics_snapshot.read_metadata(path) if path else {"state": "not_collected"}
+            if not central and detail["state"] == "not_collected":
+                continue
+            observed = parse_timestamp(detail.get("observed_at"))
+            if observed is not None:
+                row["stale"] = (current_time - observed).total_seconds() >= STALE_AFTER_SECONDS
+            row["statistics"] = {key: detail.get(key) for key in (
+                "state", "observed_at", "history_authoritative_from", "scan_complete",
+                "source_error_count", "source_error_counts", "blocked_source_count", "usage_quality_counts",
+            )}
         return {
             "instance_id": self.instance_id,
             "scheduled_sync": self._scheduler is not None and self._scheduler.is_alive() and not self._stop.is_set(),

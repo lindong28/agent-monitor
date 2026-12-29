@@ -346,6 +346,10 @@ class UsageArchive:
                     observations = [(path, position, _decode(json.loads(payload))) for path, position, payload in
                                     conn.execute("SELECT s.path, o.position, o.entry FROM file_observations_v2 o JOIN source_files_v2 s ON s.file_id=o.file_id WHERE o.dedup_key=?", (key,))]
                     observations.sort(key=lambda item: (Path(item[0]), item[1]))
+                    if native_scan is not None:
+                        for _, _, entry in observations:
+                            if entry.agent_id == "kimi":
+                                native_scan.observe_step(existing, entry)
                     merged, errors = self._replay(existing, observations)
                     round_errors.extend(errors)
                     if merged != existing:
@@ -367,7 +371,7 @@ class UsageArchive:
                     self.session_metadata = merge_metadata(previous, session_metadata)
                 else:
                     self.session_metadata = native_scan.merge_sessions(
-                        previous, session_metadata, self._read_session_profiles(conn))
+                        previous, session_metadata, self._read_session_profiles(conn), source_errors)
                 if session_metadata_transform is not None:
                     self.session_metadata = session_metadata_transform(self.session_metadata)
                 from parsers.native_usage import mask_uncertain_accounts

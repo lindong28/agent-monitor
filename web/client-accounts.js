@@ -146,7 +146,7 @@ export function renderPassive(container, snapshot, {document = globalThis.docume
       appendQuota(document, row, account);
       if (diagnostics) {
         row.append(node(document, "p", `自动查询：${account.automatic ? "已启用" : "未启用"}`, "quota-scope"));
-        for (const [action, operation] of Object.entries(account.last || {})) appendOperation(document, row, action, operation, row.id);
+        for (const [action, operation] of Object.entries(account.last || {})) appendOperation(document, row, action, operation, row.id, account.restriction_receipts);
       }
       if (provider.managed) {
         const link = node(document, "a", diagnostics ? "管理账号、自动查询与恢复" : "管理账号与刷新额度");
@@ -201,7 +201,7 @@ export async function loadPassive(container, options = {}) {
   }
 }
 
-function appendOperation(document, parent, action, operation, scope) {
+function appendOperation(document, parent, action, operation, scope, receipts) {
   if (!operation) return;
   const detail = node(document, "section", undefined, "account-detail-section");
   detail.append(node(document, "h4", `${ACTIONS[action] || action} · ${STATUSES[operation.status] || "状态未知"}`));
@@ -209,6 +209,14 @@ function appendOperation(document, parent, action, operation, scope) {
   if (operation.status === "unknown") detail.append(node(document, "p", "可能已发送并消耗额度。保留原回执，核实前不要重发。", "quota-scope"));
   if (operation.followup) detail.append(node(document, "p", operation.followup, "quota-scope"));
   detail.append(node(document, "p", time(operation.updated_at), "quota-scope"));
+  for (const event of operation.restriction_events || []) {
+    const result = receipts?.[event.id];
+    const target = event.scope === "shared" ? "客户端暂停" : "账号暂停";
+    const origin = event.action === "quota" && action === "send" ? "发送后查询额度" : ACTIONS[event.action];
+    const state = result?.state === "released" ? `已于 ${time(result.released_at)} 解除`
+      : result?.state === "active" ? "仍生效" : "解除情况未核实";
+    detail.append(node(document, "p", `${origin} · ${time(event.created_at)} 的${target}${state}。`, "quota-scope"));
+  }
   const evidence = node(document, "details", undefined, "note-disclosure");
   evidence.id = `${scope}-operation-${action}-${encodeURIComponent(operation.id || "unknown")}`;
   const evidenceToggle = node(document, "summary", "查看操作回执"); evidenceToggle.dataset.readerState = `${evidence.id}:toggle`; evidence.append(evidenceToggle);
@@ -216,6 +224,9 @@ function appendOperation(document, parent, action, operation, scope) {
     operation.session_id && `会话：${operation.session_id}`, Number.isFinite(operation.attempts) && `尝试次数：${operation.attempts}`].filter(Boolean);
   const body = node(document, "div", undefined, "disclosure-body");
   for (const fact of facts) body.append(node(document, "p", fact));
+  for (const event of operation.restriction_events || []) {
+    body.append(node(document, "p", `暂停事件：${event.id} · 原操作：${event.operation_id}`));
+  }
   if (operation.usage && typeof operation.usage === "object") {
     for (const key of ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens", "cost_usd"]) {
       if (Number.isFinite(operation.usage[key])) body.append(node(document, "p", `${key}：${number(operation.usage[key])}`));
@@ -506,7 +517,7 @@ export function createAccountController({root, document, window, fetcher, curren
     for (const item of batch.items || []) {
       const result = node(document, "section", undefined, "account-detail-section");
       const link = button(item.name || item.profile_id, () => openAccount(view.provider.id, item.profile_id));
-      result.append(link); appendOperation(document, result, batch.action, item.operation, `${id}-${encodeURIComponent(item.profile_id)}`); body.append(result);
+      result.append(link); appendOperation(document, result, batch.action, item.operation, `${id}-${encodeURIComponent(item.profile_id)}`, batch.restriction_receipts); body.append(result);
     }
     details.append(body);
     return details;
@@ -668,7 +679,7 @@ export function createAccountController({root, document, window, fetcher, curren
     if (account.unavailable?.auto) automation.append(node(document, "p", account.unavailable.auto, "quota-scope"));
     body.append(automation);
     for (const [action, operation] of Object.entries(account.last || {})) {
-      appendOperation(document, body, action, operation, details.id);
+      appendOperation(document, body, action, operation, details.id, account.restriction_receipts);
       if (ACTIVE.has(operation?.status)) body.append(button(`取消${ACTIONS[action] || "操作"}`, () => local("cancel", {agent_id: view.provider.id, operation_id: operation.id},
         "取消尚未完成的操作？已发送的请求无法撤回，结果仍以保存的回执为准。")));
     }

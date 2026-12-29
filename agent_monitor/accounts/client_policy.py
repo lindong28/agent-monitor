@@ -170,6 +170,9 @@ def finish(state, p, op, result, label):
             if action == "login" or result.get("identity") is not None:
                 bind(p, result.get("identity"), state["profiles"])
                 op["identity"] = p["identity"]
+                if state["agent_id"] == "kimi" and action in ("login", "quota") and result.get("verified_context"):
+                    from agent_monitor.accounts import kimi_binding
+                    kimi_binding.confirm(p, state["owner"], result["verified_context"], now())
             if action == "quota":
                 rows = windows(result.get("windows"))
                 if not rows:
@@ -184,6 +187,7 @@ def finish(state, p, op, result, label):
             scope = "shared"
     if status != "completed" and action == "login" and op["status"] == "running":
         p.update(bound=False, automatic=False)
+        p.pop("verification", None)
     op.update(result_fields(result))
     op.update(status=status, updated_at=now(), reason=reason)
     if scope == "shared":

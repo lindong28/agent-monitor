@@ -45,6 +45,11 @@ def launch(store, pid, *, runner=subprocess.run):
             raise ActionError("尚未验证该客户端的独立账号隔离。")
         env.pop("PYTHONPATH", None)
         command = [str(runtime.binary), *adapter.native_args(home)]
+        # Recheck after acquiring the profile lease, immediately before exec.
+        if runtime.client.id == "kimi":
+            problem = runtime.unavailable("launch", profile)
+            if problem:
+                raise ActionError(problem)
         result = runner(command, env=env, pass_fds=(handle.fileno(),))
         return result.returncode if result.returncode >= 0 else 128 - result.returncode
 

@@ -93,6 +93,35 @@ class UsageEvidenceSnapshotTests(unittest.TestCase):
                 self.assertEqual(full["source_error_count"], 0)
                 self.assertEqual(full["usage_entries"], [self.entry])
 
+    def test_native_breakdown_must_match_old_counts_observation_and_total(self):
+        from agent_monitor.contracts.usage import LoadedEntries
+        path = self.root / "native.db"
+        errors = [{"stage": "usage_coverage", "error": "agy conversation has no text usage source"},
+                  {"stage": "usage_coverage", "error": "Kimi has turn rollups but no identifiable step usage"},
+                  {"stage": "account_attribution", "agent_id": "kimi", "category": "binding", "error": "stale"},
+                  {"stage": "usage_coverage", "error": "private-marker"}]
+        result = snapshots.write_snapshot(path, LoadedEntries([self.entry], source_errors=errors))
+        self.assertEqual(result["source_error_counts"], {"agy_usage": 1, "kimi_steps": 1, "kimi_binding": 1, "other": 1})
+        with closing(sqlite3.connect(path)) as conn:
+            raw = dict(conn.execute("SELECT key, value FROM rollup_meta"))
+        at = result["observed_at"]
+        self.assertEqual(json.loads(raw["source_error_counts_v1"]), {"observed_at": at, "counts": {"other": 4}})
+        self.assertNotIn(b"private-marker", path.read_bytes())
+        for when, counts in (("old", {"agy_usage": 4}), (at, {"private-marker": 4}),
+                             (at, {"other": True, "kimi_steps": 3}), (at, {"grok_usage": 5}),
+                             (at, {"child_counter_baseline": 1, "kimi_steps": 3}), (at, None)):
+            with self.subTest(when=when, counts=counts):
+                with closing(sqlite3.connect(path)) as conn, conn:
+                    if counts:
+                        data = json.dumps({"observed_at": when, "counts": counts})
+                        conn.execute("UPDATE rollup_meta SET value=? WHERE key='native_source_counts_v1'", (data,))
+                    else:
+                        conn.execute("DELETE FROM rollup_meta WHERE key='native_source_counts_v1'")
+                self.assertEqual(snapshots.read_metadata(path)["source_error_counts"], {"other": 4})
+                full = snapshots.read_snapshot(path)
+                self.assertEqual(full["source_error_counts"], {"other": 4})
+                self.assertEqual(full["usage_entries"], [self.entry])
+
     def test_legacy_version_cannot_smuggle_new_fields(self):
         for version in (1, 2):
             path = self.legacy(version)

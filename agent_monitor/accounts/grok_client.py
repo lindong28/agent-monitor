@@ -27,15 +27,15 @@ ORIGINS: dict[str, tuple[str, ...]] = {
 
 REGISTRATION_NOTICE = (
     "可以登记账号名称。Grok 1.0.116 未提供已核实的账号身份读数，"
-    "暂不启动受管登录、额度查询或试发。请继续使用原生 Grok。"
+    "暂不启动受管登录、额度查询或试发。请在 Grok 交互终端输入 /usage 查看套餐用量。"
 )
 _SEND_LIMIT = (
     "Grok 的服务端调用及空闲重提尚无已核实的重试上限，不能自动试发；"
     "可用该账号的原生终端继续工作，自动试发需先核实实际服务和重试控制。"
 )
 _QUOTA_LIMIT = (
-    "Grok 已提供 usage --json，但额度字段和实际服务出口尚未核实；"
-    "可在该账号的原生终端运行 grok usage 查看，接入后再刷新。"
+    "请在 Grok 交互终端输入 /usage 查看套餐用量。独立命令 grok usage 需要支持额度查询的后台服务。"
+    "Monitor 尚未核实账号和服务出口，无法同步该读数。"
 )
 _ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _CODE_PATTERN = re.compile(r"[A-Za-z0-9]{4,16}(?:-[A-Za-z0-9]{4,16})?\Z")
@@ -93,7 +93,7 @@ def unavailable(action: str, home: Path, *, managed: bool) -> str | None:
     if action == "identity":
         return "Grok 尚无已核实的非秘密账号身份接口；登录后仍需核实实际账号与服务。"
     if action == "login" and not managed:
-        return "请从原生 Grok 终端登录默认账号；受管登录使用独立目录，避免改写正在使用的登录状态。"
+        return "请从原生 Grok 终端登录。Monitor 目前无法核实当前登录身份。"
     if action == "login":
         return REGISTRATION_NOTICE
     if action == "launch":

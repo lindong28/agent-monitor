@@ -136,13 +136,20 @@ class CollectedExportTests(ArtifactTestCase):
         self.assertEqual(complete_usage_observation(earlier, later, self.errors), earlier)
         self.errors.extend([dict(self.errors[0], stage="private-diagnostic-marker"),
                             dict(self.errors[-1], error=self.errors[-1]["error"] + " private-diagnostic-marker")])
+        self.errors.extend({"stage": "usage_coverage", "path": "private-diagnostic-marker", "error": detail}
+                           for detail in ("Kimi cache reads were not reported", "Grok session has no persisted usage",
+                                          "agy text transcript does not cover all response usage",
+                                          "Kimi indexed session has no readable wire history"))
+        self.errors.append({"stage": "account_attribution", "category": "inventory", "agent_id": "grok",
+                            "error": "private-diagnostic-marker"})
         expected = {"child_counter_baseline": 1, "unresolved_ancestor": 2, "missing_fork_cutoff": 1,
-                    "conflicting_usage": 1, "other": 2}
+                    "conflicting_usage": 1, "other": 2, "grok_usage": 1, "agy_usage": 1,
+                    "kimi_cache": 1, "kimi_steps": 1, "grok_profile": 1}
         rollup.run(db_path=self.db)
         for name, kwargs in (("scheduled", {"collection_max_age": 120}), ("manual", {})):
             with self.subTest(name=name):
                 detail = self.export(name, **kwargs)
-                self.assertEqual(detail["source_error_count"], 7)
+                self.assertEqual(detail["source_error_count"], 12)
                 self.assertEqual(detail["source_error_counts"], expected)
                 self.assertEqual(detail["blocked_source_count"], 1)
                 self.assertEqual([row.input_tokens for row in detail["usage_entries"]], [100, 100])
@@ -154,9 +161,11 @@ class CollectedExportTests(ArtifactTestCase):
         admission = SimpleNamespace(admitted=[current], records=[AdmissionRecord(machine, True, False, current=current)],
                                     config=SimpleNamespace(machines=[machine]))
         coordinator = collection.CollectionCoordinator(mock.Mock(), mock.Mock(), "fixture")
-        with mock.patch.object(collection.hub, "enabled", return_value=True):
-            row = coordinator.status(admission=admission)["machines"][0]
-        self.assertEqual(row["statistics"]["source_error_counts"], expected)
+        for enabled in (False, True):
+            with self.subTest(hub=enabled), mock.patch.object(collection.hub, "enabled", return_value=enabled):
+                row = coordinator.status(admission=admission)["machines"][0]
+                self.assertEqual(row["statistics"]["source_error_counts"], expected)
+                self.assertFalse(row["statistics"]["scan_complete"])
         self.assertEqual(self.scheduled_scan.call_count, 1)
         self.assertEqual(self.fresh_scan.call_count, 1)
 

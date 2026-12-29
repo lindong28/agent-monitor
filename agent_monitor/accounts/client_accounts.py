@@ -10,7 +10,7 @@ import secrets
 import threading
 
 from agent_monitor import client_registry as registry
-from agent_monitor.accounts import agy_terminal, client_policy as policy
+from agent_monitor.accounts import agy_terminal, client_policy as policy, client_receipts
 from agent_monitor.accounts.client_runtime import AutomaticRoute, Runtime
 from agent_monitor.accounts.client_store import Store, new_profile, operation, record_item
 from agent_monitor.accounts.codex_accounts import ActionError, START_INTERVAL_SECONDS, now
@@ -34,11 +34,14 @@ def _name(state, value, exclude=None):
     return value
 
 
-def _batch_view(state, action, reasons):
+def _batch_view(store, state, action, reasons):
     batch = state["batches"].get(action)
     if not batch:
         return None
     result = copy.deepcopy(batch)
+    details = client_receipts.restrictions(store, state, (i["operation"] for i in batch["items"]))
+    if details:
+        result["restriction_receipts"] = details
     if batch["remaining"] and not state.get("active"):
         result["close_token"] = policy.digest(batch)
     result["eligible"] = [pid for pid in batch["remaining"] if pid in reasons and action not in reasons[pid]]
@@ -69,6 +72,9 @@ class Manager:
         for p in state["profiles"].values():
             row = copy.deepcopy(p)
             row.pop("rename_fingerprints", None)
+            details = client_receipts.restrictions(store, state, row["last"].values())
+            if details:
+                row["restriction_receipts"] = details
             if not (receipts or observed) and not p["managed"]:
                 current = runtime.discover(p)
                 if current:
@@ -81,6 +87,7 @@ class Manager:
             elif not p["managed"]:
                 row["launch"] = client.id
             reasons[p["id"]] = row["unavailable"] = policy.restrictions(state, row, runtime)
+            row.pop("verification", None)
             if "launch" in row["unavailable"]:
                 row.pop("launch", None)
             if not row["bound"]:
@@ -94,7 +101,7 @@ class Manager:
             rows.append(row)
         return {"id": client.id, "label": client.label, "installed": runtime.installed,
                 "registration_notice": getattr(getattr(runtime, "adapter", None), "REGISTRATION_NOTICE", None),
-                "accounts": rows, "batches": {a: _batch_view(state, a, reasons) for a in ("send", "quota")},
+                "accounts": rows, "batches": {a: _batch_view(store, state, a, reasons) for a in ("send", "quota")},
                 "pause": state["pause"], "busy": bool(state.get("active"))}
 
     def view(self, owner, *, receipts=False, observed=False):
@@ -180,7 +187,8 @@ class Manager:
                 key = "pause" if pid is None else "hold"
                 if not obj[key] or obj[key]["id"] != data.get("pause_id"):
                     raise ActionError("暂停事件已变化，请重新核对限制。", 409)
-                store.archive(dict(obj[key], released_at=now()))
+                client_receipts.link_legacy_release(state, obj[key])
+                store.archive(dict(obj[key], released_at=now(), agent_id=aid, owner=store.owner))
                 obj[key] = None
             elif endpoint in ("set-disabled", "automatic-off"):
                 p = _find(state, pid)

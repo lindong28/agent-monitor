@@ -122,10 +122,24 @@
     note.hidden = !messages.length;
   }
 
+  const coverageReasons = {
+    grok_usage: "Grok 会话缺少原生用量记录。未报告的消耗无法计入。",
+    agy_usage: "agy 的记录未覆盖全部用量。已报告的计数仍保留，缺少的部分未知。",
+    kimi_steps: "Kimi Code 缺少可核实的逐步用量。没有用整轮合计代替，以免重复。",
+    kimi_cache: "Kimi Code 未报告缓存读取明细。已知输入和输出仍计入，缓存部分未知。",
+  };
+  const accountReasons = {
+    grok_profile: "Grok 的受管配置无法核对。请在所属机检查账号登记及其归属。",
+    agy_profile: "agy 的配置无法核对。请在所属机检查账号登记及其归属。",
+    kimi_profile: "Kimi Code 的受管配置无法核对。请在所属机检查账号登记及其归属。",
+    kimi_binding: "Kimi Code 的登录身份需要核实。请在所属机的原账号行刷新额度，未登录时先登录。无法核实的新用量不归到账号。",
+  };
+
   function sourceNeedsInspection(statistics) {
     const counts = statistics?.source_error_counts;
     if (!counts || !statistics.source_error_count) return true;
-    const known = ["child_counter_baseline", "unresolved_ancestor", "missing_fork_cutoff", "conflicting_usage"];
+    const known = ["child_counter_baseline", "unresolved_ancestor", "missing_fork_cutoff", "conflicting_usage",
+      ...Object.keys(coverageReasons)];
     return counts.other > 0 || known.reduce((sum, key) => sum + (counts[key] || 0), 0) !== statistics.source_error_count;
   }
 
@@ -139,6 +153,8 @@
       unresolved_ancestor: "Codex 会话引用的历史记录缺失或有多个匹配。原机找到唯一匹配的原始记录后可重新核算受影响的用量。",
       missing_fork_cutoff: "旧 Codex 会话缺少从父会话复制到哪里的信息。原机需要带有复制截止位置的原始记录才能区分继承用量和新增用量。",
       conflicting_usage: "同一请求留下相互矛盾的用量记录。需要原机有可核实且一致的记录，才能确认这部分用量。",
+      ...coverageReasons,
+      ...accountReasons,
       other: "其他用量来源异常，需由该机维护者核对本机诊断。",
     };
     const counts = statistics.source_error_counts;

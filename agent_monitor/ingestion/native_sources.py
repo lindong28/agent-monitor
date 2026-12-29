@@ -1,6 +1,6 @@
 """Passive source discovery and metadata for independently installed native clients."""
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import errno
 import json
 import os
@@ -109,6 +109,71 @@ class NativeScan:
     profiles: dict = field(default_factory=dict)
     direct: dict = field(default_factory=dict)
     incomplete: set = field(default_factory=set)
+    changed_steps: dict = field(default_factory=dict)
+
+    def observe_step(self, previous, entry):
+        """A missing project index can change the label without changing usage."""
+        if previous is not None and (previous == entry or replace(previous, project=entry.project) == entry):
+            return
+        key = ("kimi", entry.session_id)
+        self.changed_steps[key] = min(entry.timestamp, self.changed_steps.get(key, entry.timestamp))
+
+    def preview_changes(self, retained, entries):
+        if not any(source.historical_account for source in self.profiles.values()):
+            return
+        saved = {e.dedup_key: e for e in retained if e.agent_id == "kimi"}
+        for entry in entries:
+            if entry.agent_id == "kimi":
+                self.observe_step(saved.get(entry.dedup_key), entry)
+
+    def _kimi_continuity(self, previous, observed, retained, errors):
+        """A later verification cannot backfill work from an unverified interval."""
+        from agent_monitor.accounts import kimi_binding
+
+        verified = {}
+        for scope, source in self.profiles.items():
+            if not source.historical_account:
+                continue
+            since = native.time(source.verified_since)
+            if not since or not source.account or source.verified_context != kimi_binding.context(source.home):
+                since = None
+                native.error(errors, source.home, "Kimi profile verification required",
+                             stage="account_attribution", agent_id="kimi", category="binding")
+            verified[scope] = since
+        if not verified:
+            return observed
+        prior = {_key(row): row["account"] for row in previous if row["agent_id"] == "kimi" and row.get("account")}
+
+        def resolve(row):
+            key = _key(row)
+            scope = self.direct.get(key)
+            if key[0] != "kimi":
+                return row
+            if key in self.direct and not scope:
+                # Two copies with the same public name are still ambiguous.
+                return dict(row, account=None)
+            if scope not in verified:
+                return row
+            source = self.profiles[scope]
+            old = prior.get(key)
+            since = verified[scope]
+            changed = self.changed_steps.get(key)
+            if changed and (not since or changed < since):
+                # One account is displayed per session. Mixed ownership cannot
+                # safely give the previous user credit for newly observed work.
+                return dict(row, account=None)
+            if not since:
+                if (retained.get(key) == scope and source.same_history(old)
+                        and row["relation"] != "conflict"):
+                    return dict(row, account=old)
+                return dict(row, account=None)
+            if not old or retained.get(key) != scope:
+                created = native.time(row.get("created_at"))
+                if (created and created < since) or (not created and not changed):
+                    return dict(row, account=None)
+            return row
+
+        return [resolve(row) for row in observed]
 
     def record_source(self, source, start, errors):
         if any(error.get("stage") != "usage_coverage" for error in errors):
@@ -133,15 +198,16 @@ class NativeScan:
                 continue
             source = self.profiles[scope]
             account = row.get("account")
-            if account == source.account or source.renamed_account(account):
+            if account and (account == source.account or source.renamed_account(account)):
                 yield (*key, scope)
 
-    def merge_sessions(self, previous, observed, retained):
+    def merge_sessions(self, previous, observed, retained, errors=None):
         """Keep an attributed conversation together, including archived children."""
         from agent_monitor.contracts.session import SessionIndex, merge_metadata
 
         if not self.profiles:
             return merge_metadata(previous, observed)
+        observed = self._kimi_continuity(previous, observed, retained, errors)
         # Profile and full identity must agree even when the public account
         # fields of two organizations happen to look identical.
         conflicts = {key for key, scope in self.direct.items()
@@ -406,11 +472,16 @@ def discover(source_errors=None, *, metadata_cache=None):
         old = sources.get(identity)
         if old is not None and (_account(old) != _account(source)
                                 or getattr(old, "rename_scope", None) != getattr(source, "rename_scope", None)):
-            native.error(errors, source.home, "native source has conflicting account owners", stage="account_attribution")
+            native.error(errors, source.home, "native source has conflicting account owners",
+                         stage="account_attribution", agent_id=source.agent_id)
             source = SimpleNamespace(agent_id=source.agent_id, home=source.home, account=None)
         sources[identity] = source
-    if len(errors) != inventory_start:
-        scan.incomplete.update(PARSERS)
+    for error in errors[inventory_start:]:
+        agent = error.get("agent_id")
+        if agent in PARSERS:
+            scan.incomplete.add(agent)
+        else:
+            scan.incomplete.update(PARSERS)
     for source in sources.values():
         start = len(scan.sessions)
         error_start = len(errors)

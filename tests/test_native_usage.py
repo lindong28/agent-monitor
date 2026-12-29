@@ -259,12 +259,164 @@ class NativeUsageTests(unittest.TestCase):
             self.assertEqual((entries[0].input_tokens, entries[0].output_tokens, entries[0].usage_quality),
                              (48, 3, "incomplete"))
             self.assertIsNone(entries[0].cost_usd)
-            self.assertTrue(any(row["stage"] == "usage_coverage" for row in entries.source_errors))
+            from agent_monitor.contracts.source_errors import source_error_counts
+            self.assertEqual(source_error_counts(entries.source_errors), {"kimi_cache": 1})
         step["event"]["usage"]["inputCacheRead"] = 0
         self.kimi_session(source, rows=[summary, step])
         entries = self.load()
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].usage_quality, "observed")
+
+    def verify_kimi(self, store, profile, at="2026-11-30T00:00:00+00:00"):
+        from agent_monitor import client_registry
+        from agent_monitor.accounts import kimi_binding
+
+        home = client_registry.profile_home(store.root, store.client, profile["id"])
+        home.mkdir(exist_ok=True, parents=True)
+        (home / "config.toml").touch()
+        for name in ("oauth", "credentials"):
+            (home / name).mkdir(exist_ok=True)
+        kimi_binding.confirm(profile, store.owner, kimi_binding.context(home), at)
+
+    def test_kimi_preserves_verified_events_without_reassigning_gap_or_mixed_work(self):
+        from agent_monitor import client_registry
+        from agent_monitor.accounts import client_accounts, client_policy
+        from agent_monitor.accounts.client_store import Store
+        from agent_monitor.contracts.source_errors import source_error_counts
+
+        store = Store(self.root / "profiles", client_registry.CLIENTS["kimi"], "origin")
+        manager = client_accounts.Manager(store.root)
+        self.addCleanup(manager.close)
+        pid = manager.action("add", dict(agent_id="kimi", name="A", region="global"), store.owner)["profile_id"]
+        who = {"account_id": "user-A", "region": "global", "service": "kimi-code"}
+        known = {"account_id": "user-A", "name": "A"}
+
+        def verify(at):
+            with store.edit() as state:
+                p = state["profiles"][pid]
+                client_policy.bind(p, who, state["profiles"])
+                self.verify_kimi(store, p, at)
+
+        def sources():
+            with mock.patch.object(client_registry.hub_config, "local_machine", return_value=store.owner):
+                self.sources[:] = [s for s in client_registry.usage_sources(root=store.root) if s.profile_id == pid]
+            return self.sources[0]
+
+        def check(expected, *, stale=False):
+            for mode in ({"read_only": True}, {}, {}, {"force_reload": True}):
+                with self.subTest(expected=expected, mode=mode):
+                    entries = self.load(**mode)
+                    rows = {r["session_id"]: r["account"] for r in entries.session_metadata}
+                    self.assertEqual(rows, expected)
+                    self.assertEqual(source_error_counts(entries.source_errors), {"kimi_binding": 1} if stale else {})
+                    self.assertEqual(len(entries), len(expected) + int("new" in expected and expected["one"] is None))
+
+        verify("2026-11-30T00:00:00+00:00")
+        source = sources()
+        self.kimi_session(source)
+        self.kimi_session(source, "stable", rows=[self.kimi_step("stable")])
+        original = {"one": known, "stable": known}
+        check(original)
+        with store.edit() as state:
+            state["profiles"][pid].pop("verification")
+        self.assertIsNone(sources().account)
+        check(original, stale=True)
+        manager.action("set-name", dict(agent_id="kimi", profile_id=pid, name="corrected", expected="A"), store.owner)
+        self.assertIsNone(sources().account)
+        check(original, stale=True)
+        manager.action("set-name", dict(agent_id="kimi", profile_id=pid, name="A", expected="corrected"), store.owner)
+        with store.edit() as state:
+            state["profiles"][pid].update(bound=False)
+        self.assertIsNone(sources().account)
+        check(original, stale=True)
+        # A different login attempt blocks new work but cannot rewrite earlier evidence.
+        with store.edit() as state:
+            p = state["profiles"][pid]
+            from agent_monitor.accounts.codex_accounts import ActionError
+            with self.assertRaises(ActionError):
+                client_policy.bind(p, dict(who, account_id="user-B"), state["profiles"])
+            self.assertTrue(p["conflict"])
+        self.assertIsNone(sources().account)
+        check(original, stale=True)
+        self.kimi_session(source, "gap", rows=[self.kimi_step("gap")])
+        check({**original, "gap": None}, stale=True)
+        # No scan between the activity and re-verification.
+        self.kimi_session(source, "unseen", rows=[self.kimi_step("unseen")])
+        verify(LATER)
+        self.assertEqual(sources().account, known)
+        after = {**original, "gap": None, "unseen": None}
+        check(after)
+        new = self.kimi_session(source, "new", rows=[self.kimi_step("new", at=MILLIS + 7200000)])
+        header, step = [json.loads(line) for line in new.read_text().splitlines()]
+        self.dump(new, [dict(header, created_at=MILLIS + 7200000), step], lines=True)
+        check({**after, "new": known})
+        # Simulate a change between discovery and commit. Only changed work loses attribution.
+        (source.home / "config.toml").write_text("different")
+        self.kimi_session(source, rows=[self.kimi_step(), self.kimi_step("mixed", at=MILLIS + 7800000)])
+        mixed = {**after, "new": known, "one": None}
+        check(mixed, stale=True)
+        verify("2026-12-01T05:00:00+00:00")
+        sources()
+        check(mixed)
+
+    def verified_kimi_source(self, source_id, since):
+        from agent_monitor import client_registry
+        from agent_monitor.accounts import kimi_binding
+
+        home = self.root / source_id
+        home.mkdir()
+        (home / "config.toml").touch()
+        for folder in ("oauth", "credentials"):
+            (home / folder).mkdir()
+        identity = {"name": "A", "account_id": "id-A"}
+        return client_registry.UsageSource(
+            "kimi", source_id, home, identity, "scope-" + source_id,
+            historical_account=identity, verified_since=since,
+            verified_context=kimi_binding.context(home))
+
+    def test_kimi_copied_session_cannot_bypass_verification(self):
+        for copied in (False, True):
+            for stale in (False, True):
+                with self.subTest(copied=copied, stale=stale):
+                    source_id = f"case-{copied}-{stale}"
+                    source = self.verified_kimi_source(source_id, AT if stale else LATER)
+                    home = source.home
+                    self.sources.append(source)
+                    path = self.kimi_session(source, source_id, rows=[self.kimi_step(source_id)])
+                    if copied:
+                        copy = home / "sessions" / "copy" / source_id / "agents" / "main" / "wire.jsonl"
+                        copy.parent.mkdir(parents=True)
+                        copy.write_bytes(path.read_bytes())
+                    if stale:
+                        (home / "config.toml").write_text("changed")
+                    for options in ({"read_only": True}, {}, {"force_reload": True}):
+                        entries = self.load(**options)
+                        rows = [r for r in entries.session_metadata if r["session_id"] == source_id]
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual(sum(e.session_id == source_id for e in entries), 1)
+                        self.assertIsNone(rows[0]["account"])
+
+    def test_another_client_inventory_cannot_break_verified_kimi_history(self):
+        from dataclasses import replace
+        from agent_monitor.accounts import kimi_binding
+
+        source = self.verified_kimi_source("managed-kimi", AT)
+        home, account = source.home, source.account
+        self.kimi_session(source)
+
+        def inventory(source_errors):
+            source_errors.append({"stage": "account_attribution", "category": "inventory",
+                                  "agent_id": "grok", "error": "profile inventory unavailable: WrongOwner"})
+            return [source]
+
+        with mock.patch.object(native_sources, "usage_sources", side_effect=inventory):
+            first = self.load()
+        self.assertEqual(first.session_metadata[0]["account"], account)
+        (home / "config.toml").write_text("change")
+        self.sources.append(replace(source, verified_since=LATER, verified_context=kimi_binding.context(home)))
+        for mode in ({"read_only": True}, {}, {"force_reload": True}):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.load(**mode).session_metadata[0]["account"], account)
 
     def test_managed_renames_apply_only_to_previously_attributed_direct_sessions(self):
         from agent_monitor import client_registry
@@ -280,6 +432,7 @@ class NativeUsageTests(unittest.TestCase):
         def change(action, **fields):
             return manager.action(action, dict(fields, agent_id="kimi"), owner)
 
+        @mock.patch.object(client_registry.hub_config, "local_machine", lambda: owner)
         def reload_sources():
             self.sources[:] = [s for s in client_registry.usage_sources(root=registry)
                                if s.agent_id == "kimi" and s.profile_id == pid]
@@ -288,6 +441,7 @@ class NativeUsageTests(unittest.TestCase):
         with store.edit() as state:
             bind(state["profiles"][pid], {"account_id": "same", "region": "global",
                  "service": "kimi-code"}, state["profiles"])
+            self.verify_kimi(store, state["profiles"][pid])
         reload_sources()
         self.kimi_session(self.sources[0])
         first = self.load()
@@ -342,7 +496,9 @@ class NativeUsageTests(unittest.TestCase):
         with store.edit() as state:
             bind(state["profiles"][pid], {"account_id": "same", "region": "global",
                  "service": "kimi-code"}, state["profiles"])
+            self.verify_kimi(store, state["profiles"][pid])
 
+        @mock.patch.object(client_registry.hub_config, "local_machine", lambda: store.owner)
         def reload_sources():
             self.sources[:] = [s for s in client_registry.usage_sources(root=root)
                                if s.agent_id == "kimi" and s.profile_id == pid]

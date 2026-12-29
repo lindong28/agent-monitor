@@ -264,6 +264,15 @@ class KimiClientTest(unittest.TestCase):
             self.assertNotIn("SECRET", json.dumps(result))
         self.assertEqual(kimi.local_result("model", 200, envelope({"items": [self.provider()]}))["status"], "unknown")
 
+    def test_preflight_envelope_cannot_hide_a_refusal(self):
+        for kind in ("identity", "model", "quota"):
+            for status in (401, 403, 429, 503):
+                data = {"kind": "error", "status": status, "message": "private", "items": [self.provider()]}
+                got = kimi.local_result(kind, 200, envelope(data), region="global")
+                self.assertEqual(got, kimi.local_result(kind, status, {}))
+                self.assertEqual(got["scope"], "account" if status == 401 else "shared")
+                self.assertNotIn("private", got["reason"])
+
     def test_failures_do_not_echo_raw_messages_and_unknown_is_not_zero(self):
         for status in (401, 403, 429, 500):
             result = kimi.local_result("quota", status, {"message": "secret"})

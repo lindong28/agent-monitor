@@ -190,9 +190,10 @@ class UsageLoader:
             from agent_monitor.ingestion.cache import MtimeCache
 
             retained, authority = archive.read()
-            archive.session_metadata = links.apply(native_scan.merge_sessions(
-                archive.session_metadata, sessions, archive.session_profiles))
             entries = MtimeCache(lambda: paths, parse).load(source_errors=source_errors)
+            native_scan.preview_changes(retained, entries)
+            archive.session_metadata = links.apply(native_scan.merge_sessions(
+                archive.session_metadata, sessions, archive.session_profiles, source_errors))
             # Closed native observations keep the same first durable fact in
             # diagnostic reads as in normal archive replay, including conflicts.
             from parsers.native_usage import AGENTS, mask_uncertain_accounts
