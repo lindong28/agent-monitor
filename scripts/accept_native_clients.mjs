@@ -16,7 +16,7 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.equal(await read('(' + function() {
       window.confirm = message => {
         window.fixtureConfirmation = message;
-        return message.includes('不会重发');
+        return message.includes('不会重发') || message.includes('已发送的请求无法撤回');
       };
       window.open = address => {
         const u = new URL(address);
@@ -143,6 +143,79 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await probe();
     console.log('Verified '+owner+'/'+agent+': persisted A completed, B unknown, C resumed once, same original batch. Released and active holds still visible.');
   }
+  const missingFollowup = [];
+  async function verifyInterruptedQuota(owner, boundary) {
+    const [a,,c] = ids[owner].kimi;
+    const section = '#client-accounts-kimi';
+    const card = id => section+' article[data-id="'+id+'"]';
+    const toolbar = section+' .account-list-toolbar button';
+    const resume = section+' [data-client-resume="send"]';
+    const release = section+' > .quota-scope > button';
+    const receipt = '#client-batch-kimi-send';
+    const before = await stats();
+    const previous = before.calls[owner].kimi.length;
+    await probe();
+    assert(await read('fetch("/fixture/interrupt/'+owner+'/'+boundary+'",{method:"POST"}).then(r=>r.json()).then(v=>v.accepted)'));
+    const selected = exists(section+' [data-client-select]:checked');
+    if (await read(selected)) await click(toolbar+':first-of-type','!'+selected);
+    for (const id of [a,c]) {
+      const checkbox = card(id)+' input[data-client-select]';
+      await click(checkbox,exists(checkbox+':checked'));
+    }
+    await click(toolbar+'.btn-primary',visible(dialog));
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    const cancelled = boundary === 'cancel';
+    if (cancelled) {
+      const cancel = card(a)+' [data-client-cancel="quota"]';
+      await until('owner saved a running quota follow-up',()=>read(exists(cancel)));
+      if (!(await read(visible(cancel)))) await click(card(a)+' > details > summary',visible(cancel));
+      await read('window.fixtureConfirmation=null;true');
+      await click(cancel,'window.fixtureConfirmation?.includes("本批次")');
+      await until('cancelled read, batch stopped',async()=> {
+        const saved = await stats();
+        return saved.kimi[owner][a].last.quota.status==='cancelled' &&
+          saved.batches[owner].kimi.items[1].operation.status==='not_sent';
+      });
+      assert.deepEqual((await stats()).calls[owner].kimi.slice(previous),[['send','A'],['quota','A']]);
+    }
+    await until('stopped before next member',()=>read(visible(resume)));
+    await bt('reload');
+    await until('owner reopened after quota interruption',()=>read(title(owner)+' && '+visible(resume)));
+    await probe();
+    if (!(await read(exists(receipt+'[open]')))) await click(receipt+' > summary',visible(receipt+' section'));
+    const query = card(a)+' [data-client-action="quota"]';
+    if (!(await read(visible(query)))) await click(card(a)+' > details > summary',visible(query));
+    const text = selector => read('document.querySelector('+JSON.stringify(selector)+').innerText');
+    const summary = await text(receipt), account = await text(card(a));
+    const dispatched = boundary==='during';
+    const note = cancelled ? '补查额度已取消' : dispatched ? '补查额度的结果未知' : '未补查额度';
+    const paused = await stats();
+    const batch = paused.batches[owner].kimi;
+    assert.deepEqual(batch.remaining,[c]);
+    assert.equal(batch.items[0].operation.status,'completed');
+    assert.deepEqual(paused.kimi[owner][a].quota,before.kimi[owner][a].quota);
+    console.log('Interrupted '+owner+' '+boundary+' quota: batch note='+summary.includes(note)+
+      ', account note='+account.includes(note)+', possible send warning='+account.includes('可能已发送'));
+    if (!summary.includes(note) || !account.includes(note) || !summary.includes('单独刷新') ||
+        account.includes('可能已发送') || account.includes('结果未知，勿重发')) missingFollowup.push(owner);
+    if (dispatched) {
+      assert(await read(exists(resume+':disabled')));
+      await click(release,exists(resume+':enabled'));
+    }
+    await click(query,visible(dialog));
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until('only quota refreshed',async()=> (await stats()).kimi[owner][a].last.quota.status==='completed'
+      && (await read(exists(resume+':enabled'))));
+    await click(resume,visible(dialog));
+    await click(dialog,'!document.querySelector("dialog[open]")');
+    await until('continued the unsent member',()=>read('!'+exists(resume)));
+    const after = await stats();
+    const calls = after.calls[owner].kimi.slice(previous);
+    assert.deepEqual(calls,[['send','A'],...(dispatched || cancelled ? [['quota','A']] : []),['quota','A'],['send','C'],['quota','C']]);
+    assert.equal(after.batches[owner].kimi.id,batch.id);
+    assert.deepEqual(after.batches[owner].kimi.items[0].operation,batch.items[0].operation);
+    console.log('Verified '+owner+' post-send quota interruption, independent refresh and continuation of C only.');
+  }
   async function enroll(owner) {
     const parent = '#client-accounts-kimi';
     const form = parent+' .client-account-add';
@@ -268,10 +341,15 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await enroll('local');
     await previousBatch('local');
     await rename('local');
+    await verifyInterruptedQuota('local','before');
+    await verifyInterruptedQuota('local','cancel');
     await selectOwner('hub');
     await enroll('hub');
     await previousBatch('hub');
     await rename('hub');
+    await verifyInterruptedQuota('hub','during');
+    await verifyInterruptedQuota('hub','cancel');
+    assert.deepEqual(missingFollowup,[]);
     await verifyTerminal('hub',true);
     for (const width of [390,1366]) {
       await bt('set','viewport',String(width),'844');

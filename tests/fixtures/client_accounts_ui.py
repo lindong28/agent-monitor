@@ -61,7 +61,22 @@ def main():
 
     approvals = {key: threading.Event() for key in calls}
 
+    interrupt_next = {}
+
     class NativeFixture(Fake):
+        def run(self, action, p, op, route, cancel, challenge, dispatched):
+            if action == "quota" and self.store.client.id == "kimi" and self.store.owner in interrupt_next:
+                boundary = interrupt_next.pop(self.store.owner)
+                if boundary in ("during", "cancel"):
+                    dispatched()
+                    self.calls.append((action, p["name"]))
+                if boundary == "cancel":
+                    if not cancel.wait(40):
+                        raise TimeoutError("fixture timed out waiting for cancellation")
+                    return {"status": "cancelled", "scope": "none", "reason": "cancelled"}
+                raise SystemExit()  # Exit only the test worker, leaving the owner index on disk.
+            return super().run(action, p, op, route, cancel, challenge, dispatched)
+
         def unavailable(self, action, profile):
             if self.store.client.id == "agy" and not profile["managed"] and action == "launch":
                 return None
@@ -176,6 +191,11 @@ def main():
 
         def do_POST(self):
             self.note()
+            if self.path in ("/fixture/interrupt/local/before", "/fixture/interrupt/hub/during",
+                             "/fixture/interrupt/local/cancel", "/fixture/interrupt/hub/cancel"):
+                _, _, _, machine, boundary = self.path.split("/")
+                interrupt_next[machine] = boundary
+                return self._send_json({"accepted": True})
             if self.path in ("/fixture/reading/hub", "/fixture/reading/local"):
                 machine = self.path.split("/")[-1]
                 store = Store(managers[machine].root, client_registry.CLIENTS["agy"], machine)

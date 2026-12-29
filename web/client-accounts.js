@@ -201,13 +201,27 @@ export async function loadPassive(container, options = {}) {
   }
 }
 
+function operationStatus(action, status) {
+  if (action !== "send" && status === "unknown") return "结果未知";
+  if (action !== "send" && status === "not_sent") return "未执行";
+  return STATUSES[status];
+}
+
 function appendOperation(document, parent, action, operation, scope, receipts) {
   if (!operation) return;
   const detail = node(document, "section", undefined, "account-detail-section");
-  detail.append(node(document, "h4", `${ACTIONS[action] || action} · ${STATUSES[operation.status] || "状态未知"}`));
+  detail.append(node(document, "h4", `${ACTIONS[action] || action} · ${operationStatus(action, operation.status) || "状态未知"}`));
   if (operation.reason) detail.append(node(document, "p", operation.reason));
-  if (operation.status === "unknown") detail.append(node(document, "p", "可能已发送并消耗额度。保留原回执，核实前不要重发。", "quota-scope"));
+  if (operation.status === "unknown") {
+    const warning = action === "send" ? "可能已发送并消耗额度。保留原回执，核实前不要重发。"
+      : action === "quota" ? "请核对原回执和额度更新时间，需要时单独刷新额度。"
+      : "请先核实原操作和登录身份。";
+    detail.append(node(document, "p", warning, "quota-scope"));
+  }
   if (operation.followup) detail.append(node(document, "p", operation.followup, "quota-scope"));
+  else if (action === "send" && operation.agent_id === "kimi" && operation.status === "completed") {
+    detail.append(node(document, "p", "没有完整的额度补查记录。请核对额度更新时间，需要时单独刷新额度。", "quota-scope"));
+  }
   detail.append(node(document, "p", time(operation.updated_at), "quota-scope"));
   for (const event of operation.restriction_events || []) {
     const result = receipts?.[event.id];
@@ -311,9 +325,25 @@ export function createAccountController({root, document, window, fetcher, curren
       if (error.name !== "AbortError") notify(error.message);
     }).finally(() => { actionBusy = false; if (alive()) { refreshControls(); schedule(); } });
   }
+  function updateAction(data) {
+    // POST returns the owner only. A GET (including /receipts) is authoritative
+    // for remote observations, including an empty list or an unavailable source.
+    if (data.management_machine && data.management_machine === snapshot?.management_machine &&
+        !data.observed?.length && !data.observation_error) {
+      data = {...data, observed: snapshot.observed, observation_error: snapshot.observation_error};
+    }
+    update(data);
+  }
   async function local(action, payload, question) {
     if (question && !window.confirm(question)) return;
-    return run(async () => { ++readVersion; const data = await request(action, payload); if (alive()) { update(data); notify("本地状态已更新；未发送消息或查询额度。"); } });
+    return run(async () => {
+      ++readVersion;
+      const data = await request(action, payload);
+      if (alive()) {
+        updateAction(data);
+        notify(action === "cancel" ? "已请求停止。请查看原操作的最终回执。" : "本地状态已更新；未发送消息或查询额度。");
+      }
+    });
   }
   async function start(agent, action, ids, {batch = false, resumeId} = {}) {
     if (!ids.length) return;
@@ -366,7 +396,7 @@ export function createAccountController({root, document, window, fetcher, curren
         throw Error(`提交结果未核实：${error.message} 请先查看最新回执，不要重复发送。`);
       }
       if (!alive()) return;
-      update(data);
+      updateAction(data);
       notify(action === "login" ? "登录已发起。请保留此页面，在账号详情中打开官方授权页。完成后会核实登录身份。"
         : "操作已提交，可离开页面。返回后从保存的回执查看结果。");
       if (action === "login" && data.challenge_token && data.operation_id) {
@@ -562,7 +592,7 @@ export function createAccountController({root, document, window, fetcher, curren
           const item = batch.items?.find(item => item.profile_id === id);
           const reason = account ? actionBlocked(provider, account, action, null, true) || (Array.isArray(batch.eligible) && !batch.eligible.includes(id)
             ? "服务端尚未允许续办，请查看该账号的最新限制与回执。" : "") : "账号不在当前管理列表，请核实原账号。";
-          view.receipts.append(node(document, "p", `${item?.name || account?.name || id} 暂不续办：${reason || STATUSES[item?.operation?.status] || "尚未核实为未发送，请查看原回执。"}`, "quota-scope"));
+          view.receipts.append(node(document, "p", `${item?.name || account?.name || id} 暂不续办：${reason || operationStatus(action, item?.operation?.status) || "尚未核实为未发送，请查看原回执。"}`, "quota-scope"));
         }
         if (batch.close_token && !provider.busy) {
           const names = batch.items.filter(item => pending.includes(item.profile_id)).map(item => item.name);
@@ -680,8 +710,15 @@ export function createAccountController({root, document, window, fetcher, curren
     body.append(automation);
     for (const [action, operation] of Object.entries(account.last || {})) {
       appendOperation(document, body, action, operation, details.id, account.restriction_receipts);
-      if (ACTIVE.has(operation?.status)) body.append(button(`取消${ACTIONS[action] || "操作"}`, () => local("cancel", {agent_id: view.provider.id, operation_id: operation.id},
-        "取消尚未完成的操作？已发送的请求无法撤回，结果仍以保存的回执为准。")));
+      if (ACTIVE.has(operation?.status)) {
+        const batch = operation.batch_id || (operation.follows && operation.follows === account.last.send?.id && account.last.send.batch_id);
+        const question = batch ? "停止本批次尚未完成的操作？其余成员将不再派发。" : "取消尚未完成的操作？";
+        const cancel = button(`取消${ACTIONS[action] || "操作"}`, () => local("cancel",
+          {agent_id: view.provider.id, operation_id: operation.id},
+          question + "已发送的请求无法撤回，结果仍以保存的回执为准。"));
+        cancel.dataset.clientCancel = action;
+        body.append(cancel);
+      }
     }
     const launch = node(document, "section", undefined, "account-detail-section"); launch.append(node(document, "h4", "在原生客户端使用此账号"));
     if (account.launch && !account.unavailable?.launch) {
@@ -732,7 +769,9 @@ export function createAccountController({root, document, window, fetcher, curren
     }
     for (const [id, view] of views) if (!data.providers.some(provider => provider.id === id)) { view.section.remove(); views.delete(id); }
     refreshControls(); saveDraft();
-    if (root.querySelector("#client-account-observed")) renderPassive(root.querySelector("#client-account-observed"), {observed: data.observed}, {document, diagnostics: true, returnTo: "/accounts"});
+    const remote = root.querySelector("#client-account-observed");
+    if (remote && data.observation_error) remote.replaceChildren(node(document, "p", data.observation_error, "quota-scope"));
+    else if (remote) renderPassive(remote, {observed: data.observed}, {document, diagnostics: true, returnTo: "/accounts"});
   }
   function openAccount(agent, id) {
     const view = views.get(agent), card = view?.cards.get(id); if (!card) return false;

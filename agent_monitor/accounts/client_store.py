@@ -37,7 +37,7 @@ def pause(op, profile=None):
 
 def record_item(state, pid, op):
     state["profiles"][pid]["last"][op["action"]] = op
-    if op.get("follows") and op.get("restriction_events"):
+    if op["action"] == "quota" and op.get("follows"):
         client_receipts.link_followup(state, pid, op)
     if op.get("batch_id"):
         batch = state["batches"][op["action"]]
@@ -58,6 +58,12 @@ def interrupt(state):
         return
     for item in active["items"]:
         op = item["operation"]
+        # A pre-upgrade owner could persist success before the first quota
+        # dispatch without a note. A linked running query below supersedes it.
+        if (state["agent_id"] == "kimi" and op["action"] == "send"
+                and op["status"] == "completed" and not op.get("followup")):
+            client_receipts.annotate_send(state, item["profile_id"], op["id"],
+                                          followup=client_receipts.QUOTA_NOT_STARTED)
         if op["status"] not in {"pending", "running"}:
             continue
         if op["status"] == "running":

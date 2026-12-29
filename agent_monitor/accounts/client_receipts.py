@@ -21,20 +21,41 @@ def link_pause(op, event):
     return ref
 
 
-def link_followup(state, pid, query):
-    """A later quota result has its own ID even when shown beside the send."""
+QUOTA_NOT_STARTED = "已发送，尚未补查额度。需要时请单独刷新额度。"
+
+
+def annotate_send(state, pid, send_id, *, followup=None, events=()):
+    """Keep the two saved views in sync even after JSON reload separates them."""
     send = state["profiles"][pid]["last"].get("send")
-    if not send or send["id"] != query["follows"]:
+    if (not send or send["id"] != send_id or send["status"] != "completed"
+            or send.get("owner") != state["owner"] or send.get("profile_id") != pid):
         return
-    events = send.setdefault("restriction_events", [])
-    for event in query["restriction_events"]:
-        if event not in events:
-            events.append(event)
+    changes = {}
+    if followup:
+        changes["followup"] = followup
+    if events:
+        linked = list(send.get("restriction_events", []))
+        for event in events:
+            if event not in linked:
+                linked.append(event)
+        changes["restriction_events"] = linked
+    send.update(changes)
     batch = state["batches"]["send"]
     if batch and batch["id"] == send.get("batch_id"):
         for item in batch["items"]:
-            if item["profile_id"] == pid and item["operation"]["id"] == send["id"]:
-                item["operation"]["restriction_events"] = events
+            if item["profile_id"] == pid and item["operation"]["id"] == send_id:
+                item["operation"].update(changes)
+
+
+def link_followup(state, pid, query):
+    """Only the linked quota request can describe the original follow-up."""
+    note = {
+        "running": "已发送，正在补查额度。",
+        "unknown": "已发送，补查额度的结果未知。请核对原回执，需要时单独刷新额度。",
+        "completed": "已补查配额。",
+        "cancelled": "已发送，补查额度已取消。需要时请单独刷新额度。",
+    }.get(query["status"], "已发送，配额未更新。只需单独刷新。")
+    annotate_send(state, pid, query["follows"], followup=note, events=query.get("restriction_events"))
 
 
 def link_legacy_release(state, event):
@@ -52,7 +73,7 @@ def link_legacy_release(state, event):
     event.update(profile_id=pid, action=action)
     ref = link_pause(op, event)
     if op.get("follows"):
-        link_followup(state, pid, op)
+        annotate_send(state, pid, op["follows"], events=op["restriction_events"])
         send = state["profiles"][pid]["last"].get("send")
         if not send or send["id"] != op["follows"]:
             return

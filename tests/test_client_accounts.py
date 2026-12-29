@@ -455,6 +455,137 @@ class ManagedAccounts(unittest.TestCase):
             self.do("start", **payload)
         self.assertEqual(self.calls, [("login", "A"), ("login", "B")])
 
+    def test_cancel_post_send_read_stops_the_batch_without_undoing_delivery(self):
+        a, b = self.enroll("A", "B")
+        self.calls.clear()
+        reading = threading.Event()
+
+        def quota(cancel, challenge):
+            reading.set()
+            if cancel.wait(3):
+                return {"status": "cancelled", "scope": "none", "reason": "cancelled"}
+            return synthetic_quota()
+
+        self.outcomes["quota", "A"] = quota
+        self.start("send", [a, b], batch=True)
+        self.assertTrue(reading.wait(3))
+        current = self.view()["accounts"][1]["last"]
+        send, query = current["send"], current["quota"]
+        self.assertEqual((send["status"], query["status"]), ("completed", "running"))
+        self.assertEqual(query["follows"], send["id"])
+        with self.assertRaises(ActionError):
+            self.do("cancel", operation_id="1"*32)
+        self.do("cancel", operation_id=query["id"])
+        after = self.wait()
+        saved = after["accounts"][1]["last"]
+        self.assertEqual(saved["quota"]["status"], "cancelled")
+        self.assertEqual((saved["send"]["id"], saved["send"]["status"]), (send["id"], "completed"))
+        self.assertEqual(after["batches"]["send"]["items"][0]["operation"], saved["send"])
+        self.assertEqual(after["batches"]["send"]["eligible"], [b])
+        self.assertEqual(self.calls, [("send", "A"), ("quota", "A")])
+
+    def test_finished_followup_cannot_cancel_the_next_members_read(self):
+        a, b = self.enroll("A", "B")
+        reading, release = threading.Event(), threading.Event()
+
+        def other_read(cancel, challenge):
+            reading.set()
+            release.wait(3)
+            return synthetic_quota()
+
+        self.outcomes["quota", "B"] = other_read
+        self.start("send", [a, b], batch=True)
+        try:
+            self.assertTrue(reading.wait(3))
+            rows = self.view()["accounts"]
+            self.assertEqual(rows[1]["last"]["quota"]["status"], "completed")
+            self.assertEqual(rows[2]["last"]["quota"]["status"], "running")
+            with self.assertRaises(ActionError):
+                self.do("cancel", operation_id=rows[1]["last"]["quota"]["id"])
+        finally:
+            release.set()
+        self.assertEqual(self.wait()["accounts"][2]["last"]["quota"]["status"], "completed")
+
+    def test_send_saved_before_quota_interruption(self):
+        self._check_interrupted_followup(dispatched=False)
+
+    def test_quota_interrupted_after_dispatch(self):
+        self._check_interrupted_followup(dispatched=True)
+
+    def test_older_interrupted_send_without_followup_note(self):
+        self._check_interrupted_followup(dispatched=False, legacy=True)
+
+    def _check_interrupted_followup(self, *, dispatched, legacy=False):
+        a, b, c = self.enroll("A", "B", "C")
+        self.start("quota", [b])
+        old = self.wait()["accounts"][2]["quota"]
+        self.calls.clear()
+
+        class Interrupted(Fake):
+            def run(self, action, p, op, route, cancel, challenge, mark):
+                if action == "quota" and p["id"] == b:
+                    if dispatched:
+                        mark()
+                        self.calls.append((action, p["name"]))
+                    # Exit the worker without returning an outcome to the owner.
+                    raise SystemExit()
+                return super().run(action, p, op, route, cancel, challenge, mark)
+
+        self.manager.runtime = lambda store: Interrupted(store, self.calls, self.outcomes)
+        self.start("send", [a, b, c], batch=True)
+        end = time.monotonic() + 5
+        while self.manager._jobs and time.monotonic() < end:
+            time.sleep(.01)
+        self.assertFalse(self.manager._jobs)
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        original = store.read()
+        saved = original["profiles"][b]["last"]["send"]
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(any(i["operation"].get("follows") == saved["id"]
+                             for i in original["active"]["items"]), dispatched)
+        if legacy:
+            for item in original["active"]["items"] + original["batches"]["send"]["items"]:
+                if item["operation"]["id"] == saved["id"]:
+                    item["operation"].pop("followup", None)
+            saved.pop("followup", None)
+            store.save(original)
+        else:
+            self.assertIn("额度", saved.get("followup", ""))
+
+        self.manager = accounts.Manager(self.root, runtime=self.factory, spacing=0)
+        self.addCleanup(self.manager.close)
+        before = list(self.calls)
+        view = self.view()
+        self.assertEqual(self.calls, before)
+        row = view["accounts"][2]
+        batch = view["batches"]["send"]
+        send = row["last"]["send"]
+        self.assertEqual(send, batch["items"][1]["operation"])
+        self.assertEqual((send["id"], send["status"]), (saved["id"], "completed"))
+        self.assertIn("结果未知" if dispatched else "未补查", send.get("followup", ""))
+        self.assertIn("单独刷新", send["followup"])
+        self.assertEqual(row["quota"], old)
+        self.assertEqual(batch["remaining"], [c])
+        if dispatched:
+            query = row["last"]["quota"]
+            self.assertEqual((query["follows"], query["status"]), (send["id"], "unknown"))
+            self.assertEqual(view["pause"]["operation_id"], query["id"])
+            self.assertEqual(batch["eligible"], [])
+            self.do("release", pause_id=view["pause"]["id"])
+        else:
+            self.assertIsNone(view["pause"])
+        self.assertEqual(self.view()["batches"]["send"]["eligible"], [c])
+        self.assertEqual(self.calls, before)
+        self.start("quota", [b])
+        after = self.wait()
+        self.assertEqual(self.calls[len(before):], [("quota", "B")])
+        self.assertEqual(after["batches"]["send"]["items"][1]["operation"], send)
+        self.start("send", [c], batch=True, resume_id=batch["id"])
+        final = self.wait()["batches"]["send"]
+        self.assertEqual(final["remaining"], [])
+        self.assertEqual([name for action, name in self.calls if action == "send"], ["A", "B", "C"])
+        self.assertEqual(final["items"][1]["operation"], send)
+
     def test_post_send_quota_failure_does_not_turn_success_into_a_send_retry(self):
         a, b, c = self.enroll("A", "B", "C")
         self.start("quota", [b])

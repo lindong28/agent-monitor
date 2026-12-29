@@ -339,7 +339,7 @@ class Manager:
             if stop:
                 op.update(status="not_sent", reason=stop, updated_at=now())
             else:
-                outcome = self._perform(store, state, runtime, p, op, route, job["cancel"], challenge)
+                outcome = self._perform(store, state, runtime, p, op, route, job, challenge)
                 if outcome == "shared" or op["status"] in {"unknown", "cancelled"}:
                     stop = "前一个账号的操作需要核实，本次未派发。"
             record_item(state, pid, op)
@@ -347,7 +347,9 @@ class Manager:
         state["active"] = None
         store.save(state)
 
-    def _perform(self, store, state, runtime, p, op, route, cancelled, challenge):
+    def _perform(self, store, state, runtime, p, op, route, job, challenge):
+        cancelled = job["cancel"]
+
         def dispatched(phase="dispatch"):
             if cancelled.is_set():
                 raise InterruptedError()
@@ -379,10 +381,10 @@ class Manager:
             store.archive(op)
         if op["action"] == "send" and op["status"] == "completed" and runtime.reread(p):
             # Persist the send before even starting the separate quota operation.
+            op["followup"] = client_receipts.QUOTA_NOT_STARTED
             record_item(state, p["id"], op)
             store.save(state)
             if cancelled.is_set():
-                op["followup"] = "已发送，未补查配额。可单独刷新。"
                 return scope
             query = operation("quota")
             query.update(profile_id=p["id"], follows=op["id"], owner=store.owner, identity=p["identity"])
@@ -390,9 +392,16 @@ class Manager:
             old = p["last"].get("quota")
             if old and old["status"] not in {"completed", "pending"}:
                 store.archive(old)
-            scope = self._perform(store, state, runtime, p, query, route, cancelled, challenge)
+            # The account row cancels the visible read by its own ID. Never
+            # let a stale click on that read stop a later member of this job.
+            with self._guard:
+                job["ids"].add(query["id"])
+            try:
+                scope = self._perform(store, state, runtime, p, query, route, job, challenge)
+            finally:
+                with self._guard:
+                    job["ids"].discard(query["id"])
             record_item(state, p["id"], query)
-            op["followup"] = "已补查配额。" if query["status"] == "completed" else "已发送，配额未更新。只需单独刷新。"
         return scope
 
     def scheduled(self, owner, interval, *, route_factory=AutomaticRoute):

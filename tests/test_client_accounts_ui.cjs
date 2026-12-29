@@ -179,6 +179,83 @@ test('cancelled preview does not submit, replay or change a batch', async () => 
   assert.equal(f.calls.some(call => call.url.endsWith('/start')), false); assert.match(notice(f), /取消/); f.dispose();
 });
 
+test('cancelling a follow-up confirms the whole active batch and uses the read ID',async () => {
+  const send={...operation('sent','completed'),batch_id:'batch'};
+  const quota={...operation('read','running'),action:'quota',follows:'sent'};
+  const f=fixture(snapshot('kimi',[account('A',{last:{send,quota}})]));
+  await f.ui.load();
+  const prompts=[];
+  f.window.confirm=message=>{prompts.push(message);return prompts.length===2;};
+  const cancel=button(card(f,'A'),'取消刷新额度');
+  await cancel.emit('click');
+  assert.equal(f.calls.filter(c=>c.url.endsWith('/cancel')).length,0);
+  await cancel.emit('click');
+  assert.equal(prompts.length,2);
+  assert.match(prompts[1],/停止本批次/);
+  assert.match(prompts[1],/无法撤回/);
+  assert.deepEqual(f.calls.filter(c=>c.url.endsWith('/cancel')).map(c=>c.body),[{agent_id:'kimi',operation_id:'read'}]);
+  assert.match(notice(f),/已请求停止/);
+  f.dispose();
+});
+
+test('owner-only action responses cannot clear another machine reading, but an empty observation can', async () => {
+  const data = snapshot('kimi');
+  data.observed = [{machine:'remote-machine', agent_id:'agy', accounts:[account('remote')]}];
+  let result = snapshot('kimi');
+  const f = fixture(data,{fetcher:async (_,request) => {
+    if (request.method === 'POST') return {ok:true,json:async () => structuredClone(result)};
+  }});
+  const observation = () => f.root.querySelector('#client-account-observed').textContent;
+  await f.ui.load();
+  assert.match(observation(),/remote-machine/);
+  await f.ui.start('kimi','quota',['A']);
+  assert.match(observation(),/remote-machine/);
+  assert.equal(f.calls.length,3);
+  await f.ui.local('set-disabled',{agent_id:'kimi',profile_id:'A',disabled:true});
+  assert.match(observation(),/remote-machine/);
+  assert.equal(f.calls.length,4);
+  f.data = snapshot('kimi');
+  await f.ui.load(true);
+  assert.doesNotMatch(observation(),/remote-machine/);
+  f.data = data;
+  await f.ui.load();
+  assert.match(observation(),/remote-machine/);
+  result.management_machine = 'new-owner';
+  await f.ui.local('set-disabled',{agent_id:'kimi',profile_id:'A',disabled:true});
+  assert.doesNotMatch(observation(),/remote-machine/);
+  f.dispose();
+});
+
+test('an unavailable observation is not a confirmed empty reading', async () => {
+  const f = fixture({...snapshot(), observation_error:'暂未读到其他机器的额度。'});
+  await f.ui.load();
+  const message = () => f.root.querySelector('#client-account-observed').textContent;
+  assert.match(message(),/暂未读到其他机器的额度/);
+  assert.doesNotMatch(message(),/尚无新增/);
+  f.data=snapshot();
+  await f.ui.load();
+  assert.match(message(),/尚无新增/);
+  assert.doesNotMatch(message(),/暂未读到/);
+  f.dispose();
+});
+
+test('an older Kimi send without a quota receipt stays complete, only unknown sends warn about repetition',async () => {
+  const send={...operation('s','completed'),agent_id:'kimi'};
+  const quota={...operation('q','unknown'),action:'quota'};
+  const login={...operation('l','not_sent'),action:'login'};
+  const f=fixture(snapshot('kimi',[account('A',{last:{send,quota,login}}),account('B',{last:{send:operation('b','unknown')}})]));
+  await f.ui.load();
+  const a=card(f,'A').textContent, b=card(f,'B').textContent;
+  assert.match(a,/发测试消息 · 已完成/);
+  assert.match(a,/没有完整的额度补查记录/);
+  assert.match(a,/登录 · 未执行/);
+  assert.match(a,/单独刷新/);
+  assert.doesNotMatch(a,/可能已发送|勿重发/);
+  assert.match(b,/可能已发送并消耗额度/);
+  assert.match(b,/勿重发/);
+  f.dispose();
+});
+
 test('uncertain POST response reads owner receipts once and never resubmits', async () => {
   const f = fixture(snapshot(), {fetcher: async url => {if (url.endsWith('/start')) throw Error('synthetic connection loss');}});
   await f.ui.load(); await f.ui.start('grok','send',['A']);
