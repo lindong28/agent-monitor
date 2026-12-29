@@ -10,7 +10,7 @@ import secrets
 import threading
 
 from agent_monitor import client_registry as registry
-from agent_monitor.accounts import client_policy as policy
+from agent_monitor.accounts import agy_terminal, client_policy as policy
 from agent_monitor.accounts.client_runtime import AutomaticRoute, Runtime
 from agent_monitor.accounts.client_store import Store, new_profile, operation, record_item
 from agent_monitor.accounts.codex_accounts import ActionError, START_INTERVAL_SECONDS, now
@@ -85,6 +85,12 @@ class Manager:
                 row.pop("launch", None)
             if not row["bound"]:
                 row["identity"] = None
+                if client.id == "agy" and p["id"] == "native" and not row["conflict"]:
+                    row["quota"], notice = agy_terminal.observation(store)
+                    if notice:
+                        row["quota_notice"] = notice
+                    if row.get("launch") and not state.get("active") and not p.get("identity"):
+                        row["observe_launch"] = agy_terminal.COMMAND
             rows.append(row)
         return {"id": client.id, "label": client.label, "installed": runtime.installed,
                 "registration_notice": getattr(getattr(runtime, "adapter", None), "REGISTRATION_NOTICE", None),

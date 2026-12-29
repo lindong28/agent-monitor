@@ -5,12 +5,14 @@ are synthetic. Never start provider binaries or contact non-loopback addresses.
 """
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import json
 import mimetypes
 from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from recovery_network_ui import loopback_only
@@ -23,7 +25,7 @@ sys.addaudithook(loopback_only)
 def main():
     import requests
     from agent_monitor import http_server as server, client_registry
-    from agent_monitor.accounts import client_accounts, client_policy, codex_accounts
+    from agent_monitor.accounts import agy_terminal, client_accounts, client_policy, codex_accounts
     from agent_monitor.accounts.client_store import Store
     from agent_monitor.network import client_network, account_egress, network_policy
     from tests.test_client_accounts import Fake
@@ -41,8 +43,8 @@ def main():
     # Do not open an operator snapshot while observing synthetic accounts.
     from agent_monitor.snapshots import client_quota
     from contextlib import nullcontext
-    server.COLLECTION.admission = lambda: nullcontext(None)
-    client_quota.observations = lambda *args: []
+    snapshots = []
+    server.COLLECTION.admission = lambda: nullcontext(SimpleNamespace(admitted=snapshots, config=SimpleNamespace()))
     codex_accounts.manager = codex_accounts.Manager(args.artifacts / "codex")
     server.QUOTA_VIEW.action_catalog = lambda: []
 
@@ -59,6 +61,12 @@ def main():
 
     approvals = {key: threading.Event() for key in calls}
 
+    class NativeFixture(Fake):
+        def unavailable(self, action, profile):
+            if self.store.client.id == "agy" and not profile["managed"] and action == "launch":
+                return None
+            return super().unavailable(action, profile)
+
     def fake(store):
         def login(cancelled, challenge):
             challenge({"url": "https://auth.kimi.com/activate?user_code=FIXTURE", "code": "FIXTURE"})
@@ -68,7 +76,7 @@ def main():
                     "service": "kimi-code", "email": "checked@example.test", "region": "mainland-cn"}}
 
         outcomes = {("send", "B"): lost, ("login", "D"): login}
-        return Fake(store, calls[store.owner][store.client.id], outcomes)
+        return NativeFixture(store, calls[store.owner][store.client.id], outcomes)
 
     for machine in calls:
         manager = client_accounts.Manager(args.artifacts / machine, runtime=fake, spacing=0)
@@ -87,6 +95,18 @@ def main():
                     p = state["profiles"][pid]
                     client_policy.bind(p, {"account_id": machine + "-" + p["name"], "region": p["region"]},
                                        state["profiles"])
+
+        sample = {"email": machine + "@fixture.invalid", "quota": {
+            "weekly": {"remaining_fraction": 0.26 if machine == "local" else 0.75,
+                       "reset_time": "2099-01-01T00:00:00Z"},
+            "balance": {"remaining_amount": 12, "reset_time": "2020-01-01T00:00:00Z"}}}
+        store = Store(manager.root, client_registry.CLIENTS["agy"], machine)
+        if not agy_terminal.save(store, agy_terminal.parse(json.dumps(sample), datetime.now(timezone.utc))):
+            raise RuntimeError("Missing terminal fixture")
+        role.facade = machine == "local"
+        limits = client_quota.attach({}, manager.root)
+        snapshots.append(SimpleNamespace(host=machine, meta={"rate_limits": limits}))
+        role.facade = False
 
     class Owner:
         def __getattr__(self, name):
@@ -156,6 +176,13 @@ def main():
 
         def do_POST(self):
             self.note()
+            if self.path in ("/fixture/reading/hub", "/fixture/reading/local"):
+                machine = self.path.split("/")[-1]
+                store = Store(managers[machine].root, client_registry.CLIENTS["agy"], machine)
+                value = agy_terminal.read(store)
+                value["windows"][0]["remaining"] = 52
+                value["observed_at"] = datetime.now(timezone.utc).isoformat()
+                return self._send_json({"accepted": agy_terminal.save(store, value)})
             if self.path in ("/fixture/complete/hub", "/fixture/complete/local"):
                 approvals[self.path.split("/")[-1]].set()
                 return self._send_json({"accepted": True})

@@ -52,17 +52,20 @@ export function continuationTargets(provider, batch) {
   });
 }
 export function quotaWindowText(window, now = Date.now()) {
-  const units = {percent: "%", count: "次", credits: "积分", tokens: " tokens", usd: " USD"};
+  const units = {percent: "%", count: "次", credits: "积分", tokens: " tokens", usd: " USD", unknown: "（单位未说明）"};
   const value = Number.isFinite(window.remaining) ? `${number(window.remaining)}${units[window.unit] || ` ${window.unit || ""}`}` : "未知";
   const limit = Number.isFinite(window.limit) ? ` / ${number(window.limit)}${units[window.unit] || ""}` : "";
   const reset = window.reset_at && Number.isFinite(Date.parse(window.reset_at));
-  return {value: `剩余 ${value}${limit}`, reset: reset
+  return {value: window.disabled ? "此额度已停用" : `剩余 ${value}${limit}`, reset: reset
     ? `${Date.parse(window.reset_at) <= now ? "上次预计重置时间已过" : "预计重置"}：${time(window.reset_at)}` : "重置时间未知",
     expired: Boolean(reset && Date.parse(window.reset_at) <= now)};
 }
 export function appendQuota(document, parent, account) {
   const quota = account.quota;
-  if (!quota?.windows?.length) { parent.append(node(document, "p", "尚无已核实的额度读数。", "quota-scope")); return; }
+  if (!quota?.windows?.length) { parent.append(node(document, "p", account.quota_notice || "尚无已核实的额度读数。", "quota-scope")); return; }
+  if (quota.observed_email) {
+    parent.append(node(document, "p", `终端上次上报的账号为 ${quota.observed_email}。读数仅供参考，不核实当前登录身份。`, "quota-scope"));
+  }
   const list = node(document, "dl", undefined, "client-quota-windows");
   for (const window of quota.windows) {
     const reading = quotaWindowText(window);
@@ -78,7 +81,9 @@ export function appendQuota(document, parent, account) {
       fill.style.setProperty("--quota-fill", String(Math.max(0, Math.min(1, window.remaining / denominator))));
       meter.setAttribute("aria-hidden", "true"); meter.append(fill); value.append(meter);
     }
-    value.append(node(document, "span", reading.reset, reading.expired ? "quota-scope is-stale" : "quota-scope"));
+    const reset = node(document, "span", reading.reset, reading.expired ? "quota-scope is-stale" : "quota-scope");
+    reset.dataset.clientReset = "true";
+    value.append(reset);
     list.append(value);
   }
   parent.append(list, node(document, "p", `观测于 ${time(quota.observed_at)} · 来源：${quota.source || "未知"}`, "quota-scope"));
@@ -564,13 +569,28 @@ export function createAccountController({root, document, window, fetcher, curren
     }
     for (const details of view.receipts.querySelectorAll("details")) details.open = open.has(details.id);
   }
+  function updateQuotaSection(section, quota, quota_notice) {
+    // A new observation or the passage of time can change this section alone.
+    // Keep the editor and its focus intact while the account is unchanged.
+    const now = Date.now();
+    const expired = quota?.windows?.map(item => quotaWindowText(item, now).expired);
+    const signature = JSON.stringify([quota, quota_notice, expired]);
+    if (section.dataset.signature === signature) return;
+    section.replaceChildren(node(document, "h4", "额度读数"));
+    appendQuota(document, section, {quota, quota_notice});
+    section.dataset.signature = signature;
+  }
   function renderAccount(view, account) {
     const key = `${view.provider.id}:${account.id}`, challenge = challenges.get(key);
     if (challenge && !ACTIVE.has(account.last?.login?.status)) { clearTimer(challenge.timer); challenges.delete(key); }
-    const signature = JSON.stringify([account, view.provider.pause, view.provider.busy,
+    const {quota, quota_notice, ...cardState} = account;
+    const signature = JSON.stringify([snapshot.management_machine, cardState, view.provider.pause, view.provider.busy,
       view.provider.batches?.send?.remaining?.includes(account.id), challenges.get(key)?.challenge]);
     const old = view.cards.get(account.id);
-    if (old?.dataset.signature === signature) return;
+    if (old?.dataset.signature === signature) {
+      updateQuotaSection(old.querySelector("[data-client-quota]"), quota, quota_notice);
+      return;
+    }
     const open = old?.querySelector("details")?.open || view.open?.has(account.id);
     const nestedOpen = new Set(Array.from(old?.querySelectorAll("details[open]") || []).map(item => item.id));
     const activeKey = old?.contains(document.activeElement) ? document.activeElement.dataset.readerState : null;
@@ -636,7 +656,10 @@ export function createAccountController({root, document, window, fetcher, curren
       } else login.append(node(document, "p", "正在等待官方登录指引。", "quota-scope"));
       login.append(button("重新读取登录指引", () => readChallenge(view.provider.id, account.id))); body.append(login);
     } else if (ACTIVE.has(account.last?.login?.status)) body.append(node(document, "p", "登录仍在进行。授权指引只显示在最初发起的页面；请返回该页面完成授权，或取消原登录后再发起。", "quota-scope"));
-    const quota = node(document, "section", undefined, "account-detail-section"); quota.append(node(document, "h4", "额度读数")); appendQuota(document, quota, account); body.append(quota);
+    const reading = node(document, "section", undefined, "account-detail-section");
+    reading.dataset.clientQuota = "true";
+    updateQuotaSection(reading, quota, quota_notice);
+    body.append(reading);
     const automation = node(document, "section", undefined, "account-detail-section"); automation.append(node(document, "h4", "自动查询"), node(document, "p", account.automatic ? `已启用；由 ${snapshot.management_machine || "账号所属机器"} 按独立授权和原查询间隔更新额度，不发送测试消息。` : "未启用。"));
     const automatic = button(account.automatic ? "关闭自动查询" : "启用自动查询", () => account.automatic
       ? local("automatic-off", {agent_id: view.provider.id, profile_id: account.id}) : start(view.provider.id, "auto", [account.id]));
@@ -651,11 +674,16 @@ export function createAccountController({root, document, window, fetcher, curren
     }
     const launch = node(document, "section", undefined, "account-detail-section"); launch.append(node(document, "h4", "在原生客户端使用此账号"));
     if (account.launch && !account.unavailable?.launch) {
-      const code = node(document, "code", account.launch); launch.append(node(document, "p", `在 ${snapshot.management_machine || "账号所属机器"} 的终端执行：`, "quota-scope"), code);
-      launch.append(button("复制启动命令", async () => {
-        try { await window.navigator.clipboard.writeText(account.launch); notify("已复制启动命令；请在账号所属机器的终端使用。"); }
-        catch (_) { notify("复制失败，可手动选择上方启动命令。"); }
-      }));
+      const addCommand = (command, title, description) => {
+        launch.append(node(document, "p", description, "quota-scope"), node(document, "code", command));
+        launch.append(button(title, async () => {
+          try { await window.navigator.clipboard.writeText(command); notify("已复制启动命令；请在账号所属机器的终端使用。"); }
+          catch (_) { notify("复制失败，可手动选择上方启动命令。"); }
+        }));
+      };
+      addCommand(account.launch, "复制启动命令", `在 ${snapshot.management_machine || "账号所属机器"} 的终端执行：`);
+      if (account.observe_launch) addCommand(account.observe_launch, "复制本次同步额度的命令",
+        "仅本次同步额度。Monitor 会保留终端上报的最近一次邮箱和额度。配置 Hub 后，读数会随统计快照共享。原命令和全局设置保持不变。");
     } else launch.append(node(document, "p", account.unavailable?.launch || "尚无已核实的账号启动方式。", "quota-scope"));
     body.append(launch);
     details.append(heading, body); card.append(details);

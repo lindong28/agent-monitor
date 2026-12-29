@@ -1,4 +1,4 @@
-"""Start a previously bound profile in this terminal's current project."""
+"""Start a managed profile or observe this terminal's native agy session."""
 
 import argparse
 import os
@@ -13,6 +13,9 @@ from agent_monitor.accounts.codex_accounts import ActionError
 
 
 def launch(store, pid, *, runner=subprocess.run):
+    if store.client.id == "agy" and pid == "native":
+        from agent_monitor.accounts import agy_terminal
+        return agy_terminal.launch(store, Runtime(store), runner)
     if not registry.valid_id(pid):
         raise ActionError("请从所属机的账号详情复制受管账号启动命令。")
     with store.acquire():
@@ -48,9 +51,9 @@ def launch(store, pid, *, runner=subprocess.run):
 
 def main():
     parser = argparse.ArgumentParser(prog="agent-monitor client",
-        description="在当前项目中启动所属机已登录的受管账号。默认账号仍使用原生命令。")
+        description="在当前项目中启动受管账号。用 agy native 仅在本次原生会话中同步额度。")
     parser.add_argument("agent", choices=tuple(registry.CLIENTS), help="原生客户端")
-    parser.add_argument("profile", help="账号详情中启动命令使用的配置编号")
+    parser.add_argument("profile", help="账号详情中的配置编号，或 agy 的 native")
     args = parser.parse_args()
     try:
         store = Store(registry.root_path(), registry.CLIENTS[args.agent], hub_config.local_machine() or "self")

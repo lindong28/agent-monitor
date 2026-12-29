@@ -41,6 +41,49 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await until(owner+' selected', () => read(title(owner)));
     assert.equal(await read('new URL(location.href).searchParams.get("account_owner")'),owner === 'local' ? 'local' : null);
   }
+  async function verifyTerminal(owner, changeReading = false) {
+    const card = '#client-accounts-agy article[data-id="native"]';
+    const before = (await stats()).calls;
+    if (!(await read(visible(card+' code')))) await click(card+' > details > summary',visible(card+' code'));
+    if (owner==='hub' && !(await read(visible('#client-account-observed')))) {
+      await click('details:has(> #client-account-observed) > summary', visible('#client-account-observed'));
+    }
+    const facts = await read('(' + function(selector) {
+      const element = document.querySelector(selector);
+      return {
+        text:element.innerText, codes:[...element.querySelectorAll('code')].map(e=>e.innerText),
+        sendDisabled:element.querySelector('[data-client-action="send"]').disabled,
+        observed:document.querySelector('#client-account-observed').innerText
+      };
+    }.toString()+')('+JSON.stringify(card)+')');
+    assert.deepEqual(facts.codes,['agy','agent-monitor client agy native']);
+    assert(facts.text.includes(owner+'@fixture.invalid') && facts.text.includes('登录身份未核实') && facts.sendDisabled);
+    assert(facts.text.includes(owner==='local'?'26%':'75%') && facts.text.includes('12（单位未说明）'));
+    assert(facts.text.includes('上次预计重置时间已过') && facts.text.includes('配置 Hub 后'));
+    const expired = 'document.querySelectorAll(' + JSON.stringify(card+' [data-client-reset].is-stale') + ').length';
+    assert.equal(await read(expired),1);
+    await read('window.fixtureClock = Date.now; Date.now = () => Date.parse("2099-01-02T00:00:00Z"); true');
+    try {
+      await click('#client-accounts-reload', expired+' === 2 && '+visible(card+' code'));
+    } finally {
+      await read('Date.now = window.fixtureClock; delete window.fixtureClock; true');
+    }
+    await click('#client-accounts-reload', expired+' === 1 && '+visible(card+' code'));
+    if (owner==='hub') assert(facts.observed.includes('local@fixture.invalid') && facts.observed.includes('26%'),facts.observed.slice(0,260));
+    await read('window.fixtureCopy=null;Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async s=>{window.fixtureCopy=s;}}}); true');
+    await click(card+' .account-detail-section:last-child button:last-child','window.fixtureCopy === "agent-monitor client agy native"');
+    if (changeReading) {
+      const edit = card+' .client-name-edit input';
+      await click(card+' details:has(> .client-name-edit) > summary', visible(edit));
+      await bt('fill', edit, 'Unsaved name');
+      assert.equal(await read('fetch("/fixture/reading/'+owner+'",{method:"POST"}).then(r=>r.json()).then(v=>v.accepted)'),true);
+      await click('#client-accounts-reload', 'document.querySelector('+JSON.stringify(card)+').innerText.includes("剩余 52%")');
+      assert.equal(await read('document.querySelector('+JSON.stringify(edit)+').value'),'Unsaved name');
+      console.log('Verified '+owner+' quota update with an unsaved name.');
+    }
+    assert.deepEqual((await stats()).calls,before);
+    console.log('Verified '+owner+' optional agy command, separate email, units, expiry and no provider action.');
+  }
   async function verify(agent, owner) {
     const section = '#client-accounts-'+agent;
     const [a,b,c] = ids[owner][agent];
@@ -194,10 +237,12 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await bt('open',url+'/accounts');
     await until('both account owners',()=>read(title('hub')+' && '+visible(selector)));
     await probe();
+    await verifyTerminal('hub');
     for (const agent of ['grok','kimi','agy']) await verify(agent,'hub');
     const hubState = await stats();
     assert.equal(hubState.forwarded['POST /api/client-accounts/start'],6);
     await selectOwner('local');
+    await verifyTerminal('local',true);
     await verify('kimi','local');
     const localState = await stats();
     assert.equal(localState.forwarded['POST /api/client-accounts/start'],6);
@@ -209,6 +254,7 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await enroll('hub');
     await previousBatch('hub');
     await rename('hub');
+    await verifyTerminal('hub',true);
     for (const width of [390,1366]) {
       await bt('set','viewport',String(width),'844');
       await until('account layout at '+width,()=>read('innerWidth === '+width));

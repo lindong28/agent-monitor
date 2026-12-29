@@ -40,6 +40,7 @@ fi
 
 usage() {
   echo "Managed client in this project: agent-monitor client AGENT PROFILE_ID"
+  echo "Share this native agy session's quota: agent-monitor client agy native"
   echo "Saved bundle content: agent-monitor bundle-read --help"
   echo "Offline catalog projection: agent-monitor catalog-export --help"
   echo "Archive maintenance: agent-monitor archive [stats|compact --backup NEW_PERSISTENT_PATH] [--archive PATH] [--rollup-db PATH] [--budget-seconds N] [--json]"

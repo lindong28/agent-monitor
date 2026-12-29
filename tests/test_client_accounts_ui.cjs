@@ -257,6 +257,84 @@ test('launch commands render as literal text, copy only, and cannot become marku
   assert.equal(f.calls.length,1); f.dispose();
 });
 
+test('one-session agy launch and terminal observation stay independent from account identity', async () => {
+  const command = 'agent-monitor client agy native';
+  const row = account('native', {identity:null, managed:false, name:'My label', launch:'agy', observe_launch:command,
+    quota:{observed_at:'2026-01-01T00:00:00Z', observed_email:'signed-in@example.net', source:'agy 终端状态栏', windows:[
+      {label:'weekly',unit:'percent',remaining:93.78,reset_at:'2020-01-01T00:00:00Z'},
+      {label:'amount',unit:'unknown',remaining:5,reset_at:null},
+      {label:'disabled',unit:'percent',remaining:null,disabled:true,reset_at:null}]}});
+  const f = fixture(snapshot('agy',[row])); await f.ui.load();
+  const main = card(f,'native');
+  assert.deepEqual(main.querySelectorAll('code').map(item=>item.textContent),['agy',command]);
+  for (const text of ['复制启动命令','复制本次同步额度的命令']) await button(main,text).emit('click');
+  assert.deepEqual(f.copied,['agy',command]); assert.equal(f.calls.length,1);
+  const remote = f.document.createElement('section');
+  renderPassive(remote, {observed:[{machine:'other',agent_id:'agy',accounts:[row]}]}, {document:f.document});
+  for (const item of [main,remote]) {
+    for (const part of ['My label','登录身份未核实','signed-in@example.net','agy 终端状态栏','剩余 93.78%','剩余 5（单位未说明）','此额度已停用','上次预计重置时间已过']) {
+      assert.ok(item.textContent.includes(part),part);
+    }
+    assert.equal(item.querySelectorAll('.quota-meter').length,1);
+  }
+  assert.equal(remote.querySelectorAll('button').length,0);
+  assert.equal(button(main,'发测试消息').disabled,true);
+  f.dispose();
+});
+
+test('a fresh reading preserves the open label draft but a new stored name supersedes it', async () => {
+  for (const agent of ['agy','kimi']) {
+    const row = account('native',{managed:false, name:'Current', quota:{
+      windows:[{label:'test', unit:'percent', remaining:80}], observed_at:'2026-07-01T00:00:00Z'}});
+    const f = fixture(snapshot(agent,[row]));
+    await f.ui.load();
+    const field = () => card(f,'native').querySelector('.client-name-edit').querySelector('input');
+    const original = field();
+    original.value='Draft'; original.focus();
+    const saved = f.data.providers[0].accounts[0];
+    saved.quota.observed_at='2026-07-02T00:00:00Z';
+    await f.ui.load(true);
+    assert.equal(field().value,'Draft');
+    saved.quota.windows[0].remaining=70;
+    await f.ui.load();
+    assert.equal(field().value,'Draft');
+    assert.equal(field(),original);
+    assert.equal(f.document.activeElement,original);
+    assert.ok(card(f,'native').textContent.includes('剩余 70%'));
+    saved.quota=null; saved.quota_notice='额度记录损坏';
+    await f.ui.load(true);
+    assert.ok(card(f,'native').textContent.includes('额度记录损坏'));
+    assert.equal(field().value,'Draft');
+    saved.name='Renamed';
+    await f.ui.load();
+    assert.equal(field().value,'Renamed');
+    assert.equal(f.previews.length,0);
+    f.dispose();
+  }
+});
+
+test('fixed owner reading becomes stale on reload without replacing the open card', async () => {
+  const now = Date.now;
+  try {
+    for (const agent of ['agy','kimi']) {
+      const row = account('native', {quota:{windows:[{label:'weekly',unit:'percent',remaining:70,reset_at:'2030-01-01T00:00:00Z'}]}});
+      const f = fixture(snapshot(agent,[row]));
+      Date.now = () => Date.parse('2029-12-31T23:59:00Z');
+      await f.ui.load();
+      const first = card(f,'native');
+      first.querySelector('details').open=true;
+      assert.ok(first.textContent.includes('预计重置') && !first.textContent.includes('已过'));
+      Date.now = () => Date.parse('2030-01-01T00:00:01Z');
+      await f.ui.load(true);
+      assert.equal(card(f,'native'),first);
+      assert.ok(first.textContent.includes('上次预计重置时间已过'));
+      assert.equal(first.querySelectorAll('.is-stale').length,1);
+      assert.equal(f.previews.length,0);
+      f.dispose();
+    }
+  } finally { Date.now=now; }
+});
+
 test('older in-flight read cannot overwrite a newer acknowledged local mutation', async () => {
   let release; let reads = 0;
   const original = snapshot();
