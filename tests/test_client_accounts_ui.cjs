@@ -94,6 +94,19 @@ const button = (root, text) => buttons(root).find(item => item.textContent === t
 const notice = f => f.root.querySelector('#client-account-notice').textContent;
 const card = (f, id) => f.root.querySelectorAll('article').find(item => item.dataset.id === id);
 
+test('Kimi recheck is scoped to the selected manual quota refresh', async () => {
+  const f = fixture(snapshot('kimi'));
+  await f.ui.load();
+  await f.ui.start('kimi', 'quota', ['A'], {recheckIdentity: true});
+  await f.ui.start('kimi', 'quota', ['B']);
+  await f.ui.start('kimi', 'quota', ['A'], {batch:true, recheckIdentity:true});
+  await f.ui.start('kimi', 'send', ['A'], {recheckIdentity:true});
+  const chosen = f.previews.map(p => p.payload.recheck_identity);
+  assert.deepEqual(chosen, [true, undefined, undefined, undefined]);
+  assert.deepEqual(f.calls.filter(c => c.body?.confirmation).map(c => c.body.recheck_identity), chosen);
+  f.dispose();
+});
+
 for (const agent of ['grok', 'kimi', 'agy']) test(`${agent}: single and batch actions bind provider, owner, route and exact scope`, async () => {
   const f = fixture(snapshot(agent)); await f.ui.load();
   assert.equal(f.connections, 0, 'entry never pairs or calls upstream');
@@ -516,6 +529,27 @@ test('shared egress dialog names native-client scope without promising Codex beh
     assert.equal(dialog.textContent.includes('ChatGPT 业务'),false);
     await buttons(dialog).find(item=>item.textContent==='确认发送消息').emit('click');
     assert.equal(await result,'approved'); assert.equal(f.document.body.children.length,0);
+  } finally {globalThis.document=previousDocument; f.dispose();}
+});
+
+test('Kimi quota preview blocks a missing or unsolicited identity recheck', async () => {
+  const {previewEgress} = require('../web/account-egress.js');
+  const f = fixture(snapshot('kimi')); const previousDocument = globalThis.document;
+  f.document.body = f.document.createElement('body'); globalThis.document = f.document;
+  try {
+    for (const selected of [true, false]) {
+      const result = previewEgress(async () => ({confirmation:'must-not-use',checked_host:'test',
+        origins:['https://api.fixture.invalid'], ...(selected ? {} : {recheck_identity:true}),
+        targets:[{host:'chatgpt.com',ip:'192.0.2.1',country_code:'US',observed_at:1,retry_after_seconds:0}]}),
+      [],new AbortController().signal,{agent_id:'kimi',action:'quota',approval_action:'refresh-selected',
+        ...(selected ? {recheck_identity:true} : {})});
+      await new Promise(resolve=>setImmediate(resolve));
+      const dialog = f.document.body.querySelector('dialog');
+      assert.match(dialog.textContent,/未确认本次核实范围/);
+      assert.equal(button(dialog,'未能确认设备出口，请关闭后重试').disabled,true);
+      await button(dialog,'关闭').emit('click');
+      assert.equal(await result,null);
+    }
   } finally {globalThis.document=previousDocument; f.dispose();}
 });
 

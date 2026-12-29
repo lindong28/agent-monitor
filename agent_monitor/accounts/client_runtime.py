@@ -57,6 +57,7 @@ class Runtime:
         self.installed = self.binary is not None
         self._approved_binary = None
         self._preflight = {}
+        self.recheck_identity = False
 
     def home(self, p):
         return registry.profile_home(self.store.root, self.client, p["id"])
@@ -137,6 +138,9 @@ class Runtime:
             if hasattr(self.adapter, "service_command"):
                 dispatched("preflight" if action == "send" else "dispatch")
                 result = self._service(action, profile, home, work, env, deadline, cancelled, challenge)
+                if result.get("status") == "identity_recheck":
+                    result = self._recheck_quota(profile, home, result["expected"], route, deadline,
+                                                 cancelled, dispatched)
                 if result.get("status") != "completed":
                     return result
                 verified = result.get("verified_context")
@@ -176,8 +180,32 @@ class Runtime:
                 result["identity"] = self.discover(profile)
             return result
 
-    def _service(self, action, p, home, work, env, deadline, cancel, challenge):
+    def _recheck_quota(self, profile, home, expected, route, deadline, cancel, dispatched):
+        # The first service has exited. Keep the original lease and deadline.
+        if cancel.is_set() or time.monotonic() >= deadline or expected != kimi_binding.context(home):
+            return _changed("quota")
+        with tempfile.TemporaryDirectory(prefix="agent-monitor-client-") as directory:
+            work = Path(directory).resolve()
+            if (self.binary != self.client.executable() or self._binary_identity() != self._approved_binary
+                    or not client_process.verified_version(self.binary, self.adapter, work, deadline, cancel)
+                    or self._binary_identity() != self._approved_binary or self.adapter.service_preflight(home)):
+                return _changed("quota")
+            env = client_process.environment(home, work, self.adapter.environment(
+                home, managed=True, **self.options(profile)), route)
+            route.check_before_start()
+            if cancel.is_set() or time.monotonic() >= deadline:
+                return _changed("quota")
+            dispatched("identity_recheck")
+            return self._service("quota", profile, home, work, env, deadline, cancel, None, expected=expected)
+
+    def _service(self, action, p, home, work, env, deadline, cancel, challenge, *, expected=None):
         adapter = self.adapter
+        # On the optional path cover service startup too. A later process
+        # must see exactly the context that ended the first identity check.
+        recheck = action == "quota" and getattr(self, "recheck_identity", False)
+        initial = kimi_binding.observe(home) if recheck else None
+        if expected and expected != kimi_binding.fingerprint(initial):
+            return _changed(action)
         with client_process.child(self.binary, adapter.service_command(), home, work, env, deadline,
                                   cancel, listen=True) as server:
             address = server.service(adapter)
@@ -200,13 +228,15 @@ class Runtime:
                     result = call("login_poll")
                 if result["status"] != "completed":
                     return result
-            before = kimi_binding.context(home)
+            before = kimi_binding.fingerprint(initial) if recheck else kimi_binding.context(home)
+            if expected and before != kimi_binding.context(home):
+                return _changed(action)
             current = call("identity")
             if current["status"] != "completed":
                 return current if action == "login" else _preflight_failure(current)
-            if not before or before != kimi_binding.context(home):
-                return _changed(action)
             if action == "login":
+                if not before or before != kimi_binding.context(home):
+                    return _changed(action)
                 return dict(current, verified_context=before)
             who = policy.subject(current.get("identity"))
             if not who or who != policy.subject(p["identity"]):
@@ -215,6 +245,12 @@ class Runtime:
                     p.pop("enrollment", None)
                     p.pop("verification", None)
                 return _blocked("当前身份与原账号不一致或无法确认，已停止操作。")
+            after = kimi_binding.observe(home)
+            if not before or before != kimi_binding.fingerprint(after):
+                if (recheck and expected is None and p.get("bound") and not p.get("conflict")
+                        and kimi_binding.auth_metadata_changed(initial, after)):
+                    return {"status": "identity_recheck", "expected": kimi_binding.fingerprint(after)}
+                return _changed(action)
             if action == "quota":
                 result = call("quota")
                 return dict(result, identity=current["identity"], verified_context=before)

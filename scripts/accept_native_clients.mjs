@@ -253,9 +253,15 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.equal((await find()).model,'');
     assert.equal((await find()).identity.account_id,'verified-'+owner);
     assert.equal((await find()).quota,null);
+    const recheck = card+' input[data-client-recheck]';
+    await until('single quota choice available',()=>read(visible(recheck)));
+    assert(await read(exists(recheck+':not(:checked)')));
+    await click(recheck,exists(recheck+':checked'));
     await click(quota,visible(dialog));
+    assert((await read('document.querySelector("dialog[open]").innerText')).includes('最多查询 1 次额度'));
     await click(dialog,'!document.querySelector("dialog[open]")');
     await until('quota received',async()=>!!(await find()).quota);
+    await until('next single quota does not inherit permission',()=>read(exists(recheck+':not(:checked)')+' && '+exists(quota+':enabled')));
     const automatic = card+' button[data-client-action="auto"]';
     await until('automatic settings available',()=>read(exists(automatic+':enabled')));
     await click(automatic,visible(dialog));

@@ -212,6 +212,10 @@ function appendOperation(document, parent, action, operation, scope, receipts) {
   const detail = node(document, "section", undefined, "account-detail-section");
   detail.append(node(document, "h4", `${ACTIONS[action] || action} · ${operationStatus(action, operation.status) || "状态未知"}`));
   if (operation.reason) detail.append(node(document, "p", operation.reason));
+  if (action === "quota" && operation.identity_recheck) {
+    detail.append(node(document, "p", operation.status === "completed"
+      ? "已再次核实为原账号，本次查询了 1 次额度。" : "本次已进入再次核实身份的步骤。", "quota-scope"));
+  }
   if (operation.status === "unknown") {
     const warning = action === "send" ? "可能已发送并消耗额度。保留原回执，核实前不要重发。"
       : action === "quota" ? "请核对原回执和额度更新时间，需要时单独刷新额度。"
@@ -345,7 +349,7 @@ export function createAccountController({root, document, window, fetcher, curren
       }
     });
   }
-  async function start(agent, action, ids, {batch = false, resumeId} = {}) {
+  async function start(agent, action, ids, {batch = false, resumeId, recheckIdentity = false} = {}) {
     if (!ids.length) return;
     return run(async () => {
       const before = snapshot;
@@ -381,6 +385,8 @@ export function createAccountController({root, document, window, fetcher, curren
       }).filter(([, reason]) => reason);
       if (blocked.length) throw Error(blocked.map(([account, reason]) => `${account.name}：${reason}`).join("；"));
       const payload = {agent_id: agent, action, profile_ids: ids, connection, batch, ...(resumeId ? {resume_id: resumeId} : {})};
+      if (recheckIdentity && agent === "kimi" && action === "quota" && !batch && targets.length === 1
+          && targets[0].managed && targets[0].identity?.account_id) payload.recheck_identity = true;
       const approvalAction = action === "send" ? (resumeId ? "batch-retry" : "batch-start")
         : action === "quota" ? (resumeId ? "refresh-retry" : "refresh-selected") : action === "auto" ? "quota-settings" : "login";
       const previewRequest = (endpoint) => request(endpoint, payload);
@@ -677,8 +683,22 @@ export function createAccountController({root, document, window, fetcher, curren
     if (account.hold) flags.append(node(document, "span", "账号已暂停", "status-pill warn"));
     body.append(flags);
     const controls = node(document, "div", undefined, "codex-account-controls");
+    let recheck;
+    if (view.provider.id === "kimi" && account.managed && account.identity?.account_id
+        && !actionBlocked(view.provider, account, "quota")) {
+      const option = node(document, "label", undefined, "quota-scope");
+      recheck = node(document, "input");
+      recheck.type = "checkbox";
+      recheck.dataset.clientRecheck = account.id;
+      option.append(recheck, node(document, "span", " 本次刷新额度时，若登录状态更新，允许再核实一次身份"));
+      body.append(option);
+    }
     for (const action of ["login", "quota", "send"]) {
-      const control = button(ACTIONS[action], () => start(view.provider.id, action, [account.id]));
+      const control = button(ACTIONS[action], () => {
+        const recheckIdentity = action === "quota" && Boolean(recheck?.checked);
+        if (recheck) recheck.checked = false;
+        return start(view.provider.id, action, [account.id], {recheckIdentity});
+      });
       control.dataset.clientAction = action; control.dataset.profile = account.id; control.dataset.readerState = `client:${key}:${action}`;
       const reason = actionBlocked(view.provider, account, action); if (reason) control.title = reason; controls.append(control);
     }

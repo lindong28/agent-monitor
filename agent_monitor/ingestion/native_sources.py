@@ -342,8 +342,8 @@ def _kimi(source, scan, errors):
         child_id = session_id if agent == "main" else session_id + ":" + agent
         created = None
         try:
-            with path.open(encoding="utf-8") as stream:
-                row = json.loads(next(stream, "{}"))
+            with path.open("rb") as stream:
+                row = json.loads(next(stream, b"{}").decode("utf-8"))
             if isinstance(row, dict) and row.get("type") == "metadata":
                 parsed = native.time(row.get("created_at"), milliseconds=True)
                 created = parsed.isoformat() if parsed else None
@@ -445,8 +445,8 @@ def _agy(source, scan, errors, metadata_cache=None):
         session_id = path.parent.parent.parent.name
         row = indexed.get(session_id) or native.metadata("agy", session_id, account=_account(source))
         try:
-            with path.open(encoding="utf-8") as stream:
-                first = json.loads(next(stream, "{}"))
+            with path.open("rb") as stream:
+                first = json.loads(next(stream, b"{}").decode("utf-8"))
             if isinstance(first, dict) and first.get("step_index") == 0:
                 row["created_at"] = native.timestamp(first.get("created_at"))
         except (OSError, ValueError, UnicodeError) as exc:

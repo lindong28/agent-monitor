@@ -56,17 +56,17 @@ def json_object(path, errors):
 
 def json_lines(path, errors):
     try:
-        with path.open(encoding="utf-8") as stream:
+        with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
                 try:
-                    row = json.loads(line)
+                    row = json.loads(line.decode("utf-8"))
                     if not isinstance(row, dict):
                         raise ValueError()
                 except ValueError:
                     error(errors, path, "invalid JSON record at line %d" % number)
                     continue
                 yield row
-    except (OSError, UnicodeError) as exc:
+    except OSError as exc:
         error(errors, path, "cannot read statistics source: " + type(exc).__name__)
 
 
@@ -75,6 +75,16 @@ def metadata(agent_id, session_id, *, project=None, created_at=None, title=None,
     return {"agent_id": agent_id, "session_id": session_id, "parent_session_id": parent,
             "relation": "child" if parent else relation, "title": text(title),
             "created_at": timestamp(created_at), "project": text(project), "account": account}
+
+
+def _completes(partial, settled):
+    same_model = (partial.model == settled.model
+                  or (partial.agent_id == settled.agent_id == "agy"
+                      and partial.session_id == settled.session_id and partial.model == "unknown"))
+    return (partial.usage_quality == "incomplete" and settled.usage_quality == "observed"
+            and partial.timestamp == settled.timestamp and same_model
+            and all(getattr(partial, key) <= getattr(settled, key) for key in (
+                "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens")))
 
 
 def merge_observation(existing, incoming, errors=None):
@@ -94,16 +104,10 @@ def merge_observation(existing, incoming, errors=None):
             error(errors, incoming.dedup_key, "copied native usage has uncertain original session ownership",
                   stage="account_attribution", **details)
         return result
-    if (existing.usage_quality == "incomplete" and incoming.usage_quality == "observed"
-            and existing.timestamp == incoming.timestamp and existing.model == incoming.model
-            and all(getattr(existing, key) <= getattr(incoming, key) for key in (
-                "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens"))):
+    if _completes(existing, incoming):
         return finish(replace(incoming, session_id=existing.session_id,
                               project=incoming.project if existing.project == "unknown" else existing.project))
-    if (existing.usage_quality == "observed" and incoming.usage_quality == "incomplete"
-            and existing.timestamp == incoming.timestamp and existing.model == incoming.model
-            and all(getattr(incoming, key) <= getattr(existing, key) for key in (
-                "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens"))):
+    if _completes(incoming, existing):
         return finish(existing)
     fields = ("timestamp", "model", "input_tokens", "output_tokens", "cache_creation_tokens",
               "cache_read_tokens", "cache_creation_1h_tokens", "message_count")

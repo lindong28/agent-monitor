@@ -304,6 +304,11 @@ class UsageArchive:
                 for path in (cached_files.keys() | dictionary_paths | legacy_paths) - active:
                     self._forget_observations(conn, path, affected)
                     conn.execute("DELETE FROM parsed_files WHERE path=?", (path,))
+                # An older reader may already have cached the terminal step
+                # but rejected its newly supplied model. Revisit only disputed
+                # agy keys on a real reread (including a parser upgrade).
+                agy_disputes = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT dedup_key FROM archive_observation_errors WHERE dedup_key GLOB 'agy:*'")}
                 parse_errors = []
                 for path in active_paths:
                     key = str(path)
@@ -335,6 +340,9 @@ class UsageArchive:
                     else:
                         if key in legacy_paths:
                             self._forget_observations(conn, key, affected)
+                        if agy_disputes:
+                            affected.update(e.dedup_key for e in entries
+                                            if e.agent_id == "agy" and e.dedup_key in agy_disputes)
                         self._replace_observations(conn, key, entries, affected)
                         conn.execute("INSERT INTO parsed_files VALUES (?, ?, '[]') ON CONFLICT(path) DO UPDATE SET signature=excluded.signature, entries=excluded.entries", (key, tagged))
                     parse_errors.extend((key, -1, error) for error in source_errors[error_count:])

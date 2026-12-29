@@ -19,7 +19,7 @@ def _digest(values):
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
-def context(home):
+def observe(home):
     """Capture only the config stat and the two directory stats in Kimi 2.11."""
     try:
         root = home.lstat()
@@ -32,9 +32,23 @@ def context(home):
             if not kind(info.st_mode):
                 return None
             parts.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-        return _digest(parts)
+        return tuple(parts)
     except OSError:
         return None
+
+
+def fingerprint(parts):
+    return _digest(parts) if parts else None
+
+
+def context(home):
+    return fingerprint(observe(home))
+
+
+def auth_metadata_changed(before, after):
+    """Only existing directory metadata changed. The cause is unknown."""
+    return bool(before and after and before != after and before[:2] == after[:2]
+                and all(left[:2] == right[:2] for left, right in zip(before[2:], after[2:])))
 
 
 def _stamp(profile, owner, observed, since):

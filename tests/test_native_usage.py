@@ -743,6 +743,131 @@ class NativeUsageTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual((entries[0].output_tokens, entries[0].usage_quality), (5, "observed"))
 
+    def test_agy_terminal_step_resolves_earlier_partial_record(self):
+        from agent_monitor.contracts.source_errors import source_error_counts
+
+        source = self.source("agy")
+        header, final = self.agy_rows()
+        early = dict(final, status="RUNNING", output_tokens=1)
+        early.pop("model")
+        path = self.agy_session(source, rows=[header, early])
+        first = self.load()
+        self.assertEqual(first[0].usage_quality, "incomplete")
+        self.assertEqual(source_error_counts(first.source_errors).get("agy_usage"), 1)
+        self.dump(path, [header, final], lines=True)
+        for values in (self.load(), self.load(force_reload=True)):
+            self.assertEqual([(e.model, e.output_tokens, e.usage_quality) for e in values],
+                             [("agy-test", 5, "observed")])
+            self.assertNotIn("agy_usage", source_error_counts(values.source_errors))
+            self.assertFalse(any(x["stage"] == "usage_observation" for x in values.source_errors))
+
+    def test_agy_upgrade_replays_settled_observation_already_in_file_cache(self):
+        source = self.source("agy")
+        header, final = self.agy_rows()
+        path = self.agy_session(source, rows=[header, dict(final, status="RUNNING", model=None, output_tokens=1)])
+        # Reproduce the old reader's two collections. The file has already
+        # settled, but the archive rejected the newly supplied model.
+        with mock.patch.object(native_sources, "reader_signatures", return_value={"agy": "old"}):
+            self.assertEqual(self.load()[0].output_tokens, 1)
+            self.dump(path, [header, final], lines=True)
+            with mock.patch("parsers.native_usage._completes", return_value=False):
+                old = self.load()
+            self.assertEqual(old[0].output_tokens, 1)
+            self.assertTrue(any(x["stage"] == "usage_observation" for x in old.source_errors))
+        with contextlib.closing(sqlite3.connect(self.root / "archive.sqlite3")) as db:
+            cached, = db.execute("SELECT entry FROM file_observations_v2").fetchone()
+            self.assertEqual(json.loads(cached)["output_tokens"], 5)
+        for force in (False, False, True):
+            values = self.load(force_reload=force)
+            self.assertEqual([(x.model, x.output_tokens, x.usage_quality) for x in values],
+                             [("agy-test", 5, "observed")])
+            self.assertFalse(any(x["stage"] == "usage_observation" for x in values.source_errors))
+
+    def test_agy_settlement_checks_all_running_observations(self):
+        from itertools import permutations
+        header, final = self.agy_rows()
+        early = dict(final, status="RUNNING", output_tokens=1, model=None)
+        for later, conflict in ((dict(early, output_tokens=3), False), (dict(early, output_tokens=9), True),
+                                (dict(early, model="another"), True), (dict(early, input_tokens=20), True)):
+            for rows in permutations([early, later, final]):
+                with self.subTest(rows=rows):
+                    path = self.dump(self.root / "input.jsonl", [header, *rows], lines=True)
+                    errors = []
+                    entry, = agy.parse_file(path, session_id="one", source_errors=errors)
+                    if conflict:
+                        self.assertEqual({e["stage"] for e in errors}, {"usage_observation", "usage_coverage"})
+                        self.assertEqual(entry.output_tokens, rows[0]["output_tokens"])
+                        self.assertEqual(entry.usage_quality, "observed" if rows[0] == final else "incomplete")
+                    else:
+                        self.assertEqual((entry.output_tokens, entry.usage_quality, errors), (5, "observed", []))
+
+    def test_agy_step_completion_is_independent_of_archive_and_input_order(self):
+        header, final = self.agy_rows()
+        early = dict(final, status="RUNNING", output_tokens=1)
+        unnamed = dict(early, model=None)
+        partial = dict(early)
+        del partial["cache_read_tokens"]
+        for record in (unnamed, early, partial):
+            for rows in ([record, final], [final, record]):
+                with self.subTest(rows=rows):
+                    errors = []
+                    path = self.dump(self.root / "example.jsonl", [header, *rows], lines=True)
+                    values = agy.parse_file(path, session_id="one", source_errors=errors)
+                    self.assertEqual([(e.model, e.output_tokens, e.usage_quality) for e in values],
+                                     [("agy-test", 5, "observed")])
+                    self.assertEqual(errors, [])
+
+    def test_agy_missing_field_does_not_conceal_a_conflict(self):
+        header, final = self.agy_rows()
+        partial = dict(final, status="RUNNING")
+        del partial["cache_read_tokens"]
+        for row in (dict(partial, model="other"), dict(partial, output_tokens=9),
+                    dict(partial, output_tokens=True), dict(partial, status="DONE"),
+                    dict(partial, step_index=99)):
+            with self.subTest(row=row):
+                errors = []
+                path = self.dump(self.root / "example.jsonl", [header, row, partial, final], lines=True)
+                values = agy.parse_file(path, session_id="one", source_errors=errors)
+                self.assertEqual([e.output_tokens for e in values], [5])
+                self.assertTrue(any(x["stage"] == "usage_coverage" for x in errors))
+
+    def test_agy_bad_response_keeps_prior_usage_and_coverage_warning(self):
+        from agent_monitor.contracts.source_errors import source_error_counts
+
+        source = self.source("agy")
+        first, step = self.agy_rows()
+        for change in (dict(output_tokens=-1), dict(step_index=True), dict(created_at="invalid")):
+            self.agy_session(source, rows=[first, step, dict(dict(step, step_index=2), **change)])
+            with self.subTest(change=change):
+                entries = self.load()
+                self.assertEqual([e.output_tokens for e in entries], [5])
+                self.assertTrue(any(x["stage"] == "parse" for x in entries.source_errors))
+                self.assertEqual(source_error_counts(entries.source_errors).get("agy_usage"), 1)
+
+    def test_agy_conflicting_model_or_smaller_terminal_count_cannot_replace_usage(self):
+        header, final = self.agy_rows()
+        for first in (dict(final, status="RUNNING", model="other"),
+                      dict(final, status="RUNNING", model=None, output_tokens=9)):
+            path = self.dump(self.root / "example.jsonl", [header, first, final], lines=True)
+            errors = []
+            entries = agy.parse_file(path, session_id="one", source_errors=errors)
+            self.assertEqual([(e.output_tokens, e.usage_quality) for e in entries],
+                             [(first["output_tokens"], "incomplete")])
+            self.assertTrue(any(x["stage"] == "usage_observation" for x in errors))
+            self.assertTrue(any(x["stage"] == "usage_coverage" for x in errors))
+
+    def test_invalid_text_record_does_not_hide_neighboring_steps(self):
+        header, step = self.agy_rows()
+        for path in (self.agy_session(self.source("agy"), rows=[header, step, dict(step, step_index=2)]),
+                     self.kimi_session(self.source("kimi"), rows=[self.kimi_step(), self.kimi_step("two")])):
+            head, tail = path.read_bytes().rsplit(b"\n", 2)[:2]
+            path.write_bytes(head + b'\n{"private":"\xffDoNotLog"}\n' + tail + b"\n")
+        for entries in (self.load(), self.load()):
+            self.assertEqual(sorted((e.agent_id, e.output_tokens) for e in entries),
+                             [("agy", 5), ("agy", 5), ("kimi", 3), ("kimi", 3)])
+            self.assertEqual(sum(x["stage"] == "parse" for x in entries.source_errors), 2)
+            self.assertNotIn("DoNotLog", str(entries.source_errors))
+
     def test_native_discovery_does_not_read_auth(self):
         source = self.source("grok")
         self.grok_session(source, "one", [self.grok_turn()])

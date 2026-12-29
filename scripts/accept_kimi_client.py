@@ -221,8 +221,13 @@ def check_managed(binary):
                                    "verification_uri_complete": "https://auth.kimi.com/activate?user_code=DEMO",
                                    "expires_in": 90, "interval": 1})
             if self.path == "/api/oauth/token":
+                renewing = b"refresh_token" in raw
+                if delayed_renewal and renewing:
+                    renewals.append(subject)
+                    time.sleep(1.5)
+                ttl = 303 if delayed_renewal and not renewing else 86400
                 return self.reply({"token_type": "Bearer", "access_token": "fixture-" + subject,
-                                   "refresh_token": "discard", "expires_in": 86400})
+                                   "refresh_token": "discard", "expires_in": ttl})
             if self.path in ("/coding/v1/client_configs", "/coding/v1/resource_configs", "/coding/v1/tools"):
                 return self.reply({}, 404)
             if self.path == "/coding/v1/chat/completions":
@@ -315,11 +320,16 @@ def check_managed(binary):
         store = Store(profiles, client_registry.CLIENTS["kimi"], "local")
         pids, devices, subjects, reads, calls, unexpected = {}, [], [], [], [], []
         failure = reject = None
+        delayed_renewal = False
+        renewals = []
 
-        def perform(action):
+        def perform(action, *, recheck=False):
             manager = accounts.Manager(profiles, spacing=0)
             params = {"agent_id": "kimi", "action": action, "profile_ids": [pids[subject]]}
+            if recheck:
+                params["recheck_identity"] = True
             preview = manager.action("egress-preview", params, "local")
+            assert bool(preview.get("recheck_identity")) == recheck
             operation = manager.action("start", dict(params, confirmation=preview["confirmation"]), "local")
             saw_challenge = False
             try:
@@ -339,6 +349,7 @@ def check_managed(binary):
             row = store.snapshot()["profiles"][pids[subject]]
             result = row["last"][action]
             assert result["id"] == operation["operation_id"]
+            assert bool(result.get("identity_recheck")) == recheck
             expected_status = "not_sent" if reject else ("unknown" if failure else "completed")
             assert result["status"] == expected_status, (
                 action, result["status"], result.get("failure_type"), result.get("reason"))
@@ -487,10 +498,46 @@ def check_managed(binary):
         native("A", project)
         assert len(calls) == 8 and calls[-1][0] == "A" and not unexpected
         print("Managed Kimi launch after an A to B switch blocked without a request. Verified A and resumed the same command.")
+        # An external CLI can change a login while the old TUI is still
+        # running. Check both the immediate and delayed collection paths.
+        known = {s["session_id"] for s in native_sources.discover([]).sessions}
+        native("A", project, on_ready=lambda: switch("B"))
+        assert len(calls) == 9 and calls[-1][0] == "B" and not unexpected
+        scan = native_sources.discover([])
+        affected, = [s for s in scan.sessions if s["session_id"] not in known]
+        assert affected["account"] is None
+
+        def switched_step(entries):
+            step, = [e for e in entries if e.session_id == affected["session_id"]]
+            assert (step.agent_id, step.project, step.input_tokens, step.output_tokens) == ("kimi", str(project), 48, 3)
+            return step.dedup_key
+
+        original_step = switched_step([e for path in scan.files for e in scan.parse(path, [])])
+        delayed_renewal = True
+        switch("A")
+        # Cross the client's five-minute renewal window after login. A slow
+        # local OAuth response lands during the first identity lookup.
+        time.sleep(4.5)
+        before_users, before_reads = len(subjects), len(reads)
+        perform("quota", recheck=True)
+        assert subjects[before_users:] == ["A", "A"] and reads[before_reads:] == ["A"]
+        assert renewals == ["A"] and len(calls) == 9 and not unexpected
+        delayed_renewal = False
+        for previous in ([], [affected]):
+            scan = native_sources.discover([])
+            entries = [e for path in scan.files for e in scan.parse(path, [])]
+            assert switched_step(entries) == original_step
+            scan.preview_changes([], entries)
+            restored = scan.merge_sessions(previous, scan.sessions, {}, [])
+            original, = [s for s in restored if s["session_id"] == affected["session_id"]]
+            assert original["account"] is None
+        print("A running terminal used the switched identity. One 51-token step remained unattributed after A returned.")
+        print("Same-user renewal used one extra identity check and one quota read. No model call was made.")
+
         subject = "B"
         failure = 429
         perform("send")
-        assert len(calls) == 9 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
+        assert len(calls) == 10 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
         assert store.snapshot()["pause"]
         print("Managed Kimi rate limit caused one attempt and a durable pause without automatic replay.")
 

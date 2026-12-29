@@ -225,6 +225,12 @@ class Manager:
         elif old and old["remaining"] and (batch or (action == "send" and ids[0] in old["remaining"])):
             raise ActionError("原批次仍有未完成成员，请先从原批次继续或结束余下操作。", 409)
         profiles = [_find(state, pid) for pid in ids]
+        recheck = data.get("recheck_identity", False)
+        if type(recheck) is not bool or (recheck and (
+                action != "quota" or batch or store.client.id != "kimi"
+                or not profiles[0]["managed"] or not profiles[0].get("bound"))):
+            raise ActionError("仅单独刷新已核实的受管 Kimi 账号时可选择再次核实身份。")
+        runtime.recheck_identity = recheck
         origins = []
         for p in profiles:
             if not p["managed"]:
@@ -239,6 +245,8 @@ class Manager:
         binding = policy.digest([store.owner, store.client.id, state["revision"], action, batch, resume,
                                  origins, [(p["id"], p["identity"], p["model"], p["region"]) for p in profiles],
                                  runtime.selection(action, profiles)])
+        if recheck:
+            binding = policy.digest([binding, "allow-one-identity-recheck"])
         return profiles, origins, binding
 
     def _admit(self, store, endpoint, data, local_origin):
@@ -252,7 +260,8 @@ class Manager:
             preview = account_egress.preview(route, origins=origins)
             token = route.issue([binding], state["revision"], "client-" + action, preview=preview)
             return {**preview, "confirmation": token, "origins": list(origins), "management_machine": store.owner,
-                    "profile_names": [p["name"] for p in profiles], "approval_action": action}
+                    "profile_names": [p["name"] for p in profiles], "approval_action": action,
+                    **({"recheck_identity": True} if runtime.recheck_identity else {})}
         lease = ExitStack()
         try:
             lease.enter_context(store.acquire())
@@ -353,6 +362,9 @@ class Manager:
         def dispatched(phase="dispatch"):
             if cancelled.is_set():
                 raise InterruptedError()
+            if phase == "identity_recheck":
+                op["identity_recheck"] = True
+                phase = "dispatch"
             op.update(status="running", phase=phase, updated_at=now())
             record_item(state, p["id"], op)
             store.save(state)

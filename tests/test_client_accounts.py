@@ -1,5 +1,6 @@
 """Owner receipts and terminal selection, with deterministic synthetic upstream boundaries."""
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -1165,6 +1166,78 @@ class ManagedAccounts(unittest.TestCase):
             with self.assertRaisesRegex(ActionError, "原账号行刷新额度"):
                 launch(store, a, runner=runner)
             self.assertEqual(len(called), 3)
+
+    def test_manual_identity_recheck_requires_the_exact_quota_preview(self):
+        a, = self.enroll("A")
+        payload = {"profile_ids": [a], "action": "quota"}
+        for changes in ({"batch": True}, {"action": "login"}, {"action": "send"}, {"action": "auto"}):
+            with self.subTest(changes=changes), self.assertRaises(ActionError):
+                self.do("egress-preview", **{**payload, **changes}, recheck_identity=True)
+        for enabled in ("true", 1, None):
+            with self.assertRaises(ActionError):
+                self.do("egress-preview", **payload, recheck_identity=enabled)
+        for enabled in (False, True):
+            preview = self.do("egress-preview", **payload, recheck_identity=enabled)
+            self.assertIs(preview.get("recheck_identity", False), enabled)
+            with self.assertRaises((ActionError, client_network.NetworkError)):
+                self.do("start", **payload, recheck_identity=not enabled, confirmation=preview["confirmation"])
+        self.assertEqual(self.calls, [("login", "A")])
+
+    def test_kimi_one_optional_identity_recheck_with_fresh_client_and_original_deadline(self):
+        from agent_monitor.accounts import client_process, client_runtime
+
+        a, = self.enroll("A")
+        store = Store(self.root, client_registry.CLIENTS["kimi"], self.owner)
+        for mode, expected in (("stable", ["identity", "quota"]), ("renew", ["identity", "identity", "quota"]),
+                               ("off", ["identity"]), ("replace", ["identity"]), ("config", ["identity"]),
+                               ("reject", ["identity"]), ("first-other", ["identity"]),
+                               ("second-other", ["identity", "identity"]), ("again", ["identity", "identity"]),
+                               ("after", ["identity", "identity", "quota"])):
+            with self.subTest(mode=mode), contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(type(store.client), "executable", return_value=Path(__file__)))
+                profile = store.read()["profiles"][a]
+                runtime = client_runtime.Runtime(store)
+                runtime._approved_binary = runtime._binary_identity()
+                runtime.recheck_identity = mode != "off"
+                home = runtime.home(profile)
+                calls, phases = [], []
+                def check(adapter, address, kind, region):
+                    calls.append(kind)
+                    if kind == "quota":
+                        if mode == "after":
+                            (home / "credentials" / "next").touch()
+                        return synthetic_quota()
+                    if mode == "reject":
+                        return dict(status="failed", reason="refused", scope="account", needs_login=True)
+                    if mode == "replace":
+                        (home / "oauth").rename(home / "previous")
+                        (home / "oauth").mkdir()
+                    elif mode == "config":
+                        (home / "config.toml").write_text("new")
+                    elif mode != "stable" and (len(calls) == 1 or mode == "again"):
+                        (home / "oauth" / (mode + str(len(calls)))).touch()
+                    identity = profile["identity"]
+                    if (mode, len(calls)) in (("first-other", 1), ("second-other", 2)):
+                        identity = dict(identity, account_id="other")
+                    return {"status": "completed", "identity": identity}
+
+                child = stack.enter_context(patch.object(client_process, "child"))
+                child.return_value.__enter__.return_value.local.side_effect = check
+                stack.enter_context(patch.object(client_process, "verified_version", return_value=True))
+                stack.enter_context(patch.object(client_process, "environment", return_value={}))
+                stack.enter_context(patch.object(runtime.adapter, "service_preflight", return_value=None))
+                result = runtime.run("quota", profile, "one", self.conn, threading.Event(), None, phases.append)
+                self.assertEqual(calls, expected)
+                self.assertEqual(child.call_count, expected.count("identity"))
+                self.assertEqual((result["status"] == "completed"), mode in ("stable", "renew"))
+                self.assertEqual(("verified_context" in result), mode in ("stable", "renew"))
+                if mode in ("first-other", "second-other"):
+                    self.assertTrue(profile["conflict"])
+                if child.call_count == 2:
+                    first, second = child.call_args_list
+                    self.assertNotEqual(first.args[3], second.args[3])
+                    self.assertEqual(first.args[5], second.args[5])
+                    self.assertEqual(phases, ["dispatch", "identity_recheck"])
 
     def test_kimi_identity_changed_during_read_prevents_quota_and_dispatch(self):
         from agent_monitor.accounts import client_process, client_runtime
