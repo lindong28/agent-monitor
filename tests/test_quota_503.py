@@ -284,9 +284,12 @@ runpy.run_module(sys.argv[0], run_name="__main__")
 
         def before_lock(controls, *args, **kwargs):
             current = controls.read("codex")
-            if change == "identity":
+            if change in ("identity", "generation"):
                 auth = json.loads(self.auth.read_text())
-                auth["tokens"]["account_id"] = "different-workspace"
+                if change == "identity":
+                    auth["tokens"]["account_id"] = "different-workspace"
+                else:
+                    auth["tokens"]["access_token"] += "-rotated"
                 self.auth.write_text(json.dumps(auth))
             elif change == "attempt":
                 current["pause"]["probe_attempt"]["id"] = "f" * 32
@@ -789,6 +792,37 @@ class TransportRecheckTests(ScheduledReaderFixture):
 
     def test_changed_identity_after_readback_blocks_release(self):
         self.check_changed_evidence_after_readback(self.eligible_transport_pause(), "identity")
+
+    def test_changed_generation_after_readback_keeps_the_reading_and_pause(self):
+        self.check_changed_evidence_after_readback(self.eligible_transport_pause(), "generation")
+        state = self.controls.read("codex")
+        self.assertTrue(state["pause"]["probe_attempt"]["id"])
+        self.assertIs(state["last_recovery"]["ok"], False)
+        saved = quota_service.read_cache(self.root / "state/quota_snapshot.json")["codex"]
+        self.assertEqual(saved["five_hour_pct"], 17)
+
+    def test_changed_generation_after_release_preserves_the_original_receipt(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        before = self.source_evidence()
+        resume = Controls.resume
+
+        def rotate_after_release(controls, *args, **kwargs):
+            result = resume(controls, *args, **kwargs)
+            auth = json.loads(self.auth.read_text())
+            auth["tokens"]["access_token"] += "-rotated"
+            self.auth.write_text(json.dumps(auth))
+            return result
+
+        with mock.patch.object(Controls, "resume", rotate_after_release):
+            result = self.tick()
+        self.assertNotEqual(codex_quota.credential_digest(self.auth),
+                            state["pause"]["failure"]["transport_credential_sha256"])
+        self.assertEqual(result["query_state"], "succeeded")
+        self.assertNotIn("pause", self.controls.read("codex"))
+        self.check_source_result(before)
+        self.assertEqual(self.count(), 2)
 
     def test_transport_succeeds_once_at_normal_interval_and_saves(self):
         self.assertFalse(policy.change(self.root, "status"))
