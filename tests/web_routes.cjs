@@ -457,11 +457,75 @@ async function checkQuotaDeadline(flush) {
     assert.equal(ui.quotaSnapshot(), updated);
     assert.match(ui.qs('#overview-load-error').textContent, /statistics unavailable/);
   }
+  // A service can publish a new generation before each passive quota deadline.
+  for (const pollFirst of [true, false]) {
+    const {env, ui, timers} = overviewWithDeadlines();
+    const {rate_limits, ...base} = env.overview;
+    const balance = [];
+    let version = 0;
+    const snapshot = () => ({...base.sync, machines: [
+      {name: 'workstation', admitted: true, generation_id: String(version)}
+    ], coverage: {declared: 1, admitted: 1}});
+    env.payloads['/api/overview'] = url => url.searchParams.get('scope') === 'statistics'
+      ? {...base, sync: snapshot(), range: {cost_usd: version + 4}}
+      : new Promise(resolve => balance.push(resolve));
+    await ui.initOverview();
+    await flush();
+    const poll = [...env.intervals][0].handler;
+    const notice = ui.qs('#overview-quota-status');
+    const readings = [];
+    for (let round = 1; round <= 3; round++) {
+      version = round;
+      const expiring = [...timers];
+      if (pollFirst) await poll();
+      for (const expire of expiring) expire();
+      await flush();
+      if (!pollFirst) await poll();
+      await flush();
+      assert.equal(ui.qs('#range-cost').textContent, '$' + (version + 4) + '.00');
+      assert.equal(ui.qs('#quota-snapshot').hidden, true);
+      readings.push(notice.textContent);
+    }
+    assert.ok(readings.every(s => s.includes('失败')), 'repeated publications must not hide a stuck quota');
+    assert.ok(readings.every(s => !s.includes('保留上次读数')));
+    balance.at(-1)({sync: snapshot(), rate_limits});
+    await flush();
+    assert.equal(notice.hidden, true);
+    assert.equal(ui.qs('#quota-snapshot').hidden, false);
+  }
+  // Late failures cannot cross a successful read or a service change.
+  for (const replaceService of [false, true]) {
+    const {env, ui} = overviewWithDeadlines();
+    const {rate_limits, ...base} = env.overview;
+    const balance = [];
+    let sync = base.sync;
+    env.payloads['/api/overview'] = url => url.searchParams.get('scope') === 'statistics'
+      ? {...base, sync} : new Promise((resolve, reject) => balance.push({resolve, reject}));
+    await ui.initOverview();
+    await flush();
+    const poll = [...env.intervals][0].handler;
+    const notice = ui.qs('#overview-quota-status');
+    sync = {...sync, machines: [{name: 'workstation', admitted: true, generation_id: 'new'}]};
+    if (replaceService) sync.instance_id = 'another-service';
+    await poll();
+    await flush();
+    if (!replaceService) {
+      balance[1].resolve({sync, rate_limits});
+      await flush();
+      await poll();
+      await flush();
+    }
+    const expected = notice.textContent;
+    balance[0].reject(new Error('old failure'));
+    await flush();
+    assert.equal(notice.textContent, expected);
+    assert.doesNotMatch(notice.textContent, /old failure|失败/);
+  }
   await checkConfirmedRemoval(flush);
 }
 
 async function checkConfirmedRemoval(flush) {
-  for (const path of ['failed-poll', 'overlapping-poll', 'combined']) {
+  for (const path of ['failed-poll', 'overlapping-poll', 'combined', 'late-error']) {
     const {env, ui} = overviewWithDeadlines();
     const past = {account_id: 'removed', presence: 'remembered', updated_at: '2026-11-10T12:00:00Z'};
     const before = {claude: {accounts: [past]}};
@@ -487,10 +551,15 @@ async function checkConfirmedRemoval(flush) {
     assert.deepEqual(after.claude.accounts, []);
     if (path === 'overlapping-poll') await poll();
     if (path === 'combined') finish(env.overview);
+    else if (path === 'late-error') reads.shift()(Promise.reject(new Error('removed history')));
     else reads.shift()({sync: statistics.sync, rate_limits: before});
     await prior;
     await flush();
     assert.equal(ui.quotaSnapshot(), after, 'a delayed read cannot undo a confirmed removal');
+    if (path === 'late-error') {
+      assert.doesNotMatch(ui.qs('#overview-quota-status').textContent, /失败|removed history/);
+      await poll();
+    }
     if (path === 'failed-poll') {
       assert.match(ui.qs('#overview-load-error').textContent, /statistics unavailable/);
       stats = () => statistics;

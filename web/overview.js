@@ -394,7 +394,7 @@
     }
     let overviewGeneration = 0;
     const pageCurrent = initializationCurrent;
-    let shownRange, shownSync, shownQuota, quotaRequest, quotaStatusSource, confirmedZone;
+    let shownRange, shownSync, shownQuota, quotaRequest, quotaWait, confirmedZone;
     let quotaGeneration = 0;
     function note(selector, text) {
       const element = qs(selector);
@@ -529,14 +529,22 @@
       const section = qs('#quota-snapshot');
       const retain = identity && shownQuota === identity;
       if (section) section.hidden = !retain;
-      if (identity !== quotaStatusSource) {
-        quotaStatusSource = identity;
-        note('#overview-quota-status', retain ? '' : '正在读取配额…');
+      // A new usage generation replaces the numbers, but cannot make a
+      // stalled balance service healthy. Share only the fact of a failed read.
+      const revision = dependencies.quotaRemovalRevision();
+      const instance = identity && statistics.sync.instance_id;
+      if (!quotaWait || quotaWait.instance !== instance || quotaWait.revision !== revision) {
+        quotaWait = {instance, revision, failed: false};
+      }
+      const wait = quotaWait;
+      const retrying = '此前配额读取失败，正在重试。';
+      if (identity !== wait.identity) {
+        wait.identity = identity;
+        note('#overview-quota-status', wait.failed ? retrying : retain ? '' : '正在读取配额…');
       }
       try {
         // A rolling upgrade can still return the legacy combined response.
         let data = statistics;
-        const revision = dependencies.quotaRemovalRevision();
         if (!data.rate_limits || revision !== before) {
           if (!identity) throw new Error("统计来源未确认");
           if (quotaRequest?.identity !== identity || quotaRequest.revision !== revision) {
@@ -559,9 +567,16 @@
           dependencies.renderQuotaRefreshStatus(data.sync.quota_refresh);
         }
       } catch (error) {
-        if (current()) note('#overview-quota-status', `配额更新失败，${retain ? '保留上次读数，' : ''}将自动重试。${error.message || error}`);
+        if (!pageCurrent() || wait !== quotaWait || revision !== dependencies.quotaRemovalRevision()) return;
+        if (current()) {
+          note('#overview-quota-status', `配额更新失败，${retain ? '保留上次读数，' : ''}将自动重试。${error.message || error}`);
+        } else if (!wait.failed) {
+          note('#overview-quota-status', retrying);
+        }
+        wait.failed = true;
         return;
       }
+      quotaWait = null;
       if (restoreQuotaReading) {
         restoreQuotaReading = false;
         const open = new Set(restored.getAll("quota_observation"));
