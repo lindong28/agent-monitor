@@ -25,6 +25,7 @@ from parsers import accounts, codex_profiles
 
 
 real_installation = policy.installation
+real_discover = codex_profiles.discover
 
 
 WIRE_503 = ("failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage"
@@ -230,12 +231,98 @@ runpy.run_module(sys.argv[0], run_name="__main__")
             self.assertIn("original_source_recovery_unverified",
                           {item["reason"] for item in verifier.source_findings(wrong, report, baseline)})
 
+    def check_resume_after_disable(self, state, *, unrelated=False):
+        from agent_monitor.accounts.codex_accounts import Manager
+        manager = Manager(self.root / "state/codex-accounts")
+        self.addCleanup(manager.close)
+        target = ("other@example.test", "other") if unrelated else (self.account.label, self.account.account_id)
+        profile = manager.add(*target)
+        self.due(state)
+        self.offer_peer_balance()
+        self.successful_response()
+        cache = self.root / "state/quota_snapshot.json"
+        saved = []
+        resume = Controls.resume
+
+        def disable_before_lock(controls, *args, **kwargs):
+            # The read has been saved and checked. The operator wins the
+            # same lock just before the separate decision to release.
+            saved.append(quota_service.read_cache(cache)["codex"])
+            manager.set_disabled(profile["id"], True, None)
+            return resume(controls, *args, **kwargs)
+
+        with mock.patch.object(Controls, "resume", disable_before_lock):
+            result = self.tick()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 2)
+        self.controls = Controls(self.controls.root)
+        current = self.controls.read("codex")
+        self.assertEqual(current["last_recovery"]["ok"], unrelated)
+        self.assertEqual(current["last_recovery"]["request"]["pause_id"], state["pause"]["id"])
+        if unrelated:
+            self.assertNotIn("pause", current)
+            self.assertEqual(result["query_state"], "succeeded")
+        else:
+            self.assertEqual(current["pause"]["id"], state["pause"]["id"])
+            self.assertNotIn("quota_rechecked_at", current["pause"])
+            self.assertEqual(result["query_state"], "paused")
+            spent = current["pause"]["probe_attempt"]["id"]
+            manager.set_disabled(profile["id"], False, None)
+            self.tick()
+            self.assertEqual(self.controls.read("codex")["pause"]["probe_attempt"]["id"], spent)
+            self.assertEqual(self.count(), 2)
+        persisted = quota_service.read_cache(cache)["codex"]
+        self.assertEqual(persisted["five_hour_pct"], 17)
+        self.assertEqual(persisted["quota_observation"], saved[0]["quota_observation"])
+
+    def check_changed_evidence_after_readback(self, state, change):
+        self.due(state)
+        self.offer_peer_balance()
+        self.successful_response()
+        resume = Controls.resume
+
+        def before_lock(controls, *args, **kwargs):
+            current = controls.read("codex")
+            if change == "identity":
+                auth = json.loads(self.auth.read_text())
+                auth["tokens"]["account_id"] = "different-workspace"
+                self.auth.write_text(json.dumps(auth))
+            elif change == "attempt":
+                current["pause"]["probe_attempt"]["id"] = "f" * 32
+                controls._save("codex", current)
+            else:
+                current["pause"]["failure"].pop("source_digest")
+                controls._save("codex", current)
+            return resume(controls, *args, **kwargs)
+
+        with mock.patch.object(Controls, "resume", before_lock):
+            result = self.tick()
+        current = self.controls.read("codex")
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(current["pause"]["id"], state["pause"]["id"])
+        self.assertNotIn("quota_rechecked_at", current["pause"])
+        self.assertIsNot((current.get("last_recovery") or {}).get("ok"), True)
+        self.assertNotEqual(result["query_state"], "succeeded")
+
     def successful_response(self):
         self.response.write_text(json.dumps({"result": {"accountId": "workspace", "rateLimits": {
             "primary": {"usedPercent": 17, "resetsAt": int(time.time())+7200, "windowDurationMins": 300}}}}))
 
 
 class RecheckTests(ScheduledReaderFixture):
+    def test_changed_attempt_after_readback_blocks_release(self):
+        policy.change(self.root, "enable")
+        self.check_changed_evidence_after_readback(self.initial(), "attempt")
+
+    def test_disable_after_readback_blocks_release(self):
+        policy.change(self.root, "enable")
+        self.check_resume_after_disable(self.initial())
+
+    def test_unrelated_disable_after_readback_allows_release(self):
+        policy.change(self.root, "enable")
+        self.check_resume_after_disable(self.initial(), unrelated=True)
+
     def test_peer_covers_ordinary_read_but_not_authorized_503_recovery(self):
         state = self.initial()
         self.due(state)
@@ -349,6 +436,18 @@ class RecheckTests(ScheduledReaderFixture):
         self.assertEqual(self.count(), 2)
 
     def test_selected_profile_uses_its_original_home_and_clears_shared_projection(self):
+        self.check_selected_profile()
+
+    def test_selected_profile_does_not_follow_a_replacement_pause(self):
+        self.check_selected_profile(replace=True)
+
+    def test_selected_profile_rechecks_selection_before_claim(self):
+        self.check_selected_profile(deselect="preparing")
+
+    def test_selected_profile_rechecks_selection_after_claim(self):
+        self.check_selected_profile(deselect="claimed")
+
+    def check_selected_profile(self, replace=False, deselect=None):
         folder = self.root / ".local/share/codex-accounts/portable"
         home = folder / "codex"
         home.mkdir(parents=True)
@@ -362,7 +461,12 @@ class RecheckTests(ScheduledReaderFixture):
         with mock.patch.object(codex_profiles, "discover", return_value=[profile]):
             (self.root / "state").mkdir(exist_ok=True)
             key = policy.quota_settings.read(self.root, include_activity=False)["accounts"][0]["key"]
-            (self.root / "state/quota-settings.json").write_text(json.dumps({"version": 1, "revision":"test", "selected":[key]}))
+
+            def select(enabled):
+                revision = policy.quota_settings.read(self.root)["revision"]
+                policy.quota_settings.change(dict(revision=revision, selected=[key] if enabled else []), self.root)
+
+            select(True)
             self.tick()
             state = self.controls.read("codex")
             self.assertEqual(state["pause"]["failure"].get("account_profile"), "portable")
@@ -374,6 +478,43 @@ class RecheckTests(ScheduledReaderFixture):
             accounts.CODEX_AUTH.write_text(json.dumps(native_auth))
             policy.change(self.root, "enable")
             self.successful_response()
+            if deselect:
+                step = self.batch.environment if deselect == "preparing" else quota_refresh.module_command
+                original = step.side_effect
+
+                def withdraw(*args, **kwargs):
+                    step.side_effect = original
+                    select(False)
+                    return original(*args, **kwargs)
+
+                step.side_effect = withdraw
+                self.tick()
+                self.assertIs(step.side_effect, original)
+                self.assertEqual(self.count(), 1)
+                held = self.controls.read("codex")["pause"]
+                self.assertEqual(held["id"], state["pause"]["id"])
+                self.assertEqual("probe_attempt" in held, deselect == "claimed")
+                select(True)
+                self.tick()
+                self.assertEqual(self.count(), 2 if deselect == "preparing" else 1)
+                self.assertEqual(bool(self.controls.read("codex").get("pause")), deselect == "claimed")
+                return
+            if replace:
+                scheduled = policy.scheduled
+
+                def substitute(*args, **kwargs):
+                    if args[2] == "portable":
+                        self.controls.resume("codex", state["pause"]["id"])
+                        self.controls._save("codex", dict(state, pause=dict(state["pause"], id="replacement")))
+                    return scheduled(*args, **kwargs)
+
+                with mock.patch.object(policy, "scheduled", side_effect=substitute):
+                    result = self.tick()
+                self.assertEqual(self.count(), 1)
+                for row in (result, result["managed_accounts"][0]):
+                    self.assertEqual(row["refresh_pause"]["id"], "replacement")
+                self.assertNotIn("probe_attempt", self.controls.read("codex")["pause"])
+                return
             from agent_monitor.contracts.usage import RateLimits
             old = RateLimits(10, 4102444800, None, None, updated_at="2026-11-25T12:00:00Z")
             latest = RateLimits(65, 4102444800, None, None, updated_at="2026-11-26T12:00:00Z")
@@ -637,6 +778,18 @@ class TransportRecheckTests(ScheduledReaderFixture):
                     result = policy.transport_status(self.root, pause, self.account, name, self.auth)
                 self.assertEqual(result["state"], expected)
 
+    def test_disable_after_readback_blocks_release(self):
+        self.check_resume_after_disable(self.eligible_transport_pause())
+
+    def test_unrelated_disable_after_readback_allows_release(self):
+        self.check_resume_after_disable(self.eligible_transport_pause(), unrelated=True)
+
+    def test_changed_source_after_readback_blocks_release(self):
+        self.check_changed_evidence_after_readback(self.eligible_transport_pause(), "source")
+
+    def test_changed_identity_after_readback_blocks_release(self):
+        self.check_changed_evidence_after_readback(self.eligible_transport_pause(), "identity")
+
     def test_transport_succeeds_once_at_normal_interval_and_saves(self):
         self.assertFalse(policy.change(self.root, "status"))
         state = self.eligible_transport_pause()
@@ -774,6 +927,135 @@ class TransportRecheckTests(ScheduledReaderFixture):
         self.successful_response()
         self.assert_still_paused(state, reads=2)
         self.assertEqual(self.controls.read("codex")["pause"]["probe_attempt"]["id"], spent)
+
+    def test_covered_native_rechecks_registration_before_claim(self):
+        self.check_reader_change("register")
+
+    def test_covered_release_while_acquiring_keeps_the_last_query(self):
+        self.check_preparation_change("release")
+
+    def test_covered_replacement_while_acquiring_keeps_the_last_query(self):
+        self.check_preparation_change("replace")
+
+    def test_covered_revocation_at_first_dispatch_keeps_the_last_query(self):
+        self.check_preparation_change("revoke")
+
+    def test_covered_changed_egress_keeps_diagnostic_and_last_query(self):
+        self.check_preparation_change("egress")
+
+    def check_preparation_change(self, change):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.offer_peer_balance()
+        self.successful_response()
+        cache = self.root / "state/quota_snapshot.json"
+        prior = quota_service.read_cache(cache)["codex"]["refresh_attempted_at"]
+        preparing = change in ("revoke", "egress")
+        owner, step = (policy, "dispatch") if preparing else (Controls, "acquire")
+        original = getattr(owner, step)
+        calls = []
+
+        def interrupt(*args, **kwargs):
+            if preparing or kwargs.get("probe_pause_id") == state["pause"]["id"]:
+                calls.append(change)
+                if change == "revoke":
+                    policy.change_transport(self.root, "revoke")
+                elif change == "egress":
+                    self.batch.quota_egress = ("DIRECT", "b"*64)
+                else:
+                    self.controls.resume("codex", state["pause"]["id"])
+                    if change == "replace":
+                        self.controls._save("codex", dict(state, pause=dict(state["pause"], id="replacement")))
+            return original(*args, **kwargs)
+
+        with mock.patch.object(owner, step, interrupt):
+            result = self.tick()
+        self.assertEqual(calls, [change])
+        self.assertEqual(self.count(), 1)
+        pause = self.controls.read("codex").get("pause")
+        self.assertNotIn("probe_attempt", pause or {})
+        for row in (result, quota_service.read_cache(cache)["codex"]):
+            self.assertEqual(row["refresh_attempted_at"], prior)
+            self.assertEqual((row.get("refresh_pause") or {}).get("id"), (pause or {}).get("id"))
+            self.assertEqual(row["quota_update"]["update_reason"], "peer_covered")
+            if change == "egress":
+                self.assertIn("出口", row["refresh_error"])
+            if change == "release":
+                self.assertEqual(row["query_state"], "failed")  # The initial transport error is still the last query.
+
+    def test_covered_native_rechecks_registration_before_dispatch(self):
+        self.check_reader_change("register", claimed=True)
+
+    def test_other_home_for_same_member_keeps_native_recheck(self):
+        self.check_reader_change("other_home")
+
+    def test_unclaimed_revocation_preserves_the_query_time(self):
+        self.check_reader_change("revoke")
+
+    def test_claimed_revocation_does_not_refund_the_attempt(self):
+        self.check_reader_change("revoke", claimed=True)
+
+    def test_native_disabled_while_preparing_a_probe(self):
+        self.check_reader_change("disable")
+
+    def test_native_disabled_immediately_before_dispatch(self):
+        self.check_reader_change("disable", claimed=True)
+
+    def check_reader_change(self, change, *, claimed=False):
+        folder = self.root / ".local/share/codex-accounts/portable"
+        home = folder / "codex"
+        folder.mkdir(parents=True)
+        if change == "register":
+            self.auth.parent.rename(home)
+            self.auth.parent.symlink_to(home, target_is_directory=True)
+        elif change == "other_home":
+            home.mkdir()
+            (home / "auth.json").write_bytes(self.auth.read_bytes())
+
+        with mock.patch.object(codex_profiles, "discover", real_discover):
+            state = self.eligible_transport_pause()
+            self.due(state)
+            self.offer_peer_balance()
+            self.successful_response()
+            cache = self.root / "state/quota_snapshot.json"
+            prior = quota_service.read_cache(cache)["codex"]["refresh_attempted_at"]
+            step = quota_refresh.module_command if claimed else self.batch.environment
+            original = step.side_effect
+
+            def update(*args, **kwargs):
+                step.side_effect = original
+                identity = dict(account_id=self.account.account_id, email=self.account.label, subject="fixture")
+                if change == "revoke":
+                    policy.change_transport(self.root, "revoke")
+                elif change == "disable":
+                    card = self.root / "state/codex-accounts/member/profile.json"
+                    card.parent.mkdir(parents=True)
+                    card.write_text(json.dumps(dict(identity, disabled=True)))
+                else:
+                    (folder / "profile.json").write_text(json.dumps(
+                        dict(schema_version=1, name="portable", identity=identity)))
+                return original(*args, **kwargs)
+
+            step.side_effect = update
+            result = self.tick()
+            self.assertIs(step.side_effect, original)
+            current = self.controls.read("codex")
+            if change in ("register", "other_home"):
+                rows = policy.quota_settings.read(self.root, include_activity=False)["accounts"]
+                self.assertEqual([(r["profile"], r["enabled"]) for r in rows], [("portable", False)])
+            if change == "other_home":
+                self.assertEqual(self.count(), 2)
+                self.assertEqual(result["query_state"], "succeeded")
+                self.assertNotIn("pause", current)
+                return
+            self.assertEqual(self.count(), 1)
+            self.assertEqual(current["pause"]["id"], state["pause"]["id"])
+            self.assertEqual(bool(current["pause"].get("probe_attempt")), claimed)
+            self.assertEqual(result["query_state"], "paused")
+            if not claimed:
+                self.assertEqual(result["refresh_attempted_at"], prior)
+                self.assertEqual(result["quota_update"]["update_reason"], "peer_covered")
+            self.assert_still_paused(state)
 
     def test_covered_standby_use_does_not_wake_a_paused_reader(self):
         state = self.eligible_transport_pause()

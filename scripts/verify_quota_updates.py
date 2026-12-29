@@ -746,11 +746,12 @@ def incident_progress(report, baseline, checkpoints=()):
         return result
     result["recovery"] = "confirmed" if points[-1][0] is report else "confirmed_at_checkpoint"
     original_selection = source_selection(previous)
+    # A source can prove its own save even if that checkpoint observed a
+    # different login at the Hub. Keep the two witnesses independent.
     hub_times = {point.get("hub_source_observed_at") for point in candidates
                  if point.get("hub_source_selection") == original_selection
                  and (point.get("incident") or {}).get("management_machine")
                  == (baseline.get("incident") or {}).get("management_machine")}
-    hub_times.update(point.get("hub_source_observed_at") for point, _ in points)
     # A checkpoint can attest a reading indefinitely. A deadline also needs the
     # scheduler configuration and enrollment on this owner at the current check.
     interval = source.get("current_interval_seconds") if points[-1][0] is report else None
@@ -766,8 +767,6 @@ def incident_progress(report, baseline, checkpoints=()):
         recovered = observed["recovery"]["observed_at"]
         if point is not report and recovered != points[-1][1]["recovery"]["observed_at"]:
             continue
-        if point.get("hub_source_observed_at") == recovered:
-            result["hub_recovery"] = "confirmed"
         clock = _schedule_clock(observed)
         # A newer manual check can invalidate a forecast. Keep an older
         # deadline only if its expiry was witnessed before the newer tick.

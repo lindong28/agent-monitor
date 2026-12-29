@@ -274,6 +274,8 @@ def main():
                 counts['forwarded_reads'] = counts.get('forwarded_reads', 0) + 1
             values = {'/api/overview': overview, '/api/collection': overview, '/api/cost-diagnostics': {'groups': []}, '/api/timezone': {'timezone': 'UTC'},
                       '/api/sync-status': sync, '/api/codex-accounts': {'accounts': []}, '/fixture/stats': counts}
+            if self.server is http:
+                values['/api/overview/observed'] = overview
             if args.automatic_egress:
                 stamp = '2026-10-19T01:00:00Z'
                 values['/api/sessions'] = {'sessions': [dict(session_id='fixture', agent_id='codex', project='repo',

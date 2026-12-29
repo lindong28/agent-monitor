@@ -18,7 +18,7 @@ import sys
 import time
 import threading
 from urllib.parse import urlsplit
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -174,9 +174,14 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         else:
             if temporary_503:
                 from agent_monitor.quota import quota_unavailable
+
                 def check_event(state):
                     if not quota_unavailable.eligible(state.get("pause"), account, account_profile, auth_path, root):
-                        raise LocalUnavailable("配额原事件或本机授权已变化。")
+                        raise ObservedHold("配额原事件或本机授权已变化。")
+                    # The provider lock now pins the pause. Keep the same grant
+                    # and enrollment locks used at dispatch through the claim.
+                    claim.enter_context(quota_unavailable.dispatch(root, account, auth_path, temporary_503))
+
                 options["before_probe"] = check_event
             elif provider == "codex" and automatic_batch and not probe_pause_id:
                 from agent_monitor.quota import quota_unavailable
@@ -184,8 +189,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     if quota_unavailable.recent_success(state, account):
                         raise LocalUnavailable("本周期已取得并保存此账号的配额复查读数。")
                 options["before_ordinary"] = check_due
-            lease = upstream_controls.Controls(root / "state/upstream_controls").acquire(provider,
-                before_start=before_start, **options)
+            with ExitStack() if temporary_503 else nullcontext() as claim:
+                lease = upstream_controls.Controls(root / "state/upstream_controls").acquire(provider,
+                    before_start=before_start, **options)
         if admitted_probe is not None and probe_pause_id is not None:
             admitted_probe.update(lease.state['pause']['probe_attempt'])
     except (upstream_controls.Paused, upstream_controls.Busy, NetworkError) as exc:

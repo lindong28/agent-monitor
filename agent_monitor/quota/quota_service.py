@@ -302,6 +302,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         signed_out = False
         state = "succeeded"
         skipped = None
+        recovery_attempt = None
         try:
             exclusions = (blocked_accounts or {}).get(provider, [])
             if "*" in exclusions or quota_refresh.account_fingerprint(provider, account) in exclusions:
@@ -327,15 +328,17 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                         break
                 from agent_monitor.quota import quota_unavailable
                 if not early:
+                    recovery_attempt = {}
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
                         accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True,
-                        expected_pause_id=covered_pause_id)
+                        expected_pause_id=covered_pause_id, admitted_probe=recovery_attempt)
                     if recovered is not None:
                         if covered_pause_id:
                             native_policy.clear()
                         return provider, recovered
                     if covered_pause_id:
                         raise quota_refresh.ObservedHold("原暂停已变化，本轮使用其他机器的读数。")
+                    recovery_attempt = None  # No hold. The ordinary query owns its clock.
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
             if provider == "codex" and scheduled and automatic_batch:
                 value = _scheduled_reading(value, None)
@@ -396,14 +399,17 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         block["query_state"] = state
         block["refresh_skip"] = skipped
         previous = cached.get(provider)
-        if skipped:
+        # A failed prerequisite can explain a pause without being a new
+        # query. Use the actual claim even for errors during preparation.
+        unclaimed = recovery_attempt is not None and not recovery_attempt.get("id")
+        if skipped or unclaimed:
             if previous and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label):
                 block["refresh_attempted_at"] = previous.get("refresh_attempted_at")
         else:
             block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
         if previous and account and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label) and quota_time(previous, provider) > quota_time(block, provider):
             block = {**previous, **{key: block.get(key) for key in ("refresh_error", "refresh_failure", "signed_out", "query_state", "refresh_attempted_at", "refresh_skip")}}
-        if schedule:
+        if schedule and (not unclaimed or skipped):
             schedule.record(block, provider, account, automatic_batch, early)
             schedule.native_checked(provider, account, regular_native, block)
         if previous and account and (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label):
@@ -468,17 +474,17 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         if any((row.get("refresh_pause") or {}).get("id") for row in [native, *managed]):
             from agent_monitor.accounts.upstream_controls import Controls
             state = Controls(root / "state/upstream_controls").read("codex")
-            released = state.get("last_pause") or {}
-            if released.get("quota_rechecked_at") and not state.get("pause"):
-                for row in [native, *managed]:
-                    if (row.get("refresh_pause") or {}).get("id") == released["id"]:
-                        account = accounts.Account(row.get("account_id"), row.get("account_label"))
-                        hold, projection = _discovered_pause(root, account) if account.account_id else (None, None)
-                        clear_pause_projection(row)
-                        if hold:
-                            remember_pre_pause_query(row)
-                            row.update(refresh_pause=projection, query_state="paused", refresh_failure=hold.get("failure"),
-                                       refresh_error="此账号的自动查询已暂停，请查看状态与恢复。")
+            # A shared hold can be released or replaced during collection. Keep
+            # the underlying account outcome and show only the current hold.
+            for row in [native, *managed]:
+                overlay = row.get("refresh_pause") or {}
+                if (overlay.get("id") and not overlay.get("scope")
+                        and overlay["id"] != (state.get("pause") or {}).get("id")):
+                    account = accounts.Account(row.get("account_id"), row.get("account_label"))
+                    hold, projection = _discovered_pause(root, account) if account.account_id else (None, None)
+                    clear_pause_projection(row)
+                    if hold:
+                        _show_discovered_pause(row, hold, projection)
         result["codex"] = dict(native, managed_accounts=managed)
     native = result.get("codex") or {}
     policy = native.get("quota_update") or {}
@@ -529,6 +535,17 @@ def _passive_native_policy(account, history, local_readings, links):
         return {key: use[key] for key in ("last_used_at", "usage_pending", "usage_error")}
     return {"eligible": False, "usage_pending": False, "update_reason": "peer_covered", "peer_coverage": peer,
             "usage_basis": saved.get("usage_basis")}
+
+
+def _show_discovered_pause(block, pause, projection):
+    remember_pre_pause_query(block)
+    block.update(query_state="paused", refresh_pause=projection)
+    if projection.get("scope") == "account":
+        block["refresh_failure"] = pause.get("failure")
+        block["refresh_error"] = "此账号的自动查询已暂停，请查看状态与恢复。"
+    if not block.get("refresh_error"):
+        from agent_monitor.accounts import upstream_controls
+        block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
 
 
 def _discovered_pause(root, account):
@@ -730,14 +747,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             block.update(query_state="blocked", refresh_error="本轮同服务账号已有失败或结果未知；本机未再次查询。",
                          refresh_failure=None, refresh_pause=None)
         elif pause:
-            remember_pre_pause_query(block)
-            block.update(query_state="paused", refresh_pause=projection)
-            if projection.get("scope") == "account":
-                block["refresh_failure"] = pause.get("failure")
-                block["refresh_error"] = "此账号的自动查询已暂停，请查看状态与恢复。"
-            if not block.get("refresh_error"):
-                from agent_monitor.accounts import upstream_controls
-                block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
+            _show_discovered_pause(block, pause, projection)
             if (refresh and scheduled and enrollment and automatic_batch and enrolled and not (schedule and schedule.only_early)
                     and not projection.get("scope") and identity_key not in queried
                     and quota_settings.dispatch_selected(profile, selection.get('_records', []), root, allow_used=False)
@@ -745,7 +755,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 from agent_monitor.quota import quota_unavailable
                 try:
                     recovered = quota_unavailable.scheduled(root, account, profile.account["name"],
-                        profile.home / "auth.json", selection.get("_records", []), automatic_batch)
+                        profile.home / "auth.json", selection.get("_records", []), automatic_batch,
+                        expected_pause_id=pause["id"])
                 except quota_refresh.ObservedHold:
                     pass  # Preserve the account outcome under the existing shared overlay.
                 except automatic_egress.Skipped as exc:
@@ -1421,9 +1432,27 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                 save_cache(cache, payload)
                 if not _saved_recovery(cache, block, profile):
                     raise quota_refresh.LocalUnavailable("配额复查的新读数未在本机保存，原暂停保留。")
-                if check_native:
-                    check_native()
-                selected_controls.resume("codex", pause_id, saved_quota_503=True)
+
+                def verify_release(current):
+                    # An operator can disable the account after the read. Check
+                    # under the same provider lock that commits the release.
+                    if check_native:
+                        check_native()
+                    if (not admitted_probe or not admitted_probe.get("id")
+                            or (current.get("probe_attempt") or {}).get("id") != admitted_probe["id"]
+                            or current.get("failure") != failure
+                            or not quota_unavailable.binding_matches(current, account, profile, auth, root,
+                                temporary_503.get("policy") == "transport")):
+                        raise quota_refresh.LocalUnavailable("复查记录或原账号来源已变化，读数已保存，暂停保留。")
+                    try:
+                        codex_quota.check_identity(auth, account.account_id, account.label)
+                    except codex_quota.ReadingError as exc:
+                        raise quota_refresh.LocalUnavailable("登录身份已变化，原账号读数已保存，暂停保留。",
+                                                             failure=exc.failure) from None
+                    if account_holds.blocked(root / "state", account.account_id, account.label, auth_path=auth):
+                        raise quota_refresh.LocalUnavailable("原账号已停用或仍受本机保护，读数已保存，暂停保留。")
+
+                selected_controls.resume("codex", pause_id, saved_quota_503=True, before_resume=verify_release)
             return block
         cache = root / "state/quota_snapshot.json"
         save_cache(cache, payload)

@@ -215,7 +215,7 @@ class Controls:
             handle.close()
             raise
 
-    def resume(self, provider, expected_id, *, saved_quota_503=False):
+    def resume(self, provider, expected_id, *, saved_quota_503=False, before_resume=None):
         handle = self._lock(provider, threading.Event(), 0)
         try:
             state = self.read(provider)
@@ -224,6 +224,8 @@ class Controls:
                 raise Paused("暂停状态已变化，请刷新页面后重新核对。")
             if pause["id"] == "unreadable":
                 raise Paused("保护状态无法读取，请修复本机状态文件；不能直接解除。")
+            if before_resume is not None:
+                before_resume(pause)
             if saved_quota_503:
                 pause["quota_rechecked_at"] = time.time()
             self.acknowledge_locked(provider, state)

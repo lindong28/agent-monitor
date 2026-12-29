@@ -154,6 +154,18 @@ def binding_matches(pause, account, profile, auth, root, transport):
                              failure["transport_credential_sha256"] == codex_quota.credential_digest(auth))
 
 
+def _native_selected(root, account, auth):
+    """A login that became a profile cannot inherit an independent reader's grant."""
+    from agent_monitor.quota import quota_service
+    disabled, unavailable = quota_settings.disabled_status(root)
+    if unavailable or (account.account_id, str(account.label).casefold()) in disabled:
+        return False
+    try:
+        return quota_service._native_registration(auth, account)[1] is None
+    except quota_refresh.LocalUnavailable:
+        return False
+
+
 def eligible(pause, account, profile, auth, root):
     failure = (pause or {}).get("failure") or {}
     at = (pause or {}).get("at")
@@ -166,7 +178,8 @@ def eligible(pause, account, profile, auth, root):
     if not transport and not (failure.get("official_quota_503") is True and failure.get("http_status") == 503
                               and not failure.get("quota_retry") and not failure.get("official_quota_transport")):
         return False
-    return enabled(root, transport=transport) and binding_matches(pause, account, profile, auth, root, transport)
+    return (enabled(root, transport=transport) and binding_matches(pause, account, profile, auth, root, transport)
+            and (bool(profile) or _native_selected(root, account, auth)))
 
 
 def transport_status(root, pause, account, profile, auth):
@@ -208,6 +221,8 @@ def transport_status(root, pause, account, profile, auth):
                     state = "conditions_changed"
                 elif not row["enabled"]:
                     state = "follow_running" if selection["follow_running"] else ("used_recovery_not_authorized" if selection.get("follow_used") else "not_selected")
+            elif not _native_selected(root, account, auth):
+                state = "conditions_changed"
             result["state"] = state
             if state in {"awaiting_cycle", "follow_running"}:
                 result["due_at"] = pause["at"] + hub_config.quota_interval()
@@ -228,6 +243,8 @@ def dispatch(root, account, auth, context):
             raise quota_refresh.LocalUnavailable("配额复查授权已变化。")
         if context["native"] and auth.resolve() != accounts.CODEX_AUTH.resolve():
             raise quota_refresh.LocalUnavailable("本机默认账号来源已变化。")
+        if context["native"] and not context["profile"] and not _native_selected(root, account, auth):
+            raise quota_refresh.LocalUnavailable("原生登录已停用或目录归属无法核实，保留暂停。")
         if context["profile"]:
             from parsers import codex_profiles
             profile = next((p for p in codex_profiles.discover() if p.account
@@ -255,7 +272,7 @@ def recent_success(state, account):
             == quota_refresh.account_fingerprint("codex", account))
 
 
-def scheduled(root, account, profile, auth, records, batch, *, native=False, expected_pause_id=None):
+def scheduled(root, account, profile, auth, records, batch, *, native=False, expected_pause_id=None, admitted_probe=None):
     """Called only by a due, enrolled local collector after its exclusions check."""
     from agent_monitor.quota import quota_service
     controls = Controls(root / "state/upstream_controls")
@@ -277,9 +294,6 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, exp
         return saved_block() if recent_success(state, account) else None
     try:
         allowed = not state.get("active") and eligible(pause, account, profile, auth, root)
-        if allowed and native and not profile:
-            disabled, unavailable = quota_settings.disabled_status(root)
-            allowed = not unavailable and (account.account_id, str(account.label).casefold()) not in disabled
         if allowed and profile:
             from parsers import codex_activity
             selection = quota_settings.read(root, include_activity=False)
@@ -321,7 +335,7 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, exp
     env = batch.replacement_environment()
     request = {"profile": profile, "pause_id": pause["id"], "account_id": account.account_id,
                "account_label": account.label, "mode": "temporary_quota_transport" if context.get("policy") == "transport" else "temporary_quota_503"}
-    admitted = {}
+    admitted = admitted_probe if admitted_probe is not None else {}
     error = {"kind": "interrupted"}
     try:
         with network_policy.using_route(env[network_policy.INTERNAL]):
@@ -330,6 +344,10 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, exp
         error = None
         return block
     except (quota_refresh.RefreshError, automatic_egress.Skipped) as exc:
+        # The pause may have changed while waiting for the provider lock.
+        # Keep the original outcome until a durable probe has been claimed.
+        if not admitted.get("id") and isinstance(exc, quota_refresh.RefreshError):
+            raise quota_refresh.ObservedHold(str(exc), failure=exc.failure) from exc
         error = diagnostics.failure_details(exc)
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

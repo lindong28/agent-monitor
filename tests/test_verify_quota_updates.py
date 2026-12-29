@@ -870,6 +870,21 @@ class QuotaResultsTests(unittest.TestCase):
         row["quota_updates"][0]["observed_at"] = when(-2)
         later = run(before)
         self.assertEqual(verify.incident_progress(later, before, [owner, hub_only])["hub"], "confirmed")
+        # A correct source save cannot vouch for an unrelated Hub selection.
+        for point, stage in ((first, "hub_recovery"), (joined, "hub")):
+            self.assertEqual(run(before, point)["incident_progress"][stage], "confirmed")
+            for field in (*point["hub_source_selection"], None):
+                with self.subTest(stage=stage, changed=field):
+                    other = dict(point)
+                    if field is None:
+                        del other["hub_source_selection"]
+                    else:
+                        other["hub_source_selection"] = {**point["hub_source_selection"], field: "other"}
+                    checked = run(before, other)["incident_progress"]
+                    self.assertEqual(checked["recovery"], "confirmed")
+                    if stage == "hub":
+                        self.assertEqual(checked["next_cycle"], "confirmed")
+                    self.assertEqual(checked[stage], "unverified")
         observed["last_recovery"]["request"]["pause_id"] = "other-pause"
         self.assertEqual(run(before)["incident_progress"]["recovery"], "unverified")
 

@@ -229,9 +229,10 @@ def main():
                 route.last_seen = time.monotonic()
                 if self.path.split("?")[0] in ("/", "/accounts"):
                     body, content_type = html.encode(), "text/html; charset=utf-8"
-                elif self.path.startswith("/api/overview?"):
+                elif urlsplit(self.path).path in ("/api/overview", "/api/overview/observed"):
+                    cards = manager.observed([]) if urlsplit(self.path).path == "/api/overview/observed" else manager.list()
                     rows = [{"account_id": a["account_id"], "account_label": a["email"],
-                             "presence": "remembered", "operator_disabled": bool(a.get("disabled"))} for a in manager.list()["accounts"]]
+                             "presence": "remembered", "operator_disabled": bool(a.get("disabled"))} for a in cards["accounts"]]
                     return self._send_json({"rate_limits": {"codex": {"accounts": rows}}})
                 elif self.path == "/fixture/connection":
                     return self._send_json({"id": route.id, "capability": route.browser, "label": route.label})
