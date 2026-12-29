@@ -114,6 +114,16 @@ def _recheck_current(schedule, root, provider, account, selection, profile=None)
     return schedule.matches(provider, account, previous, [cache, *rows], profile=name, home=profile.home if profile else None)
 
 
+def _excluded(provider, account, blocked_accounts):
+    exclusions = (blocked_accounts or {}).get(provider, [])
+    return "*" in exclusions or quota_refresh.account_fingerprint(provider, account) in exclusions
+
+
+def _mark_blocked(block):
+    block.update(query_state="blocked", refresh_error="本轮同服务账号已有失败或结果未知；本机未再次查询。",
+                 refresh_failure=None, refresh_pause=None)
+
+
 def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=None,
                 managed_refresh=False, scheduled=False, automatic=False, regular_native=None):
     root = Path(root) if root is not None else ROOT
@@ -138,6 +148,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     rejected_codex_cache = not links.accepts_cached_quota(local_codex_history)
     if rejected_codex_cache:
         cached["codex"] = {"managed_accounts": (cached.get("codex") or {}).get("managed_accounts", [])}
+    initial_checks = _collection_checks(cached.get("codex") or {}) if schedule else None
 
     def query_state(provider, account, block):
         from agent_monitor.accounts.upstream_controls import Controls
@@ -204,7 +215,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             return provider, query_state(provider, account, block)
         from agent_monitor.runtime import hub as runtime_hub
         early = False
-        covered_pause_id = None
+        observed_pause_id = None
         before_claim = None
         if schedule:
             due = schedule.native_due(provider, account, regular_native, cached.get(provider) or {})
@@ -233,6 +244,12 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             local_readings = [previous, *(managed if isinstance(managed, list) else [])]
             if not due and not since:
                 native_policy.update(_passive_native_policy(account, local_codex_history, local_readings, links))
+            if due and scheduled and automatic_batch and not early:
+                # A manual recovery can finish before we enter scheduled().
+                # Never convert an observed hold into an ordinary request.
+                from agent_monitor.accounts.upstream_controls import Controls
+                pause = Controls(root / "state/upstream_controls").read("codex").get("pause")
+                observed_pause_id = (pause or {}).get("id")
             if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
                 from agent_monitor.quota import quota_coordination
                 def coverage():
@@ -253,14 +270,9 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                         native_policy["usage_basis"] = use["usage_basis"]
                 if peer:
                     settle(peer)
-                    due = False
                     # The peer settles an ordinary read (including use on a standby
                     # login). Only the fixed collector can still owe a local probe.
-                    if not since and not early:
-                        from agent_monitor.accounts.upstream_controls import Controls
-                        pause = Controls(root / "state/upstream_controls").read("codex").get("pause")
-                        if pause:
-                            covered_pause_id = pause["id"]
+                    due = bool(observed_pause_id and not since)
                 elif since and native_policy.get("last_used_at"):
                     # Preparation can outlast the delivery of a matching offer.
                     # Settle only the use that made this standby source eligible.
@@ -270,7 +282,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                             settle(offer)
                             raise quota_refresh.ObservedHold("其他机器已覆盖本次使用，保留本机暂停。")
                     before_claim = check_standby
-        if not due and not covered_pause_id:
+        if not due:
             block = rate_limit_block(passive(), account)
             if block is None and account is None:
                 # The one case that has to stop returning None. A machine with no
@@ -324,10 +336,10 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         recovery_attempt = None
         schedule_cancelled = False
         try:
-            exclusions = (blocked_accounts or {}).get(provider, [])
-            if "*" in exclusions or quota_refresh.account_fingerprint(provider, account) in exclusions:
+            if _excluded(provider, account, blocked_accounts):
                 block = rate_limit_block(passive() or RateLimits(None, None, None, None), account)
-                block.update(refresh_error="本轮同服务账号已有失败或结果未知；本机未再次查询。", query_state="blocked", signed_out=False)
+                _mark_blocked(block)
+                block["signed_out"] = False
                 return provider, query_state(provider, account, block)
             options = {"automatic_batch": automatic_batch} if automatic_batch else {}
             if early:
@@ -352,14 +364,14 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     recovery_attempt = {}
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
                         accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True,
-                        native_since=since, expected_pause_id=covered_pause_id, admitted_probe=recovery_attempt,
+                        native_since=since, expected_pause_id=observed_pause_id, admitted_probe=recovery_attempt,
                         before_claim=before_claim)
                     if recovered is not None:
-                        if covered_pause_id:
+                        if native_policy.get("update_reason") == "peer_covered":
                             native_policy.clear()
                         return provider, recovered
-                    if covered_pause_id:
-                        raise quota_refresh.ObservedHold("原暂停已变化，本轮使用其他机器的读数。")
+                    if observed_pause_id:
+                        raise quota_refresh.ObservedHold("原暂停已变化，本轮未发起新的查询。")
                     recovery_attempt = None  # No hold. The ordinary query owns its clock.
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
             if provider == "codex" and scheduled and automatic_batch:
@@ -476,7 +488,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         if note:
             claude["subscription_confirmation"] = note
     if refresh:
-        save_cache(cache_path, result, session_links=links)
+        save_cache(cache_path, result, session_links=links, initial_checks=initial_checks, blocked_accounts=blocked_accounts)
     from agent_monitor.quota import quota_settings
     settings = quota_settings.read(root, activity_records=True)
     managed_enabled = managed_refresh or any(row.get("effective_enabled", row["enabled"]) for row in settings["accounts"])
@@ -511,7 +523,18 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     if hold:
                         _show_discovered_pause(row, hold, projection)
         result["codex"] = dict(native, managed_accounts=managed)
-    native = result.get("codex") or {}
+    _check_native_coverage(result.get("codex") or {}, managed)
+    if schedule:
+        schedule.complete_receipts(result)
+    if refresh:
+        save_cache(cache_path, result, session_links=links, initial_checks=initial_checks, blocked_accounts=blocked_accounts)
+    if schedule:
+        schedule.finish()
+    egress_recheck.reconcile(root, result)
+    return result
+
+
+def _check_native_coverage(native, managed):
     policy = native.get("quota_update") or {}
     if policy.get("update_reason") == "peer_covered" and policy.get("follow_used") is False:
         # This same export may have discovered a newer, account-bound private rollout.
@@ -524,14 +547,6 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             policy.pop("peer_coverage")
             policy.pop("usage_basis", None)
             policy.update(update_reason="native_schedule", eligible=policy["disabled"] is False and not native.get("signed_out"))
-    if schedule:
-        schedule.complete_receipts(result)
-    if refresh:
-        save_cache(cache_path, result, session_links=links)
-    if schedule:
-        schedule.finish()
-    egress_recheck.reconcile(root, result)
-    return result
 
 
 def _passive_native_policy(account, history, local_readings, links):
@@ -573,10 +588,11 @@ def _show_discovered_pause(block, pause, projection):
         block["refresh_error"] = "本机已暂停该服务的自动请求；" + upstream_controls.pause_summary(pause)
 
 
-def _discovered_pause(root, account):
+def _discovered_pause(root, account, *, observe_only=False):
     from agent_monitor.accounts import account_holds
     from agent_monitor.accounts.upstream_controls import Controls
-    pause = Controls(root / "state/upstream_controls").current("codex").get("pause")
+    controls = Controls(root / "state/upstream_controls")
+    pause = (controls.read if observe_only else controls.current)("codex").get("pause")
     if pause:
         return pause, {key: pause[key] for key in ("id", "at", "probe_attempt") if key in pause}
     pause = account_holds.controls(root / "state", account.account_id, account.label).read("codex").get("pause")
@@ -782,12 +798,10 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         pause, projection = _discovered_pause(root, account)
         if not pause:
             clear_pause_projection(block)
-        exclusions = (blocked_accounts or {}).get("codex", [])
-        blocked = "*" in exclusions or quota_refresh.account_fingerprint("codex", account) in exclusions
+        blocked = _excluded("codex", account, blocked_accounts)
         query_schedule = None
         if blocked:
-            block.update(query_state="blocked", refresh_error="本轮同服务账号已有失败或结果未知；本机未再次查询。",
-                         refresh_failure=None, refresh_pause=None)
+            _mark_blocked(block)
         elif pause:
             _show_discovered_pause(block, pause, projection)
             if (refresh and scheduled and enrollment and automatic_batch and enrolled and not (schedule and schedule.only_early)
@@ -989,7 +1003,59 @@ def save_renewed_reading(root, account, profile, auth_path, reading):
         raise quota_refresh.RefreshError("已取得额度，但本地保存失败；已停止自动查询。", failure=facts) from exc
 
 
-def save_cache(cache_path, result, *, session_links=None):
+def _collection_rows(block):
+    yield None, block
+    for row in block.get("managed_accounts") or []:
+        if isinstance(row, dict) and isinstance(row.get("account_profile"), str) and row["account_profile"]:
+            yield row["account_profile"], row
+
+
+def _collection_checks(block):
+    return {profile: check_timestamp(row) for profile, row in _collection_rows(block)}
+
+
+def _reconcile_collection(root, block, previous, initial_checks, blocked_accounts):
+    """Publish a newer check that won the snapshot lock while this round was running."""
+    managed = block.get("managed_accounts") or []
+    known = dict(_collection_rows(previous))
+    changed = False
+    for profile, row in _collection_rows(block):
+        prior = known.get(profile)
+        # A block or an unknown state may have no attempt time. A check
+        # already present at selection must not displace that decision.
+        if (not prior or not row.get("account_id") or not row.get("account_label")
+                or (row["account_id"], row["account_label"], row.get("account_profile"))
+                != (prior.get("account_id"), prior.get("account_label"), prior.get("account_profile"))
+                or check_timestamp(prior) <= max(initial_checks.get(profile, 0), check_timestamp(row))):
+            continue
+        # Keep just the current selection. The snapshot can also contain
+        # inactive profiles that the caller has not discovered in this round.
+        if quota_time(prior, "codex") > quota_time(row, "codex"):
+            reading = _with_credential_plan(prior, row)
+            for key in ("managed_accounts", "quota_update"):
+                reading.pop(key, None)
+                if key in row:
+                    reading[key] = row[key]
+            row.clear()
+            row.update(reading)
+        copy_check_outcome(row, prior)
+        row["signed_out"] = prior.get("signed_out", False)
+        # Never acquire a provider lease or perform reconciliation under
+        # the cache lock. A newer pause can still overlay the saved check.
+        account = accounts.Account(row["account_id"], row["account_label"])
+        pause, projection = _discovered_pause(root, account, observe_only=True)
+        clear_pause_projection(row)
+        # A concurrent read changes the balance, not this batch's exclusions.
+        if _excluded("codex", account, blocked_accounts):
+            _mark_blocked(row)
+        if pause:
+            _show_discovered_pause(row, pause, projection)
+        changed = True
+    if changed:
+        _check_native_coverage(block, managed)
+
+
+def save_cache(cache_path, result, *, session_links=None, initial_checks=None, blocked_accounts=None):
     from parsers import codex_profiles
     links = session_links if session_links is not None else codex_profiles.session_links()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1000,6 +1066,8 @@ def save_cache(cache_path, result, *, session_links=None):
             managed = (previous.pop("codex", None) or {}).get("managed_accounts")
             if managed:
                 previous["codex"] = {"managed_accounts": managed}
+        if initial_checks is not None and previous.get("codex") and result.get("codex"):
+            _reconcile_collection(cache_path.parent.parent, result["codex"], previous["codex"], initial_checks, blocked_accounts)
         for provider, block in result.items():
             old = previous.get(provider)
             if provider == "codex" and set(block or {}) == {"managed_accounts"}:

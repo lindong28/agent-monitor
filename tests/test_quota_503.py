@@ -940,13 +940,16 @@ class RecheckTests(ScheduledReaderFixture):
     def test_selected_profile_does_not_follow_a_replacement_pause(self):
         self.check_selected_profile(replace=True)
 
+    def test_selected_profile_publishes_an_intervening_recovery(self):
+        self.check_selected_profile(completed=True)
+
     def test_selected_profile_rechecks_selection_before_claim(self):
         self.check_selected_profile(deselect="preparing")
 
     def test_selected_profile_rechecks_selection_after_claim(self):
         self.check_selected_profile(deselect="claimed")
 
-    def check_selected_profile(self, replace=False, deselect=None):
+    def check_selected_profile(self, replace=False, deselect=None, completed=False):
         folder = self.root / ".local/share/codex-accounts/portable"
         home = folder / "codex"
         home.mkdir(parents=True)
@@ -997,6 +1000,28 @@ class RecheckTests(ScheduledReaderFixture):
                 self.tick()
                 self.assertEqual(self.count(), 2 if deselect == "preparing" else 1)
                 self.assertEqual(bool(self.controls.read("codex").get("pause")), deselect == "claimed")
+                return
+            if completed:
+                scheduled = policy.scheduled
+                readings = []
+
+                def finish_first(*args, **kwargs):
+                    if args[2] == "portable":
+                        readings.append(scheduled(*args, **kwargs))
+                    return scheduled(*args, **kwargs)
+
+                from agent_monitor.runtime import hub
+                with mock.patch.object(policy, "scheduled", side_effect=finish_first):
+                    result = hub.scheduled_quota(self.root, use_cache=False)[0]["codex"]
+                self.assertEqual(len(readings), 1)
+                saved = quota_service.read_cache(self.root / "state/quota_snapshot.json")["codex"]
+                subsequent = hub.scheduled_quota(self.root, use_cache=False)[0]["codex"]
+                for reply in (result, saved, subsequent):
+                    row = reply["managed_accounts"][0]
+                    self.assertEqual(row["query_state"], "succeeded")
+                    self.assertEqual(row.get("quota_observation"), readings[0]["quota_observation"])
+                    self.assertFalse(row.get("refresh_pause"))
+                self.assertEqual(self.count(), 2)
                 return
             if replace:
                 scheduled = policy.scheduled
@@ -1423,6 +1448,127 @@ class TransportRecheckTests(ScheduledReaderFixture):
         self.assertEqual(saved["last_recovery"]["request"]["mode"], "temporary_quota_transport")
         self.assertEqual(self.tick()["five_hour_pct"], 17)
         self.assertEqual(self.count(), 3)
+
+    def test_manual_recovery_between_selection_and_admission(self):
+        self.check_interleaved_recovery("selected", peer=False)
+
+    def test_manual_recovery_while_waiting_for_the_claim(self):
+        self.check_interleaved_recovery("claim")
+
+    def test_manual_recovery_before_the_last_snapshot_write(self):
+        self.check_interleaved_recovery("publish")
+
+    def test_an_intervening_scheduled_success_survives_peer_coverage(self):
+        self.check_interleaved_recovery("selected", automatic=True)
+
+    def check_interleaved_recovery(self, phase, *, automatic=False, peer=True):
+        from agent_monitor.snapshots import exporter
+        state = self.eligible_transport_pause()
+        self.due(state)
+        if peer:
+            self.offer_peer_balance()
+        if phase == "publish":
+            # This collector cannot perform the recovery itself.
+            policy.change_transport(self.root, "revoke")
+        self.successful_response()
+        event = state["pause"]["id"]
+        owner, name = {"selected": (policy, "scheduled"), "claim": (Controls, "acquire"),
+                       "publish": (quota_service, "save_cache")}[phase]
+        original = getattr(owner, name)
+        completed, visits = [], []
+
+        def finish_first(*args, **kwargs):
+            if not completed and (phase != "claim" or kwargs.get("probe_pause_id") == event):
+                visits.append(phase)
+                if phase != "publish" or len(visits) == 2:
+                    completed.append(None)  # The manual reader uses the same entry points.
+                    completed[0] = original(*args, **kwargs) if automatic else quota_service.recover_codex_quota(
+                        self.account.label, event, expected_id=self.account.account_id, root=self.root, admitted_probe={})
+            return original(*args, **kwargs)
+
+        def collect():
+            return exporter._rate_limits(refresh=True, scheduled=True, automatic=True)["codex"]
+
+        with mock.patch.object(exporter, "ROOT", self.root):
+            with mock.patch.object(owner, name, finish_first):
+                result = collect()
+            self.assertEqual(len(completed), 1)
+            snapshot = quota_service.read_cache(self.root / "state/quota_snapshot.json")["codex"]
+            for row in (result, snapshot, collect()):
+                self.assertEqual(row["query_state"], "succeeded")
+                self.assertEqual(row["five_hour_pct"], 17)
+                self.assertEqual(row["quota_observation"], completed[0]["quota_observation"])
+                self.assertEqual(row["refresh_attempted_at"], completed[0]["refresh_attempted_at"])
+                self.assertFalse(row.get("refresh_pause"))
+                self.assertNotEqual((row.get("quota_update") or {}).get("update_reason"), "peer_covered")
+            self.assertEqual(self.count(), 2)
+
+    def test_earlier_success_does_not_supersede_a_block_in_this_collection(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        self.assertEqual(self.tick()["query_state"], "succeeded")
+        result = quota_service.rate_limits(refresh=True, scheduled=True, automatic=True, regular_native=True,
+                                           blocked_accounts={"codex": ["*"]}, root=self.root)
+        saved = quota_service.read_cache(self.root / "state/quota_snapshot.json")
+        for snapshot in (result, saved):
+            self.assertEqual(snapshot["codex"]["query_state"], "blocked")
+            self.assertFalse(snapshot["codex"].get("refresh_attempted_at"))
+        self.assertEqual(saved["codex"]["five_hour_pct"], 17)
+        self.assertEqual(self.count(), 2)
+
+    def test_intervening_manual_success_keeps_the_current_block(self):
+        state = self.eligible_transport_pause()
+        self.due(state)
+        self.successful_response()
+        original = quota_service.save_cache
+        completed = []
+
+        def finish_before_publish(*args, **kwargs):
+            if not completed:
+                completed.append(None)
+                completed[0] = quota_service.recover_codex_quota(
+                    self.account.label, state["pause"]["id"], expected_id=self.account.account_id,
+                    root=self.root, admitted_probe={})
+            return original(*args, **kwargs)
+
+        with mock.patch.object(quota_service, "save_cache", finish_before_publish):
+            result = quota_service.rate_limits(refresh=True, scheduled=True, automatic=True, regular_native=True,
+                                               blocked_accounts={"codex": ["*"]}, root=self.root)
+        saved = quota_service.read_cache(self.root / "state/quota_snapshot.json")
+        for snapshot in (result, saved):
+            row = snapshot["codex"]
+            self.assertEqual(row["query_state"], "blocked")
+            self.assertIn("本机未再次查询", row["refresh_error"])
+            self.assertFalse(row.get("refresh_pause"))
+            self.assertEqual(row["five_hour_pct"], 17)
+            self.assertEqual(row["quota_observation"], completed[0]["quota_observation"])
+            self.assertEqual(row["refresh_attempted_at"], completed[0]["refresh_attempted_at"])
+        self.assertEqual(self.count(), 2)
+
+    def test_late_success_cannot_overwrite_a_new_failure_or_lift_a_different_pause(self):
+        original = self.eligible_transport_pause()
+        self.due(original)
+        self.successful_response()
+        first = self.tick()
+        self.assertEqual(first["query_state"], "succeeded")
+        cache = self.root / "state/quota_snapshot.json"
+        saved = quota_service.read_cache(cache)["codex"]
+        now = datetime.now(timezone.utc).isoformat()
+        failed = dict(saved, query_state="failed", refresh_error="new failure", refresh_attempted_at=now)
+        quota_service.save_cache(cache, {"codex": failed})
+        stale = {"codex": dict(first)}
+        quota_service.save_cache(cache, stale, initial_checks=quota_service._collection_checks(first))
+        for row in (stale["codex"], quota_service.read_cache(cache)["codex"]):
+            self.assertEqual((row["query_state"], row["refresh_error"]), ("failed", "new failure"))
+            self.assertEqual(row["five_hour_pct"], 17)
+        self.controls._save("codex", dict(original, pause=dict(original["pause"], id="another")))
+        stale = {"codex": dict(first)}
+        quota_service.save_cache(cache, stale, initial_checks=quota_service._collection_checks(first))
+        for row in (stale["codex"], quota_service.read_cache(cache)["codex"]):
+            self.assertEqual(row["refresh_pause"]["id"], "another")
+            self.assertEqual(row["pre_pause_query"]["query_state"], "failed")
+            self.assertEqual(row["refresh_attempted_at"], now)
 
     def test_covered_read_never_follows_a_changed_pause_or_falls_back(self):
         state = self.eligible_transport_pause()
