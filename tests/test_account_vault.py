@@ -411,6 +411,7 @@ class SerializationTests(unittest.TestCase):
                 self.stored = {}
                 self.created = False
                 self.redirect = False
+                self.override = None
 
             def send(adapter, request, **kwargs):
                 uri = urlsplit(request.url)
@@ -462,6 +463,9 @@ class SerializationTests(unittest.TestCase):
                 response.request, response.url = request, request.url
                 response.status_code = status
                 response.headers["Date"] = "Thu, 15 Jan 2026 16:20:00 GMT"
+                if adapter.override and adapter.override[0] in uri.query:
+                    _, response.status_code, headers, body = adapter.override
+                    response.headers.update(headers)
                 if adapter.redirect:
                     response.status_code = 302
                     response.headers["Location"] = "https://not-allowed.invalid/"
@@ -489,6 +493,24 @@ class SerializationTests(unittest.TestCase):
             self.assertEqual(store.locate(), BUCKET)
             store.check()
             self.assertEqual(store.time(), START)
+            # Shanghai COS may reply to GET /?policy with an empty 404.
+            headers = {"server": "tencent-cos", "content-length": "0", "x-cos-request-id": "fixture"}
+            transport.override = ("policy", 404, headers, b"")
+            store.check()
+            for reply in [
+                ("policy", 403, headers, b""), ("policy", 404, {}, b""),
+                ("policy", 404, {**headers, "server": "proxy"}, b""),
+                ("policy", 404, {**headers, "x-cos-request-id": ""}, b""),
+                ("policy", 404, {**headers, "x-cos-error-code": "NoSuchBucket"}, b""),
+                ("policy", 404, {**headers, "content-length": "13"}, b""),
+                ("policy", 404, headers, b"Invalid error"),
+                ("policy", 200, {}, b'{"Statement":[]}'),
+                ("acl", 404, headers, b""), ("lifecycle", 404, headers, b""),
+            ]:
+                transport.override = reply
+                with self.subTest(reply=reply), self.assertRaises(BackupError):
+                    store.check()
+            transport.override = None
             self.assertEqual(store.files(), [])
             filename = vault.batch_name(START)
             store.create_file(filename, b"synthetic")

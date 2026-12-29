@@ -1,5 +1,6 @@
 """Optional Shanghai COS adapter, scoped to one private account-directory bucket."""
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 import logging
@@ -15,6 +16,16 @@ from agent_monitor.network import network_policy
 REGION = "ap-shanghai"
 PRIVATE = "未能确认专用桶的归属、上海地域或私有权限。请核对 COS 配置，未轮换。"
 ERROR = "无法核实 COS 请求结果。请检查网络、私有桶和授权，先读取当前状态再继续。"
+
+
+def _empty_policy_error(exc):
+    # COS treats GET /?policy 404 as Policy Not Found. For an empty body
+    # cos-python-sdk-v5 1.8.3 passes response headers instead of error XML.
+    headers = exc.get_origin_msg()
+    return (exc.get_error_code() == "Unknown" and isinstance(headers, Mapping)
+            and headers.get("Server") == "tencent-cos" and headers.get("Content-Length") == "0"
+            and headers.get("Date") and headers.get("x-cos-request-id")
+            and not any(k.lower().startswith("x-cos-error") for k in headers))
 
 
 @contextmanager
@@ -42,8 +53,10 @@ def open_cos(credentials):
             def scoped(request, **kw):
                 u = urlsplit(request.url)
                 expected = target.endpoint
-                require(expected == (request.method, u.netloc, u.path or "/") and u.scheme == "https"
+                require(expected and expected[:3] == (request.method, u.netloc, u.path or "/") and u.scheme == "https"
                         and kw.get("verify") and kw.get("proxies", {}).get("https") == session.proxies["https"], ERROR)
+                if expected[3] == "get_bucket_policy":
+                    require(u.query in ("policy", "policy=") and request.headers.get("Authorization"), ERROR)
                 target.endpoint = None
                 kw["allow_redirects"] = False
                 result = send(request, **kw)
@@ -78,12 +91,13 @@ class COS:
             require(re.fullmatch(BATCH, key), ERROR)
             options["Key"] = key
         method = {"create_bucket": "PUT", "put_object": "PUT", "delete_object": "DELETE"}.get(action, "GET")
-        self.endpoint = (method, host, "/" + (key or ""))
+        self.endpoint = (method, host, "/" + (key or ""), action)
         try:
             return getattr(self.client, action)(**options)
         except self.service_error as exc:
-            if missing and exc.get_status_code() == 404 and exc.get_error_code() in missing:
-                return None
+            if missing and exc.get_status_code() == 404:
+                if exc.get_error_code() in missing or (action == "get_bucket_policy" and _empty_policy_error(exc)):
+                    return None
             raise BackupError(ERROR) from None
         except Exception:
             raise BackupError(ERROR) from None
