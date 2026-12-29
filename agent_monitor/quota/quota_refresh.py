@@ -157,7 +157,7 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
                      post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
-                     check_native=None, recheck_current=None, query_schedule=None):
+                     check_native=None, recheck_current=None, query_schedule=None, before_claim=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -209,6 +209,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     claim.enter_context(quota_unavailable.dispatch(root, account, auth_path, temporary_503))
                     if temporary_503["native"]:
                         check_query_schedule(temporary_503)
+                        if before_claim:
+                            before_claim()
 
                 options["before_probe"] = check_event
             elif provider == "codex" and automatic_batch and not probe_pause_id:

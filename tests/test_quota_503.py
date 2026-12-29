@@ -187,6 +187,72 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         offer = {"target": host, "readings": {key: [now - 60, now + 300]}}
         quota_coordination.receive(json.dumps(offer), host, self.root)
 
+    def check_peer_arrival(self, state, *, after_claim=False, fixed=False, too_old=False):
+        from agent_monitor.quota import quota_coordination
+        self.due(state)
+        self.successful_response()
+        self.offer_peer_balance()
+        self.batch.reset_mock()
+        at = time.time()
+        host = "host-v1:" + "a"*64
+        observed = at - (150 if too_old else 60)
+        key = quota_coordination.identity(self.account.account_id, self.account.label)
+        offer = json.dumps({"target": host, "readings": {key: [observed, at + 300]}})
+        path = self.root / "state" / quota_coordination.FILE
+        path.unlink()
+
+        def stamp(seconds):
+            return datetime.fromtimestamp(at - seconds, timezone.utc).isoformat()
+
+        settings = hub_config.configuration()
+        settings.pop("native_codex_quota_after_use_since", None)
+        snapshot = self.root / "state/quota_snapshot.json"
+        first = json.loads(snapshot.read_text())
+        if not fixed:
+            first["codex"]["quota_update"].update(follow_used=True, last_used_at=stamp(120))
+            snapshot.write_text(json.dumps(first))
+            settings["native_codex_quota_after_use_since"] = stamp(300)
+        config = self.root / "active.json"
+        config.write_text(json.dumps(settings))
+        original = Controls.acquire
+
+        def arrive(controls, provider, **kwargs):
+            if not kwargs.get("probe_pause_id"):
+                return original(controls, provider, **kwargs)
+            if after_claim:
+                lease = original(controls, provider, **kwargs)
+            quota_coordination.receive(offer, host, self.root)
+            return lease if after_claim else original(controls, provider, **kwargs)
+
+        with mock.patch.object(hub_config, "CONFIG_PATH", config):
+            with mock.patch.object(Controls, "acquire", arrive):
+                row = self.tick()
+            self.batch.environment.assert_called_once()
+            self.assertTrue(path.is_file())
+            if fixed or after_claim or too_old:
+                self.assertEqual(self.count(), 2)
+                self.assertEqual(row["query_state"], "succeeded", row.get("refresh_error"))
+                self.assertNotIn("pause", self.controls.read("codex"))
+                return
+            self.assertEqual(self.count(), 1)
+            self.assertEqual(row["refresh_pause"]["id"], state["pause"]["id"])
+            self.assertNotIn("probe_attempt", self.controls.read("codex")["pause"])
+            self.assertEqual(row["refresh_attempted_at"], first["codex"]["refresh_attempted_at"])
+            saved = json.loads(snapshot.read_text())["codex"]["quota_update"]
+            self.assertEqual(saved["update_reason"], "peer_covered")
+            self.assertEqual(saved["peer_coverage"]["observed_at"], observed)
+            self.assertFalse(saved["usage_pending"])
+            # Even after losing the offer, only later use can wake this login.
+            path.unlink()
+            self.batch.reset_mock()
+            self.tick()
+            self.batch.environment.assert_not_called()
+            fresh = json.loads(snapshot.read_text())
+            fresh["codex"]["quota_update"]["last_used_at"] = stamp(10)
+            snapshot.write_text(json.dumps(fresh))
+            self.assertEqual(self.tick()["query_state"], "succeeded")
+            self.assertEqual(self.count(), 2)
+
     def source_evidence(self):
         from agent_monitor.quota import quota_recovery
         from agent_monitor.snapshots import exporter, generation
@@ -464,6 +530,149 @@ class RecheckTests(ScheduledReaderFixture):
         self.tick()
         self.assertEqual(self.count(), 2)
 
+    def test_exporters_share_one_scheduled_round(self):
+        self.check_concurrent_collection(gui=False, link_file=False)
+
+    def test_gui_and_export_share_one_scheduled_round(self):
+        self.check_concurrent_collection(gui=True, link_file=True)
+
+    def check_concurrent_collection(self, *, gui, link_file):
+        from concurrent.futures import ThreadPoolExecutor
+        from agent_monitor.accounting import rollup
+        from agent_monitor.runtime import hub
+        from agent_monitor.snapshots import exporter
+
+        self.shared_profile(link_file=link_file)
+        if gui:
+            self.standby()
+        entered, allow = threading.Event(), threading.Event()
+        load = quota_refresh.load_rate_limits
+
+        def hold_first(provider, *args, **kwargs):
+            if provider == "codex" and not entered.is_set():
+                entered.set()
+                self.assertTrue(allow.wait(12))
+            return load(provider, *args, **kwargs)
+
+        def export():
+            return exporter._rate_limits(refresh=True, scheduled=True, automatic=True)
+
+        with (mock.patch.object(exporter, "ROOT", self.root), mock.patch.object(hub, "ROOT", self.root),
+              mock.patch.object(rollup, "run", return_value={}),
+              mock.patch.object(quota_refresh, "load_rate_limits", side_effect=hold_first),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(hub.collect if gui else export)
+            try:
+                self.assertTrue(entered.wait(8))
+                other = pool.submit(export).result(8)
+                self.assertFalse((other.get("codex") or {}).get("refresh_attempted_at"))
+                self.assertEqual(self.batch.environment.call_count, 0)
+                self.assertTrue(hub.native_quota_due(root=self.root))
+            finally:
+                allow.set()
+            first.result(12)
+            self.assertEqual(self.count(), 1)
+            self.assertFalse(hub.native_quota_due(root=self.root))
+            row = export()["codex"]
+            self.assertEqual(self.count(), 1)
+            self.assertEqual(row["managed_accounts"][0]["five_hour_pct"], 17)
+
+    def test_fixed_login_is_not_read_twice_when_collection_crosses_the_native_deadline(self):
+        from agent_monitor.runtime import hub
+        from agent_monitor.snapshots import exporter
+
+        self.shared_profile()
+        now = time.time()
+        hub.mark_quota_collected(root=self.root, now=now - 599.9)
+        links = codex_profiles.session_links
+        clock = mock.Mock(return_value=now)
+
+        def prepare():
+            clock.return_value = now + 0.2
+            return links()
+
+        with mock.patch.object(exporter, "ROOT", self.root), mock.patch.object(time, "time", clock):
+            self.assertTrue(hub.quota_due(root=self.root))
+            with mock.patch.object(codex_profiles, "session_links", side_effect=prepare):
+                exporter._rate_limits(refresh=True, scheduled=True, automatic=True)
+            self.assertEqual(self.count(), 1)
+            # The fixed check must not postpone the other native provider.
+            clock.return_value += 10
+            self.assertTrue(hub.native_quota_due(root=self.root))
+            exporter._rate_limits(refresh=True, scheduled=True, automatic=True)
+            self.assertEqual(self.count(), 1)
+            self.assertFalse(hub.native_quota_due(root=self.root))
+
+    def test_scheduled_round_releases_after_collection_error(self):
+        from agent_monitor.runtime import hub
+        from agent_monitor.snapshots import exporter
+
+        self.successful_response()
+        with mock.patch.object(exporter, "ROOT", self.root):
+            with mock.patch.object(quota_service, "rate_limits", side_effect=OSError("fixture")):
+                with self.assertRaises(OSError):
+                    exporter._rate_limits(refresh=True, scheduled=True, automatic=True)
+            self.assertTrue(hub.native_quota_due(root=self.root))
+            exporter._rate_limits(refresh=True, scheduled=True, automatic=True)
+            self.assertEqual(self.count(), 1)
+            self.assertFalse(hub.native_quota_due(root=self.root))
+
+    def test_fixed_withdrawal_preserves_another_selected_source(self):
+        self.check_second_source(keep=True)
+
+    def test_withdrawing_both_fixed_sources_keeps_both_idle(self):
+        self.check_second_source(keep=False)
+
+    def test_fixed_withdrawal_before_shared_source(self):
+        self.check_second_source(keep=True, independent_first=True)
+
+    def test_withdrawing_both_independent_first(self):
+        self.check_second_source(keep=False, independent_first=True)
+
+    def test_fixed_selection_added_during_withdrawal_waits_for_next_round(self):
+        self.check_second_source(keep=False, add_later=True)
+
+    def check_second_source(self, *, keep, independent_first=False, add_later=False):
+        home = self.shared_profile(link_file=keep)
+        self.standby()
+        name = "abackup" if independent_first else "zbackup"
+        second = home.parent.parent / name / "codex"
+        second.mkdir(parents=True)
+        profile = json.loads((home.parent / "profile.json").read_text())
+        (second.parent / "profile.json").write_text(json.dumps(dict(profile, name=name)))
+        for filename in ("auth.json", "response.json"):
+            (second / filename).write_bytes((home / filename).read_bytes())
+
+        def select(*names):
+            settings = policy.quota_settings.read(self.root)
+            keys = {row["profile"]: row["key"] for row in settings["accounts"]}
+            policy.quota_settings.change(dict(revision=settings["revision"], selected=[keys[n] for n in names]), self.root)
+
+        if independent_first:
+            home, second = second, home
+        first_name = home.parent.name
+        second_name = second.parent.name
+        if not add_later:
+            select(first_name, second_name)
+        prepare = self.batch.environment.side_effect
+
+        def revoke():
+            self.batch.environment.side_effect = prepare
+            select(second_name) if keep or add_later else select()
+            return prepare()
+
+        self.batch.environment.side_effect = revoke
+        rows = {row["account_profile"]: row for row in self.tick()["managed_accounts"]}
+        self.assertFalse(rows[first_name].get("refresh_attempted_at"))
+        self.assertFalse(rows[first_name]["quota_update"]["fixed"])
+        self.assertEqual(rows[second_name]["quota_update"]["fixed"], keep or add_later)
+        self.assertEqual(bool(rows[second_name].get("refresh_attempted_at")), keep)
+        self.assertFalse((home / "calls").exists())
+        if keep:
+            self.assertEqual((second / "calls").read_text().splitlines().count("account/rateLimits/read"), 1)
+        else:
+            self.assertFalse((second / "calls").exists())
+
     def test_fixed_profile_with_empty_history_still_queries(self):
         self.shared_profile()
         self.standby()
@@ -478,6 +687,54 @@ class RecheckTests(ScheduledReaderFixture):
 
     def test_fixed_profile_unchecked_after_dispatch(self):
         self.check_profile_switch("account/rateLimits/read")
+
+    def test_fixed_withdrawal_retains_independent_usage(self):
+        self.check_follow_on_withdrawal("follow_used")
+
+    def test_fixed_withdrawal_retains_independent_running_task(self):
+        self.check_follow_on_withdrawal("follow_running")
+
+    def test_fixed_withdrawal_with_running_disabled(self):
+        self.check_follow_on_withdrawal("follow_running", keep=False)
+
+    def test_fixed_withdrawal_cannot_borrow_new_usage_selection(self):
+        self.check_follow_on_withdrawal("follow_used", initial=False)
+
+    def check_follow_on_withdrawal(self, mode, *, initial=True, keep=True):
+        from agent_monitor.runtime.process_identity import identity
+        folder = self.shared_profile(link_file=True).parent
+        self.standby()
+        account = json.loads((folder / "profile.json").read_text())["identity"]
+        record = dict(version=1, profile="portable", account=account)
+        if mode == "follow_running":
+            pid = os.getpid()
+            (folder / "running-tasks").mkdir()
+            (folder / "running-tasks/1.json").write_text(json.dumps(
+                dict(record, pid=pid, process_identity=identity(pid))))
+        else:
+            now = datetime.now(timezone.utc).isoformat()
+            (folder / "usage-activity.json").write_text(json.dumps(dict(record, last_used_at=now)))
+        original = policy.quota_settings.read(self.root)
+        settings = policy.quota_settings.change({"revision": original["revision"],
+            "selected": [original["accounts"][0]["key"]], mode: initial}, self.root)
+        prepare = self.batch.environment.side_effect
+
+        def revoke():
+            self.batch.environment.side_effect = prepare
+            policy.quota_settings.change({"revision": settings["revision"], "selected": [], mode: keep}, self.root)
+            return prepare()
+
+        self.batch.environment.side_effect = revoke
+        result = self.tick()["managed_accounts"][0]
+        sent = initial and keep
+        self.assertEqual(self.count() if (self.auth.parent / "calls").exists() else 0, int(sent))
+        self.assertEqual(bool(result.get("refresh_attempted_at")), sent)
+        update = result["quota_update"]
+        self.assertFalse(update["fixed"])
+        self.assertEqual(update[mode], keep)
+        self.assertNotEqual(update["update_reason"], "fixed")
+        if not keep:
+            self.assertFalse(update["eligible"])
 
     def test_unchecked_profile_does_not_replace_native_schedule(self):
         self.shared_profile()
@@ -536,6 +793,7 @@ class RecheckTests(ScheduledReaderFixture):
         path = self.root / "state/quota-egress-recheck.json"
         clock = (json.loads(path.read_text()).get("native") or {}).get("codex") if path.exists() else None
         if when == "account/rateLimits/read":
+            self.assertFalse(result["quota_update"]["fixed"])
             self.assertEqual(clock["at"], result["refresh_attempted_at"])
             self.assertEqual(self.count(), 1)
             self.assertEqual(result["query_state"], "succeeded")
@@ -575,6 +833,11 @@ class RecheckTests(ScheduledReaderFixture):
         self.assertEqual(self.count(), 2)
         request = self.controls.read("codex")["last_recovery"]["request"]
         self.assertEqual((request["mode"], request["pause_id"]), ("temporary_quota_503", state["pause"]["id"]))
+
+    def test_peer_settles_standby_use_before_503_claim(self):
+        state = self.initial()
+        policy.change(self.root, "enable")
+        self.check_peer_arrival(state)
 
     def test_due_once_then_save_and_resume(self):
         state = self.initial()
@@ -1117,6 +1380,18 @@ class TransportRecheckTests(ScheduledReaderFixture):
                     shared = hub.native_quota_due(root=self.root, now=run.started)
                     self.assertIs(run.native_due("codex", self.account, shared, saved), due)
         self.assertEqual(self.count(), 2)
+
+    def test_peer_settles_standby_use_before_transport_claim(self):
+        self.check_peer_arrival(self.eligible_transport_pause())
+
+    def test_peer_cannot_cancel_claimed_transport_attempt(self):
+        self.check_peer_arrival(self.eligible_transport_pause(), after_claim=True)
+
+    def test_peer_before_last_use_leaves_transport_recheck_due(self):
+        self.check_peer_arrival(self.eligible_transport_pause(), too_old=True)
+
+    def test_fixed_native_still_recovers_on_late_coverage(self):
+        self.check_peer_arrival(self.eligible_transport_pause(), fixed=True)
 
     def test_peer_does_not_starve_fixed_native_transport_recovery(self):
         client = json.loads(self.client.read_text())

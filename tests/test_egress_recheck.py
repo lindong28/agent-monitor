@@ -70,6 +70,8 @@ class CollectorTests(unittest.TestCase):
             return {"quota_interval_seconds": self.interval}
         patch(hub_config, "configuration", side_effect=configuration)
         patch(quota_settings, "read", return_value=self.settings)
+        patch(quota_settings, "_load", side_effect=lambda root: {
+            "selected": [row["key"] for row in self.settings["accounts"] if row["enabled"]]})
         patch(quota_settings, "renewal_authorized", return_value=False)
         patch(quota_settings, "native_renewal_source", return_value=None)
         patch(quota_unavailable, "transport_enabled", return_value=False)
@@ -92,7 +94,9 @@ class CollectorTests(unittest.TestCase):
             self.profiles.append(SimpleNamespace(home=home, registered_at=None,
                 account=dict(name=name, email=email, account_id="shared")))
             self.logins[home / "auth.json"] = accounts.Account("shared", email)
+            key = quota_settings._digest([name, "shared", email])
             self.settings["accounts"].append(dict(profile=name, enabled=True, disabled=False,
+                                                  key=key, renewal_key=quota_settings._renewal_key(key, home / "auth.json"),
                                                   account_id="shared", account_label=email))
 
     def sent(self):

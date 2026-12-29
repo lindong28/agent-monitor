@@ -115,7 +115,7 @@ def _recheck_current(schedule, root, provider, account, selection, profile=None)
 
 
 def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=None,
-                managed_refresh=False, scheduled=False, automatic=False):
+                managed_refresh=False, scheduled=False, automatic=False, regular_native=None):
     root = Path(root) if root is not None else ROOT
     from parsers import codex_profiles
     links = codex_profiles.session_links()
@@ -128,9 +128,12 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
     if automatic and refresh and scheduled:
         from agent_monitor.runtime import hub as runtime_hub
         schedule = egress_recheck.Collection(root)
-        regular_native = runtime_hub.native_quota_due(root=root)
+        # A scheduled round must use the same decision to dispatch and advance
+        # the shared clock, even when loading the cache crosses the deadline.
+        if regular_native is None:
+            regular_native = runtime_hub.native_quota_due(root=root)
         if schedule.claim or schedule.clocks:
-            schedule.only_early = not regular_native and not runtime_hub.regular_quota_due(root=root)
+            schedule.only_early = not regular_native and not runtime_hub.managed_quota_due(root=root)
     local_codex_history = cached.get("codex") or {}
     rejected_codex_cache = not links.accepts_cached_quota(local_codex_history)
     if rejected_codex_cache:
@@ -202,6 +205,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         from agent_monitor.runtime import hub as runtime_hub
         early = False
         covered_pause_id = None
+        before_claim = None
         if schedule:
             due = schedule.native_due(provider, account, regular_native, cached.get(provider) or {})
             if not due and schedule.claim and account:
@@ -231,9 +235,15 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 native_policy.update(_passive_native_policy(account, local_codex_history, local_readings, links))
             if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
                 from agent_monitor.quota import quota_coordination
-                peer = quota_coordination.coverage(root, account.account_id, account.label,
-                    last_used_at=native_policy.get("last_used_at"), interval_seconds=hub_config.quota_interval(),
-                    local_readings=local_readings)
+                def coverage():
+                    return quota_coordination.coverage(root, account.account_id, account.label,
+                        last_used_at=native_policy.get("last_used_at"), interval_seconds=hub_config.quota_interval(),
+                        local_readings=local_readings)
+
+                def settle(offer):
+                    native_policy.update(eligible=False, usage_pending=False, update_reason="peer_covered", peer_coverage=offer)
+
+                peer = coverage()
                 if peer and not since:
                     boundary = datetime.fromtimestamp(peer["observed_at"], timezone.utc).isoformat()
                     use = native_codex_usage.usage(account, boundary, {}, links, retain_basis=True)
@@ -242,7 +252,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     else:
                         native_policy["usage_basis"] = use["usage_basis"]
                 if peer:
-                    native_policy.update(eligible=False, usage_pending=False, update_reason="peer_covered", peer_coverage=peer)
+                    settle(peer)
                     due = False
                     # The peer settles an ordinary read (including use on a standby
                     # login). Only the fixed collector can still owe a local probe.
@@ -251,6 +261,15 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                         pause = Controls(root / "state/upstream_controls").read("codex").get("pause")
                         if pause:
                             covered_pause_id = pause["id"]
+                elif since and native_policy.get("last_used_at"):
+                    # Preparation can outlast the delivery of a matching offer.
+                    # Settle only the use that made this standby source eligible.
+                    def check_standby():
+                        offer = coverage()
+                        if offer:
+                            settle(offer)
+                            raise quota_refresh.ObservedHold("其他机器已覆盖本次使用，保留本机暂停。")
+                    before_claim = check_standby
         if not due and not covered_pause_id:
             block = rate_limit_block(passive(), account)
             if block is None and account is None:
@@ -333,7 +352,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     recovery_attempt = {}
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
                         accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True,
-                        native_since=since, expected_pause_id=covered_pause_id, admitted_probe=recovery_attempt)
+                        native_since=since, expected_pause_id=covered_pause_id, admitted_probe=recovery_attempt,
+                        before_claim=before_claim)
                     if recovered is not None:
                         if covered_pause_id:
                             native_policy.clear()
@@ -650,6 +670,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
     from agent_monitor.quota import quota_settings
     settings = settings if settings is not None else quota_settings.read(root, activity_records=True)
     queried = {}
+    remaining_fixed = {}
     native = read_cache(root / "state/quota_snapshot.json").get("codex") or {}
     storage_homes = []
     discovered = codex_profiles.discover(storage_homes=storage_homes)
@@ -706,6 +727,17 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         fixed = selection.get('enabled', False)
         enrolled = not enrollment or selection.get('effective_enabled', fixed)
         identity_key = accounts.quota_identity('codex', account.account_id, account.label)
+        enrolled_selection = selection
+        remaining = remaining_fixed.get(identity_key)
+        if remaining is not None:
+            # After a confirmed withdrawal, consider only other fixed logins
+            # that were already selected for this member and are still valid.
+            original = selection
+            selection = remaining.get(original.get("key"), {})
+            fixed = selection.get("enabled", False)
+            enrolled = bool(fixed and original.get("enabled") and enrolled and same_credential
+                            and selection.get("disabled") is False and selection.get("renewal_key")
+                            and selection["renewal_key"] == original.get("renewal_key"))
         local_readings = [native, *cached.values(), *queried.values()]
         same_account = [row for row in local_readings
                         if accounts.quota_identity('codex', row.get('account_id'), row.get('account_label')) == identity_key]
@@ -734,8 +766,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         # Share a current read, not an old native clock. A fixed profile can
         # still owe a query when the native login is waiting for new activity.
         same_home = profile.home.resolve() == accounts.CODEX_AUTH.parent.resolve()
-        fixed_alias = (egress_recheck.shared_native_source(account, profile.home)
-                       if scheduled and automatic_batch and enrollment and fixed and same_credential else None)
+        fixed_query = scheduled and automatic_batch and enrollment and fixed and same_credential
+        fixed_alias = egress_recheck.shared_native_source(account, profile.home) if fixed_query else None
         if same_home and refresh_check_time(native) and accounts.quota_identity("codex", native.get("account_id"), native.get("account_label")) == accounts.quota_identity("codex", account.account_id, account.label):
             shared = dict(native, account_profile=profile.account["name"])
             shared.pop("managed_accounts", None)
@@ -752,6 +784,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             clear_pause_projection(block)
         exclusions = (blocked_accounts or {}).get("codex", [])
         blocked = "*" in exclusions or quota_refresh.account_fingerprint("codex", account) in exclusions
+        query_schedule = None
         if blocked:
             block.update(query_state="blocked", refresh_error="本轮同服务账号已有失败或结果未知；本机未再次查询。",
                          refresh_failure=None, refresh_pause=None)
@@ -802,11 +835,10 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             attempted = datetime.now(timezone.utc).isoformat()
             skipped = None
             selection_changed = False
+            withdrawn = False
             # The location key binds just this profile and file. Fixed selection
             # confers no permission to renew the credential or release a hold.
-            query_schedule = {"root": str(root.absolute()), "fixed_key": selection["key"],
-                              "location": selection["renewal_key"],
-                              "hub_config_path": str(hub_config.CONFIG_PATH.absolute())} if fixed_alias else None
+            query_schedule = quota_settings.fixed_schedule(root, settings, enrolled_selection) if fixed_query else None
             try:
                 active = quota_refresh.load_rate_limits("codex", account, codex_home=profile.home, root=root, account_profile=profile.account["name"],
                     **({"query_schedule": query_schedule} if query_schedule else {}),
@@ -828,6 +860,11 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 try:
                     current = quota_settings.read(root, activity_records=True)
                     selection = next((row for row in current["accounts"] if row["key"] == selection["key"]), {})
+                    if (query_schedule and not early and selection.get("enabled") is False
+                            and selection.get("disabled") is False and query_schedule["location"]
+                            and selection.get("renewal_key") == query_schedule["location"]):
+                        withdrawn = True
+                        remaining_fixed[identity_key] = {row["key"]: row for row in current["accounts"]}
                 except (OSError, ValueError):
                     selection = {"disabled": None, "eligibility_error": str(exc)}
                 fixed = selection.get("enabled", False)
@@ -863,7 +900,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                                 profile=profile.account["name"], home=profile.home)
             if same_identity:
                 egress_recheck.preserve_receipt(block, block, cached_block)
-            queried[identity_key] = block
+            if not withdrawn:
+                queried[identity_key] = block
             # Preserve each finished attempt even if the outer caller times out.
             save_cache(root / "state/quota_snapshot.json", {"codex": {"managed_accounts": [block]}},
                        session_links=links)
@@ -876,20 +914,30 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         if coverage and coverage >= (quota_applicability.timestamp(used_at) or 0) and reason == 'after_use':
             reason = 'legacy_task_exit'
         pending = reason is not None
+        follow_running = settings.get('follow_running', False)
+        follow_used = settings.get('follow_used', False)
+        if query_schedule:
+            # Report current choices. They cannot change which request ran or
+            # give another login a turn in the collection already in progress.
+            try:
+                fixed, follow_running, follow_used = quota_settings.profile_choices(query_schedule)
+            except (OSError, ValueError):
+                fixed = follow_running = follow_used = False
+                selection = dict(selection, disabled=None, eligibility_error="无法核实自动查询设置。")
+        running = (follow_running and selection.get('running_tasks', 0) > 0
+                   or follow_used and used_at is not None and selection.get('coding_tasks', 0) > 0)
         block['quota_update'] = {
             'profile': profile.account['name'], 'last_used_at': used_at,
             'legacy_coverage': selection.get('legacy_coverage', {}),
             'legacy_identity': selection.get('legacy_identity'),
             'coverage_required_after': selection.get('coverage_required_after'),
             'usage_pending': pending, 'usage_error': selection.get('usage_error'),
-            'follow_used': settings.get('follow_used', False), 'follow_running': settings.get('follow_running', False),
+            'follow_used': follow_used, 'follow_running': follow_running,
             'fixed': fixed, 'disabled': selection.get('disabled', False),
             'eligibility_error': selection.get('eligibility_error'),
-            'update_reason': ('fixed' if fixed else 'running' if (settings.get('follow_running') and selection.get('running_tasks', 0) > 0) or (settings.get('follow_used') and used_at is not None and selection.get('coding_tasks', 0) > 0)
-                              else reason if settings.get('follow_used') and pending else None),
-            'eligible': bool(selection.get('disabled', False) is False and (fixed
-                or (settings.get('follow_running') and selection.get('running_tasks', 0) > 0)
-                or (settings.get('follow_used') and used_at is not None and (pending or selection.get('coding_tasks', 0) > 0)))),
+            'update_reason': 'fixed' if fixed else 'running' if running else reason if follow_used and pending else None,
+            'eligible': bool(selection.get('disabled', False) is False
+                             and (fixed or running or (follow_used and used_at is not None and pending))),
             'running_tasks': selection.get('running_tasks', 0), 'coding_tasks': selection.get('coding_tasks', 0), 'interval_seconds': hub_config.quota_interval(),
         }
         if peer_coverage and enrolled and not blocked and not pause:
@@ -1331,7 +1379,7 @@ def _native_recovery_guard(auth, account):
         yield check
 
 
-def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None, temporary_503=None):
+def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None, admitted_probe=None, profile=None, renew_auth=False, pause_scope=None, source_digest=None, confirmed_operation_id=None, replacement=None, network_route=None, temporary_503=None, before_claim=None):
     """One operator-approved probe; retain the pause until its reading is saved."""
     from agent_monitor.quota import codex_quota
     root = Path(root) if root is not None else ROOT
@@ -1387,6 +1435,8 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
         options["replacement"] = replacement
     if temporary_503:
         options["temporary_503"] = temporary_503
+        if before_claim:
+            options["before_claim"] = before_claim
     recovery_operation = None
     source = pause.get("source") or {}
     if source.get("action") == "send" and (pause.get("reason") in {"quotaReadFailed", "quotaRefreshFailed", "sendPreflightQuotaFailed"}

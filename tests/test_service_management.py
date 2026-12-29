@@ -62,7 +62,21 @@ FixtureServer((a.host, a.port), Handler).serve_forever()
         self.stack.enter_context(mock.patch.dict(os.environ, HOME=str(self.home), AGENT_MONITOR_BIND='127.0.0.1', AGENT_MONITOR_PORT=str(port), AGENT_MONITOR_PYTHON=str(self.root / '.venv/bin/python')))
         for module in (service_manager, runtime_rebuild):
             self.stack.enter_context(mock.patch.object(module, 'ROOT', self.root))
+        # Limit the rebuild fixture's process inventory to its own children.
+        # Keep the real ps rows, cwd, environment and ownership checks. An
+        # unrelated interpreter may have no HOME or PATH on a shared host.
+        self.runtime_pids = set()
+        commands = self.stack.enter_context(mock.patch.object(
+            runtime_rebuild, 'subprocess', wraps=subprocess, SubprocessError=subprocess.SubprocessError))
+        commands.run.side_effect = self.run_in_fixture
         self.addCleanup(self.stop)
+
+    def run_in_fixture(self, command, *args, **kwargs):
+        result = subprocess.run(command, *args, **kwargs)
+        if command == ['ps', '-axo', 'pid=,uid=,comm='] and result.returncode == 0:
+            result.stdout = ''.join(line for line in result.stdout.splitlines(keepends=True)
+                                    if int(line.split(None, 1)[0]) in self.runtime_pids)
+        return result
 
     def stop(self):
         # Direct process owner teardown still works after an intentionally broken runtime.
@@ -74,6 +88,7 @@ FixtureServer((a.host, a.port), Handler).serve_forever()
     def start(self):
         result = subprocess.run([str(self.root / 'agent-monitor'), 'local', 'start'], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.runtime_pids.add(process_identity.read_owned(self.root / 'state', self.root)[0])
 
     def test_public_release_status_is_read_only_and_release_commands_are_discoverable(self):
         state = self.root / 'state'
@@ -282,6 +297,7 @@ FixtureServer((a.host, a.port), Handler).serve_forever()
         original = self.root / '.venv/original'
         original.write_text('old')
         child = subprocess.Popen([str(self.root / '.venv/bin/python'), '-c', 'import time; time.sleep(20)'])
+        self.runtime_pids.add(child.pid)
         self.addCleanup(child.wait, timeout=5)
         self.addCleanup(child.terminate)
         with self.assertRaisesRegex(ValueError, 'original runtime/services restored'):
@@ -290,10 +306,21 @@ FixtureServer((a.host, a.port), Handler).serve_forever()
 
     def test_relative_runtime_user_prevents_replacement(self):
         child = subprocess.Popen(['.venv/bin/python', '-c', 'import time; time.sleep(20)'], cwd=self.root)
+        self.runtime_pids.add(child.pid)
         self.addCleanup(child.wait, timeout=5)
         self.addCleanup(child.terminate)
         with self.assertRaisesRegex(ValueError, 'Processes still use'):
             runtime_rebuild.no_runtime_users()
+
+    def test_unverified_live_child_still_blocks_runtime_replacement(self):
+        with subprocess.Popen([sys.executable, '-c', 'import select,sys; select.select([sys.stdin],[],[],20)'],
+                              stdin=subprocess.PIPE, env={'PATH': os.environ['PATH']}) as child:
+            self.runtime_pids.add(child.pid)
+            with mock.patch.object(local_web, 'process_context', wraps=local_web.process_context) as context:
+                with self.assertRaisesRegex(ValueError, 'launch environment is incomplete'):
+                    runtime_rebuild.no_runtime_users()
+            context.assert_called_once_with(child.pid)
+            self.assertIsNone(child.poll())
 
 
 class ComponentStatusTests(unittest.TestCase):

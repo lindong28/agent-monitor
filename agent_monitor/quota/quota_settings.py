@@ -287,38 +287,63 @@ def selected(profile, root=None):
                for row in read(root)['accounts'])
 
 
-def fixed_query_selected(schedule):
-    """Check a fixed selection and its login without rebuilding every profile's usage."""
+def fixed_schedule(root, settings, row):
+    """Bind the original selection, including any independent activity, to this login."""
     from agent_monitor import hub_config
+    schedule = {"root": str(root.absolute()), "fixed_key": row["key"], "location": row["renewal_key"],
+                "hub_config_path": str(hub_config.CONFIG_PATH.absolute())}
+    if settings.get("follow_running") and row.get("running_tasks"):
+        schedule["follow_running"] = True
+    if (settings.get("follow_used") and row.get("last_used_at") is not None
+            and (row.get("coding_tasks") or row.get("usage_pending"))):
+        schedule["follow_used"] = True
+    if schedule.get("follow_running") or schedule.get("follow_used"):
+        schedule["records"] = row.get("_records", [])
+    return schedule
+
+
+def profile_choices(schedule):
+    """Read the three current choices without scanning account activity."""
+    from agent_monitor import hub_config
+    state = _load(Path(schedule["root"]))
+    selected = state["selected"]
+    fixed = (hub_config.configuration(schedule["hub_config_path"]).get("managed_quota_auto_refresh", False)
+             if selected is None else schedule["fixed_key"] in selected)
+    return fixed, state.get("follow_running", False), state.get("follow_used", False)
+
+
+def fixed_query_selected(schedule):
+    """Recheck a login and the choices that originally qualified it."""
     from parsers import codex_profiles
 
     root = Path(schedule["root"])
     key = schedule["fixed_key"]
-    selected = _load(root)["selected"]
-    if selected is None:
-        if not hub_config.configuration(schedule["hub_config_path"]).get("managed_quota_auto_refresh"):
-            return False
-    elif key not in selected:
+    fixed, _, _ = profile_choices(schedule)
+    if not fixed and "records" not in schedule:
         return False
     for profile in codex_profiles.discover():
         entry = profile.account
         if entry and _digest([entry["name"], entry["account_id"], entry["email"]]) == key:
+            if not schedule["location"] or _renewal_key(key, profile.home / "auth.json") != schedule["location"]:
+                return False
+            if not fixed:
+                return dispatch_selected(profile, schedule["records"], root, original=schedule)
             disabled, error = disabled_status(root)
-            return (not error and (entry["account_id"], entry["email"].casefold()) not in disabled
-                    and schedule["location"] is not None
-                    and _renewal_key(key, profile.home / "auth.json") == schedule["location"])
+            return not error and (entry["account_id"], entry["email"].casefold()) not in disabled
     return False
 
 
-def dispatch_selected(profile, records, root=None, *, allow_used=True):
+def dispatch_selected(profile, records, root=None, *, allow_used=True, original=None):
     """Settings can change while a prior account query is still running."""
     from parsers import codex_activity
     current = read(root, include_activity=False)
+    follow = current['follow_running'] and (original is None or original.get("follow_running"))
+    used = allow_used and current['follow_used'] and (original is None or original.get("follow_used"))
     row = next((row for row in current['accounts'] if
                 (row['profile'], row['account_id'], row['account_label']) ==
                 (profile.account['name'], profile.account['account_id'], profile.account['email'])), None)
-    return bool(row and row['disabled'] is False and (row['enabled'] or (current['follow_running'] and codex_activity.live(records))
-                         or (allow_used and current['follow_used'] and row['last_used_at'] is not None and (row['usage_pending'] or row.get('legacy_running_tasks', 0) > 0 or codex_activity.live(records, coding_only=True)))))
+    return bool(row and row['disabled'] is False and (row['enabled'] or (follow and codex_activity.live(records))
+                         or (used and row['last_used_at'] is not None and (row['usage_pending'] or row.get('legacy_running_tasks', 0) > 0 or codex_activity.live(records, coding_only=True)))))
 
 
 def renewal_authorized(root, profile, account, auth_path, *, activity_records=(), replacement=False):

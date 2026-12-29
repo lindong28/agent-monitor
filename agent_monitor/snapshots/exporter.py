@@ -382,6 +382,12 @@ def _gui_rate_limits(*, blocked_accounts=None):
 
 def _rate_limits(refresh=False, *, blocked_accounts=None, scheduled=False, automatic=False):
     from agent_monitor.runtime import hub
+    if refresh and scheduled and automatic:
+        limits, collected = hub.scheduled_quota(ROOT, use_cache=hub_config.enabled(), blocked_accounts=blocked_accounts)
+        if collected and not hub_config.enabled() and (ROOT / "state/client-accounts").is_dir():
+            from agent_monitor.accounts.client_accounts import refresh_scheduled
+            refresh_scheduled(ROOT)
+        return limits
     native_requested = refresh and (not scheduled or hub.native_quota_due(root=ROOT))
     limits = quota_service.rate_limits(
         refresh, blocked_accounts=blocked_accounts, use_cache=hub_config.enabled(), root=ROOT, scheduled=scheduled, **({"automatic": True} if automatic else {}),
@@ -389,9 +395,6 @@ def _rate_limits(refresh=False, *, blocked_accounts=None, scheduled=False, autom
     )
     if native_requested:
         hub.mark_quota_collected(root=ROOT)
-    if refresh and scheduled and automatic and not hub_config.enabled() and (ROOT / "state/client-accounts").is_dir():
-        from agent_monitor.accounts.client_accounts import refresh_scheduled
-        refresh_scheduled(ROOT)
     return limits
 
 

@@ -294,7 +294,7 @@ def schedule_block(schedule):
 
 
 def scheduled(root, account, profile, auth, records, batch, *, native=False, native_since=None,
-              expected_pause_id=None, admitted_probe=None):
+              expected_pause_id=None, admitted_probe=None, before_claim=None):
     """Called only by a due, enrolled local collector after its exclusions check."""
     from agent_monitor.quota import quota_service
     controls = Controls(root / "state/upstream_controls")
@@ -365,7 +365,7 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, nat
     try:
         with network_policy.using_route(env[network_policy.INTERNAL]):
             block = quota_service.recover_codex_quota(account.label, pause["id"], expected_id=account.account_id,
-                root=root, admitted_probe=admitted, profile=profile, temporary_503=context)
+                root=root, admitted_probe=admitted, profile=profile, temporary_503=context, before_claim=before_claim)
         error = None
         return block
     except (quota_refresh.RefreshError, automatic_egress.Skipped) as exc:

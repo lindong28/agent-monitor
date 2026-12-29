@@ -76,8 +76,10 @@ def quota_due(*, root=None, now=None):
 
 
 def regular_quota_due(*, root=None, now=None):
-    if native_quota_due(root=root, now=now):
-        return True
+    return native_quota_due(root=root, now=now) or managed_quota_due(root=root, now=now)
+
+
+def managed_quota_due(*, root=None, now=None):
     from agent_monitor.quota import quota_settings, quota_service
     from agent_monitor.accounts.upstream_controls import Controls
     from datetime import datetime
@@ -112,6 +114,30 @@ def mark_quota_collected(*, root=None, now=None):
     stamp = root / "state" / "quota-collection-at"
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(str(time.time() if now is None else now))
+
+
+def scheduled_quota(root, *, use_cache, blocked_accounts=None):
+    """One nonblocking machine round, including publication and the native clock."""
+    from agent_monitor.quota import quota_service
+
+    stamp = root / "state/quota-collection-at"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    with stamp.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # The owner may still be validating or committing the result.
+            # Use the normal passive path, preserving identity and hold checks.
+            return quota_service.rate_limits(root=root, use_cache=use_cache), False
+        native_requested = native_quota_due(root=root)
+        result = quota_service.rate_limits(
+            refresh=True, root=root, use_cache=use_cache, scheduled=True, automatic=True,
+            regular_native=native_requested,
+            managed_refresh=hub_config.managed_quota_auto_refresh(),
+            **({"blocked_accounts": blocked_accounts} if blocked_accounts else {}))
+        if native_requested:
+            mark_quota_collected(root=root)
+        return result, True
 
 
 class QuotaRequestError(RuntimeError):
@@ -243,11 +269,6 @@ def collect():
     from agent_monitor.accounts.upstream_controls import Controls
 
     settled_resume.settle_scheduled(Controls(ROOT / "state/upstream_controls"))
-    stamp = ROOT / "state" / "quota-collection-at"
-    try:
-        last = float(stamp.read_text())
-    except (FileNotFoundError, ValueError):
-        last = 0
     quota_due_now = quota_due(root=ROOT)
     stopping = threading.Event()
     queried = threading.Event()
@@ -255,21 +276,21 @@ def collect():
 
     def query(request):
         from agent_monitor.quota import quota_service
+        if request is None:
+            _, collected = scheduled_quota(ROOT, use_cache=enabled())
+            if collected:
+                queried.set()
+            return
         # Capture the complete request once: timeout cleanup/replacement cannot
         # convert an already admitted restricted request into an unrestricted one.
-        nonce = request["nonce"] if request else None
-        version = request["version"] if request else ""
-        exclusions = request["blocked_accounts"] if request else {}
-        native_requested = request is not None or native_quota_due(root=ROOT)
+        nonce, version, exclusions = request["nonce"], request["version"], request["blocked_accounts"]
         # Provider refresh has its own deadlines and persists its observed state.
         limits = quota_service.rate_limits(refresh=True, use_cache=enabled(), root=ROOT,
-                                           managed_refresh=hub_config.managed_quota_auto_refresh(), scheduled=request is None, automatic=request is None,
+                                           managed_refresh=hub_config.managed_quota_auto_refresh(), scheduled=False, automatic=False,
                                            **({"blocked_accounts": exclusions} if exclusions else {}))
-        if nonce is not None:
-            _write_quota_message(ROOT / "state" / ("quota-refresh-receipt" + version + ".json"),
-                                 {"nonce": nonce, "rate_limits": limits, **({"blocked_accounts": exclusions} if version else {})})
-        if native_requested:
-            mark_quota_collected(root=ROOT)
+        _write_quota_message(ROOT / "state" / ("quota-refresh-receipt" + version + ".json"),
+                             {"nonce": nonce, "rate_limits": limits, **({"blocked_accounts": exclusions} if version else {})})
+        mark_quota_collected(root=ROOT)
         queried.set()
 
     def serve_quota():
