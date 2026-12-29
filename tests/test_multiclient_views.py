@@ -112,6 +112,31 @@ class MultiClientViewsTests(unittest.TestCase):
         self.assertEqual(absent["rows"], [])
         self.assertEqual(absent["totals_provenance"]["basis"], "retained_session_usage")
 
+    def test_account_aggregation_matches_full_decode_and_skips_other_machines(self):
+        from agent_monitor.snapshots import statistics_snapshot as stats
+
+        key = account_key("kimi", self.accounts["kimi"])
+        selection = dict(agents=["kimi"], machines=["fixture"], accounts=[key])
+        explicit = dict(db_path=self.current.db_path, source_machine="fixture")
+        with rollup.use_admitted_generations([self.current]):
+            for filters in ({}, selection, {"accounts": ["unknown"]}, {"agents": ["agy", "grok"]},
+                            {"models": ["absent"]}, {"projects": ["~/work"]},
+                            {"time_range": (NOW.date(), NOW.date())},
+                            {"time_range": (NOW.date() + timedelta(days=1), NOW.date() + timedelta(days=1))}):
+                for metric in ("cost", "total", "messages"):
+                    with self.subTest(filters=filters, metric=metric):
+                        def grouped(**source):
+                            return rollup.query_grouped(["day", "account", "model"], metric, **filters, **source)
+
+                        self.assertEqual(grouped(), grouped(**explicit))
+            with mock.patch.object(stats, "_admitted_connection", side_effect=AssertionError("unselected host")):
+                self.assertEqual(rollup.query_grouped(["account"], "total", machines=["another"])["rows"], [])
+            with mock.patch.object(stats, "_usage_entry", side_effect=AssertionError("full event decode")):
+                self.assertEqual(rollup.query_pivot("agent", "account", "total", **selection)["rows"],
+                                 [{"x": "kimi", "values": {key: 15}}])
+                self.assertEqual(rollup.query_grouped(["account"], "total", **selection)["rows"],
+                                 [{"key": [key], "value": 15}])
+
     def test_metadata_only_session_is_visible_cached_and_drillable_without_zero(self):
         query = {"range": ["all"], "with_filters": ["1"], "agent": ["agy"]}
         first = self.view.list(query)

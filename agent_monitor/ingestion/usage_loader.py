@@ -190,8 +190,8 @@ class UsageLoader:
             from agent_monitor.ingestion.cache import MtimeCache
 
             retained, authority = archive.read()
-            from agent_monitor.contracts.session import merge_metadata
-            archive.session_metadata = links.apply(merge_metadata(archive.session_metadata, sessions))
+            archive.session_metadata = links.apply(native_scan.merge_sessions(
+                archive.session_metadata, sessions, archive.session_profiles))
             entries = MtimeCache(lambda: paths, parse).load(source_errors=source_errors)
             # Closed native observations keep the same first durable fact in
             # diagnostic reads as in normal archive replay, including conflicts.
@@ -205,6 +205,7 @@ class UsageLoader:
         return archive.collect(paths, parse, signature_for, source_errors, USAGE_TIMEZONE,
                                copy_context=source_context(copy_homes, links),
                                force_reload=force_reload, session_metadata=sessions,
+                               native_scan=native_scan,
                                session_metadata_transform=links.apply, prepare=prepare, deferred_paths=deferred_paths)
 
     def codex_source_context(self, paths, state_db, source_errors):

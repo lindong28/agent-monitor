@@ -97,11 +97,112 @@ class NativeFile:
         return (self.agent_id, self.session_id, self.project, ancestry)
 
 
+def _key(row):
+    return row["agent_id"], row["session_id"]
+
+
 @dataclass
 class NativeScan:
     files: dict = field(default_factory=dict)
     sessions: list = field(default_factory=list)
     grok_summaries: dict = field(default_factory=dict)
+    profiles: dict = field(default_factory=dict)
+    direct: dict = field(default_factory=dict)
+    incomplete: set = field(default_factory=set)
+
+    def record_source(self, source, start, errors):
+        if any(error.get("stage") != "usage_coverage" for error in errors):
+            self.incomplete.add(source.agent_id)
+        scope = getattr(source, "rename_scope", None)
+        if scope:
+            self.profiles[scope] = source
+        for row in self.sessions[start:]:
+            key = _key(row)
+            # An ambiguous live observation also vetoes reuse of an old binding.
+            unique = key not in self.direct and scope and row.get("account") == source.account
+            self.direct[key] = scope if unique else None
+
+    def new_bindings(self, sessions):
+        """Persist only direct, unambiguous evidence left after conflict masking."""
+        if not self.profiles:
+            return
+        for row in sessions:
+            key = _key(row)
+            scope = self.direct.get(key)
+            if not scope or key[0] in self.incomplete or row["relation"] == "conflict":
+                continue
+            source = self.profiles[scope]
+            account = row.get("account")
+            if account == source.account or source.renamed_account(account):
+                yield (*key, scope)
+
+    def merge_sessions(self, previous, observed, retained):
+        """Keep an attributed conversation together, including archived children."""
+        from agent_monitor.contracts.session import SessionIndex, merge_metadata
+
+        if not self.profiles:
+            return merge_metadata(previous, observed)
+        # Profile and full identity must agree even when the public account
+        # fields of two organizations happen to look identical.
+        conflicts = {key for key, scope in self.direct.items()
+                     if scope and key in retained and retained[key] != scope}
+        if conflicts:
+            observed = [dict(row, account=None) if _key(row) in conflicts else row for row in observed]
+        changing = {source.agent_id for source in self.profiles.values() if source.rename_fingerprints}
+        if not changing:
+            return merge_metadata(previous, observed)
+
+        candidates = {}
+        native_rows = [row for row in previous if row["agent_id"] in changing]
+        for row in native_rows:
+            key = _key(row)
+            scope = self.direct.get(key, retained.get(key))
+            source = self.profiles.get(scope)
+            if (source and key not in conflicts and row.get("account") != source.account
+                    and source.renamed_account(row.get("account"))):
+                candidates[key] = scope
+        if not candidates:
+            return merge_metadata(previous, observed)
+
+        index = SessionIndex(native_rows)
+        # Resolve the groups once. A parent never lends its evidence to a child.
+        groups = {}
+        for key in index.metadata:
+            groups.setdefault(index.root(key), set()).add(candidates.get(key))
+        approved = {key for key, scope in candidates.items()
+                    if key[0] not in self.incomplete and groups[index.root(key)] == {scope}}
+        previous = [dict(row, account=self.profiles[candidates[_key(row)]].account)
+                    if _key(row) in approved else row for row in previous]
+
+        held = {key: (scope, index.metadata[key]["account"]) for key, scope in candidates.items()
+                if key not in approved}
+        if not held:
+            return merge_metadata(previous, observed)
+        # A resumed conversation can acquire new descendants while an older
+        # member is offline. Use the historical label only on a directly
+        # observed continuation in the exact same profile and identity.
+        children = {}
+        for row in observed:
+            key = _key(row)
+            if (key not in index.metadata and self.direct.get(key) and key not in conflicts
+                    and row["relation"] == "child"):
+                children.setdefault((key[0], row["parent_session_id"]), []).append(key)
+        parents = list(held)
+        while parents:
+            parent = parents.pop()
+            scope, old = held[parent]
+            for key in children.get(parent, ()):
+                if self.direct[key] == scope:
+                    held[key] = (scope, old)
+                    parents.append(key)
+
+        def defer(row):
+            pending = held.get(_key(row))
+            if pending and row.get("account") == self.profiles[pending[0]].account:
+                return dict(row, account=pending[1])
+            return row
+
+        return merge_metadata(previous, map(defer, observed))
 
     def parse(self, path, errors):
         context = self.files[path]
@@ -297,16 +398,22 @@ def discover(source_errors=None, *, metadata_cache=None):
     scan = NativeScan()
     errors = source_errors if source_errors is not None else []
     sources = {}
+    inventory_start = len(errors)
     for source in usage_sources(source_errors=errors):
         if source.agent_id not in PARSERS:
             continue
         identity = (source.agent_id, Path(source.home).resolve())
         old = sources.get(identity)
-        if old is not None and _account(old) != _account(source):
+        if old is not None and (_account(old) != _account(source)
+                                or getattr(old, "rename_scope", None) != getattr(source, "rename_scope", None)):
             native.error(errors, source.home, "native source has conflicting account owners", stage="account_attribution")
             source = SimpleNamespace(agent_id=source.agent_id, home=source.home, account=None)
         sources[identity] = source
+    if len(errors) != inventory_start:
+        scan.incomplete.update(PARSERS)
     for source in sources.values():
+        start = len(scan.sessions)
+        error_start = len(errors)
         try:
             if source.agent_id == "agy":
                 _agy(source, scan, errors, metadata_cache=metadata_cache)
@@ -314,4 +421,5 @@ def discover(source_errors=None, *, metadata_cache=None):
                 {"grok": _grok, "kimi": _kimi}[source.agent_id](source, scan, errors)
         except (OSError, ValueError) as exc:
             native.error(errors, source.home, "cannot discover native source: " + type(exc).__name__, stage="scan")
+        scan.record_source(source, start, errors[error_start:])
     return scan

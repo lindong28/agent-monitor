@@ -18,11 +18,14 @@ _IDENTITY_EVIDENCE_FINGERPRINT = "3cb2f9dbb8f0b56f843dd0171f097a0fa44dc5d618bbe1
 # The native-reader split leaves the two existing raw parser paths unchanged.
 # Native signatures use the unmapped digest plus their own source bytes.
 _NATIVE_READER_SPLIT = "cc036ef56f50b293ca6bf47ca6f0f77c3fd3b96f7085b592fbfa385a935a5e0b"
+# This reader only routes native session metadata through the archive's
+# profile checks. It leaves Codex and Claude source parsing unchanged.
+_NATIVE_LABELS = "afa25f04ec582c68e5259639c43a1c568078ffbc648cb163d35e41e8e9821581"
 
 
 def compatible_fingerprint(fingerprint):
     if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT,
-                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT):
+                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT, _NATIVE_LABELS):
         return _PREVIOUS_FINGERPRINT
     return fingerprint
 

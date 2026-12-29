@@ -71,6 +71,22 @@ class PassiveFactsTests(unittest.TestCase):
 
 
 class HubReadTests(unittest.TestCase):
+    def test_only_plain_session_lists_accept_an_array_from_the_hub(self):
+        def read(path, query, value):
+            response = mock.Mock(status_code=200, json=lambda: value)
+            session = mock.Mock(get=mock.Mock(return_value=response))
+            return hub_reads.read(path, query, target='http://hub.test',
+                                  session_factory=lambda: contextlib.nullcontext(session))
+
+        rows = [{'agent_id': 'kimi', 'session_id': 'sample'}]
+        self.assertEqual(read('/api/sessions', {'agent': ['kimi']}, rows), rows)
+        self.assertEqual(read('/api/sessions', {'with_filters': ['0']}, []), [])
+        for path, query, value in (('/api/sessions', {'with_filters': ['1']}, rows),
+                                   ('/api/session/sample', {}, rows), ('/api/sessions', {}, [None]),
+                                   ('/api/overview', {}, [])):
+            with self.subTest(path=path, query=query), self.assertRaises(ValueError):
+                read(path, query, value)
+
     def test_session_navigation_and_usage_filters_do_not_break_hub_detail(self):
         session = mock.Mock(get=mock.Mock(return_value=mock.Mock(status_code=200, json=lambda: {'meta': {}, 'entries': []})))
         # sessions.js carries list navigation into the detail URL; usage filters are local UI state.

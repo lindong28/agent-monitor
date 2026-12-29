@@ -11,7 +11,7 @@ ACCOUNT_ACTIONS = frozenset(('egress-preview', 'network-status', 'add', 'batch-s
                             'set-disabled', 'attribute-account-pause', 'login', 'resume', 'cancel',
                             'forget-login', 'clear-quota-hold', 'release-rate-limit', 'review-shared-pause', 'commit-recovery', 'confirm-browser-callback'))
 CLIENT_POSTS = frozenset('/api/client-accounts/' + name for name in (
-    'set-model', 'close-batch', 'batch-history',
+    'set-name', 'set-model', 'close-batch', 'batch-history',
     'add', 'set-disabled', 'release', 'automatic-off', 'cancel', 'egress-preview', 'start', 'challenge'))
 POST_PATHS = frozenset('/api/codex-accounts/' + name for name in ACCOUNT_ACTIONS) | CLIENT_POSTS | {
     '/api/account-memory/remove', '/api/quota-recovery', '/api/quota-settings', '/api/refresh'}

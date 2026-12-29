@@ -13,7 +13,7 @@ from agent_monitor.views.conversation_cache import ConversationCache
 from agent_monitor.contracts.session import SessionIndex
 from agent_monitor.contracts.project import canonical_project
 from agent_monitor.accounting import rollup
-from agent_monitor.accounting.session_usage import entry_account
+from agent_monitor.accounting.session_usage import entry_account, session_account
 from .time_ranges import first, session_window
 from .projections import (filter_time, filter_values, conversation_stats,
                           group_execution_sessions, session_stats, metadata_stats, entry_json, session_sort_key)
@@ -67,7 +67,8 @@ class SessionsView:
         options = {key: set() for key in ("machine", "agent", "project", "model", "account")}
         with_filters = first(query, "with_filters", "") == "1"
 
-        def collect(entries, machine=None, aliases=None, *, index=None, projects=None, with_offset=False, include_metadata=True, metadata_keys=None):
+        def collect(entries, machine=None, aliases=None, *, index=None, projects=None, with_offset=False,
+                    include_metadata=True, metadata_keys=None, other_dimensions=None):
             source_sessions = []
             source_options = {key: set() for key in options}
             index = index if index is not None else SessionIndex(getattr(entries, "session_metadata", ()))
@@ -90,13 +91,21 @@ class SessionsView:
                 display_query["project"] = [canonical_project(value, aliases)
                                             for value in query["project"]]
             if with_filters:
-                if machine and in_window:
+                if machine and (in_window or other_dimensions):
                     source_options["machine"].add(machine)
+
+                def option(agent, session, project, model):
+                    source_options["agent"].add(agent)
+                    source_options["project"].add(project)
+                    source_options["model"].add(model)
+                    source_options["account"].add(session_account(agent, session, index))
+
                 for entry in in_window:
-                    source_options["agent"].add(entry.agent_id)
-                    source_options["project"].add(entry.project)
-                    source_options["model"].add(entry.model)
-                    source_options["account"].add(entry_account(entry, index))
+                    option(entry.agent_id, entry.session_id, entry.project, entry.model)
+                for agent, sid, project, model in other_dimensions or ():
+                    if project not in projects:
+                        projects[project] = canonical_project(project, aliases)
+                    option(agent, sid, projects[project], model)
             machine_matches = first(query, "machine", "") in ("", machine)
             visible = filter_values(in_window, display_query, index) if machine_matches else []
             if cost_status == "unknown":
@@ -144,9 +153,9 @@ class SessionsView:
                     if result is None:
                         aliases = (getattr(current, "meta", None) or {}).get("aliases")
                         grouped = self.conversation_cache.read(current, query, time_range,
-                            lambda entries, index, projects, missing=None: collect(entries, current.host, aliases,
+                            lambda entries, index, projects, missing=None, other=None: collect(entries, current.host, aliases,
                                 index=index, projects=projects, with_offset=True,
-                                include_metadata=missing is not None, metadata_keys=missing))
+                                include_metadata=missing is not None, metadata_keys=missing, other_dimensions=other))
                         if grouped is None:
                             entries = self.snapshots.read_admitted_usage(
                                 current, time_range=time_range, query=None if with_filters else

@@ -1,6 +1,8 @@
 """Installed clients and their owner-local profiles. Discovery never launches a CLI."""
 
+from collections import Counter
 from dataclasses import dataclass
+import hashlib
 from importlib import import_module
 import json
 import os
@@ -59,6 +61,36 @@ class UsageSource:
     profile_id: str
     home: Path
     account: dict | None = None
+    rename_scope: str | None = None
+    rename_fingerprints: tuple[str, ...] = ()
+
+    def renamed_account(self, previous):
+        if (not self.account or not self.rename_scope or not previous
+                or dict(previous, name=self.account["name"]) != self.account):
+            return None
+        if label_fingerprint(self.rename_scope, previous["name"]) in self.rename_fingerprints:
+            return self.account
+        return None
+
+
+def rename_scope(agent_id, profile):
+    # A different login, region, workspace or home cannot inherit this edit.
+    value = [agent_id, profile["id"], profile["region"], profile["identity"]]
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def label_fingerprint(scope, label):
+    return hashlib.sha256(json.dumps([scope, label]).encode()).hexdigest()
+
+
+def previous_labels(profile, scope):
+    # Bind both ends. A later name change outside the verified editor must
+    # not be able to replay an earlier rename before its next collection.
+    proofs = profile.get("rename_fingerprints")
+    if (isinstance(proofs, list) and len(proofs) >= 2 and all(isinstance(p, str) for p in proofs)
+            and proofs[-1] == label_fingerprint(scope, profile["name"])):
+        return tuple(proofs[:-1])
+    return ()
 
 
 def root_path():
@@ -117,6 +149,8 @@ def usage_sources(source_errors=None, *, root=None):
             state = read_state(root, client)
             if state is None:
                 continue
+            subjects = Counter(p["identity"]["account_id"] for p in state["profiles"].values()
+                               if p.get("identity"))
             for pid, profile in state["profiles"].items():
                 if pid == "native":
                     continue
@@ -129,7 +163,12 @@ def usage_sources(source_errors=None, *, root=None):
                     account = {"name": profile["name"], "account_id": identity["account_id"]}
                     if identity.get("email"):
                         account["email"] = identity["email"]
-                yield UsageSource(client.id, pid, home, account)
+                if (account and subjects[account["account_id"]] == 1
+                        and profile.get("id") == pid and "region" in profile):
+                    scope = rename_scope(client.id, profile)
+                    yield UsageSource(client.id, pid, home, account, scope, previous_labels(profile, scope))
+                else:
+                    yield UsageSource(client.id, pid, home, account)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if source_errors is not None:
                 from parsers.native_usage import error

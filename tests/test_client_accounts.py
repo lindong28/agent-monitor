@@ -418,6 +418,38 @@ class ManagedAccounts(unittest.TestCase):
         saved = store.folder / "history" / (confirmed["id"] + ".json")
         self.assertEqual(json.loads(saved.read_text()), confirmed)
 
+    def test_rename_is_owner_local_and_retains_receipts_and_binding(self):
+        for self.agent in client_registry.CLIENTS:
+            with self.subTest(agent=self.agent):
+                a, b = self.enroll("A", "B")
+                self.start("quota", [a])
+                original = self.wait()["accounts"][1]
+                calls = list(self.calls)
+                self.do("set-name", profile_id=a, expected="A", name="New label")
+                self.assertEqual(self.view()["accounts"][1], {**original, "name": "New label"})
+                for invalid in (dict(expected="A", name="stale"),
+                                dict(expected="New label", name="b"),
+                                dict(expected="New label", name=" "), dict(expected="New label", name="a\nb")):
+                    with self.assertRaises(ActionError):
+                        self.do("set-name", profile_id=a, **invalid)
+                store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+                with store.profile_lock(a), self.assertRaises(ActionError):
+                    self.do("set-name", profile_id=a, expected="New label", name="Busy")
+                self.do("set-name", profile_id="native", expected="原生默认", name="Local")
+                self.assertFalse(self.view()["accounts"][0]["bound"])
+                state = store.read()
+                self.assertEqual(state["profiles"][b]["name"], "B")
+                proofs = state["profiles"][a]["rename_fingerprints"]
+                self.assertEqual(len(set(proofs)), 2)
+                self.assertNotIn("rename_fingerprints", state["profiles"]["native"])
+                for public in [self.manager.view(self.owner, **args)
+                               for args in ({}, {"observed": True}, {"receipts": True})] + [
+                                   client_quota.attach({}, self.root)]:
+                    for proof in proofs:
+                        self.assertNotIn(proof, json.dumps(public))
+                    self.assertNotIn("rename_fingerprints", json.dumps(public))
+                self.assertEqual(self.calls, calls)
+
     def test_deleted_name_only_registry_cannot_silently_reinitialize(self):
         pid = self.add("Registered only")
         store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)

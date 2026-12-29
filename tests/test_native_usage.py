@@ -266,6 +266,218 @@ class NativeUsageTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].usage_quality, "observed")
 
+    def test_managed_renames_apply_only_to_previously_attributed_direct_sessions(self):
+        from agent_monitor import client_registry
+        from agent_monitor.accounts import client_accounts
+        from agent_monitor.accounts.client_store import Store
+        from agent_monitor.accounts.client_policy import bind
+
+        registry = self.root / "profiles"
+        manager = client_accounts.Manager(registry)
+        self.addCleanup(manager.close)
+        owner = "machine"
+        store = Store(registry, client_registry.CLIENTS["kimi"], owner)
+        def change(action, **fields):
+            return manager.action(action, dict(fields, agent_id="kimi"), owner)
+
+        def reload_sources():
+            self.sources[:] = [s for s in client_registry.usage_sources(root=registry)
+                               if s.agent_id == "kimi" and s.profile_id == pid]
+
+        pid = change("add", name="old", region="global")["profile_id"]
+        with store.edit() as state:
+            bind(state["profiles"][pid], {"account_id": "same", "region": "global",
+                 "service": "kimi-code"}, state["profiles"])
+        reload_sources()
+        self.kimi_session(self.sources[0])
+        first = self.load()
+        self.assertEqual(first.session_metadata[0]["account"]["name"], "old")
+        for before, after in (("old", "second"), ("second", "third")):
+            change("set-name", profile_id=pid, expected=before, name=after)
+        reload_sources()
+        # Neither another home nor a later unrecorded name or subject change
+        # may use evidence of old -> second -> third to claim this history.
+        duplicate = self.source("kimi", profile="copy", account={"name": "third", "account_id": "same"})
+        self.kimi_session(duplicate)
+        self.assertIsNone(self.load(read_only=True).session_metadata[0]["account"])
+        self.sources.remove(duplicate)
+        for field, value in (("name", "out of band"), ("region", "mainland-cn"),
+                             ("identity", {**store.read()["profiles"][pid]["identity"], "organization": "other"})):
+            with self.subTest(field=field):
+                with store.edit() as state:
+                    before = state["profiles"][pid][field]
+                    state["profiles"][pid][field] = value
+                try:
+                    reload_sources()
+                    self.assertIsNone(self.load(read_only=True).session_metadata[0]["account"])
+                finally:
+                    with store.edit() as state:
+                        state["profiles"][pid][field] = before
+                    reload_sources()
+        for mode in ({"read_only": True}, {}, {"force_reload": True}):
+            current = self.load(**mode)
+            self.assertEqual(current.session_metadata[0]["account"], {"name": "third", "account_id": "same"})
+            self.assertEqual(list(current), list(first))
+        with store.edit() as state:
+            state["profiles"][pid]["name"] = "unverified change"
+        reload_sources()
+        self.assertIsNone(self.load().session_metadata[0]["account"])
+        change("set-name", profile_id=pid, expected="unverified change", name="fourth")
+        reload_sources()
+        self.assertIsNone(self.load().session_metadata[0]["account"])
+
+    def test_rename_retains_archived_children_and_wholly_archived_sessions(self):
+        from agent_monitor import client_registry
+        from agent_monitor.accounts.client_accounts import Manager
+        from agent_monitor.accounts.client_store import Store
+        from agent_monitor.accounts.client_policy import bind
+        from agent_monitor.contracts.session import SessionIndex
+        from agent_monitor.accounting.session_usage import entry_account, account_key
+
+        root = self.root / "profiles"
+        manager = Manager(root)
+        self.addCleanup(manager.close)
+        store = Store(root, client_registry.CLIENTS["kimi"], "test")
+        pid = manager.action("add", dict(agent_id="kimi", name="first", region="global"), "test")["profile_id"]
+        with store.edit() as state:
+            bind(state["profiles"][pid], {"account_id": "same", "region": "global",
+                 "service": "kimi-code"}, state["profiles"])
+
+        def reload_sources():
+            self.sources[:] = [s for s in client_registry.usage_sources(root=root)
+                               if s.agent_id == "kimi" and s.profile_id == pid]
+        reload_sources()
+        home = self.sources[0]
+        older = self.kimi_session(home, "older", rows=[self.kimi_step("older")])
+        self.kimi_session(home)
+        child = self.kimi_session(home, agent="child", rows=[self.kimi_step("sub", agent="child")])
+        original = self.load()
+        self.assertEqual(len(original), 3)
+        child.unlink()
+        older.unlink()
+        before = self.load()
+        self.assertEqual(list(original), list(before))
+        self.assertEqual(SessionIndex(before.session_metadata).status(("kimi", "one:child")), "linked")
+        manager.action("set-name", dict(agent_id="kimi", profile_id=pid, name="second", expected="first"), "test")
+        reload_sources()
+        for mode in ({"read_only": True}, {}, {"force_reload": True}):
+            with self.subTest(mode=mode):
+                current = self.load(**mode)
+                index = SessionIndex(current.session_metadata)
+                self.assertEqual(index.root(("kimi", "one:child")), ("kimi", "one"))
+                self.assertEqual(index.status(("kimi", "one:child")), "linked")
+                self.assertEqual(list(current), list(original))
+                self.assertEqual({entry_account(row, index) for row in current},
+                                 {account_key("kimi", self.sources[0].account)})
+
+    def test_legacy_group_waits_for_missing_members_and_full_discovery(self):
+        from dataclasses import replace
+        from agent_monitor.client_registry import UsageSource, label_fingerprint
+        from agent_monitor.contracts.session import SessionIndex
+        from agent_monitor.ingestion.usage_archive import UsageArchive
+
+        old = {"name": "old", "account_id": "same"}
+        home = UsageSource("kimi", "primary", self.root / "kimi", old)
+        self.sources.append(home)
+        self.kimi_session(home)
+        child = self.kimi_session(home, agent="child", rows=[self.kimi_step("sub", agent="child")])
+        original = self.load()
+        archive = UsageArchive(self.root / "archive.sqlite3")
+
+        def bindings():
+            archive.read()
+            return archive.session_profiles
+
+        def check(label, **mode):
+            current = self.load(**mode)
+            self.assertEqual(list(current), list(original))
+            self.assertEqual([row["account"]["name"] for row in current.session_metadata], [label, label])
+            self.assertEqual(SessionIndex(current.session_metadata).root(("kimi", "one:child")), ("kimi", "one"))
+
+        self.assertFalse(bindings())
+        child.unlink()
+        self.sources[0] = replace(home, account=dict(old, name="new"), rename_scope="verified",
+                                  rename_fingerprints=(label_fingerprint("verified", "old"),))
+        check("old", read_only=True)
+        self.assertFalse(bindings())
+        for mode in ({}, {"force_reload": True}):
+            check("old", **mode)
+            self.assertEqual(bindings(), {("kimi", "one"): "verified"})
+
+        self.kimi_session(home, agent="child", rows=[self.kimi_step("sub", agent="child")])
+        unreadable = self.source("kimi", profile="incomplete")
+        self.dump(unreadable.home / "sessions", "a file, not a directory")
+        check("old")
+        self.assertEqual(bindings(), {("kimi", "one"): "verified"})
+        self.sources.remove(unreadable)
+        check("new", read_only=True)
+        self.assertEqual(bindings(), {("kimi", "one"): "verified"})
+        check("new")
+        self.assertEqual(bindings(), {("kimi", "one"): "verified", ("kimi", "one:child"): "verified"})
+
+    def test_new_child_on_resumed_legacy_group_waits_then_moves_with_parent(self):
+        from dataclasses import replace
+        from agent_monitor.client_registry import UsageSource, label_fingerprint
+        from agent_monitor.contracts.session import SessionIndex
+
+        old = {"name": "old", "account_id": "same"}
+        home = UsageSource("kimi", "primary", self.root / "kimi", old)
+        self.sources.append(home)
+        self.kimi_session(home)
+        archived = self.kimi_session(home, agent="child", rows=[self.kimi_step("sub", agent="child")])
+        self.load()
+        archived.unlink()
+        self.sources[0] = replace(home, account=dict(old, name="new"), rename_scope="verified",
+                                  rename_fingerprints=(label_fingerprint("verified", "old"),))
+
+        # An independent profile with the same visible name and ID is not a
+        # continuation in the original scope, even when it names this parent.
+        other = replace(self.sources[0], profile_id="other", home=self.root / "other",
+                        rename_scope="other", rename_fingerprints=(label_fingerprint("other", "old"),))
+        self.sources.append(other)
+        self.kimi_session(other, agent="elsewhere", rows=[self.kimi_step("separate", agent="elsewhere")])
+        (other.home / "session_index.jsonl").unlink()
+        preview = self.load(read_only=True)
+        other_index = SessionIndex(preview.session_metadata)
+        self.assertEqual(other_index.status(("kimi", "one:elsewhere")), "conflict")
+        self.assertEqual(other_index.metadata[("kimi", "one:elsewhere")]["account"]["name"], "new")
+        self.sources.remove(other)
+
+        new_child = self.kimi_session(home, agent="worker", rows=[self.kimi_step("later", agent="worker")])
+
+        def check(label, **mode):
+            current = self.load(**mode)
+            index = SessionIndex(current.session_metadata)
+            self.assertEqual(len(current), 3)
+            self.assertEqual(index.members(("kimi", "one")),
+                             {("kimi", "one"), ("kimi", "one:child"), ("kimi", "one:worker")})
+            self.assertEqual({r["account"]["name"] for r in current.session_metadata}, {label})
+
+        for mode in ({"read_only": True}, {}, {"force_reload": True}):
+            check("old", **mode)
+        new_child.unlink()
+        self.kimi_session(home, agent="child", rows=[self.kimi_step("sub", agent="child")])
+        for mode in ({"read_only": True}, {}, {"force_reload": True}):
+            check("new", **mode)
+
+    def test_same_public_fields_in_another_scope_cannot_replace_a_binding(self):
+        from dataclasses import replace
+        from agent_monitor.client_registry import UsageSource
+        from agent_monitor.ingestion.usage_archive import UsageArchive
+
+        source = UsageSource("kimi", "one", self.root / "managed", {"name": "old", "account_id": "same"}, "first")
+        self.sources.append(source)
+        self.kimi_session(source)
+        self.assertEqual(self.load().session_metadata[0]["account"], source.account)
+        self.sources[0] = replace(source, rename_scope="another")
+        for mode in ({"read_only": True}, {}, {"force_reload": True}):
+            self.assertIsNone(self.load(**mode).session_metadata[0]["account"])
+        self.sources[0] = source
+        self.assertIsNone(self.load().session_metadata[0]["account"])
+        archive = UsageArchive(self.root / "archive.sqlite3")
+        archive.read()
+        self.assertEqual(archive.session_profiles, {("kimi", "one"): "first"})
+
     def test_kimi_imported_usage_does_not_relabel_the_original_account(self):
         account = {"name": "A", "account_id": "A", "email": "a@example.invalid"}
         source = self.source("kimi", "first", account)

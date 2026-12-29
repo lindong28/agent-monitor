@@ -60,8 +60,15 @@ class ConversationCache:
         dimensions = {k: v for k, v in query.items() if k not in {"sync", "force", "sort", "order"}}
         reader_query = None if (query.get("with_filters") or [""])[0] == "1" else {
             k: v for k, v in query.items() if k != "project"}
+        other_dimensions = None
+        if reader_query is None and window is None and query.get("agent"):
+            # Agent boundaries cannot split a conversation. Other agents and
+            # machines still supply every option in the original time scope.
+            include = (query.get("machine") or [""])[0] in ("", current.host)
+            reader_query = {"agent": query["agent"] if include else []}
+            other_dimensions = []
         with self.snapshots.admitted_usage_rows(current, time_range=window,
-                query=reader_query, identities=True) as (meta, sessions, rows):
+                query=reader_query, identities=True, other_dimensions=other_dimensions) as (meta, sessions, rows):
             if meta is None:
                 return ([], {key: [] for key in ("machine", "agent", "project", "model")}), True
             index = SessionIndex(sessions)
@@ -107,8 +114,10 @@ class ConversationCache:
                 for name, values in filters.items():
                     options.setdefault(name, set()).update(values)
             missing = {key for key in index.metadata if index.root(key) == key and key not in buckets}
-            if missing:
-                metadata_rows, filters, _ = collect([], index, projects, missing)
+            if other_dimensions:
+                missing.difference_update(index.root((a, s)) for a, s, _, _ in other_dimensions)
+            if missing or other_dimensions:
+                metadata_rows, filters, _ = collect([], index, projects, missing, other_dimensions)
                 source_rows.extend((float("inf"), row) for row in metadata_rows)
                 for name, values in filters.items():
                     options.setdefault(name, set()).update(values)

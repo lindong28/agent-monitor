@@ -17,12 +17,12 @@ function node(document, tag, text, className) {
 }
 function identityText(account) {
   const identity = account.identity;
-  return identity?.account_id ? [identity.email || account.name, identity.account_id].filter(Boolean).join(" · ")
+  return identity?.account_id ? [...new Set([account.name, identity.email, identity.account_id].filter(Boolean))].join(" · ")
     : `${account.name || account.id} · 登录身份未核实`;
 }
 export function accountBinding(machine, agent, account) {
   const identity = account.identity;
-  return JSON.stringify([machine, agent, account.id, identity?.account_id || null,
+  return JSON.stringify([machine, agent, account.id, account.name, identity?.account_id || null,
     identity?.email || null, identity?.organization || null, identity?.workspace || null, identity?.service || null,
     account.region || identity?.region || null, account.model || null]);
 }
@@ -582,7 +582,7 @@ export function createAccountController({root, document, window, fetcher, curren
     const details = node(document, "details", undefined, "note-disclosure"); details.id = `client-profile-${view.provider.id}-${encodeURIComponent(account.id)}`; details.open = Boolean(open);
     details.addEventListener("toggle", saveDraft);
     const heading = node(document, "summary", undefined, "codex-account-heading");
-    heading.append(node(document, "span", account.identity?.email || account.name, "account-name"),
+    heading.append(node(document, "span", account.name, "account-name"),
       node(document, "span", account.identity?.workspace || account.identity?.organization || "工作区未知", "codex-workspace"),
       node(document, "span", account.last?.send ? `${STATUSES[account.last.send.status] || "状态未知"} · ${time(account.last.send.updated_at)}` : "尚无发送记录", "account-last-result"));
     const body = node(document, "div", undefined, "disclosure-body");
@@ -591,21 +591,25 @@ export function createAccountController({root, document, window, fetcher, curren
     const context = [account.identity?.service && `服务：${account.identity.service}`, account.identity?.organization && `组织：${account.identity.organization}`,
       account.model && `模型：${account.model}`].filter(Boolean);
     if (context.length) body.append(node(document, "p", context.join(" · "), "quota-scope"));
-    if (account.managed) {
+    function editField(field, title, maxLength, caption = title) {
       const editor = node(document, "details", undefined, "note-disclosure");
-      editor.id = details.id + "-model";
-      const form = node(document, "form", undefined, "disclosure-body codex-account-form client-model-edit");
-      const label = node(document, "label", "测试模型（留空使用官方默认值）");
-      const model = node(document, "input"); model.name = "model"; model.maxLength = 96; model.value = account.model || "";
-      const save = node(document, "button", "保存测试模型", "btn"); save.type = "submit"; save.dataset.clientIdle = "true";
-      label.append(model); form.append(label, save);
+      editor.id = details.id + "-" + field;
+      const form = node(document, "form", undefined, "disclosure-body codex-account-form client-" + field + "-edit");
+      const label = node(document, "label", caption);
+      const input = node(document, "input"); input.name = field; input.maxLength = maxLength;
+      input.value = account[field] || ""; input.required = field === "name";
+      const save = node(document, "button", "保存" + title, "btn"); save.type = "submit"; save.dataset.clientIdle = "true";
+      label.append(input); form.append(label, save);
       form.addEventListener("submit", event => {
         event.preventDefault();
-        local("set-model", {agent_id: view.provider.id, profile_id: account.id, expected: account.model || "", model: model.value.trim()});
+        local("set-" + field, {agent_id: view.provider.id, profile_id: account.id,
+          expected: account[field] || "", [field]: input.value.trim()});
       });
-      editor.append(node(document, "summary", "修改测试模型"), form);
+      editor.append(node(document, "summary", "修改" + title), form);
       body.append(editor);
     }
+    editField("name", "账号名称", 64);
+    if (account.managed) editField("model", "测试模型", 96, "测试模型（留空使用官方默认值）");
     const flags = node(document, "div", undefined, "account-flags");
     if (account.disabled) flags.append(node(document, "span", "已停用", "status-pill bad"));
     if (!account.identity?.account_id) flags.append(node(document, "span", "登录身份未核实", "status-pill warn"));

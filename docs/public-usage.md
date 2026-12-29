@@ -28,6 +28,8 @@ Run your usual client in the project directory. The next normal collection reads
 
 On **账号管理**, check the machine named beside the client. A configured Hub client can explicitly select **本机** on its own verified local dashboard. A Hub selection uses the Hub's separate profiles, even if a newer CLI is installed on the device in front of you. The browser supplies the approved connection. The selected machine owns the processes, receipts and profile data. Read the restrictions on that machine before registering an account.
 
+To change the name on the card, open the account on its managing machine, choose **修改账号名称**, enter a unique name for that client and choose **保存账号名称**. Use a label you are comfortable sharing with other readers of this dashboard. The name can appear in synchronized quota and session views. It does not verify a login or change the terminal command. Existing receipts retain their original details. After a verified rename, the next complete collection can update previously attributed conversations, including archived ones. A conversation keeps its earlier label if any member lacks a matching profile and identity. Unknown or conflicting ownership cannot be repaired by renaming an account. See [how archived sessions are checked](adr/20261229-cb13-archived-session-labels.md).
+
 | Client | Available actions and prerequisites |
 | --- | --- |
 | Kimi Code 2.11.0 | The managed flow requires the official macOS executable, the system sandbox, a verified device connection and the correct service region. On other hosts you can still review collected data. |

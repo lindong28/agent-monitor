@@ -180,6 +180,35 @@ class SessionsCacheTests(unittest.TestCase):
                     self.assertEqual(first, self.view.list(query))
                 self.assert_uncached_equal(query, first)
 
+    def test_all_history_filters_do_not_decode_unrelated_agent_events(self):
+        acct = {"name": "Only here", "account_id": "known"}
+        def identity(agent, sid, project):
+            return dict(codex_metadata(sid, "cli"), agent_id=agent, project=project, account=acct)
+
+        selected = replace(self.base, agent_id="kimi", model="selected", message_id="selected")
+        other = replace(self.base, agent_id="grok", project="repo-two", model="other")
+        self.currents = [self.publish("one", LoadedEntries(
+            [*self.entries, selected, other, replace(other, message_id="again")],
+            session_metadata=[identity("grok", "session", "metadata is stale"),
+                              identity("agy", "missing", "metadata only")])),
+            self.publish("two", LoadedEntries([*self.entries, replace(selected, project="remote")]))]
+        query = {"range": ["all"], "machine": ["one"], "agent": ["kimi"], "with_filters": ["1"]}
+        with mock.patch.object(statistics_snapshot, "_usage_entry", wraps=statistics_snapshot._usage_entry) as decode:
+            actual = self.view.list(query)
+            self.assertEqual(decode.call_count, 1)
+        self.assert_uncached_equal(query, actual)
+        self.assertEqual(len(actual["sessions"]), 1)
+        self.assertEqual(actual["filters"]["machine"], ["one", "two"])
+        self.assertIn("metadata only", actual["filters"]["project"])
+        self.assertNotIn("metadata is stale", actual["filters"]["project"])
+        self.assertIn("remote", actual["filters"]["project"])
+        self.assertIn("other", actual["filters"]["model"])
+        self.assertIn('["grok","Only here","known"]', actual["filters"]["account"])
+        for extra in ({"agent": ["agy", "grok"]}, {"cost_status": ["unknown"]},
+                      {"agent": ["none"]}, {"model": ["B"]}, {"machine": ["two"]}):
+            changed = {**query, **extra}
+            self.assert_uncached_equal(changed, self.view.list(changed))
+
     def test_new_generation_decodes_only_changed_conversation(self):
         self.view.list(self.query)
         self.currents[0] = self.publish("one", LoadedEntries([*self.entries,

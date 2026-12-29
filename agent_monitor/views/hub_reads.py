@@ -60,6 +60,9 @@ def read(path, query, *, target=None, session_factory=None):
         if response.status_code != 200:
             raise ValueError(f'Hub 读取返回 HTTP {response.status_code}；未改用本机统计。')
         result = response.json()
+    if (path == '/api/sessions' and (params.get('with_filters') or [''])[0] != '1'
+            and isinstance(result, list) and all(isinstance(row, dict) for row in result)):
+        return result
     if not isinstance(result, dict):
         raise ValueError('Hub 返回的数据格式不兼容；未改用本机统计。')
     return result

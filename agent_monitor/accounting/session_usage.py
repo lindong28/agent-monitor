@@ -22,9 +22,12 @@ def account_key(agent_id, account):
                       ensure_ascii=False, separators=(",", ":"))
 
 
+def session_account(agent, session_id, index):
+    return account_key(agent, index.metadata.get((agent, session_id), {}).get("account"))
+
+
 def entry_account(entry, index):
-    return account_key(entry.agent_id, index.metadata.get(
-        (entry.agent_id, entry.session_id), {}).get("account"))
+    return session_account(entry.agent_id, entry.session_id, index)
 
 
 def datetime_window(time_range):
@@ -35,16 +38,20 @@ def datetime_window(time_range):
             datetime.combine(end, time.max, BUCKET_TIMEZONE))
 
 
-def daily_rows(entries, machine, time_range=None, aliases=None):
-    index = SessionIndex(getattr(entries, "session_metadata", ()))
+def daily_rows(entries, machine, time_range=None, aliases=None, *, sessions=None):
+    index = SessionIndex(sessions if sessions is not None else getattr(entries, "session_metadata", ()))
+    accounts = {key: session_account(*key, index) for key in index.metadata}
+    projects = {}
     bounds = calendar_date_bounds(time_range) if time_range is not None else None
     buckets, costs = defaultdict(_empty_bucket), defaultdict(int)
     for entry in entries:
         day = entry.timestamp.astimezone(BUCKET_TIMEZONE).date()
         if bounds and not bounds[0] <= day <= bounds[1]:
             continue
-        key = (day.isoformat(), entry.agent_id, canonical_project(entry.project, aliases),
-               entry.model, entry_account(entry, index))
+        if entry.project not in projects:
+            projects[entry.project] = canonical_project(entry.project, aliases)
+        account = accounts.get((entry.agent_id, entry.session_id), UNKNOWN_ACCOUNT)
+        key = (day.isoformat(), entry.agent_id, projects[entry.project], entry.model, account)
         _add_entry_to_bucket(buckets[key], entry)
         if entry.cost_usd is not None:
             costs[key] += _cost_units(entry.cost_usd)

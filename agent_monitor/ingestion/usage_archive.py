@@ -113,13 +113,31 @@ class UsageArchive:
     def __init__(self, path):
         self.path = Path(path)
         self.session_metadata = []
+        self.session_profiles = {}
 
     def read(self):
         if not self.path.exists():
             return [], None
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             self.session_metadata = self._read_sessions(conn)
+            self.session_profiles = self._read_session_profiles(conn)
             return self._read(conn)
+
+    @staticmethod
+    def _read_session_profiles(conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_session_profiles'").fetchone():
+            return {}
+        return {(agent, session): scope for agent, session, scope in
+                conn.execute("SELECT agent_id, session_id, scope FROM native_session_profiles")}
+
+    @staticmethod
+    def _retain_session_profiles(conn, bindings):
+        if not bindings:
+            return
+        conn.execute("""CREATE TABLE IF NOT EXISTS native_session_profiles (
+            agent_id TEXT NOT NULL, session_id TEXT NOT NULL, scope TEXT NOT NULL,
+            PRIMARY KEY(agent_id, session_id)) WITHOUT ROWID""")
+        conn.executemany("INSERT OR IGNORE INTO native_session_profiles VALUES (?, ?, ?)", bindings)
 
     @staticmethod
     def _read_sessions(conn):
@@ -262,7 +280,7 @@ class UsageArchive:
 
     def collect(self, paths, parser, signature_for, source_errors, bucket_timezone,
                 force_reload=False, now=None, session_metadata=(), session_metadata_transform=None,
-                *, prepare=None, deferred_paths=(), copy_context=None):
+                *, prepare=None, deferred_paths=(), copy_context=None, native_scan=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=30)) as conn:
             with conn:
@@ -344,13 +362,20 @@ class UsageArchive:
                 round_errors.extend((path, position, json.loads(error)) for key, path, position, error in
                                     conn.execute("SELECT dedup_key, path, position, error FROM archive_observation_errors") if key not in affected)
                 source_errors.extend(error for _, _, error in sorted(parse_errors + round_errors, key=lambda item: (Path(item[0]), item[1])))
-                self.session_metadata = merge_metadata(self._read_sessions(conn), session_metadata)
+                previous = self._read_sessions(conn)
+                if native_scan is None:
+                    self.session_metadata = merge_metadata(previous, session_metadata)
+                else:
+                    self.session_metadata = native_scan.merge_sessions(
+                        previous, session_metadata, self._read_session_profiles(conn))
                 if session_metadata_transform is not None:
                     self.session_metadata = session_metadata_transform(self.session_metadata)
                 from parsers.native_usage import mask_uncertain_accounts
                 self.session_metadata = mask_uncertain_accounts(self.session_metadata, source_errors)
                 conn.executemany("INSERT INTO usage_sessions VALUES (?, ?, ?) ON CONFLICT(agent_id, session_id) DO UPDATE SET metadata=excluded.metadata WHERE metadata != excluded.metadata",
                                  [(row["agent_id"], row["session_id"], json.dumps(row, sort_keys=True)) for row in self.session_metadata])
+                if native_scan is not None:
+                    self._retain_session_profiles(conn, list(native_scan.new_bindings(self.session_metadata)))
                 result = (prepare(conn), authority) if prepare is not None else self._read(conn)
                 if prepare is not None and hasattr(result[0], "scan_complete"):
                     if copy_context is not None:

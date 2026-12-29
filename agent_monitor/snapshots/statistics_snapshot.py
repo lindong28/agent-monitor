@@ -1,5 +1,6 @@
 """Agent usage statistics inside the admitted, digest-bound snapshot.db."""
 
+from collections import namedtuple
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import fields
@@ -349,8 +350,37 @@ def _admitted_meta(conn):
     return meta
 
 
+def _other_session_dimensions(conn, agents, copies):
+    """Only the selectors need entries outside a full-history agent selection."""
+    conditions = []
+    if agents:
+        conditions.append("(json_extract(payload, '$.agent_id') IS NULL OR json_extract(payload, '$.agent_id') NOT IN ("
+                          + ",".join("?" for _ in agents) + "))")
+    if copies:
+        conditions.append("position NOT IN (SELECT position FROM session_usage_copies)")
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    # Extract the four fields as JSON together, preserving escaped identifiers.
+    sql = ("SELECT DISTINCT json_extract(payload,'$.agent_id','$.session_id','$.project','$.model') "
+           "FROM statistics_usage" + where)
+    for (raw,) in conn.execute(sql, agents):
+        values = json.loads(raw)
+        if not all(isinstance(value, str) for value in values):
+            raise ValueError("invalid usage identity")
+        yield tuple(values)
+
+
+# Private read projection over fields present in every admitted statistics version.
+_AccountEvent = namedtuple("_AccountEvent", (
+    "timestamp", "agent_id", "session_id", "project", "model",
+    "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
+    "message_count", "cost_usd",
+))
+_ACCOUNT_COLUMNS = "json_extract(payload, " + ", ".join("'$." + field + "'" for field in _AccountEvent._fields) + ")"
+
+
 @contextmanager
-def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None, session_agent=None, identities=False):
+def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None, session_agent=None,
+                        identities=False, other_dimensions=None, account_totals=False):
     """Select the existing candidates while retaining the admission transaction."""
     with _admitted_connection(current) as conn:
         meta = _admitted_meta(conn)
@@ -388,12 +418,36 @@ def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None
         # payloads spills large JSON records into SQLite's temporary B-tree.
         # The outer primary-key lookup retains the original position order.
         selection = (" WHERE position IN (SELECT position FROM statistics_usage" + where + ")") if clauses else ""
-        if table_exists(conn, "session_usage_copies"):
+        copies = table_exists(conn, "session_usage_copies")
+        if other_dimensions is not None:
+            if time_range is not None or session_id is not None or set(query) != {"agent"}:
+                raise ValueError("session dimensions require an all-history agent selection")
+            other_dimensions.extend(_other_session_dimensions(conn, query["agent"], copies))
+            if not query["agent"]:
+                # An unselected machine contributes choices but no conversations.
+                yield meta, sessions, iter(())
+                return
+        if copies:
             selection += (" AND " if selection else " WHERE ") + "position NOT IN (SELECT position FROM session_usage_copies)"
         columns = ("position, payload, json_extract(payload, '$.agent_id', '$.session_id')"
                    if identities else "payload")
+        if account_totals:
+            columns = _ACCOUNT_COLUMNS
         yield meta, sessions, conn.execute(
             "SELECT " + columns + " FROM statistics_usage" + selection + " ORDER BY position", parameters)
+
+
+@contextmanager
+def admitted_account_events(current, *, time_range, query):
+    """Stream totals under the same verified lease, date bounds and copy exclusions as Sessions."""
+    def events(rows):
+        for (raw,) in rows:
+            values = json.loads(raw)
+            values[0] = _parse_timestamp(values[0])
+            yield _AccountEvent(*values)
+
+    with admitted_usage_rows(current, time_range=time_range, query=query, account_totals=True) as (_, sessions, rows):
+        yield sessions, events(rows)
 
 
 def decode_usage_payloads(payloads, version):

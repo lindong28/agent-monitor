@@ -163,6 +163,33 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await probe();
     console.log('Verified '+owner+' older quota batch read after reload.');
   }
+  async function rename(owner) {
+    const before = await stats();
+    const previous = Object.values(before.kimi[owner]).find(p=>p.name==='D');
+    const card = '#client-accounts-kimi article[data-id="'+previous.id+'"]';
+    const edit = card+' .client-name-edit';
+    const alias = 'Renamed '+owner;
+    if (!(await read(visible(card+' code')))) await click(card+' > details > summary', visible(card+' code'));
+    await click(card+' details:has(> .client-name-edit) > summary',visible(edit+' input'));
+    assert.equal(await read('document.querySelector('+JSON.stringify(edit+' input')+').value'),'D');
+    await bt('fill',edit+' input',alias);
+    const changed = exists(card+' [aria-label="启用 '+alias+'"]');
+    await click(edit+' button',changed);
+    await bt('reload');
+    await until('renamed account after reload',()=>read(title(owner)+' && '+changed));
+    assert.equal(await read('document.querySelector('+JSON.stringify(card+' .account-name')+').textContent'),alias);
+    assert(await read('document.querySelector('+JSON.stringify(card)+').textContent.includes("verified-'+owner+'")'));
+    const after = await stats();
+    const current = Object.values(after.kimi[owner]).find(p=>p.id===previous.id);
+    assert.equal(current.name,alias);
+    assert.deepEqual(current.identity,previous.identity);
+    assert.deepEqual(current.last,previous.last);
+    assert.deepEqual(current.quota,previous.quota);
+    assert.deepEqual(after.calls,before.calls);
+    assert.equal(after.forwarded['POST /api/client-accounts/set-name'] || 0,owner==='hub'?1:0);
+    await probe();
+    console.log('Verified '+owner+' rename after reload, original identity, receipts and no provider action.');
+  }
   try {
     await bt('open',url+'/accounts');
     await until('both account owners',()=>read(title('hub')+' && '+visible(selector)));
@@ -177,9 +204,11 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.deepEqual(hubState.batches.hub,localState.batches.hub);
     await enroll('local');
     await previousBatch('local');
+    await rename('local');
     await selectOwner('hub');
     await enroll('hub');
     await previousBatch('hub');
+    await rename('hub');
     for (const width of [390,1366]) {
       await bt('set','viewport',String(width),'844');
       await until('account layout at '+width,()=>read('innerWidth === '+width));

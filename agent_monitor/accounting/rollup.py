@@ -753,7 +753,7 @@ def query_pivot(
         x_dim, group_dim, filters["project"]
     )
     account_query = x_dim == "account" or group_dim == "account" or bool(accounts)
-    rows = (_account_daily_rows(db_path, time_range, source_machine, calendar_days)
+    rows = (_account_daily_rows(db_path, time_range, source_machine, filters, calendar_days)
             if account_query else _daily_rows(
                 db_path, time_range, calendar_days=calendar_days,
                 source_machine=source_machine, usage=use_usage_rollup))
@@ -874,7 +874,7 @@ def query_grouped(dimensions, metric, agents=None, projects=None, models=None,
                "account": set(accounts or [])}
     usage = "project" not in dimensions and not filters["project"]
     account_query = "account" in dimensions or bool(accounts)
-    rows = (_account_daily_rows(db_path, time_range, source_machine) if account_query
+    rows = (_account_daily_rows(db_path, time_range, source_machine, filters) if account_query
             else _daily_rows(db_path, time_range, source_machine=source_machine, usage=usage))
     filtered, exclusion = _selected_rows(rows, filters)
     buckets = {}
@@ -1574,7 +1574,7 @@ def _validate_rollup_table(table_name):
         raise ValueError("unsupported rollup table: %s" % table_name)
 
 
-def _account_daily_rows(db_path, time_range, source_machine, calendar_days=None):
+def _account_daily_rows(db_path, time_range, source_machine, filters, calendar_days=None):
     from agent_monitor.snapshots import statistics_snapshot
     from agent_monitor.contracts.usage import LoadedEntries
     from .session_usage import daily_rows, datetime_window
@@ -1590,11 +1590,17 @@ def _account_daily_rows(db_path, time_range, source_machine, calendar_days=None)
     rows = []
     with _admitted_generation_snapshot() as generations:
         for current in generations:
+            if filters["machine"] and current.host not in filters["machine"]:
+                continue
             source = getattr(current, "_source", None)
             if source is None:
                 raise ValueError("account queries require an admitted statistics snapshot")
-            entries = statistics_snapshot.read_admitted_usage(source, time_range=datetime_window(window))
-            rows.extend(daily_rows(entries, current.host, window, _generation_aliases(current)))
+            # Project aliases and account identity require the exact per-source
+            # metadata. Only prune fields already in their final representation.
+            query = {key: sorted(filters[key]) for key in ("agent", "model") if filters[key]}
+            with statistics_snapshot.admitted_account_events(
+                    source, time_range=datetime_window(window), query=query) as (sessions, events):
+                rows.extend(daily_rows(events, current.host, window, _generation_aliases(current), sessions=sessions))
     return rows
 
 

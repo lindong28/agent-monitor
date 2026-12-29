@@ -25,6 +25,15 @@ def _find(state, pid):
     return state["profiles"][pid]
 
 
+def _name(state, value, exclude=None):
+    if not policy.printable(value, 64) or value.strip() != value:
+        raise ActionError("请为账号填写 1 到 64 个可见字符的名称。")
+    if any(p["id"] != exclude and p["name"].casefold() == value.casefold()
+           for p in state["profiles"].values()):
+        raise ActionError("这个名称已登记，请更新原账号。", 409)
+    return value
+
+
 def _batch_view(state, action, reasons):
     batch = state["batches"].get(action)
     if not batch:
@@ -59,6 +68,7 @@ class Manager:
         rows, reasons = [], {}
         for p in state["profiles"].values():
             row = copy.deepcopy(p)
+            row.pop("rename_fingerprints", None)
             if not (receipts or observed) and not p["managed"]:
                 current = runtime.discover(p)
                 if current:
@@ -120,19 +130,32 @@ class Manager:
         with store.edit() as state:
             pid = data.get("profile_id")
             if endpoint == "add":
-                name, model = data.get("name"), data.get("model", "")
-                if not policy.printable(name, 64) or name.strip() != name:
-                    raise ActionError("请为账号填写 1 到 64 个可见字符的名称。")
-                if any(p["name"].casefold() == name.casefold() for p in state["profiles"].values()):
-                    raise ActionError("这个名称已登记，请更新原账号。", 409)
-                model = _model(model)
+                name = _name(state, data.get("name"))
+                model = _model(data.get("model", ""))
                 region = data.get("region")
                 if region not in (("mainland-cn", "global") if aid == "kimi" else (None,)):
                     raise ActionError("请选择对应的账号地区。")
                 pid = secrets.token_hex(16)
                 state["profiles"][pid] = new_profile(pid, name, model, region)
                 return {"profile_id": pid}
-            if endpoint == "set-model":
+            if endpoint == "set-name":
+                p = _find(state, pid)
+                if state.get("active") or p["name"] != data.get("expected"):
+                    raise ActionError("账号状态或名称已变化，请更新后再修改。", 409)
+                name = _name(state, data.get("name"), pid)
+                with store.profile_lock(pid):
+                    if (name != p["name"] and p["managed"] and p["bound"]
+                            and not p["conflict"] and policy.identity(p.get("identity"))):
+                        scope = registry.rename_scope(aid, p)
+                        previous = registry.label_fingerprint(scope, p["name"])
+                        target = registry.label_fingerprint(scope, name)
+                        history = dict.fromkeys((*registry.previous_labels(p, scope), previous))
+                        history.pop(target, None)
+                        p["rename_fingerprints"] = [*history, target]
+                    elif name != p["name"]:
+                        p.pop("rename_fingerprints", None)
+                    p["name"] = name
+            elif endpoint == "set-model":
                 p = _find(state, pid)
                 if not p["managed"] or data.get("expected") != p["model"]:
                     raise ActionError("原测试模型已变化，请先更新账号。", 409)
