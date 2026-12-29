@@ -59,7 +59,12 @@ class CollectorTests(unittest.TestCase):
             "CODEX_HOME": str(self.root / "native"), "CLAUDE_CONFIG_DIR": str(self.root / "claude")}))
         patch(accounts, "CODEX_AUTH", self.root / "native/auth.json")
         patch(accounts, "claude_account", side_effect=lambda: self.claude)
-        patch(accounts, "codex_account", side_effect=lambda path=None: self.logins.get(path) if path else self.native)
+        # Discovery and the last pre-launch identity check read the same
+        # synthetic login, including changes made by the simulated probes.
+        def login(path=None):
+            return self.native if path is None or path == accounts.CODEX_AUTH else self.logins.get(path)
+        patch(accounts, "codex_account", side_effect=login)
+        patch(codex_quota, "codex_account", side_effect=login)
         patch(codex_profiles, "discover", return_value=self.profiles)
         patch(codex_profiles, "session_links", return_value=SimpleNamespace(errors=[], accepts_cached_quota=lambda _: True))
         patch(claude_status, "load_rate_limits", return_value=None)

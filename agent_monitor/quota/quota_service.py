@@ -217,6 +217,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         early = False
         observed_pause_id = None
         before_claim = None
+        peer_offer = None
         if schedule:
             due = schedule.native_due(provider, account, regular_native, cached.get(provider) or {})
             if not due and schedule.claim and account:
@@ -252,22 +253,22 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 observed_pause_id = (pause or {}).get("id")
             if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
                 from agent_monitor.quota import quota_coordination
-                def coverage():
-                    return quota_coordination.coverage(root, account.account_id, account.label,
+                def peer_offer():
+                    offer = quota_coordination.coverage(root, account.account_id, account.label,
                         last_used_at=native_policy.get("last_used_at"), interval_seconds=hub_config.quota_interval(),
                         local_readings=local_readings)
+                    if offer and not since:
+                        boundary = datetime.fromtimestamp(offer["observed_at"], timezone.utc).isoformat()
+                        use = native_codex_usage.usage(account, boundary, {}, links, retain_basis=True)
+                        if use["usage_pending"] or use["usage_error"]:
+                            return None
+                        native_policy["usage_basis"] = use["usage_basis"]
+                    return offer
 
                 def settle(offer):
                     native_policy.update(eligible=False, usage_pending=False, update_reason="peer_covered", peer_coverage=offer)
 
-                peer = coverage()
-                if peer and not since:
-                    boundary = datetime.fromtimestamp(peer["observed_at"], timezone.utc).isoformat()
-                    use = native_codex_usage.usage(account, boundary, {}, links, retain_basis=True)
-                    if use["usage_pending"] or use["usage_error"]:
-                        peer = None
-                    else:
-                        native_policy["usage_basis"] = use["usage_basis"]
+                peer = peer_offer()
                 if peer:
                     settle(peer)
                     # The peer settles an ordinary read (including use on a standby
@@ -277,7 +278,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     # Preparation can outlast the delivery of a matching offer.
                     # Settle only the use that made this standby source eligible.
                     def check_standby():
-                        offer = coverage()
+                        offer = peer_offer()
                         if offer:
                             settle(offer)
                             raise quota_refresh.ObservedHold("其他机器已覆盖本次使用，保留本机暂停。")
@@ -373,6 +374,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     if observed_pause_id:
                         raise quota_refresh.ObservedHold("原暂停已变化，本轮未发起新的查询。")
                     recovery_attempt = None  # No hold. The ordinary query owns its clock.
+                    if peer_offer:
+                        options["coverage"] = peer_offer
             value = quota_refresh.load_rate_limits(provider, account, root=root, **options)
             if provider == "codex" and scheduled and automatic_batch:
                 value = _scheduled_reading(value, None)
@@ -380,7 +383,9 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             # The exit was checked but there was no account query. Keep
             # both original clocks until the next eligible collection.
             return provider, query_state(provider, account, dict(cached[provider]))
-        except quota_refresh.ObservedHold:
+        except (quota_refresh.ObservedHold, quota_refresh.PeerCovered) as exc:
+            if isinstance(exc, quota_refresh.PeerCovered):
+                settle(exc.offer)
             block = rate_limit_block(passive() or RateLimits(None, None, None, None), account)
             block.update(query_state="passive", signed_out=False)
             previous = cached.get(provider) or {}
@@ -771,12 +776,15 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         if schedule and (schedule.held("codex", account) or (schedule.only_early and not early)):
             do_refresh = False
         peer_coverage = selection.get("peer_coverage") if not refresh else None
+        peer_offer = None
         if do_refresh and scheduled and enrollment and automatic_batch and not selection.get('usage_error'):
             from agent_monitor.quota import quota_coordination
-            peer_coverage = quota_coordination.coverage(
-                root, account.account_id, account.label, last_used_at=selection.get('last_used_at'),
-                coverage_required_after=selection.get('coverage_required_after'), interval_seconds=hub_config.quota_interval(),
-                local_readings=[*local_readings, block])
+            def peer_offer():
+                return quota_coordination.coverage(
+                    root, account.account_id, account.label, last_used_at=selection.get('last_used_at'),
+                    coverage_required_after=selection.get('coverage_required_after'), interval_seconds=hub_config.quota_interval(),
+                    local_readings=[*local_readings, block])
+            peer_coverage = peer_offer()
             if peer_coverage:
                 do_refresh = False
         # Share a current read, not an old native clock. A fixed profile can
@@ -855,6 +863,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
             query_schedule = quota_settings.fixed_schedule(root, settings, enrolled_selection) if fixed_query else None
             try:
                 active = quota_refresh.load_rate_limits("codex", account, codex_home=profile.home, root=root, account_profile=profile.account["name"],
+                    **({"coverage": peer_offer} if peer_offer and not early else {}),
                     **({"query_schedule": query_schedule} if query_schedule else {}),
                     **({"recheck_current": lambda: _recheck_current(schedule, root, "codex", account,
                         selection, profile)} if early else {}),
@@ -868,6 +877,8 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 block = rate_limit_block(active, account)
                 block.update(account_profile=profile.account["name"], signed_out=False,
                             query_state="succeeded", refresh_error=None, refresh_failure=None)
+            except quota_refresh.PeerCovered as exc:
+                peer_coverage = exc.offer
             except quota_refresh.ScheduleChanged as exc:
                 selection_changed = True
                 block.update(query_state="local_unavailable", refresh_error=str(exc), refresh_failure=None)
@@ -902,23 +913,24 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                              refresh_error=detail, refresh_failure=getattr(exc, "failure", None), refresh_pause=projection)
                 if projection and projection.get("scope") == "account":
                     block["query_state"] = "paused"
-            if not selection_changed:
-                block["refresh_skip"] = skipped
-            if not skipped and not selection_changed:
-                block["refresh_attempted_at"] = attempted
-                if schedule and (block["query_state"] == "succeeded"
-                                 or (block.get("refresh_failure") or {}).get("stage") == "quota_read"):
-                    schedule.fixed_checked(fixed_alias, attempted)
-            if schedule and not selection_changed:
-                schedule.record(block, "codex", account, automatic_batch, early,
-                                profile=profile.account["name"], home=profile.home)
-            if same_identity:
-                egress_recheck.preserve_receipt(block, block, cached_block)
-            if not withdrawn:
-                queried[identity_key] = block
-            # Preserve each finished attempt even if the outer caller times out.
-            save_cache(root / "state/quota_snapshot.json", {"codex": {"managed_accounts": [block]}},
-                       session_links=links)
+            if not peer_coverage:
+                if not selection_changed:
+                    block["refresh_skip"] = skipped
+                if not skipped and not selection_changed:
+                    block["refresh_attempted_at"] = attempted
+                    if schedule and (block["query_state"] == "succeeded"
+                                     or (block.get("refresh_failure") or {}).get("stage") == "quota_read"):
+                        schedule.fixed_checked(fixed_alias, attempted)
+                if schedule and not selection_changed:
+                    schedule.record(block, "codex", account, automatic_batch, early,
+                                    profile=profile.account["name"], home=profile.home)
+                if same_identity:
+                    egress_recheck.preserve_receipt(block, block, cached_block)
+                if not withdrawn:
+                    queried[identity_key] = block
+                # Preserve each finished attempt even if the outer caller times out.
+                save_cache(root / "state/quota_snapshot.json", {"codex": {"managed_accounts": [block]}},
+                           session_links=links)
         if links.errors and (block.get("quota_observation") or {}).get("source") != "active_query":
             block.update(refresh_error=links.errors[0]["error"], query_state="unknown")
         used_at = selection.get('last_used_at')

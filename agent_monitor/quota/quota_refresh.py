@@ -79,6 +79,14 @@ class RecheckSuperseded(LocalUnavailable):
     """A later decision removed the need or authority before dispatch."""
 
 
+class PeerCovered(LocalUnavailable):
+    """An ordinary read was settled while the anonymous checks ran."""
+
+    def __init__(self, offer):
+        super().__init__("其他机器已覆盖本次需求，未启动额度查询。")
+        self.offer = offer
+
+
 class ScheduleChanged(LocalUnavailable):
     """The scheduled query was superseded before its first account request."""
 
@@ -89,6 +97,14 @@ def check_query_schedule(schedule):
         reason = quota_unavailable.schedule_block(schedule)
         if reason:
             raise ScheduleChanged(reason)
+
+
+def _check_scheduled_identity(auth_path, identity):
+    from agent_monitor.quota import codex_quota
+    try:
+        codex_quota.check_identity(auth_path, identity.account_id, identity.label)
+    except codex_quota.ReadingError as exc:
+        raise ScheduleChanged(str(exc)) from None
 
 
 @contextmanager
@@ -157,7 +173,7 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
                      post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
-                     check_native=None, recheck_current=None, query_schedule=None, before_claim=None):
+                     check_native=None, recheck_current=None, query_schedule=None, before_claim=None, coverage=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -354,6 +370,12 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         if ordinary:
             automatic_batch.check()
         check_query_schedule(query_schedule)
+        if ordinary and query_schedule:
+            _check_scheduled_identity(auth_path, account)
+        if ordinary and coverage:
+            offer = coverage()
+            if offer:
+                raise PeerCovered(offer)
         # Bridge events use UTC timestamps with millisecond precision.
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         child = subprocess.Popen(
@@ -954,8 +976,12 @@ def _codex(account, *, recovery=None, on_windows=None):
             if transport_probe:
                 raise LocalUnavailable("原配额文件、凭据或有效期已变化，未启动复查客户端。")
             binding = None
+    query_schedule = account.get("query_schedule")
     try:
-        codex_quota.check_identity(auth_path, account["account_id"], account.get("label"))
+        if query_schedule:
+            _check_scheduled_identity(auth_path, identity)
+        else:
+            codex_quota.check_identity(auth_path, account["account_id"], account.get("label"))
         if account.get("source_digest") and account["source_digest"] != codex_quota.recovery_source_digest(auth_path):
             raise codex_quota.ReadingError("认证来源已变化，未启动认证进程。")
         if account.get("renew_auth"):
@@ -980,7 +1006,6 @@ def _codex(account, *, recovery=None, on_windows=None):
     original_digest = codex_quota.credential_digest(auth_path)
     auto = account.get("automatic_renewal")
     replacement = account.get("replacement")
-    query_schedule = account.get("query_schedule")
     initial_source = account.get("scheduled_source_digest")
     original_file = _file_digest(auth_path) if auto else None
     env = {key: value for key, value in env.items()
@@ -1171,6 +1196,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                         if query_schedule:
                             try:
                                 check_query_schedule(query_schedule)
+                                _check_scheduled_identity(auth_path, identity)
                             except ScheduleChanged as exc:
                                 if sequence == 2:
                                     raise
@@ -1207,6 +1233,10 @@ def _codex(account, *, recovery=None, on_windows=None):
                     reading = codex_quota.read_bound(request, auth_path, account["account_id"], account.get("label"),
                                                       on_windows=on_windows, **options)
             except codex_quota.ReadingError as exc:
+                # read_bound checks the file again after initialize. Once a
+                # request has run, keep its outcome and any consumed budget.
+                if query_schedule and sequence == 1 and exc.failure.get("kind") == "account_mismatch":
+                    raise ScheduleChanged(str(exc)) from None
                 raise RefreshError(str(exc), failure=exc.failure) from None
         if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
             raise LocalUnavailable("配额复查期间原文件发生变化，未采纳读数。")

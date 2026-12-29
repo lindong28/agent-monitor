@@ -175,7 +175,7 @@ runpy.run_module(sys.argv[0], run_name="__main__")
         from agent_monitor.quota import quota_coordination
         # A missing local index would make usage unknown and reject the offer.
         with closing(sqlite3.connect(self.auth.parent / "state_5.sqlite")) as db:
-            db.execute("CREATE TABLE threads(id, rollout_path, creator_account_id, creator_user_id,"
+            db.execute("CREATE TABLE IF NOT EXISTS threads(id, rollout_path, creator_account_id, creator_user_id,"
                        " updated_at INTEGER, model_provider TEXT)")
         host = "host-v1:" + "a"*64
         for patch in (mock.patch.object(hub_config, "account_quota_coordination", return_value=True),
@@ -416,6 +416,80 @@ class RecheckTests(ScheduledReaderFixture):
 
     def standby(self):
         self.config.write_text(json.dumps(dict(self.fixed_config, native_codex_quota_after_use_since="2020-01-01T00:00:00Z")))
+
+    def check_last_peer(self, *, fixed=False, age=60):
+        from agent_monitor.quota import quota_coordination
+        if fixed:
+            self.shared_profile()
+            self.standby()
+        self.successful_response()
+        self.offer_peer_balance()
+        (self.root / "state" / quota_coordination.FILE).unlink()
+        def deliver():
+            self.batch.check.side_effect = None
+            now = time.time()
+            host = "host-v1:" + "a"*64
+            key = quota_coordination.identity(self.account.account_id, self.account.label)
+            offer = {"target": host, "readings": {key: [now - age, now + 300]}}
+            quota_coordination.receive(json.dumps(offer), host, self.root)
+        self.batch.check.side_effect = deliver
+        result = self.tick()
+        block = result["managed_accounts"][0] if fixed else result
+        self.batch.check.assert_called()
+        if age < hub_config.quota_interval():
+            self.assertFalse((self.auth.parent / "calls").exists())
+            self.assertFalse(block.get("refresh_attempted_at"))
+            self.assertEqual(block["quota_update"]["update_reason"], "peer_covered")
+            self.assertFalse(block.get("quota_observation"))
+        else:
+            self.assertEqual(self.count(), 1)
+            self.assertEqual(block["query_state"], "succeeded")
+            self.assertTrue(block["refresh_attempted_at"])
+
+    def test_last_peer_covers_native(self):
+        self.check_last_peer()
+
+    def test_last_peer_covers_selected_profile(self):
+        self.check_last_peer(fixed=True)
+
+    def test_last_peer_expired_does_not_cancel(self):
+        self.check_last_peer(age=hub_config.quota_interval()+60)
+
+    def check_last_identity(self, when, *, fixed=False):
+        if fixed:
+            self.shared_profile()
+            self.standby()
+        changed = json.loads(self.auth.read_text())
+        changed["tokens"]["account_id"] = "another"
+        if when == "prepare":
+            self.batch.check.side_effect = lambda: self.auth.write_text(json.dumps(changed))
+        else:
+            switch = self.auth.parent / ("change-on-" + when.replace("/", "-"))
+            switch.write_text(json.dumps((str(self.auth), json.dumps(changed))))
+        result = self.tick()
+        self.assertEqual(accounts.codex_account(self.auth).account_id, "another")
+        block = result["managed_accounts"][0] if fixed else result
+        sent = when == "account/rateLimits/read"
+        self.assertEqual(self.count() if (self.auth.parent / "calls").exists() else 0, int(sent))
+        self.assertEqual(bool(block.get("refresh_attempted_at")), sent)
+        if not sent:
+            self.assertNotIn("pause", self.controls.read("codex"))
+            self.assertTrue(block.get("refresh_error"))
+
+    def test_last_identity_during_preparation(self):
+        self.check_last_identity("prepare")
+
+    def test_last_identity_selected_profile(self):
+        self.check_last_identity("prepare", fixed=True)
+
+    def test_last_identity_before_first_read(self):
+        self.check_last_identity("initialize")
+
+    def test_last_identity_before_profile_read(self):
+        self.check_last_identity("initialize", fixed=True)
+
+    def test_last_identity_after_first_failed_read(self):
+        self.check_last_identity("account/rateLimits/read")
 
     def test_fixed_profile_and_idle_native_share_one_interval(self):
         self.check_shared_interval(link_file=False)
