@@ -392,6 +392,78 @@ class RecheckTests(ScheduledReaderFixture):
         self.tick()
         self.assertEqual(self.count(), 2)
 
+    def test_fixed_profile_clock_survives_other_account_collection(self):
+        self.check_sibling_collection(link_file=False)
+
+    def test_fixed_file_clock_survives_other_account_collection(self):
+        self.check_sibling_collection(link_file=True)
+
+    def check_sibling_collection(self, *, link_file):
+        from agent_monitor.runtime import hub
+
+        home = self.shared_profile(link_file=link_file)
+        self.standby()
+        hub.mark_quota_collected(root=self.root)
+        self.assertTrue(hub.quota_due(root=self.root))
+        self.tick()
+        self.assertEqual(self.count(), 1)
+
+        # Uncheck this login. A second account now triggers its own collection.
+        sibling = home.parent.parent / "sibling" / "codex"
+        sibling.mkdir(parents=True)
+        identity = {"account_id": "workspace2", "email": "two@example.test", "subject": "two"}
+        (sibling.parent / "profile.json").write_text(json.dumps({
+            "schema_version": 1, "name": "sibling", "identity": identity}))
+        auth = json.loads(self.auth.read_text())
+        claim = base64.urlsafe_b64encode(b'{"email":"two@example.test"}').decode().rstrip("=")
+        auth["tokens"].update(account_id="workspace2", id_token="fixture." + claim + ".fixture")
+        (sibling / "auth.json").write_text(json.dumps(auth))
+        (sibling / "response.json").write_text(self.response.read_text().replace("workspace", "workspace2"))
+        settings = policy.quota_settings.read(self.root)
+        key = next(item["key"] for item in settings["accounts"] if item["profile"] == "sibling")
+        policy.quota_settings.change(dict(revision=settings["revision"], selected=[key]), self.root)
+        self.assertTrue(hub.quota_due(root=self.root))
+        self.assertFalse(hub.native_quota_due(root=self.root))
+        rows = self.tick()["managed_accounts"]
+        portable = next(row for row in rows if row["account_profile"] == "portable")
+        self.assertFalse(portable["quota_update"]["fixed"])
+        self.assertEqual((sibling / "calls").read_text().splitlines().count("account/rateLimits/read"), 1)
+        self.assertEqual(self.count(), 1)
+
+        self.config.write_text(json.dumps(self.fixed_config))
+        hub.mark_quota_collected(root=self.root, now=time.time() - 601)
+        self.assertTrue(hub.native_quota_due(root=self.root))
+        self.tick()
+        self.assertEqual(self.count(), 1)
+
+        # Once the original interval passes the login is due again.
+        clock = self.root / "state/quota-egress-recheck.json"
+        saved = json.loads(clock.read_text())
+        saved["native"]["codex"]["at"] = datetime.fromtimestamp(time.time() - 601, timezone.utc).isoformat()
+        clock.write_text(json.dumps(saved))
+        hub.mark_quota_collected(root=self.root)
+        self.assertFalse(hub.native_quota_due(root=self.root))
+        self.assertTrue(hub.quota_due(root=self.root))
+        self.tick()
+        self.assertEqual(self.count(), 2)
+
+    def test_saved_fixed_clock_does_not_follow_new_native_path(self):
+        from agent_monitor.runtime import hub
+
+        self.shared_profile(link_file=True)
+        self.standby()
+        self.tick()
+        self.assertEqual(self.count(), 1)
+        replacement = self.root / "other" / "auth.json"
+        replacement.parent.mkdir()
+        replacement.write_bytes(self.auth.read_bytes())
+        self.auth.rename(self.auth.with_name("old-auth.json"))
+        self.auth.symlink_to(replacement)
+        self.config.write_text(json.dumps(self.fixed_config))
+        hub.mark_quota_collected(root=self.root, now=time.time() - 601)
+        self.tick()
+        self.assertEqual(self.count(), 2)
+
     def test_fixed_profile_with_empty_history_still_queries(self):
         self.shared_profile()
         self.standby()
@@ -461,11 +533,15 @@ class RecheckTests(ScheduledReaderFixture):
         result = self.tick()["managed_accounts"][0]
         self.assertFalse(policy.quota_settings.read(self.root)["accounts"][0]["enabled"])
         self.assertNotIn("pause", self.controls.read("codex"))
+        path = self.root / "state/quota-egress-recheck.json"
+        clock = (json.loads(path.read_text()).get("native") or {}).get("codex") if path.exists() else None
         if when == "account/rateLimits/read":
+            self.assertEqual(clock["at"], result["refresh_attempted_at"])
             self.assertEqual(self.count(), 1)
             self.assertEqual(result["query_state"], "succeeded")
             self.assertTrue(result.get("refresh_attempted_at"))
         else:
+            self.assertIsNone(clock)
             self.assertEqual(self.count() if (home / "calls").exists() else 0, 0)
             self.assertFalse(result.get("refresh_attempted_at"))
             self.assertFalse(result["quota_update"]["eligible"])

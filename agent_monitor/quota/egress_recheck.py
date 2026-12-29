@@ -88,6 +88,12 @@ def _binding(provider, account, profile=None, home=None):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
+def shared_native_source(account, home):
+    """Bind a managed read to the native member and file before dispatch."""
+    source = _binding("codex", account, home=home)
+    return source if source == _binding("codex", account) else None
+
+
 def _read(path):
     try:
         data = json.loads(path.read_text())
@@ -249,6 +255,12 @@ class Collection:
             at = (block.get("refresh_skip") or {}).get("checked_at") or block.get("refresh_attempted_at")
             if at:
                 self.changed_clocks[provider] = dict(source=_binding(provider, account), at=at)
+
+    def fixed_checked(self, source, at):
+        # Current enrollment can change in any subsequent collection. Never
+        # reconstruct a past dispatch from the current profile or its settings.
+        if source and at:
+            self.changed_clocks["codex"] = dict(source=source, at=at)
 
     def matches(self, provider, account, previous, readings, *, profile=None, home=None):
         """Revalidate the issuer, the latest check and the continuing need."""
