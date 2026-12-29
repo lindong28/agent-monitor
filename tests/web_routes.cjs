@@ -297,6 +297,15 @@ function checkQuotaDeparture(destinationPath, expectedHash, credits = true) {
   assert.equal(env.window.location.href, back.href, 'browser Back must restore the same comparison');
 }
 
+function overviewWithDeadlines() {
+  const env = fixture();
+  Object.assign(globalThis, {window: env.window, document: env.document, Chart: env.window.Chart});
+  const timers = new Set();
+  env.window.setTimeout = callback => { timers.add(callback); return callback; };
+  env.window.clearTimeout = callback => timers.delete(callback);
+  return {env, ui: createApp(env), timers};
+}
+
 async function checkOverviewRecovery() {
   const flush = () => new Promise(resolve => setImmediate(resolve));
   for (const [before, after] of [['30d', '7d'], ['7d', '30d']]) {
@@ -353,11 +362,171 @@ async function checkOverviewRecovery() {
     assert.equal(ui.qs('#range-cost').textContent, '$8.00');
   }
 
-  const env = fixture();
-  Object.assign(globalThis, {window: env.window, document: env.document, Chart: env.window.Chart});
-  const timers = new Set();
-  env.window.setTimeout = callback => { timers.add(callback); return callback; };
-  env.window.clearTimeout = callback => timers.delete(callback);
+  await checkPassiveReadDeadlines(flush);
+  await checkQuotaDeadline(flush);
+  await checkContextRetry(flush);
+  await checkOverviewDependencies(flush);
+}
+
+async function checkPassiveReadDeadlines(flush) {
+  // The 30s poll may fire just before the equally long passive-read deadline.
+  for (const pollFirst of [true, false]) {
+    const {env, ui, timers} = overviewWithDeadlines();
+    const profiles = [];
+    env.payloads['/api/codex-accounts'] = () => new Promise(resolve => profiles.push(resolve));
+    env.payloads['/api/runtime-context'] = () => new Promise(() => {});
+    await ui.initOverview();
+    await flush();
+    const firstDeadlines = [...timers];
+    const poll = [...env.intervals][0].handler;
+    env.overview.range = {cost_usd: 11};
+    if (pollFirst) await poll();
+    for (const expire of firstDeadlines) expire();
+    await flush();
+    assert.match(ui.qs('#quota-profile-status').textContent, /未取得/, 'a background poll cannot hide the profile timeout');
+    assert.match(ui.qs('#client-quota-status').textContent, /未更新/);
+    assert.equal(profiles.length, 1);
+    env.payloads['/api/runtime-context'] = {statistics_source: 'local'};
+    if (pollFirst) assert.equal(ui.qs('#range-cost').textContent, '$11.00');
+    await poll();
+    assert.equal(profiles.length, 2);
+    profiles[1]({accounts: []});
+    await flush();
+    assert.equal(ui.qs('#quota-profile-status').textContent, '');
+    profiles[0]({accounts: []});
+    await flush();
+    assert.equal(ui.qs('#range-cost').textContent, '$11.00');
+    assert(!env.requests.some(url => url.pathname === '/api/refresh'));
+  }
+}
+
+async function checkQuotaDeadline(flush) {
+  // A new statistics read can start before the old quota deadline but finish
+  // after it. Keep the outcome attached to the last accepted source.
+  for (const retained of [false, true]) {
+    const {env, ui, timers} = overviewWithDeadlines();
+    const {rate_limits, ...statistics} = env.overview;
+    const quotas = [];
+    let stats = () => statistics;
+    env.payloads['/api/overview'] = url => url.searchParams.get('scope') === 'statistics'
+      ? stats() : new Promise(resolve => quotas.push(resolve));
+    await ui.initOverview();
+    const poll = [...env.intervals][0].handler;
+    const notice = ui.qs('#overview-quota-status');
+    if (retained) {
+      quotas.shift()({sync: statistics.sync, rate_limits});
+      await flush();
+      await poll();
+    }
+    await flush();
+    const pending = [...timers];
+    let complete;
+    stats = () => new Promise(resolve => { complete = resolve; });
+    const polling = poll();
+    await flush();
+    for (const expire of pending) expire();
+    await flush();
+    assert.match(notice.textContent, /超时/, 'a statistics read has not yet replaced the quota source');
+    assert.equal(ui.qs('#quota-snapshot').hidden, !retained);
+    complete(statistics);
+    await polling;
+    assert.match(notice.textContent, /超时/, 'starting the retry is not a successful read');
+    quotas.shift()({sync: statistics.sync, rate_limits});
+    await flush();
+    assert.match(notice.textContent, /超时/);
+    const other = {...statistics, sync: {...statistics.sync, instance_id: 'different'}};
+    stats = () => other;
+    await poll();
+    assert.doesNotMatch(notice.textContent, /超时/);
+    assert.equal(ui.qs('#quota-snapshot').hidden, true);
+    quotas.shift()({sync: statistics.sync, rate_limits});
+    await flush();
+    assert.equal(ui.qs('#quota-snapshot').hidden, true);
+    quotas.shift()({sync: other.sync, rate_limits});
+    await flush();
+    assert.equal(notice.hidden, true);
+    assert.equal(ui.qs('#quota-snapshot').hidden, false);
+
+    // A failed statistics refresh leaves the last accepted source in place.
+    await poll();
+    stats = () => { throw new Error('statistics unavailable'); };
+    await poll();
+    const updated = {...rate_limits};
+    quotas.shift()({sync: other.sync, rate_limits: updated});
+    await flush();
+    assert.equal(ui.quotaSnapshot(), updated);
+    assert.match(ui.qs('#overview-load-error').textContent, /statistics unavailable/);
+  }
+  await checkConfirmedRemoval(flush);
+}
+
+async function checkConfirmedRemoval(flush) {
+  for (const path of ['failed-poll', 'overlapping-poll', 'combined']) {
+    const {env, ui} = overviewWithDeadlines();
+    const past = {account_id: 'removed', presence: 'remembered', updated_at: '2026-11-10T12:00:00Z'};
+    const before = {claude: {accounts: [past]}};
+    env.overview.rate_limits = before;
+    await ui.initOverview();
+    const {rate_limits, ...statistics} = env.overview;
+    const poll = [...env.intervals][0].handler;
+    const reads = [];
+    let stats = () => statistics;
+    env.payloads['/api/overview'] = url => url.searchParams.get('scope') === 'statistics'
+      ? stats() : new Promise(resolve => reads.push(resolve));
+    let finish;
+    if (path === 'combined') stats = () => new Promise(resolve => { finish = resolve; });
+    const prior = poll();
+    await flush();
+    if (path === 'failed-poll') {
+      stats = () => { throw new Error('statistics unavailable'); };
+      await poll();
+    }
+    assert.equal(ui.quotaSnapshot(), before);
+    ui.removeRenderedAccount('claude', past.account_id, past.updated_at);
+    const after = ui.quotaSnapshot();
+    assert.deepEqual(after.claude.accounts, []);
+    if (path === 'overlapping-poll') await poll();
+    if (path === 'combined') finish(env.overview);
+    else reads.shift()({sync: statistics.sync, rate_limits: before});
+    await prior;
+    await flush();
+    assert.equal(ui.quotaSnapshot(), after, 'a delayed read cannot undo a confirmed removal');
+    if (path === 'failed-poll') {
+      assert.match(ui.qs('#overview-load-error').textContent, /statistics unavailable/);
+      stats = () => statistics;
+      await poll();
+    }
+    const current = {claude: {accounts: []}};
+    assert.equal(reads.length, 1);
+    reads.shift()({sync: statistics.sync, rate_limits: current});
+    await flush();
+    assert.equal(ui.quotaSnapshot(), current);
+  }
+}
+
+async function checkContextRetry(flush) {
+  const {env, ui, timers} = overviewWithDeadlines();
+  env.payloads['/api/runtime-context'] = () => new Promise(() => {});
+  await ui.initOverview();
+  await flush();
+  const poll = [...env.intervals][0].handler;
+  const notice = ui.qs('#overview-context-status');
+  for (const expire of [...timers]) expire();
+  await flush();
+  assert.match(notice.textContent, /位置/);
+  await poll();
+  assert.match(notice.textContent, /位置/, 'a pending retry has not confirmed the location');
+  assert.doesNotMatch(notice.textContent, /时区/);
+  for (const expire of [...timers]) expire();
+  await flush();
+  env.payloads['/api/runtime-context'] = {statistics_source: 'local'};
+  await poll();
+  await flush();
+  assert.equal(notice.hidden, true);
+}
+
+async function checkOverviewDependencies(flush) {
+  const {env, ui, timers} = overviewWithDeadlines();
   const expire = async () => { for (const callback of [...timers]) callback(); await flush(); };
   const hang = () => new Promise(() => {});
   const originalFetch = env.fetch;
@@ -368,7 +537,6 @@ async function checkOverviewRecovery() {
     return response;
   };
   env.payloads['/api/runtime-context'] = hang;
-  const ui = createApp(env);
   const {rate_limits, ...base} = env.overview;
   const sync = {...base.sync, coverage: {admitted: 2, declared: 2}, machines: [
     {name: 'north', admitted: true, generation_id: 'a', last_attempt_outcome: 'collector_busy',

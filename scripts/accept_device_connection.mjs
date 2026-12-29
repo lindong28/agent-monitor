@@ -1649,14 +1649,41 @@ try {
     assert.match(JSON.stringify(await bt('dialog','status')),/fixture-history@example.test/);
     await bt('dialog','dismiss');
     assert.equal((await stats()).remove,0,'cancel keeps history');
+    // Hold a real, already delivered balance response across the owner's deletion.
+    await read(`(() => {
+      const original = window.fetch;
+      window.fetch = async (input, options) => {
+        const route = new URL(input.url || input, location.href);
+        if (route.pathname !== '/api/overview' || route.searchParams.get('scope') !== 'quota')
+          return original(input, options);
+        window.fetch = original;
+        const response = await original(input, options);
+        const snapshot = await response.json();
+        response.json = () => new Promise(resolve => {
+          window.heldHistory = snapshot.rate_limits.codex.accounts.some(a => a.presence === 'remembered');
+          window.resumeQuota = () => resolve(snapshot);
+        });
+        return response;
+      };
+      window.dispatchEvent(new Event('focus'));
+    })()`);
+    await until('history present in the pending read', () => read('window.heldHistory === true'));
     await bt('click','.quota-account-remove');
     await bt('dialog','accept');
     await until('record removed',()=>read("!document.querySelector('.quota-account-remove')"));
     assert.equal((await stats()).remove,1);
     const memory=JSON.parse(fs.readFileSync(path.join(root,'account-memory.json'),'utf8'));
     assert.deepEqual(memory.accounts,{},'real owner store no longer has record');
+    await read("window.resumeQuota(); new Promise(done => setTimeout(() => done(true), 0))");
+    assert.equal(await read("window.AgentMonitor.quotaSnapshot().codex.accounts.some(a => a.presence === 'remembered')"),
+      false, 'a late balance read cannot restore removed history');
+    assert.equal(await read("document.querySelector('.quota-account-remove')"), null);
     await bt('open',url);
     await until('overview reload',()=>read("document.querySelector('#today-cost').textContent.includes('12')"));
+    await until('quota on reopened overview', () =>
+      read("Array.isArray(window.AgentMonitor?.quotaSnapshot()?.codex?.accounts)"));
+    assert.equal(await read("window.AgentMonitor.quotaSnapshot().codex.accounts.some(a => a.presence === 'remembered')"),
+      false, 'removed history is absent from the reloaded quota');
     assert.equal(await read("document.querySelector('.quota-past-toggle')"),null,'removal survives reload');
     await click('#refresh',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");
     assert.equal((await stats()).refresh,0);

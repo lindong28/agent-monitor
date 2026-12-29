@@ -552,7 +552,8 @@
   }
 
   const overview = modules.overview({ excludedRollupText, platform, assetVersion, qs, qsa, params, getRange, api, runtimeContext, ensureTimezone, boundedRead, snapshotFingerprint, bindShell, pageScope, onPageCleanup, watchPageData, money, integer, compactNumber, barValueLabels, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costReading, costTableReading, renderChartTable, agentLabel, escapeHtml, restoreQuotaFilter: quota.restoreQuotaFilter, resetQuotaReadings, renderQuotaAccounts, renderSyncStatus, waitForSyncTerminal,
-    quotaSnapshot: quota.quotaSnapshot, renderSpendCoverage: collection.renderSpendCoverage,
+    quotaSnapshot: quota.quotaSnapshot, quotaRemovalRevision: quota.quotaRemovalRevision,
+    renderSpendCoverage: collection.renderSpendCoverage,
     renderQuotaRefreshStatus: collection.renderQuotaRefreshStatus });
   const { initOverview: initOverviewPage, renderOverview, renderRangeCost, showOverviewLoadError } = overview;
 

@@ -317,13 +317,18 @@
     onPageCleanup(resetQuotaReadings);
     const profileController = new AbortController();
     onPageCleanup(() => profileController.abort());
-    let profileGeneration = 0;
-    let clientGeneration = 0;
-    async function loadClientSnapshot(context) {
+    // A background poll can land just before a passive read's deadline.
+    // Let that read report its own outcome. Explicit reloads still supersede it.
+    let profileRequest, clientRequest;
+    let contextGeneration = 0;
+    let runtimeUnavailable = false;
+    async function loadClientSnapshot(context, background) {
+      if (background && clientRequest) return;
       const container = qs('#client-quota-accounts');
       if (!container) return;
-      const ticket = ++clientGeneration;
-      const current = () => initializationCurrent() && ticket === clientGeneration;
+      const ticket = Symbol();
+      clientRequest = ticket;
+      const current = () => initializationCurrent() && ticket === clientRequest;
       try {
         await boundedRead(async signal => {
           const runtime = await context;
@@ -338,26 +343,33 @@
         if (current() && error.name !== 'AbortError') {
           note('#client-quota-status', 'Grok / Kimi Code / Antigravity CLI 额度记录未更新，页面将自动重试。');
         }
+      } finally {
+        if (clientRequest === ticket) clientRequest = null;
       }
     }
-    async function loadAccountSnapshot() {
-      const generation = ++profileGeneration;
+    async function loadAccountSnapshot(background) {
+      if (background && profileRequest) return;
+      const ticket = Symbol();
+      profileRequest = ticket;
+      const current = () => initializationCurrent() && ticket === profileRequest;
       try {
         const data = await boundedRead(async signal => {
           const response = await platform.fetch('/api/codex-accounts', {headers:{'X-Agent-Monitor':'codex-accounts'}, signal});
           if (!response.ok) throw new Error('账号状态未取得');
           return response.json();
         }, profileController.signal);
-        if (!initializationCurrent() || generation !== profileGeneration) return;
+        if (!current()) return;
         window.AgentMonitor.updateCodexQuotaReadings(data.accounts, data.upstream_pause || null, data.operator_checked_at);
         const notice = qs('#quota-profile-status');
         if (notice) notice.textContent = '';
       } catch (error) {
-        if (initializationCurrent() && generation === profileGeneration && error.name !== 'AbortError') {
+        if (current() && error.name !== 'AbortError') {
           window.AgentMonitor.updateCodexQuotaReadings(null);
           const notice = qs('#quota-profile-status');
           if (notice) notice.textContent = '账号操作状态未取得，保留上次状态；可前往账号管理更新。';
         }
+      } finally {
+        if (profileRequest === ticket) profileRequest = null;
       }
     }
     const retiredFiveHour = qs("#codex-five-hour");
@@ -382,7 +394,7 @@
     }
     let overviewGeneration = 0;
     const pageCurrent = initializationCurrent;
-    let shownRange, shownSync, shownQuota, quotaRequest, confirmedZone;
+    let shownRange, shownSync, shownQuota, quotaRequest, quotaStatusSource, confirmedZone;
     let quotaGeneration = 0;
     function note(selector, text) {
       const element = qs(selector);
@@ -396,15 +408,16 @@
             (row.admitted && !row.generation_id))) return null;
       return JSON.stringify([status.instance_id, snapshotFingerprint(status, false)]);
     }
-    function readContext() {
+    function readContext(background) {
       const context = runtimeContext();
-      loadClientSnapshot(context);
-      const ticket = clientGeneration;
+      loadClientSnapshot(context, background);
+      const ticket = ++contextGeneration;
       let runtime, timezone;
       function update() {
-        if (!pageCurrent() || ticket !== clientGeneration) return;
+        if (!pageCurrent() || ticket !== contextGeneration) return;
+        if (runtime) runtimeUnavailable = !runtime.statistics_source;
         note('#overview-context-status', [
-          runtime && !runtime.statistics_source && '统计服务位置暂未确认',
+          runtimeUnavailable && '统计服务位置暂未确认',
           !confirmedZone && !timezone && '服务时区暂未取得，记录时间暂按浏览器时区显示',
         ].filter(Boolean).join('。'));
         if (timezone && timezone !== confirmedZone) {
@@ -446,14 +459,14 @@
     async function load(force, background = false) {
       if (background && activeLoads) return;
       activeLoads += 1;
-      try { await loadOverview(force); } finally { activeLoads -= 1; }
+      try { await loadOverview(force, background); } finally { activeLoads -= 1; }
     }
-    async function loadOverview(force) {
+    async function loadOverview(force, background) {
       if (!pageCurrent()) return;
       let generation = force === true ? overviewGeneration : ++overviewGeneration;
       const selectedRange = getRange();
-      loadAccountSnapshot();
-      readContext();
+      loadAccountSnapshot(background);
+      readContext(background);
       if (force === true) {
         try {
           const receipt = await api("/api/refresh", { ack: "1" });
@@ -493,6 +506,7 @@
       }
     }
     async function readStatistics(generation, selectedRange, sync) {
+      const before = dependencies.quotaRemovalRevision();
       const data = await api("/api/overview", {scope: "statistics", range: selectedRange, sync,
         compare: qs("#period-comparison")?.open ? "1" : undefined}, profileController.signal);
       if (!pageCurrent() || generation !== overviewGeneration || selectedRange !== getRange()) return;
@@ -502,29 +516,36 @@
       shownSync = data.sync;
       renderSyncStatus(data.sync, {overviewSnapshot: true});
       qs("#overview-load-error")?.remove();
-      loadQuota(data, generation);
+      loadQuota(data, generation, before);
       return data;
     }
-    async function loadQuota(statistics, generation) {
+    async function loadQuota(statistics, generation, before) {
+      if (!pageCurrent() || generation !== overviewGeneration) return;
+      // Starting a statistics poll does not replace the displayed snapshot.
+      // Keep a pending quota tied to its own source, read and local removals.
       const ticket = ++quotaGeneration;
-      const current = () => pageCurrent() && generation === overviewGeneration && ticket === quotaGeneration;
       const identity = source(statistics.sync);
+      const current = () => pageCurrent() && ticket === quotaGeneration && identity === source(shownSync);
       const section = qs('#quota-snapshot');
       const retain = identity && shownQuota === identity;
       if (section) section.hidden = !retain;
-      if (!retain) note('#overview-quota-status', '正在读取配额…');
+      if (identity !== quotaStatusSource) {
+        quotaStatusSource = identity;
+        note('#overview-quota-status', retain ? '' : '正在读取配额…');
+      }
       try {
         // A rolling upgrade can still return the legacy combined response.
         let data = statistics;
-        if (!data.rate_limits) {
+        const revision = dependencies.quotaRemovalRevision();
+        if (!data.rate_limits || revision !== before) {
           if (!identity) throw new Error("统计来源未确认");
-          if (quotaRequest?.identity !== identity) {
+          if (quotaRequest?.identity !== identity || quotaRequest.revision !== revision) {
             const request = api("/api/overview", {scope: "quota", sync: "0"}, profileController.signal)
               .finally(() => { if (quotaRequest?.request === request) quotaRequest = null; });
-            quotaRequest = {identity, request};
+            quotaRequest = {identity, revision, request};
           }
           data = await quotaRequest.request;
-          if (!current()) return;
+          if (!current() || revision !== dependencies.quotaRemovalRevision()) return;
           if (source(data.sync) !== identity || !data.rate_limits) {
             throw new Error('配额与统计快照未对齐');
           }
