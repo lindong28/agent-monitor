@@ -347,6 +347,11 @@
     return { showAgent, showMachine, label, columnCount: label ? 5 : 4 };
   }
 
+  // Grok also records a parent for ordinary forks. The count alone cannot identify subagents.
+  function childSessionLabel(agent) {
+    return agent === "grok" ? "子会话" : "子代理";
+  }
+
   function renderSessions() {
     const tbody = qs("#sessions-body");
     const matched = filteredSessions();
@@ -398,7 +403,7 @@
       ].filter(Boolean);
       tr.innerHTML = `
         ${source.label ? `<td data-label="${source.label}">${sourceValues.join("<br>")}</td>` : ""}
-        <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(title)}</a>${row.title && !projectInFilter ? `<small>${escapeHtml(project)}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个子代理</small>` : ""}${`<small>${escapeHtml(sessionAccountLabel(row))}</small>`}${row.usage_available === false ? "<small>当前范围未提供用量</small>" : ""}</td>
+        <td class="project-cell"><a class="session-title" href="/sessions?${escapeHtml(detailParams.toString())}" title="${escapeHtml(row.title || row.project)}">${escapeHtml(title)}</a>${row.title && !projectInFilter ? `<small>${escapeHtml(project)}</small>` : ""}${row.subagent_count ? `<small>含 ${integer(row.subagent_count)} 个${childSessionLabel(row.agent_id)}</small>` : ""}${`<small>${escapeHtml(sessionAccountLabel(row))}</small>`}${row.usage_available === false ? "<small>当前范围未提供用量</small>" : ""}</td>
         <td data-label="${row.usage_available === false ? "创建时间" : "最近用量"}" class="nowrap"${showTimeOnly && row.ended_at ? ` title="${escapeHtml(formatDate(row.ended_at))}"` : ""}>${row.usage_available === false ? "创建：" : ""}${row.ended_at ? escapeHtml(showTimeOnly ? timeOfDay(row.ended_at) : formatDate(row.ended_at)) : "时间未知"}</td>
         <td data-label="记录费用" class="numeric">${sessionEntryCost(row.cost_usd)}${row.unpriced_records && row.cost_usd != null ? '<br><small>部分未计价</small>' : ""}</td>
         <td data-label="token" class="numeric">${row.tokens == null ? "未知" : integer(row.tokens)}</td>
@@ -665,7 +670,7 @@
         ${unknown ? field("未计价记录", integer(unknown)) : ""}
         ${meta.relationship_status && meta.relationship_status !== "linked" ? field("关联信息", ({missing_parent: "父会话未采集，当前记录独立显示", conflict: "父关系冲突，当前记录独立显示", cycle: "父关系循环，当前记录独立显示"}[meta.relationship_status] || "未取得完整父关系，当前记录独立显示")) : ""}
       </dl><p class="scope-note"><strong>模型与计价：</strong>Codex 模型是请求或配置值，实际路由模型未知；估值使用计算时价格，非历史账单。未知费用不归零。</p></details>
-      ${(meta.executions || []).length > 1 || meta.subagent_count ? `<details class="panel session-executions" ${readingState.executions ? "open" : ""}><summary>主会话与子代理用量</summary><p class="scope-note">仅合计当前范围内的匹配记录。</p><div class="table-wrap"><table><thead><tr><th>执行会话</th><th>费用</th><th>Token</th></tr></thead><tbody>${(meta.executions || []).map(e => `<tr><td>${escapeHtml(e.is_main ? "主会话" : e.title || "子代理")}<details data-execution-key="${escapeHtml(JSON.stringify([e.agent_id, e.session_id]))}" ${executionIds.has(JSON.stringify([e.agent_id, e.session_id])) ? "open" : ""}><summary>执行标识</summary><code>${escapeHtml(e.session_id)}</code>${e.parent_session_id ? `<p>父 ID：<code>${escapeHtml(e.parent_session_id)}</code></p>` : ""}</details></td><td>${sessionEntryCost(e.cost_usd)}${e.unpriced_records && e.cost_usd != null ? "（部分未计价）" : ""}</td><td>${integer(e.tokens)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
+      ${(meta.executions || []).length > 1 || meta.subagent_count ? `<details class="panel session-executions" ${readingState.executions ? "open" : ""}><summary>主会话与${childSessionLabel(meta.agent_id)}用量</summary><p class="scope-note">仅合计当前范围内的匹配记录。</p><div class="table-wrap"><table><thead><tr><th>执行会话</th><th>费用</th><th>Token</th></tr></thead><tbody>${(meta.executions || []).map(e => `<tr><td>${escapeHtml(e.is_main ? "主会话" : e.title || childSessionLabel(meta.agent_id))}<details data-execution-key="${escapeHtml(JSON.stringify([e.agent_id, e.session_id]))}" ${executionIds.has(JSON.stringify([e.agent_id, e.session_id])) ? "open" : ""}><summary>执行标识</summary><code>${escapeHtml(e.session_id)}</code>${e.parent_session_id ? `<p>父 ID：<code>${escapeHtml(e.parent_session_id)}</code></p>` : ""}</details></td><td>${sessionEntryCost(e.cost_usd)}${e.unpriced_records && e.cost_usd != null ? "（部分未计价）" : ""}</td><td>${integer(e.tokens)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
       <details class="panel" id="usage-section" ${readingState.usage ? "open" : ""}><summary id="usage-heading">用量记录 · ${integer(entries.length)} 条</summary><div class="panel-head"><span id="usage-count" class="status-line"></span></div>
       <div class="controls"><div class="field"><label for="usage-model">模型</label><select id="usage-model"><option value="">全部模型</option>${models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("")}</select></div><button id="usage-clear" type="button">清除筛选</button></div>
       <div class="table-wrap"><table><thead><tr><th>记录时间</th><th>模型</th><th class="numeric">输入</th><th class="numeric">输出</th><th class="numeric">缓存读取 / 写入</th><th class="numeric">成本</th><th>详情</th></tr></thead><tbody id="usage-body"></tbody></table></div>

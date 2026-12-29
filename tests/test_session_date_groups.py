@@ -92,6 +92,25 @@ nodes['#sort'].value = 'time'; state.rows = rows;
 agent.value = state.filters.agent = 'codex'; machine.value = state.filters.machine = 'fixture';
 ui.renderSessions();
 assert.equal(heads()[0].children[0].colSpan, 4);
+
+// A Grok fork and a Codex subagent share the same parent/child grouping.
+nodes['#sort'].value = 'tokens';
+for (const id of ['session-project','session-account','session-times','usage-model','usage-count',
+                  'usage-clear','usage-status','usage-body','usage-prev','usage-next']) nodes['#'+id]=node();
+for (const [provider, label] of [['grok','子会话'], ['codex','子代理'], ['kimi','子代理']]) {
+  state.filters.agent = agent.value = provider;
+  const root = {...rows[0], agent_id: provider, subagent_count: 1};
+  state.rows = [root];
+  ui.renderSessions();
+  assert(identityCell(0).includes('含 1 个'+label), provider+' session list');
+  const child = {...root, session_id: 'fork', parent_session_id: root.session_id};
+  const content = node();
+  ui.renderSessionDetail([{...child, timestamp: child.ended_at, input_tokens: 10}], content,
+    undefined, {...root, executions: [{...root, is_main: true}, child]});
+  assert(content.innerHTML.includes('<summary>主会话与'+label+'用量</summary>'), provider+' session detail');
+  assert(content.innerHTML.includes('<td>'+label+'<details'), provider+' untitled child');
+  assert(content.innerHTML.includes('父 ID：<code>'+root.session_id+'</code>'));
+}
 '''
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)

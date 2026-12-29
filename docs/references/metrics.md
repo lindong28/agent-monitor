@@ -24,7 +24,7 @@ For nominal pricing, [pricing_fetcher.py](../../agent_monitor/accounting/pricing
 
 | Source | Count once | Retain as unknown or incomplete |
 | --- | --- | --- |
-| Grok | Read per-model values in `usage.json` for each original turn. Remove cached reads and writes from inclusive input before adding them as separate buckets. Use valid recorded USD ticks. Resolve inherited turns through explicit fork boundaries in the session summaries. | A missing ancestor or fork boundary cannot establish a second charge. A missing or invalid price does not erase measured tokens. |
+| Grok | Read per-model values in `usage.json` for each original turn. Remove cached reads and writes from inclusive input before adding them as separate buckets. Use valid recorded USD ticks. Resolve inherited turns through explicit fork boundaries in the session summaries. A child can be an ordinary fork. Open the parent session and expand **主会话与子会话用量** to see each session’s contribution to the total. | A missing ancestor or fork boundary cannot establish a second charge. A missing or invalid price does not erase measured tokens. |
 | Kimi Code | Count identified `step.end` usage in each agent's `wire.jsonl`. The step identity survives imports. Keep parent and child sessions identifiable. | Ignore the duplicate turn summary. A summary alone cannot establish unique steps. Keep reported prompt usage with a missing cache breakdown marked incomplete. |
 | Antigravity CLI | Use explicit planner response counters in text transcripts, keyed by conversation, step and time. Keep cache reads separate. Use the conversation summary database for session discovery. | A listing or binary conversation alone supplies no token count. Partial transcripts do not establish complete usage. |
 
