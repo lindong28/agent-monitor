@@ -78,6 +78,11 @@ for line in sys.stdin:
         continue
     with (home / "calls").open("a") as f:
         print(m["method"], file=f)
+    switch = home / ("change-on-" + m["method"].replace("/", "-"))
+    if switch.is_file():
+        target, content = json.loads(switch.read_text())
+        Path(target).write_text(content)
+        switch.unlink()
     with (home / "routes").open("a") as f:
         from urllib.parse import urlsplit
         print(urlsplit(os.environ.get("AGENT_MONITOR_PROXY_INTERNAL", "")).username, file=f)
@@ -314,6 +319,158 @@ runpy.run_module(sys.argv[0], run_name="__main__")
 
 
 class RecheckTests(ScheduledReaderFixture):
+    def shared_profile(self, *, link_file=False):
+        folder = self.root / ".local/share/codex-accounts/portable"
+        folder.mkdir(parents=True)
+        home = folder / "codex"
+        if link_file:
+            home.mkdir()
+            (home / "auth.json").symlink_to(self.auth)
+            (home / "response.json").symlink_to(self.response)
+            (home / "calls").symlink_to(self.auth.parent / "calls")
+        else:
+            self.auth.parent.rename(home)
+            self.auth.parent.symlink_to(home, target_is_directory=True)
+        identity = {"account_id": "workspace", "email": "one@example.test", "subject": "fixture"}
+        (folder / "profile.json").write_text(json.dumps({"schema_version": 1, "name": "portable", "identity": identity}))
+        with closing(sqlite3.connect(self.auth.parent / "state_5.sqlite")) as db:
+            db.execute("CREATE TABLE threads(id, rollout_path, creator_account_id, creator_user_id, updated_at INTEGER, model_provider TEXT)")
+        self.successful_response()
+        self.config = self.root / "selected-hub.json"
+        self.fixed_config = hub_config.configuration()
+        self.fixed_config.pop("native_codex_quota_after_use_since", None)
+        self.config.write_text(json.dumps(self.fixed_config))
+        for patch in (mock.patch.object(codex_profiles, "discover", real_discover),
+                      mock.patch.object(hub_config, "CONFIG_PATH", self.config)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        settings = policy.quota_settings.read(self.root)
+        policy.quota_settings.change(dict(revision=settings["revision"], selected=[settings["accounts"][0]["key"]]), self.root)
+        return home
+
+    def standby(self):
+        self.config.write_text(json.dumps(dict(self.fixed_config, native_codex_quota_after_use_since="2020-01-01T00:00:00Z")))
+
+    def test_fixed_profile_and_idle_native_share_one_interval(self):
+        self.check_shared_interval(link_file=False)
+
+    def test_fixed_profile_linking_native_file_shares_one_interval(self):
+        self.check_shared_interval(link_file=True)
+
+    def check_shared_interval(self, *, link_file):
+        from agent_monitor.runtime import hub
+        self.shared_profile(link_file=link_file)
+        self.assertTrue(hub.quota_due(root=self.root))
+        self.tick()
+        self.assertEqual(self.count(), 1)
+        hub.mark_quota_collected(root=self.root)
+        self.standby()
+        self.assertFalse(hub.quota_due(root=self.root))
+
+        # The profile becomes due before the next native machine tick.
+        path = self.root / "state/quota_snapshot.json"
+        data = json.loads(path.read_text())
+        row = data["codex"]
+        old = datetime.fromtimestamp(time.time() - 660, timezone.utc).isoformat()
+        for item in [row, *row["managed_accounts"]]:
+            item["refresh_attempted_at"] = old
+        path.write_text(json.dumps(data))
+        self.assertFalse(hub.native_quota_due(root=self.root))
+        self.assertTrue(hub.quota_due(root=self.root))
+        result = self.tick()
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(result["quota_update"]["update_reason"], "native_idle")
+        selected = result["managed_accounts"][0]
+        self.assertGreater(selected["refresh_attempted_at"], old)
+        self.assertEqual(selected["query_state"], "succeeded")
+        self.assertFalse(hub.quota_due(root=self.root))
+
+        # The independently due native clock must not replay the same login.
+        self.config.write_text(json.dumps(self.fixed_config))
+        hub.mark_quota_collected(root=self.root, now=time.time() - 601)
+        self.assertTrue(hub.quota_due(root=self.root))
+        self.tick()
+        self.assertEqual(self.count(), 2)
+
+    def test_fixed_profile_with_empty_history_still_queries(self):
+        self.shared_profile()
+        self.standby()
+        self.assertEqual(self.tick()["managed_accounts"][0]["query_state"], "succeeded")
+        self.assertEqual(self.count(), 1)
+
+    def test_fixed_profile_unchecked_during_preparation(self):
+        self.check_profile_switch("prepare")
+
+    def test_fixed_profile_unchecked_before_dispatch(self):
+        self.check_profile_switch("initialize")
+
+    def test_fixed_profile_unchecked_after_dispatch(self):
+        self.check_profile_switch("account/rateLimits/read")
+
+    def test_unchecked_profile_does_not_replace_native_schedule(self):
+        self.shared_profile()
+        current = policy.quota_settings.read(self.root)
+        policy.quota_settings.change(dict(revision=current["revision"], selected=[]), self.root)
+        self.standby()
+        self.tick()
+        self.assertEqual(self.batch.environment.call_count, 0)
+        self.config.write_text(json.dumps(self.fixed_config))
+        self.assertEqual(self.tick()["query_state"], "succeeded")
+        self.assertEqual(self.count(), 1)
+
+    def test_disabled_shared_login_has_no_attempt(self):
+        from agent_monitor.accounts.codex_accounts import Manager
+        self.shared_profile()
+        manager = Manager(self.root / "state/codex-accounts")
+        self.addCleanup(manager.close)
+        record = manager.add(self.account.label, self.account.account_id)
+        manager.set_disabled(record["id"], True, None)
+        row = self.tick()
+        self.assertEqual(self.batch.environment.call_count, 0)
+        for item in [row, *row["managed_accounts"]]:
+            self.assertFalse(item.get("refresh_attempted_at"))
+            self.assertFalse(item["quota_update"]["eligible"])
+
+    def test_fixed_profile_unreadable_selection_before_dispatch(self):
+        home = self.shared_profile()
+        self.standby()
+        target = self.root / "state/quota-settings.json"
+        (home / "change-on-initialize").write_text(json.dumps((str(target), "{")))
+        row = self.tick()["managed_accounts"][0]
+        self.assertEqual(self.count(), 0)
+        self.assertFalse(row.get("refresh_attempted_at"))
+        self.assertFalse(row["quota_update"]["eligible"])
+        self.assertIn("设置", row["refresh_error"])
+
+    def check_profile_switch(self, when):
+        home = self.shared_profile()
+        self.standby()
+        settings = policy.quota_settings.read(self.root)
+        if when == "prepare":
+            prepare = self.batch.environment.side_effect
+            def revoke():
+                self.batch.environment.side_effect = prepare
+                policy.quota_settings.change(dict(revision=settings["revision"], selected=[]), self.root)
+                return prepare()
+            self.batch.environment.side_effect = revoke
+        else:
+            target = self.root / "state/quota-settings.json"
+            changed = dict(json.loads(target.read_text()), selected=[])
+            switch = home / ("change-on-" + when.replace("/", "-"))
+            switch.write_text(json.dumps((str(target), json.dumps(changed))))
+        result = self.tick()["managed_accounts"][0]
+        self.assertFalse(policy.quota_settings.read(self.root)["accounts"][0]["enabled"])
+        self.assertNotIn("pause", self.controls.read("codex"))
+        if when == "account/rateLimits/read":
+            self.assertEqual(self.count(), 1)
+            self.assertEqual(result["query_state"], "succeeded")
+            self.assertTrue(result.get("refresh_attempted_at"))
+        else:
+            self.assertEqual(self.count() if (home / "calls").exists() else 0, 0)
+            self.assertFalse(result.get("refresh_attempted_at"))
+            self.assertFalse(result["quota_update"]["eligible"])
+            self.assertIn("设置", result["refresh_error"])
+
     def test_changed_attempt_after_readback_blocks_release(self):
         policy.change(self.root, "enable")
         self.check_changed_evidence_after_readback(self.initial(), "attempt")
@@ -1090,6 +1247,81 @@ class TransportRecheckTests(ScheduledReaderFixture):
                 self.assertEqual(result["refresh_attempted_at"], prior)
                 self.assertEqual(result["quota_update"]["update_reason"], "peer_covered")
             self.assert_still_paused(state)
+
+    def test_ordinary_switch_during_preparation(self):
+        self.check_ordinary_schedule("prepare")
+
+    def test_ordinary_switch_in_started_reader(self):
+        self.check_ordinary_schedule("initialize", cached=True)
+
+    def test_ordinary_switch_after_dispatch(self):
+        self.check_ordinary_schedule("account/rateLimits/read")
+
+    def test_ordinary_switch_after_first_transport_failure(self):
+        self.check_ordinary_schedule("account/rateLimits/read", retry=True)
+
+    def check_ordinary_schedule(self, phase, *, cached=False, retry=False):
+        path = self.root / "selected-hub.json"
+        config = hub_config.configuration()
+        config.pop("native_codex_quota_after_use_since", None)
+        path.write_text(json.dumps(config))
+        config["native_codex_quota_after_use_since"] = "2020-01-01T00:00:00Z"
+        with closing(sqlite3.connect(self.auth.parent / "state_5.sqlite")) as db:
+            db.execute("CREATE TABLE threads(id, rollout_path, creator_account_id, creator_user_id, updated_at INTEGER, model_provider TEXT)")
+        if retry:
+            client = json.loads(self.client.read_text())
+            client["initialize"]["userAgent"] = "agent_monitor/0.167.0 (fixture)"
+            self.client.write_text(json.dumps(client))
+            policy.change_transport(self.root, "enable")
+        else:
+            self.successful_response()
+        calls = self.auth.parent / "calls"
+        with mock.patch.object(hub_config, "CONFIG_PATH", path):
+            previous = self.tick() if cached else {}
+            if cached:
+                self.assertEqual(self.count(), 1)
+                (self.auth.parent / "calls").write_text("")
+            if phase == "prepare":
+                prepare = self.batch.environment.side_effect
+                def change():
+                    self.batch.environment.side_effect = prepare
+                    path.write_text(json.dumps(config))
+                    return prepare()
+                self.batch.environment.side_effect = change
+            else:
+                switch = self.auth.parent / ("change-on-" + phase.replace("/", "-"))
+                switch.write_text(json.dumps((str(path), json.dumps(config))))
+            result = self.tick()
+            self.assertEqual(hub_config.configuration(), config)
+            current = self.controls.read("codex")
+            if retry:
+                self.assertEqual(self.count(), 1)
+                self.assertEqual(result["query_state"], "paused")
+                self.assertTrue(result.get("refresh_attempted_at"))
+                failure = current["pause"]["failure"]
+                self.assertTrue(failure["official_quota_transport"])
+                self.assertIn("设置", failure["quota_retry_blocked"])
+                return
+            self.assertNotIn("pause", current)
+            if phase == "account/rateLimits/read":
+                self.assertEqual(self.count(), 1)
+                self.assertEqual(result["query_state"], "succeeded")
+                self.assertTrue(result["refresh_attempted_at"])
+                self.assertEqual(result["five_hour_pct"], 17)
+                return
+            self.assertEqual(calls.exists(), phase != "prepare")
+            self.assertEqual(self.count() if calls.exists() else 0, 0)
+            self.assertEqual(result.get("refresh_attempted_at"), previous.get("refresh_attempted_at"))
+            self.assertEqual(result["updated_at"], previous.get("updated_at", ""))
+            self.assertIn("设置", result["refresh_error"])
+            self.assertFalse(result["quota_update"]["eligible"])
+            self.batch.environment.reset_mock()
+            self.assertEqual(self.tick()["quota_update"]["update_reason"], "native_idle")
+            self.batch.environment.assert_not_called()
+            config.pop("native_codex_quota_after_use_since")
+            path.write_text(json.dumps(config))
+            self.assertEqual(self.tick()["query_state"], "succeeded")
+            self.assertEqual(self.count(), 1)
 
     def test_schedule_changes_before_claim(self):
         self.check_schedule_change("prepare", peer=True)

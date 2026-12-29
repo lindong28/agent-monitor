@@ -79,6 +79,30 @@ class RecheckSuperseded(LocalUnavailable):
     """A later decision removed the need or authority before dispatch."""
 
 
+class ScheduleChanged(LocalUnavailable):
+    """The scheduled query was superseded before its first account request."""
+
+
+def check_query_schedule(schedule):
+    if schedule:
+        from agent_monitor.quota import quota_unavailable
+        reason = quota_unavailable.schedule_block(schedule)
+        if reason:
+            raise ScheduleChanged(reason)
+
+
+@contextmanager
+def _query_selection(schedule):
+    """Serialize the final selection check and RPC write with Web edits."""
+    if not schedule or "fixed_key" not in schedule:
+        yield
+        return
+    import fcntl
+    with (Path(schedule["root"]) / "state/quota-settings.lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+        yield
+
+
 class ObservedHold(RefreshError):
     """This collection performed no query because it observed a shared hold."""
 
@@ -133,7 +157,7 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
                      post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
-                     check_native=None, recheck_current=None):
+                     check_native=None, recheck_current=None, query_schedule=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -151,6 +175,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         reason = account_holds.blocked(root / "state", account.account_id, account.label, auth_path=auth_path,
             probe_pause_id=probe_pause_id if pause_scope == "account" else None)
         if reason:
+            if query_schedule:
+                raise ScheduleChanged(reason)
             raise LocalUnavailable(reason)
     try:
         options = {} if probe_pause_id is None else {"probe_pause_id": probe_pause_id}
@@ -181,7 +207,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     # The provider lock now pins the pause. Keep the same grant
                     # and enrollment locks used at dispatch through the claim.
                     claim.enter_context(quota_unavailable.dispatch(root, account, auth_path, temporary_503))
-                    quota_unavailable.check_native_schedule(temporary_503)
+                    if temporary_503["native"]:
+                        check_query_schedule(temporary_503)
 
                 options["before_probe"] = check_event
             elif provider == "codex" and automatic_batch and not probe_pause_id:
@@ -265,10 +292,14 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             reason = account_holds.blocked(root / "state", account.account_id, account.label, auth_path=auth_path,
                 probe_pause_id=probe_pause_id if pause_scope == "account" else None)
             if reason:
+                if query_schedule:
+                    raise ScheduleChanged(reason)
                 raise LocalUnavailable(reason)
         reader_stage = "initial_check"
+        check_query_schedule(query_schedule)
         env = automatic_batch.environment() if automatic_batch else network_policy.child_environment(os.environ)
         reader_stage = "preparation"
+        check_query_schedule(query_schedule)
         if scheduled_file:
             from agent_monitor.quota import codex_quota, quota_settings
             if quota_settings.renewal_authorized(root, account_profile, account, auth_path, activity_records=scheduled_records):
@@ -320,6 +351,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         # enforces admission for each connection once the process starts.
         if ordinary:
             automatic_batch.check()
+        check_query_schedule(query_schedule)
         # Bridge events use UTC timestamps with millisecond precision.
         started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         child = subprocess.Popen(
@@ -334,6 +366,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
         try:
             # The lease remains held through the bounded child's cleanup.
             target = dataclasses.asdict(account)
+            if query_schedule:
+                target["query_schedule"] = query_schedule
             if scheduled_file:
                 target["scheduled_source_digest"] = source_at_start
                 if auto_renewal:
@@ -422,7 +456,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                         raise automatic_egress.Skipped("route_changed", targets, guard_reason=rejection,
                                                        category=status.get("network_change"))
                 bridge_explainable = _bridge_explainable_failure(detail) and not detail.get("authentication_recovery")
-                kind = (NotSignedIn if payload.get("signed_out") is True else
+                kind = (ScheduleChanged if query_schedule and payload.get("schedule_changed") is True else
+                        NotSignedIn if payload.get("signed_out") is True else
                         LocalUnavailable if payload.get("local_unavailable") is True else RefreshError)
                 raise kind(payload.get("error") or "配额读取失败，请核对后解除本地暂停。",
                            failure=detail)
@@ -943,6 +978,7 @@ def _codex(account, *, recovery=None, on_windows=None):
     original_digest = codex_quota.credential_digest(auth_path)
     auto = account.get("automatic_renewal")
     replacement = account.get("replacement")
+    query_schedule = account.get("query_schedule")
     initial_source = account.get("scheduled_source_digest")
     original_file = _file_digest(auth_path) if auto else None
     env = {key: value for key, value in env.items()
@@ -970,6 +1006,7 @@ def _codex(account, *, recovery=None, on_windows=None):
         if account.get("renew_auth"):
             if account.get("managed_auth"):
                 arguments += ["-c", 'forced_login_method="chatgpt"']
+        check_query_schedule(query_schedule)
         process = subprocess.Popen(arguments,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, env=env)
@@ -1106,7 +1143,8 @@ def _codex(account, *, recovery=None, on_windows=None):
                                                     auth_path, context):
                         if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
                             raise LocalUnavailable("原配额凭据已变化，未发出复查请求。")
-                        quota_unavailable.check_native_schedule(context)
+                        if context["native"]:
+                            check_query_schedule(context)
                         send({"id": sequence, "method": method, "params": params})
                 elif replacement:
                     from agent_monitor.quota import quota_settings
@@ -1127,7 +1165,18 @@ def _codex(account, *, recovery=None, on_windows=None):
                         replacement["rpc_started"] = True
                         send({"id": sequence, "method": method, "params": params})
                 else:
-                    with admission or nullcontext():
+                    with admission or nullcontext(), _query_selection(query_schedule):
+                        if query_schedule:
+                            try:
+                                check_query_schedule(query_schedule)
+                            except ScheduleChanged as exc:
+                                if sequence == 2:
+                                    raise
+                                # A previous request really ran. Keep its failure,
+                                # attempt and any spent retry or renewal budget.
+                                if method == "account/read":
+                                    recovery["outcome"] = "not_attempted"
+                                raise codex_quota.ReadingError(str(exc), "invalid_result", "admission") from None
                         send({"id": sequence, "method": method, "params": params})
                 try:
                     return receive(sequence, method)
@@ -1145,6 +1194,9 @@ def _codex(account, *, recovery=None, on_windows=None):
                     raise
             try:
                 retry = {"original_digest": original_digest, "deadline": deadline, "client_info": client_info}
+                if query_schedule:
+                    from agent_monitor.quota import quota_unavailable
+                    retry["check_context"] = lambda: quota_unavailable.schedule_block(query_schedule)
                 options = ({"renew_auth": True, "recovery": recovery} if account.get("renew_auth") else
                            {"retry": retry} if not account.get("recovery_probe") else {})
                 if initial_source:
@@ -1250,6 +1302,7 @@ if __name__ == "__main__":
         print(json.dumps({"replacement_rpc_started": (target.get("replacement") or {}).get("rpc_started", False),
                           "error": str(exc), "signed_out": isinstance(exc, NotSignedIn),
                           "local_unavailable": isinstance(exc, LocalUnavailable),
+                          "schedule_changed": isinstance(exc, ScheduleChanged),
                           "quota_transport_failure": getattr(exc, "quota_transport_failure", False),
                           "transport_credential_sha256": getattr(exc, "transport_credential_sha256", None),
                           "transport_client_version": getattr(exc, "transport_client_version", None),

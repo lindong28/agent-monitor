@@ -287,6 +287,29 @@ def selected(profile, root=None):
                for row in read(root)['accounts'])
 
 
+def fixed_query_selected(schedule):
+    """Check a fixed selection and its login without rebuilding every profile's usage."""
+    from agent_monitor import hub_config
+    from parsers import codex_profiles
+
+    root = Path(schedule["root"])
+    key = schedule["fixed_key"]
+    selected = _load(root)["selected"]
+    if selected is None:
+        if not hub_config.configuration(schedule["hub_config_path"]).get("managed_quota_auto_refresh"):
+            return False
+    elif key not in selected:
+        return False
+    for profile in codex_profiles.discover():
+        entry = profile.account
+        if entry and _digest([entry["name"], entry["account_id"], entry["email"]]) == key:
+            disabled, error = disabled_status(root)
+            return (not error and (entry["account_id"], entry["email"].casefold()) not in disabled
+                    and schedule["location"] is not None
+                    and _renewal_key(key, profile.home / "auth.json") == schedule["location"])
+    return False
+
+
 def dispatch_selected(profile, records, root=None, *, allow_used=True):
     """Settings can change while a prior account query is still running."""
     from parsers import codex_activity

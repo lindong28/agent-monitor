@@ -64,7 +64,11 @@ class CollectorTests(unittest.TestCase):
         patch(codex_profiles, "session_links", return_value=SimpleNamespace(errors=[], accepts_cached_quota=lambda _: True))
         patch(claude_status, "load_rate_limits", return_value=None)
         patch(codex, "load_rate_limits", return_value=None)
-        patch(hub_config, "configuration", side_effect=lambda: {"quota_interval_seconds": self.interval})
+        def configuration(path=None):
+            if path is not None:
+                self.assertEqual(Path(path), hub_config.CONFIG_PATH.absolute())
+            return {"quota_interval_seconds": self.interval}
+        patch(hub_config, "configuration", side_effect=configuration)
         patch(quota_settings, "read", return_value=self.settings)
         patch(quota_settings, "renewal_authorized", return_value=False)
         patch(quota_settings, "native_renewal_source", return_value=None)

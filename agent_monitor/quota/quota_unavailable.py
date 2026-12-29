@@ -272,16 +272,25 @@ def recent_success(state, account):
             == quota_refresh.account_fingerprint("codex", account))
 
 
-def check_native_schedule(context):
-    """Only a pending request depends on the mode that selected this cycle."""
-    if not context["native"]:
-        return
+def native_schedule(since):
+    # Reader subprocesses must use the same selected override as the collector.
+    return {"hub_config_path": str(hub_config.CONFIG_PATH.absolute()),
+            "native_since": quota_applicability.timestamp(since)}
+
+
+def schedule_block(schedule):
+    """A changed selection affects only requests that have not been sent."""
     try:
-        config = hub_config.configuration(context["hub_config_path"])
-    except (OSError, ValueError) as exc:
-        raise quota_refresh.LocalUnavailable("无法核实本机自动查询设置，本轮没有发出复查请求。") from exc
-    if quota_applicability.timestamp(config.get("native_codex_quota_after_use_since")) != context["native_since"]:
-        raise quota_refresh.LocalUnavailable("本机自动查询设置已变化，等待下一轮按新设置判断。")
+        if "fixed_key" in schedule:
+            if quota_settings.fixed_query_selected(schedule):
+                return None
+            return "固定查询设置已变化，等待下一轮按新设置判断。"
+        config = hub_config.configuration(schedule["hub_config_path"])
+    except (OSError, ValueError):
+        return "无法核实本机自动查询设置，已停止后续请求。"
+    if quota_applicability.timestamp(config.get("native_codex_quota_after_use_since")) != schedule["native_since"]:
+        return "本机自动查询设置已变化，等待下一轮按新设置判断。"
+    return None
 
 
 def scheduled(root, account, profile, auth, records, batch, *, native=False, native_since=None,
@@ -329,16 +338,14 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, nat
     context = {"root": str(root.absolute()), "profile": profile, "native": native, "records": records,
                "source_digest": failure["source_digest"], "installation": failure["quota_installation_sha256"]}
     if native:
-        # The reader is a subprocess. Use the same selected override as the
-        # collector even if an operator adds another file during this cycle.
-        context.update(hub_config_path=str(hub_config.CONFIG_PATH.absolute()),
-                       native_since=quota_applicability.timestamp(native_since))
+        context.update(native_schedule(native_since))
     if transport_failure(failure):
         context.update(policy="transport", transport_credential_sha256=failure["transport_credential_sha256"],
                        transport_client_version=failure["transport_client_version"])
     try:
         with dispatch(root, account, auth, context):
-            check_native_schedule(context)
+            if native:
+                quota_refresh.check_query_schedule(context)
     except codex_quota.ReadingError as exc:
         raise quota_refresh.LocalUnavailable("配额复查无法核实原账号或凭据来源，保留暂停。",
                                             failure=exc.failure) from None

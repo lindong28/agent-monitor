@@ -116,6 +116,12 @@ for line in sys.stdin:
         path = home / "auth.json"
         auth = json.loads(path.read_text())
         mode = (home / "mode").read_text()
+        if ((mode == "switch_after_quota" and method == "account/rateLimits/read") or
+                (mode == "switch_after_renew" and method == "account/read")):
+            settings = Path((home / "fixture_root").read_text()) / "hub.json"
+            config = json.loads(settings.read_text())
+            config["native_codex_quota_after_use_since"] = "2020-01-01T00:00:00Z"
+            settings.write_text(json.dumps(config))
         if method == "account/read":
             assert m["params"] == {"refreshToken": True}
             if mode != "no_change":
@@ -421,6 +427,7 @@ import runpy;""")
                     self.assertEqual(saved[0]["quota_observation"]["authentication_recovery"]["outcome"], "quota_confirmed")
 
     def test_independent_native_grant_and_scheduled_refusal(self):
+        from agent_monitor import hub_config
         from agent_monitor.accounts import account_holds
         from agent_monitor.accounts.upstream_controls import Controls
         from agent_monitor.network import network_policy
@@ -440,6 +447,7 @@ import runpy;""")
         calls = self.default / "calls"
         for mode, expected, scope in [
                 ("healthy", [read], None), ("expired", [read, renew, read], None),
+                ("switch_after_quota", [read], "account"), ("switch_after_renew", [read, renew], "machine"),
                 ("no_consent", [read], "account"), ("revoked", [read], "account"),
                 ("changed_route", [read], "account"), ("revoke", [read], "account"),
                 ("revoke_during_check", [read], "account"), ("no_change", [read, renew], "account"),
@@ -458,6 +466,11 @@ import runpy;""")
                 row = current["native_renewal"]
                 self.assertFalse(row["renewal_enabled"])
                 self.assertNotEqual(row["renewal_key"], current["accounts"][0]["renewal_key"])
+                if mode.startswith("switch_after_"):
+                    settings = root / "hub.json"
+                    settings.parent.mkdir(parents=True, exist_ok=True)
+                    settings.write_text(json.dumps(hub_config.configuration()))
+                    stack.enter_context(mock.patch.object(hub_config, "CONFIG_PATH", settings))
                 if mode != "no_consent":
                     grant = quota_settings.change(dict(revision=current["revision"], selected=[],
                         renewals=[row["renewal_key"]]), root)
@@ -475,6 +488,11 @@ import runpy;""")
                 snapshot = quota_service.rate_limits(root=root, refresh=True, scheduled=True, automatic=True)["codex"]
                 self.assertEqual(calls.read_text().splitlines(), expected)
                 self.assertFalse((alias / "calls").exists())
+                if mode.startswith("switch_after_"):
+                    self.assertTrue(hub_config.configuration()["native_codex_quota_after_use_since"])
+                    self.assertTrue(snapshot["refresh_attempted_at"])
+                    self.assertEqual(json.loads(auth.read_text())["tokens"]["access_token"].endswith("-new"),
+                                     mode == "switch_after_renew")
                 shared = Controls(root / "state/upstream_controls").read("codex").get("pause")
                 self.assertEqual(bool(shared), scope == "machine")
                 account = accounts.codex_account()

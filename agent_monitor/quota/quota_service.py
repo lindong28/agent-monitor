@@ -114,6 +114,26 @@ def _recheck_current(schedule, root, provider, account, selection, profile=None)
     return schedule.matches(provider, account, previous, [cache, *rows], profile=name, home=profile.home if profile else None)
 
 
+def _shares_native_login(profile):
+    return (profile.home / "auth.json").resolve() == accounts.CODEX_AUTH.resolve()
+
+
+def _fixed_profile_checked_native(account, rows):
+    """A fixed alias can become due before the native machine tick."""
+    from agent_monitor import hub_config
+    from parsers import codex_profiles
+
+    now = time.time()
+    names = {row.get("account_profile") for row in rows
+             if (row.get("account_id"), row.get("account_label")) == (account.account_id, account.label)
+             and (row.get("quota_update") or {}).get("fixed")
+             and (at := quota_applicability.timestamp(row.get("refresh_attempted_at")))
+             and 0 <= now - at < hub_config.quota_interval()}
+    return bool(names) and any(p.account and p.account["name"] in names
+        and (p.account["account_id"], p.account["email"]) == (account.account_id, account.label)
+        and _shares_native_login(p) for p in codex_profiles.discover())
+
+
 def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=None,
                 managed_refresh=False, scheduled=False, automatic=False):
     root = Path(root) if root is not None else ROOT
@@ -227,6 +247,9 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     due = False
             managed = previous.get("managed_accounts")
             local_readings = [previous, *(managed if isinstance(managed, list) else [])]
+            if (due and scheduled and automatic_batch and not early
+                    and _fixed_profile_checked_native(account, local_readings[1:]) and not _discovered_pause(root, account)[0]):
+                due = False
             if not due and not since:
                 native_policy.update(_passive_native_policy(account, local_codex_history, local_readings, links))
             if due and scheduled and automatic_batch and not native_policy.get("usage_error"):
@@ -303,6 +326,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         state = "succeeded"
         skipped = None
         recovery_attempt = None
+        schedule_cancelled = False
         try:
             exclusions = (blocked_accounts or {}).get(provider, [])
             if "*" in exclusions or quota_refresh.account_fingerprint(provider, account) in exclusions:
@@ -327,6 +351,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                                        scheduled_records=codex_activity.observe(profile)["_records"])
                         break
                 from agent_monitor.quota import quota_unavailable
+                options["query_schedule"] = quota_unavailable.native_schedule(since)
                 if not early:
                     recovery_attempt = {}
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
@@ -382,6 +407,9 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
             signed_out = True
             value = passive() or RateLimits(None, None, None, None)
         except (quota_refresh.RefreshError, OSError) as exc:
+            if isinstance(exc, quota_refresh.ScheduleChanged) and recovery_attempt is None:
+                schedule_cancelled = True
+                native_policy.update(eligible=False)
             state = "local_unavailable" if isinstance(exc, quota_refresh.LocalUnavailable) else "failed"
             failure = getattr(exc, "failure", None)
             if isinstance(exc, quota_refresh.RefreshError):
@@ -402,14 +430,14 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         # A failed prerequisite can explain a pause without being a new
         # query. Use the actual claim even for errors during preparation.
         unclaimed = recovery_attempt is not None and not recovery_attempt.get("id")
-        if skipped or unclaimed:
+        if skipped or unclaimed or schedule_cancelled:
             if previous and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label):
                 block["refresh_attempted_at"] = previous.get("refresh_attempted_at")
         else:
             block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
         if previous and account and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label) and quota_time(previous, provider) > quota_time(block, provider):
             block = {**previous, **{key: block.get(key) for key in ("refresh_error", "refresh_failure", "signed_out", "query_state", "refresh_attempted_at", "refresh_skip")}}
-        if schedule and (not unclaimed or skipped):
+        if schedule and not schedule_cancelled and (not unclaimed or skipped):
             schedule.record(block, provider, account, automatic_batch, early)
             schedule.native_checked(provider, account, regular_native, block)
         if previous and account and (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label):
@@ -726,13 +754,17 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 local_readings=[*local_readings, block])
             if peer_coverage:
                 do_refresh = False
-        # A configured native home may itself be one of the discovered profiles.
+        # Share a current read, not an old native clock. A fixed profile can
+        # still owe a query when the native login is waiting for new activity.
         same_home = profile.home.resolve() == accounts.CODEX_AUTH.parent.resolve()
+        fixed_alias = bool(scheduled and automatic_batch and enrollment and fixed and same_credential
+                           and _shares_native_login(profile))
         if same_home and refresh_check_time(native) and accounts.quota_identity("codex", native.get("account_id"), native.get("account_label")) == accounts.quota_identity("codex", account.account_id, account.label):
-            block = dict(native)
-            block.pop("managed_accounts", None)
-            block["account_profile"] = profile.account["name"]
-            do_refresh = False
+            shared = dict(native, account_profile=profile.account["name"])
+            shared.pop("managed_accounts", None)
+            block = _merge_managed_accounts([shared], [block])[0]
+            if not fixed_alias or fresh:
+                do_refresh = False
         if (scheduled and fresh) or identity_key in queried:
             shared = dict(latest, account_profile=profile.account['name'])
             shared.pop('managed_accounts', None)
@@ -787,8 +819,15 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         elif do_refresh and (not enrollment or quota_settings.dispatch_selected(profile, selection.get('_records', []), root)):
             attempted = datetime.now(timezone.utc).isoformat()
             skipped = None
+            selection_changed = False
+            # The location key binds just this profile and file. Fixed selection
+            # confers no permission to renew the credential or release a hold.
+            query_schedule = {"root": str(root.absolute()), "fixed_key": selection["key"],
+                              "location": selection["renewal_key"],
+                              "hub_config_path": str(hub_config.CONFIG_PATH.absolute())} if fixed_alias else None
             try:
                 active = quota_refresh.load_rate_limits("codex", account, codex_home=profile.home, root=root, account_profile=profile.account["name"],
+                    **({"query_schedule": query_schedule} if query_schedule else {}),
                     **({"recheck_current": lambda: _recheck_current(schedule, root, "codex", account,
                         selection, profile)} if early else {}),
                     **({"scheduled_records": selection.get("_records", [])} if automatic_batch and scheduled and enrollment else {}),
@@ -801,6 +840,15 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                 block = rate_limit_block(active, account)
                 block.update(account_profile=profile.account["name"], signed_out=False,
                             query_state="succeeded", refresh_error=None, refresh_failure=None)
+            except quota_refresh.ScheduleChanged as exc:
+                selection_changed = True
+                block.update(query_state="local_unavailable", refresh_error=str(exc), refresh_failure=None)
+                try:
+                    current = quota_settings.read(root, activity_records=True)
+                    selection = next((row for row in current["accounts"] if row["key"] == selection["key"]), {})
+                except (OSError, ValueError):
+                    selection = {"disabled": None, "eligibility_error": str(exc)}
+                fixed = selection.get("enabled", False)
             except quota_refresh.RecheckSuperseded:
                 # The selected member has a proven unsent skip. Close its
                 # pending receipt at the end without advancing either clock.
@@ -821,10 +869,11 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                              refresh_error=detail, refresh_failure=getattr(exc, "failure", None), refresh_pause=projection)
                 if projection and projection.get("scope") == "account":
                     block["query_state"] = "paused"
-            block["refresh_skip"] = skipped
-            if not skipped:
+            if not selection_changed:
+                block["refresh_skip"] = skipped
+            if not skipped and not selection_changed:
                 block["refresh_attempted_at"] = attempted
-            if schedule:
+            if schedule and not selection_changed:
                 schedule.record(block, "codex", account, automatic_batch, early,
                                 profile=profile.account["name"], home=profile.home)
             if same_identity:
