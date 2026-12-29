@@ -743,6 +743,17 @@ try {
     await bt('open',url);
     await until('shared hold without a verified schedule',()=>read(`document.querySelector('${hold}')?.checkVisibility()`));
     assert(!await read(`document.querySelector('${hold}').innerText.includes('可等待')`));
+    await configure({paused:true,recovery_state:'after_use'});
+    await bt('open',url);
+    await until('usage-dependent check',()=>read(`document.querySelector('${hold}')?.innerText.includes('缺少对应读数')`));
+    assert.doesNotMatch(await read(`document.querySelector('${hold}').innerText`),/可等待/);
+    const standby = await stats();
+    await click(hold+' a', "document.querySelector('#codex-recovery-history[open]')?.innerText.includes('按使用情况复查')");
+    const guidance = await read("document.querySelector('#codex-recovery-history').innerText");
+    assert.match(guidance,/最早复查时间.*原机有新的使用记录.*缺少对应读数.*过期也不会触发复查.*确认出口后手动检查/s);
+    assert.doesNotMatch(guidance,/等待下一次正常采集周期/);
+    const viewed = await stats();
+    for (const field of ['previews','recoveries','resumes','refreshes','starts']) assert.deepEqual(viewed[field],standby[field],field);
     await configure({paused:true,recovery_state:'scheduled'});
     await bt('open',url+'/?quota_provider=codex&quota_search=fixture&quota_sort=remaining_desc');
     await until('managed quota channel hold',()=>read(`document.querySelector('${hold}')?.innerText.includes('可等待')`));

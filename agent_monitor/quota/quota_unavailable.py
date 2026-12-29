@@ -223,8 +223,11 @@ def transport_status(root, pause, account, profile, auth):
                     state = "follow_running" if selection["follow_running"] else ("used_recovery_not_authorized" if selection.get("follow_used") else "not_selected")
             elif not _native_selected(root, account, auth):
                 state = "conditions_changed"
+            elif hub_config.configuration().get("native_codex_quota_after_use_since"):
+                # This is a condition on the next check, not evidence of pending use.
+                state = "native_after_use"
             result["state"] = state
-            if state in {"awaiting_cycle", "follow_running"}:
+            if state in {"awaiting_cycle", "follow_running", "native_after_use"}:
                 result["due_at"] = pause["at"] + hub_config.quota_interval()
         return result
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

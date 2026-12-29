@@ -1302,6 +1302,26 @@ class TransportRecheckTests(ScheduledReaderFixture):
                     result = policy.transport_status(self.root, pause, self.account, name, self.auth)
                 self.assertEqual(result["state"], expected)
 
+    def test_native_recovery_card_shows_current_usage_condition(self):
+        pause = self.eligible_transport_pause()["pause"]
+        config = self.root / "active.json"
+        settings = hub_config.configuration()
+        settings.pop("native_codex_quota_after_use_since", None)
+        since = datetime.fromtimestamp(time.time() - 300, timezone.utc).isoformat()
+
+        def status():
+            config.write_text(json.dumps(settings))
+            return policy.transport_status(self.root, pause, self.account, None, self.auth)
+
+        with mock.patch.object(hub_config, "CONFIG_PATH", config):
+            fixed = status()
+            self.assertEqual(fixed["state"], "awaiting_cycle")
+            settings["native_codex_quota_after_use_since"] = since
+            self.assertEqual(status(), {**fixed, "state": "native_after_use"})
+            policy.change_transport(self.root, "revoke")
+            self.assertEqual(status(), {"grant": "disabled", "state": "disabled"})
+        self.assertEqual(self.count(), 1)
+
     def test_disable_after_readback_blocks_release(self):
         self.check_resume_after_disable(self.eligible_transport_pause())
 

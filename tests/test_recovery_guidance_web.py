@@ -80,6 +80,7 @@ async function render(changes={}, error=false) {
   }
   for (const [grant,state,status] of [
     ['enabled','awaiting_cycle',/等待.*正常采集周期/],
+    ['enabled','native_after_use',/按使用情况复查/],
     ['disabled','disabled',/未授权定时复查/],
     ['enabled','insufficient_evidence',/原暂停.*证据不足/],
     ['enabled','unsupported_client',/客户端.*未.*核验/],
@@ -102,7 +103,7 @@ async function render(changes={}, error=false) {
     assert.match(panel.textContent,/fixture-host.*agent-monitor quota-transport-policy status/);
     assert.match(panel.textContent,/agent-monitor quota-transport-policy revoke/);
     assert.doesNotMatch(panel.textContent,/private-credential-digest|private-egress-digest/);
-    if (state==='awaiting_cycle') {
+    if (state==='awaiting_cycle' || state==='native_after_use') {
       assert.match(visibleText(panel),/最早/);
       const now = Date.now()/1000, earlier = new Date((now-30)*1000).toISOString();
       const peer = {machine:base.machine, native:true, eligible:false, update_reason:'peer_covered',
@@ -110,7 +111,14 @@ async function render(changes={}, error=false) {
       const member = {...base.account, quota_updates:[peer]};
       const recovery = await render({pause:{...transportPause,at:now-60},...policy(grant,state)});
       recovery.updateCollectionAccounts([member]);
-      assert.match(visibleText(recovery),/出口检查后跳过.*沿用其他机器.*普通查询.*定时复查.*原机器/s);
+      if (state==='native_after_use') {
+        assert.match(visibleText(panel),/原机.*使用.*读数.*确认出口.*手动检查/s);
+        assert.match(visibleText(recovery),/出口检查后跳过.*沿用其他机器/s);
+        assert.match(visibleText(recovery),/过期.*不会.*复查/s);
+        assert.doesNotMatch(visibleText(recovery),/等待下一次正常采集周期/);
+      } else {
+        assert.match(visibleText(recovery),/出口检查后跳过.*沿用其他机器.*普通查询.*定时复查.*原机器/s);
+      }
       for (const other of [{account_label:"other"},{account_id:"other"},
         {quota_updates:[{...peer,machine:"other"}]},{quota_updates:[{...peer,native:false}]},
         {quota_updates:[peer,peer]}, {quota_updates:[{...peer,query_state:"succeeded"}]}]) {
@@ -640,14 +648,17 @@ async function render(changes={}, error=false) {
     assert.equal(saved,1);
     assert.match(visibleText(resumable),/未发出上游请求/);
   }
-  for (const [scenario, pinned] of [['matched',false],['missing',false],['still-paused',false],
-      ['matched',true],['missing',true],['still-paused',true],['replaced',true]]) {
-    let current={...base}, posts=0, continued=0;
+  for (const [scenario, pinned, recheck] of [['matched',false],['missing',false],['still-paused',false],
+      ['matched',true],['missing',true],['still-paused',true],['replaced',true],
+      ['still-paused',false,policy('disabled','disabled')],
+      ['still-paused',true,policy('enabled','native_after_use')]]) {
+    const original = recheck ? {...base,pause:transportPause,...recheck} : base;
+    let current={...original}, posts=0, continued=0;
     const recovery=require('./web/quota.js')({platform:{document:{createElement:node,dispatchEvent(){}},
       window:{AgentMonitor:{onPageCleanup(){},previewUpstream:async()=>"fixture-confirmation"},confirm:()=>true},fetch:async(url,options)=>{
         if(options?.method==='POST') {
           posts++;
-          current={...base,pause:scenario==='still-paused'?base.pause:scenario==='replaced'?{id:'other-pause'}:null,
+          current={...original,pause:scenario==='still-paused'?original.pause:scenario==='replaced'?{id:'other-pause'}:null,
             active:scenario==='replaced'?{id:'other-active'}:null,
             last_recovery:scenario==='matched'?{ok:true,request:{pause_id:base.pause.id}}:null};
           throw Error('lost response');
@@ -656,10 +667,16 @@ async function render(changes={}, error=false) {
       }},formatDate:String});
     p=recovery.createRecoveryPanel(pinned ? base.machine : 'self', {onContinue:()=>continued++,
       ...(pinned ? {machinePauseId:base.pause.id} : {})}); await settle();
+    if(recheck) {
+      assert(!action(p,'probe').disabled);
+      assert.match(visibleText(p),/确认出口后手动检查/);
+    }
     await action(p,'probe').click();
     await action(p,'read').click();
     if(scenario==='still-paused') {
       assert.match(p.textContent,/本次检查结果尚未确认/);
+      assert.match(visibleText(p),/暂不再次提交/);
+      assert.doesNotMatch(visibleText(p),/确认出口后手动检查/);
       assert(action(p,'continue').hidden); assert(action(p,'probe').disabled);
     } else {
       assert.match(p.textContent, pinned ? (scenario==='replaced' ? /原暂停记录已更新/ : /原暂停已结束/) : /当前没有通道暂停/);

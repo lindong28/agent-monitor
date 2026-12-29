@@ -293,6 +293,12 @@ assert(summary(value).automatic);
 assert(summary(value).next.includes(new Date(policy.due_at*1000).toISOString()));
 const follow = summary({...value,transport_recheck:{...policy,state:"follow_running"}});
 assert(follow.automatic && follow.next.includes("运行"));
+const standby = {...value,transport_recheck:{...policy,state:"native_after_use"}};
+assert.match(summary(standby).next,/原机有新的使用记录且缺少对应读数/);
+assert.match(summary(standby).next,/最早/);
+assert(!summary({...standby,transport_recheck:{...standby.transport_recheck,due_at:null}}).automatic);
+assert.doesNotMatch(summary({...standby,transport_recheck:{...standby.transport_recheck,due_at:1}}).next,/下个采集周期/);
+assert(!summary({...standby,active:{}}).automatic);
 for (const change of [{grant:"disabled"},{grant:"unknown"},{state:"conditions_changed"},{state:"spent"},{due_at:null}]) {
   assert(!summary({...value,transport_recheck:{...policy,...change}}).automatic);
 }

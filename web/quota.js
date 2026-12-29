@@ -941,10 +941,12 @@
             && state.pause.id !== "unreadable" && state.pause.id === codexSharedPause.id);
           const status = matches.length === 1 && !matches[0].active && matches[0].transport_recheck;
           const waiting = status?.grant === "enabled" && status.state === "awaiting_cycle";
+          const afterUse = status?.state === "native_after_use" && quotaRecheckSummary(matches[0]).automatic;
           const machine = matches.length === 1 ? matches[0].machine : "账号管理所在机器";
           channelNotice.querySelector("span").textContent = `${machine} 的 Codex 查询通道已暂停，托管账号暂不能手动刷新。`
             + (isPostSendPause(codexSharedPause) ? "原消息已发送，请从恢复卡补读配额。"
               : waiting ? "可等待原账号在正常采集时复查。"
+              : afterUse ? "原机有新的使用记录且缺少对应读数时，才会按周期复查。"
               : status?.state === "unsupported_client" ? "客户端兼容性未核验，本次不会定时复查。" : "");
         }
       }
@@ -1313,7 +1315,7 @@
     authentication_recovery: "原查询包含认证恢复操作",
   }));
 
-  function transportRecheckCopy(policy, failed, when) {
+  function transportRecheckCopy(policy, failed, when, canProbe = false) {
     const handoff = "请展开“技术详情与复制诊断”，将“复制诊断信息”的内容交给原机器的维护者核对账号、客户端和既定出口。";
     if (policy.state === "spent") return failed
       ? ["本次定时复查未完成", "暂停保留，本次机会已用完。" + handoff]
@@ -1326,10 +1328,15 @@
     if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
     if (policy.state === "not_selected") return ["此账号未参加自动查询", "当前设置会保留暂停。要启用，请在“采集与诊断 → 自动刷新”展开原机器，选择此账号并保存。"];
     const due = Number.isFinite(policy.due_at) ? `最早复查时间为 ${when(policy.due_at * 1000)}。` : "";
+    if (policy.grant === "enabled" && policy.state === "native_after_use") {
+      return ["原生 Codex 按使用情况复查", due + "原机有新的使用记录且缺少对应读数时，才会在采集周期核对复查条件。其他机器已覆盖这次使用时，读数过期也不会触发复查。"
+        + (canProbe ? "要立即检查配额，可在此卡确认出口后手动检查。" : "")];
+    }
     if (policy.state === "used_recovery_not_authorized") return ["新使用的配额查询受暂停保护", "按使用更新配额的设置只允许正常查询。本次暂停需另行处理，请核对原机器、账号和出口，再从恢复卡继续。"];
     if (policy.state === "follow_running") return ["复查随账号的运行状态安排", due + "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
     if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
-    if (policy.grant === "disabled") return ["未授权定时复查", "可由原机器的维护者查看并启用授权，或从此卡确认出口后手动检查配额。"];
+    if (policy.grant === "disabled") return ["未授权定时复查", "可由原机器的维护者查看并启用授权"
+      + (canProbe ? "，或从此卡确认出口后手动检查配额。" : "。")];
     if (policy.grant === "enabled" && policy.state === "awaiting_cycle") {
       return ["定时复查已授权，等待下一次正常采集周期", due + "轮到原账号时，系统会核对原凭据和出口，符合条件才查一次。配额保存后恢复，复查失败则继续暂停。"];
     }
@@ -1338,7 +1345,7 @@
 
   function recheckHistory(value, accounts) {
     const policy = value?.transport_recheck, pause = value?.pause, account = value?.account;
-    if (policy?.grant !== "enabled" || policy.state !== "awaiting_cycle" || value.active
+    if (policy?.grant !== "enabled" || !["awaiting_cycle", "native_after_use"].includes(policy.state) || value.active
         || !Number.isFinite(pause?.at) || account?.source !== "default" || !account.account_id
         || !account.account_label || value.pause_scope === "account") return "";
     const matches = accounts.filter(row => row.account_id === account.account_id && row.account_label === account.account_label)
@@ -1359,7 +1366,8 @@
     if (update.update_reason === "peer_covered" && update.eligible === false && currentPeerCoverage(update)
         && peer.observed_at >= pause.at) {
       facts.push("最近采集沿用其他机器的同账号读数，覆盖至 " + coverageExpiry(update)
-        + "。本轮省去普通查询，定时复查仍需等原机器核对条件。");
+        + (policy.state === "native_after_use" ? "。"
+          : "。本轮省去普通查询，定时复查仍需等原机器核对条件。"));
     }
     return facts.join("");
   }
@@ -1683,8 +1691,11 @@
           + (policy?.grant === "disabled" ? "在已配置的成员机上，可运行 agent-monitor quota-transport-policy enable，允许以后每次符合条件的暂停复查一次。若此机仅导出数据，请交给管理它的 Hub 维护者办理。" : "")
           + "要撤销后续定时复查，运行 agent-monitor quota-transport-policy revoke。";
       }
+      probe.hidden = !["replacement", "paused", "failed", "source-mismatch", "upstream-auth", "read-error"].includes(mode);
+      probe.disabled = busy || probe.hidden;
       if (policy) {
-        const copy = transportRecheckCopy(policy, scheduledResult && last?.ok === false && lastRequest.machine === value.machine && lastRequest.pause_id === pause.id, when);
+        const failed = scheduledResult && last?.ok === false && lastRequest.machine === value.machine && lastRequest.pause_id === pause.id;
+        const copy = transportRecheckCopy(policy, failed, when, !probe.disabled);
         const originalBlock = originalRecheckBlocks.get(policy.original_block);
         if (originalBlock) copy[1] = "原查询记录显示，" + originalBlock + "。" + copy[1];
         if (policyPrimary && !postSend) [title.textContent, guidance.textContent] = copy;
@@ -1719,8 +1730,6 @@
         const label = pendingRequest ? "已记录一笔未启动的恢复，当前提交仍待核对" : "最近一次恢复未启动";
         result.textContent += ` ${label}（${when(refusal.observed_at)}），未查询上游。${refusal.detail || ""}`;
       }
-      probe.hidden = !["replacement", "paused", "failed", "source-mismatch", "upstream-auth", "read-error"].includes(mode);
-      probe.disabled = busy || probe.hidden;
       probe.textContent = mode === "failed" ? "处理后再次检查配额" : "确认出口并检查配额";
       effect.textContent = probe.hidden ? "更新状态只读取已有记录，不查询上游。" : "检查只查询一次配额，使用本次确认的出站路径；不会发送消息。";
       if (mode === "account-settled") {
@@ -2201,9 +2210,13 @@
     if (isPostSendPause(value.pause)) return manual("消息已发送，请确认原设备出口后补读配额，定时复查不接续这笔发送");
     if (!policy) return manual("请核对当前状态和复查条件");
     if (!["enabled", "disabled"].includes(policy.grant)) return manual("定时复查授权未核实，请在原机核对");
-    if (policy.grant === "enabled" && ["awaiting_cycle", "follow_running"].includes(policy.state)) {
+    if (policy.grant === "enabled" && ["awaiting_cycle", "follow_running", "native_after_use"].includes(policy.state)) {
       const due = new Date(policy.due_at * 1000);
       if (!Number.isFinite(policy.due_at) || !Number.isFinite(due.getTime())) return manual("最早复查时间未核实，请查看当前状态");
+      if (policy.state === "native_after_use") {
+        const earliest = due.getTime() <= Date.parse(value.observed_at) ? "" : `最早 ${formatDate(due.toISOString())} 后，`;
+        return {automatic:true, next:`${earliest}原机有新的使用记录且缺少对应读数时，才会按周期复查。也可查看恢复操作`};
+      }
       const condition = policy.state === "follow_running" ? "，仅当原账号运行任务时" : "";
       const when = due.getTime() <= Date.parse(value.observed_at) ? "下个采集周期" : `最早 ${formatDate(due.toISOString())} 后`;
       return {automatic:true, next:`${when}${condition}，符合条件时自动复查`};
