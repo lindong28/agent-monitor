@@ -27,7 +27,7 @@ _STAGES = SNAPSHOT_STAGES | {"unknown", "account_api", "admission", "child_start
            "quota_parse", "network_start", "quota_worker", "pause_save", "recovery_commit",
            "device_login", "browser_login", "sending"}
 _KINDS = {"collector_busy", "exception", "rpc_error", "turn_result", "http_error", "timeout", "process_exit",
-          "invalid_result", "account_missing", "account_mismatch", "missing_windows"}
+          "invalid_result", "account_missing", "account_mismatch", "missing_windows", "unsupported_window"}
 _TRANSPORT_BLOCKS = frozenset({
     "grant_unverified", "grant_inactive", "identity_unverified", "file_unverified", "source_mismatch",
     "credential_mismatch", "deadline", "expiry_unknown", "expiry_window", "file_auth_unknown",

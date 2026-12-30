@@ -341,7 +341,9 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
             rejected = state.get("rejected_credentials") or {}
             current = codex_quota.credential_digest(auth)
             replacement_available = bool(rejected and current and current not in rejected)
-            if pause_scope == "native" and not (current and rejected):
+            if pause_scope == "native" and not (current and (rejected or (
+                    failure.get("kind") == "unsupported_window" and failure.get("stage") == "quota_parse"
+                    and failure.get("account_fingerprint") == quota_refresh.account_fingerprint("codex", account)))):
                 account, resolution_reason = None, "source_inconsistent"
     auth = auth or accounts.CODEX_AUTH
     home = auth.parent

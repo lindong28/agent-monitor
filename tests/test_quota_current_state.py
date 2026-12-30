@@ -92,6 +92,10 @@ const assert=require('node:assert/strict');
   function visible(n){return n.hidden ? '' : n.children.length ? n.children.map(visible).join(' ') : n.textContent;}
   assert.match(visible(panel),/账号配额已复验，机器自动查询仍暂停/);
   assert.match(visible(panel),/5 小时未提供，7 天已用 68%/);
+  state.settled_account_quota.seven_day_used_pct=null;
+  state.settled_account_quota.additional_windows=[{minutes:43200,used_pct:0,resets_at:4102444800}];
+  await panel.refresh();
+  assert.match(visible(panel),/30 天已用 0%/);
   assert(visible(panel).includes('agent-monitor upstream-holds resume codex --pause-id '+event));
   function accountCell(row){
     return ui.quotaUpdatedCell({key:'codex'},row,ui.quotaRefreshNotice({key:'codex'},row));

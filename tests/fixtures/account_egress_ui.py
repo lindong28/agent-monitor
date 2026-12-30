@@ -53,7 +53,8 @@ def main():
         now = datetime.now(timezone.utc)
         first_read = (now - timedelta(minutes=10)).isoformat()
         new_use = (now - timedelta(minutes=4)).isoformat()
-        tied_quota = dict(observed_at='2026-11-01T00:00:00.000001Z', five_hour_used_pct=12, seven_day_used_pct=23,
+        tied_quota = dict(additional_windows=[dict(minutes=43200, used_pct=7, resets_at=int((now + timedelta(days=30)).timestamp()))],
+                         observed_at='2026-11-01T00:00:00.000001Z', five_hour_used_pct=12, seven_day_used_pct=23,
                          five_hour_resets_at=(now + timedelta(hours=3)).timestamp(),
                          seven_day_resets_at=(now + timedelta(days=6)).timestamp())
         accounts[2]['last_quota'] = dict(tied_quota, ordinary_usage_allowed=False)

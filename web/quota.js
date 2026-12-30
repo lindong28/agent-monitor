@@ -80,8 +80,19 @@
     return a < b ? -1 : a > b ? 1 : 0;
   }
 
+  function quotaDuration(minutes) {
+    return minutes % 1440 === 0 ? minutes / 1440 + " 天" :
+      minutes % 60 === 0 ? minutes / 60 + " 小时" : minutes + " 分钟";
+  }
+
+  function extraWindows(reading) {
+    return Array.isArray(reading?.additional_windows) ? reading.additional_windows : [];
+  }
+
   function sameQuotaWindows(left, right) {
-    return QUOTA_COLUMNS.every(spec => (left[spec.used] ?? null) === (right[spec.used] ?? null)
+    const values = r => extraWindows(r).map(w => [w.minutes, w.used_pct, w.resets_at]).sort();
+    return JSON.stringify(values(left)) === JSON.stringify(values(right))
+      && QUOTA_COLUMNS.every(spec => (left[spec.used] ?? null) === (right[spec.used] ?? null)
       && (left[spec.reset] ?? null) === (right[spec.reset] ?? null));
   }
 
@@ -127,7 +138,9 @@
       }
       const after = op.after?.observed_at;
       const now = Date.now(), known = QUOTA_COLUMNS.filter(spec => quotaUsage(op.after?.[spec.used]).known);
-      const advanced = Date.parse(after) <= now && known.length > 0
+      const extra = extraWindows(op.after);
+      const advanced = Date.parse(after) <= now && known.length + extra.length > 0
+        && extra.every(w => quotaUsage(w.used_pct).known && quotaResetState(w.resets_at, now) === "future")
         && known.every(spec => quotaResetState(op.after[spec.reset], now) === "future")
         && (!activity.previousReading || compareQuotaTimes(after, activity.previousReading) > 0);
       const message = profile.busy ? '正在刷新配额…'
@@ -242,7 +255,7 @@
     const named = namedCodexObservation(account);
     if (!reading && !named && !account.unverified_session) {
       // Older Hub responses can still carry unverified numbers in the primary fields.
-      const display = {...account, updated_at:null, reset_credits:null, reading_plan:null,
+      const display = {...account, updated_at:null, additional_windows:[], reset_credits:null, reading_plan:null,
         account_plan:account.credential_plan ?? null, unverified_session:true};
       if (account.updated_at) display.last_observation = {...account, recorded_at:account.updated_at, observed_at:account.updated_at};
       for (const spec of QUOTA_COLUMNS) {
@@ -264,7 +277,7 @@
       return account;
     }
     const display = { ...account, updated_at: reading.observed_at, quota_source: "account_action", unverified_session:false,
-      reset_credits: reading.reset_credits ?? null,
+      additional_windows: extraWindows(reading), reset_credits: reading.reset_credits ?? null,
       quota_observation: {source: "active_query", observed_at: reading.observed_at,
         ...(reading.quota_retry ? {quota_retry: reading.quota_retry} : {})} };
     if (account.unverified_session) delete display.last_observation;
@@ -375,7 +388,8 @@
     if (row.spend_control_reached === true || ["workspace_owner_credits_depleted",
         "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached", "unrecognized"]
         .includes(row.rate_limit_reached_type)) return true;
-    return !QUOTA_COLUMNS.some(spec => row[spec.used] === 100 && windowRecency(row, spec, Date.now()) === "future");
+    return !extraWindows(row).some(w => w.used_pct === 100 && quotaResetState(w.resets_at, Date.now()) === "future")
+      && !QUOTA_COLUMNS.some(spec => row[spec.used] === 100 && windowRecency(row, spec, Date.now()) === "future");
   }
 
   function comparisonException(provider, row) {
@@ -407,7 +421,7 @@
         }
         const row = quotaDisplayReading({key:"codex"}, matches[0], rows);
         if (Number.isFinite(Date.parse(row.updated_at))) {
-          const reading = {observed_at: row.updated_at};
+          const reading = {observed_at: row.updated_at, additional_windows:extraWindows(row)};
           for (const spec of QUOTA_COLUMNS) {
             reading[spec.used] = row[spec.used];
             reading[spec.reset] = row[spec.reset];
@@ -1128,6 +1142,10 @@
   }
 
   function quotaFailureGuidance(failure) {
+    if (failure?.failure?.kind === "unsupported_window") {
+      return {key:"read_error", label:"暂不支持此配额周期", summary:"已收到配额，但当前版本无法表示此周期",
+        action:"请更新 Agent Monitor 后复查。已保留上次读数。"};
+    }
     if (failure?.query_state === "succeeded") {
       return {key:"conflict", label:"记录待核对", summary:"查询标记成功，同时留有错误记录",
         action:"请到总览核对观测时间和来源，再判断余量是否可用。"};
@@ -1742,7 +1760,7 @@
           const usage = quotaUsage(pct);
           return usage.known ? `${label}已用 ${usage.used}%` : `${label}未提供`;
         };
-        result.textContent = `本次复验（${when(settled.observed_at)}）：${window("5 小时", settled.five_hour_used_pct)}，${window("7 天", settled.seven_day_used_pct)}。`;
+        result.textContent = `本次复验（${when(settled.observed_at)}）：${window("5 小时", settled.five_hour_used_pct)}，${window("7 天", settled.seven_day_used_pct)}${extraWindows(settled).map(w => "，" + window(quotaDuration(w.minutes), w.used_pct)).join("")}。`;
         if (["managed_accounts", "single_account"].includes(value.settled_auto_scope)) {
           const scope = value.settled_auto_scope === "managed_accounts" ? "此管理端当前及今后的全部受管账号" : "此账号";
           effect.textContent = `已允许为${scope}自动解除此类暂停。${value.machine} 的下一次采集会核实本笔复验结果与通道风险，符合条件时恢复该机器的自动查询。撤销请运行 agent-monitor upstream-holds revoke-auto-settled-resume codex。`;
@@ -1843,7 +1861,8 @@
       const completed = currentAccount?.operation;
       if (mode === "ready" && last?.ok && completed?.stage === "succeeded" && completed.id === last.request?.operation_id
           && completed.quota_status === "observed" && completed.after && completed.after.observed_at === currentAccount.last_quota?.observed_at) {
-        const windows = [["5 小时", completed.after.five_hour_used_pct], ["7 天", completed.after.seven_day_used_pct]]
+        const windows = [["5 小时", completed.after.five_hour_used_pct], ["7 天", completed.after.seven_day_used_pct],
+          ...extraWindows(completed.after).map(w => [quotaDuration(w.minutes), w.used_pct])]
           .filter(([, used]) => typeof used === "number").map(([name, used]) => `${name}已用 ${used}%`);
         if (windows.length) {
           title.textContent = "已复验并保存此账号的配额";
@@ -3614,8 +3633,10 @@
       checks.set(machine, Math.max(checks.get(machine) ?? 0, ...times));
     }
     const windows = QUOTA_COLUMNS.filter(spec => quotaUsage(account[spec.used]).known);
-    const reset = windows.some(spec => windowRecency(account, spec, now) === "passed");
-    const current = observedAt && windows.length && windows.every(spec => windowRecency(account, spec, now) === "future");
+    const states = windows.map(spec => windowRecency(account, spec, now));
+    for (const w of extraWindows(account)) states.push(windowRecency({...account, reset:w.resets_at}, {reset:"reset"}, now));
+    const reset = states.includes("passed");
+    const current = observedAt && states.length && states.every(state => state === "future");
     const usageKnown = item => !item.usage_error && [item.last_used_at, item.coverage_required_after]
       .every(stamp => stamp == null || checkTime(stamp) <= now);
     const usesKnown = updates.every(usageKnown);
@@ -3879,8 +3900,7 @@
     summary.textContent = historicalOnly ? "历史配额与状态" : observation ? "上次读数 " + age : age;
     const extra = Array.isArray(account.additional_windows) ? account.additional_windows : [];
     for (const w of extra) {
-      const duration = w.minutes % 1440 === 0 ? w.minutes / 1440 + " 天" :
-        w.minutes % 60 === 0 ? w.minutes / 60 + " 小时" : w.minutes + " 分钟";
+      const duration = quotaDuration(w.minutes);
       const expired = w.resets_at * 1000 <= Date.now();
       summary.textContent += ` · ${duration} 已用 ${w.used_pct}%${expired ? "（已过重置时间）" : ""}`;
     }
@@ -4308,5 +4328,5 @@
     initialQuotaHistoryExpanded = Boolean(options.rememberedExpanded);
   }
   function quotaSnapshot() { return renderedQuotaRateLimits; }
-  return { quotaRemovalRevision: () => removalRevision, quotaRecheckSummary, updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, quotaLimitReason, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, appendQuotaSourceFacts, quotaHeadroom, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
+  return { quotaDuration, quotaRemovalRevision: () => removalRevision, quotaRecheckSummary, updateQuotaMachineState, refreshQuotaMachineStates, renderQuotaDiagnostics, createQuotaSettingsPanel, renderQuotaSettings, createRecoveryPanel, recoveryDiagnostics, codexPauseTarget, showCodexPauseRecovery, quotaSnapshot, QUOTA_PROVIDERS, QUOTA_WINDOW_5H, resetText, latestCodexQuotaReading, updateCodexQuotaReadings, quotaDisplayReading, accountCardQuota, quotaLimitReason, sortQuotaAccounts, quotaMatches, bindQuotaExplorer, quotaPresence, codexSessionAccountLabel, renderQuotaAccounts, quotaFailureKind, quotaFailureDetails, quotaRefreshNotice, renderQuotaSignedOut, appendRememberedAccounts, quotaBody, quotaAccountRow, quotaProviderCell, quotaPlanCell, quotaAccountCell, quotaRemovalReading, removeRenderedAccount, refreshRememberedAccountSummary, removeRememberedAccount, quotaUsage, quotaBandPill, quotaWindowCell, quotaResetCell, quotaResetText, quotaResetState, formatQuotaReset, quotaMachinesCell, quotaObservationAge, quotaUpdatedCell, appendQuotaSourceFacts, quotaHeadroom, quotaPlanLabel, quotaAccountName, quotaIsStale, quotaProviderPill, renderQuotaMachineRecords, renderQuotaMachineNotice, quotaWorstUsage, quotaUnavailableBody, quotaFilter, restoreQuotaFilter, resetQuotaReadings };
 });

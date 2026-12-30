@@ -287,7 +287,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             native_source = quota_settings.native_renewal_source(root)
             scheduled_file = bool(native_source and (native_source["account_id"], native_source["account_label"])
                                   == (account.account_id, account.label))
-        source_at_start = None
+        scoped_recheck = bool(pause_scope == "account" and probe_pause_id and source_digest
+                              and not (renew_auth or post_send_operation_id or replacement or temporary_503))
+        source_at_start = source_digest if scoped_recheck else None
         if provider == "codex" and automatic_batch and not probe_pause_id:
             from agent_monitor.quota import codex_quota
             source_at_start = codex_quota.recovery_source_digest(auth_path)
@@ -450,12 +452,15 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 if temporary_503 and admitted_probe is not None and payload.get("probe_rpc_started") is False:
                     admitted_probe["rpc_started"] = False
                 detail = diagnostics.safe_failure(payload.get("failure"))
-                if (scheduled_file and detail.get("stage") == "quota_parse" and detail.get("kind") == "missing_windows"
+                if ((scheduled_file or scoped_recheck) and detail.get("stage") == "quota_parse" and detail.get("kind") == "missing_windows"
                         and (payload.get("windows") or {}).get("unsupported_only") is True and source_at_start
                         and source_at_start == codex_quota.recovery_source_digest(auth_path)
                         and (not native_source or native_source == quota_settings.native_renewal_source(root))):
                     codex_quota.check_identity(auth_path, account.account_id, account.label)
                     isolated_window = True
+                    detail["kind"] = "unsupported_window"
+                    detail["detail"] = "当前版本暂不支持此配额周期，已保留上次读数。"
+                    payload["error"] = detail["detail"]
                 transport_rpc_failure = payload.get("quota_transport_failure") is True
                 reader_block = detail.pop("transport_recheck_block", None)
                 if transport_binding and reader_block:

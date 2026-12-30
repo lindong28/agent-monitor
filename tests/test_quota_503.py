@@ -481,8 +481,56 @@ class RecheckTests(ScheduledReaderFixture):
         self.assertFalse(self.controls.read("codex").get("pause"))
         from agent_monitor.accounts import account_holds
         held = account_holds.controls(self.root / "state", self.account.account_id, self.account.label)
-        self.assertEqual(held.read("codex")["pause"]["failure"]["kind"], "missing_windows")
-        self.assertFalse(account_holds.controls(self.root / "state", "other", "two@example.test").read("codex").get("pause"))
+        self.assertEqual(held.read("codex")["pause"]["failure"]["kind"], "unsupported_window")
+        other = self.auth.parent
+        credentials = json.loads(self.auth.read_text())
+        claim = base64.urlsafe_b64encode(b'{"email":"two@example.test"}').decode().rstrip("=")
+        credentials["tokens"].update(account_id="other", id_token="fixture." + claim + ".fixture",
+                                     access_token="other-token", refresh_token="other-refresh")
+        (other / "auth.json").write_text(json.dumps(credentials))
+        self.window_response(1440)
+        (other / "response.json").write_text(self.response.read_text().replace("workspace", "other"))
+        result = self.tick()
+        self.assertEqual(result.get("query_state"), "succeeded", result)
+        self.assertEqual(result["account_id"], "other")
+        self.assertEqual(result["additional_windows"][0]["minutes"], 1440)
+        self.assertEqual(self.count(), 2)
+        self.assertTrue(held.read("codex").get("pause"))
+        self.assertFalse(self.controls.read("codex").get("pause"))
+
+    def test_native_window_recheck(self):
+        self.check_window_recheck("native")
+
+    def test_profile_window_recheck(self):
+        self.shared_profile()
+        self.standby()
+        self.check_window_recheck("profile")
+
+    def check_window_recheck(self, scope):
+        from agent_monitor.accounts import account_holds
+        from agent_monitor.quota import quota_recovery
+        self.window_response(1.5)
+        self.tick()
+        held = account_holds.controls(self.root / "state", self.account.account_id, self.account.label)
+        profile = "portable" if scope == "profile" else ""
+        def probe():
+            pause = held.read("codex")["pause"]
+            with mock.patch("agent_monitor.snapshots.exporter.ROOT", self.root):
+                status = quota_recovery.local_status(profile=profile, pause_scope=scope)
+            self.assertEqual(status["account"]["account_id"], self.account.account_id)
+            self.assertEqual(status["pause"]["id"], pause["id"])
+            return quota_service.recover_codex_quota(self.account.label, pause["id"], root=self.root,
+                profile=profile, pause_scope=scope, expected_id=self.account.account_id)
+        with self.assertRaises(quota_refresh.RefreshError):
+            probe()
+        self.assertEqual(self.count(), 2)
+        self.assertFalse(self.controls.read("codex").get("pause"))
+        self.assertEqual(held.read("codex")["pause"]["failure"]["kind"], "unsupported_window")
+        self.window_response(1440)
+        probe()
+        self.assertEqual(self.count(), 3)
+        self.assertFalse(held.read("codex").get("pause"))
+        self.assertIn("1440", (self.root / "state/quota_snapshot.json").read_text())
 
     def test_bad_usage_is_not_isolated(self):
         self.window_response(1.5, 101)

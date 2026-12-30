@@ -163,6 +163,12 @@ assert(field(restoredCreditRow,'5 小时重置').children[1].textContent.include
 const missingPlan={...account('plan'), quota_observation:{source:'active_query'}, account_plan:null, reading_plan:null, credential_plan:null, plan_verification:'unverified'};
 ui.updateCodexQuotaReadings([{account_id:'plan',email:'plan@example.test',last_quota:{observed_at:'2026-02-01T00:00:00Z',plan:'promax',seven_day_used_pct:42}}]);
 const displayed=ui.quotaDisplayReading({key:'codex'},missingPlan);
+const extraOnly=[{minutes:43200,used_pct:21,resets_at:2100000000}];
+assert.deepEqual(ui.quotaDisplayReading({key:'codex'},{...missingPlan,additional_windows:extraOnly}).additional_windows,[]);
+ui.updateCodexQuotaReadings([{account_id:'plan',email:'plan@example.test',last_quota:{observed_at:'2026-02-01T00:00:00Z',additional_windows:extraOnly}}]);
+assert.deepEqual(ui.quotaDisplayReading({key:'codex'},missingPlan).additional_windows,extraOnly);
+assert.equal(ui.quotaDuration(43200),'30 天');
+ui.updateCodexQuotaReadings([{account_id:'plan',email:'plan@example.test',last_quota:{observed_at:'2026-02-01T00:00:00Z',plan:'promax',seven_day_used_pct:42}}]);
 assert.equal(displayed.account_plan,'promax');
 assert.deepEqual(displayed.quota_observation,{source:'active_query',observed_at:'2026-02-01T00:00:00Z'});
 assert.equal(ui.quotaPlanCell(displayed,{key:'codex'}).children[0].textContent,'Pro (Max)');
@@ -1352,6 +1358,8 @@ for (const [sort,hidden] of [['default',true],['remaining',false],['reset',false
   Date.now=()=>fixedNow;
   for (const [after,expected] of [
     [null,/未确认新读数/],
+    [{observed_at:selectedRead,additional_windows:[{minutes:43200,used_pct:0,resets_at:fixedNow/1000+120}]},/配额已更新/],
+    [{observed_at:selectedRead,additional_windows:[{minutes:43200,used_pct:0,resets_at:pastReset}]},/未确认新读数/],
     [{observed_at:'2026-01-01T00:00:00Z',seven_day_used_pct:10},/未确认新读数/],
     [{observed_at:selectedRead,seven_day_used_pct:10,seven_day_resets_at:pastReset},/未确认新读数/],
     [{observed_at:selectedRead,seven_day_used_pct:10},/未确认新读数/],

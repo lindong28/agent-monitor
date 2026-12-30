@@ -547,6 +547,14 @@ class ScopedReauthorizationTests(unittest.TestCase):
             self.assertEqual(card["settled_account_quota"], {"shared_pause_id": event,
                 "observed_at": record["operation"]["after"]["observed_at"], "five_hour_used_pct": None, "seven_day_used_pct": 68})
             self.assertNotIn("settled_resume_permitted", card)
+            extra = [{"minutes": 43200, "used_pct": 0, "resets_at": 4102444800}]
+            updated = copy.deepcopy(record)
+            updated["operation"]["after"].update(seven_day_used_pct=None, seven_day_resets_at=None,
+                                                  additional_windows=extra)
+            updated["last_quota"] = updated["operation"]["after"]
+            install(updated)
+            self.assertEqual(quota_recovery.local_status()["settled_account_quota"]["additional_windows"], extra)
+            install()
             self.assertIn("未启用", invoke("settled-resume-status")[1])
             release(1)
             self.assertEqual(invoke("allow-settled-resume")[0], 0)

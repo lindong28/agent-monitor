@@ -928,6 +928,8 @@ try {
     assert(!await read("document.querySelector('article[data-id=\"0\"] .account-quota-summary').checkVisibility()"));
     await openAccount('2');
     await until('account card retains tied account denial',()=>read(`document.querySelector('[data-id="2"] .quota-assessment')?.innerText.includes('使用受限')`));
+    assert.match(await read("document.querySelector('[data-id=\"2\"] .account-quota-summary').innerText"),/7 天 77%.*30 天 93%/);
+    assert.match(await read("document.querySelector('[data-id=\"2\"] .codex-account-reading').innerText"),/30 天/);
     await openAccount('1');
     assert.equal(await read("document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]').textContent"),'刷新配额');
     await click('[data-reader-state="codex-account:1:refresh"]',"!!document.querySelector('dialog[open] .btn-primary:not(:disabled)')");

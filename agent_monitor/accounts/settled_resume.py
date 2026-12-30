@@ -53,7 +53,9 @@ def account_quota(shared, local, record, account):
             or marker.get("id") != login_id or marker.get("operation_id") != op["id"]
             or marker.get("pause_id") != previous["id"] or marker.get("observed_at") != reading["observed_at"]):
         return None
-    return {"shared_pause_id": pause["id"], **{key: reading.get(key) for key in (
+    extra = quota_applicability.additional_windows(reading)
+    return {"shared_pause_id": pause["id"], **({"additional_windows": extra} if extra else {}),
+            **{key: reading.get(key) for key in (
         "observed_at", "five_hour_used_pct", "seven_day_used_pct")}}
 
 

@@ -61,14 +61,16 @@ function usage(value) {
 
 function usageSummary(reading) {
   const extras = (reading.additional_windows || []).map(w =>
-    `${w.minutes} 分钟 ${usage(w.used_pct)}（${new Date(w.resets_at * 1000).toLocaleString()} 重置）`);
+    `${window.AgentMonitor.quotaDuration(w.minutes)} ${usage(w.used_pct)}（${new Date(w.resets_at * 1000).toLocaleString()} 重置）`);
   return [`5 小时 ${usage(reading.five_hour_used_pct)} · 7 天 ${usage(reading.seven_day_used_pct)}`, ...extras].join(" · ");
 }
 
 function expiredQuotaWindows(reading) {
   return [["5 小时", "five_hour"], ["7 天", "seven_day"]]
     .filter(([, prefix]) => window.AgentMonitor.quotaResetState(reading?.[prefix + "_resets_at"], Date.now()) === "passed")
-    .map(([label]) => label);
+    .map(([label]) => label)
+    .concat((reading?.additional_windows || []).filter(w => window.AgentMonitor.quotaResetState(w.resets_at, Date.now()) === "passed")
+      .map(w => window.AgentMonitor.quotaDuration(w.minutes)));
 }
 
 function sendResultLabel(op) {
@@ -1212,7 +1214,8 @@ export function init({ autoLoad = true } = {}) {
       const resetLabel = window.AgentMonitor.formatQuotaReset?.(latestReading?.seven_day_resets_at);
       const fiveHourReset = window.AgentMonitor.formatQuotaReset?.(latestReading?.five_hour_resets_at);
       const expired = expiredQuotaWindows(latestReading);
-      const currentWindow = [latestReading?.five_hour_resets_at, latestReading?.seven_day_resets_at]
+      const currentWindow = [latestReading?.five_hour_resets_at, latestReading?.seven_day_resets_at,
+        ...(latestReading?.additional_windows || []).map(w => w.resets_at)]
         .some(reset => window.AgentMonitor.quotaResetState(reset, Date.now()) === "future");
       const signature = JSON.stringify([account, workspaceLabel, batch?.id, batchItem, display, resetLabel, fiveHourReset, expired,
         expiredQuotaHold(account), actions.busy, upstreamPause, accounts.some(a => a.busy),
@@ -1405,6 +1408,9 @@ export function init({ autoLoad = true } = {}) {
         summary.append(element("span", permissionUnknown || (expired.length && !currentWindow) ? "上次余量" : "余量"),
           element("span", " · 5 小时 " + balance(latestReading.five_hour_used_pct), "account-five-hour"),
           element("span", " · 7 天 " + balance(latestReading.seven_day_used_pct)));
+        for (const w of latestReading.additional_windows || []) {
+          summary.append(element("span", " · " + window.AgentMonitor.quotaDuration(w.minutes) + " " + balance(w.used_pct)));
+        }
       } else summary.textContent = "配额未知：尚无观测";
       quota.append(summary);
       if (!account.disabled && !permissionUnknown && display.assessment && latestReading) quota.append(element("p", display.assessment, "quota-scope quota-assessment"));
@@ -1415,6 +1421,8 @@ export function init({ autoLoad = true } = {}) {
         for (const [label, reset, relative] of [
           ["5 小时", latestReading.five_hour_resets_at, fiveHourReset],
           ["7 天", latestReading.seven_day_resets_at, resetLabel],
+          ...(latestReading.additional_windows || []).map(w =>
+            [window.AgentMonitor.quotaDuration(w.minutes), w.resets_at, window.AgentMonitor.formatQuotaReset?.(w.resets_at)]),
         ]) {
           const exact = reset == null ? "重置时间未知" : timestamp(reset, true);
           reading.append(element("dt", label), element("dd", reset != null && relative ? `${relative} · ${exact}` : exact));
