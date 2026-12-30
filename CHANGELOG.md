@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-30
+
+- A Codex balance from another machine can satisfy a usage check while the original machine remains paused. At the next eligible fixed check, that machine can use its existing one-time recovery permission. See [paused Codex quota queries](docs/operations/services.md#paused-codex-quota-queries).
+- A fixed selection still works when the same login also checks on use. The two schedules share a reading within the interval.
+- Registering the same native login before or after a pause now has the same effect. Registration alone sends no request. After upgrading, an eligible older pause can use its remaining automatic recheck at the next scheduled opportunity. Use the original recovery card to follow it.
+- When a scheduled Codex recovery confirms that it stopped before sending the quota request, the ordinary query time stays unchanged. A recovery opportunity already claimed stays spent.
+
 ## 2026-12-29
 
 - Overview can show spend and trends while quota or timezone reads are pending. A failed date change keeps the new selection and its error together. The dashboard retries passive reads automatically and shows the collection times behind the visible totals.
