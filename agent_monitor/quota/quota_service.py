@@ -338,6 +338,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         schedule_cancelled = False
         try:
             if _excluded(provider, account, blocked_accounts):
+                if observed_pause_id:
+                    raise quota_refresh.ObservedHold("本轮已排除此账号，保留原暂停及查询记录。")
                 block = rate_limit_block(passive() or RateLimits(None, None, None, None), account)
                 _mark_blocked(block)
                 block["signed_out"] = False
@@ -363,6 +365,8 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                 options["query_schedule"] = quota_unavailable.native_schedule(root, since)
                 if not early:
                     recovery_attempt = {}
+                    if observed_pause_id:
+                        schedule.native_hold_checked = True
                     recovered = quota_unavailable.scheduled(root, account, options.get("account_profile"),
                         accounts.CODEX_AUTH, options.get("scheduled_records", []), automatic_batch, native=True,
                         native_since=since, expected_pause_id=observed_pause_id, admitted_probe=recovery_attempt,
@@ -370,7 +374,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                     if recovered is not None:
                         if native_policy.get("update_reason") == "peer_covered":
                             native_policy.clear()
-                        return provider, recovered
+                        return provider, _native_row(recovered)
                     if observed_pause_id:
                         raise quota_refresh.ObservedHold("原暂停已变化，本轮未发起新的查询。")
                     recovery_attempt = None  # No hold. The ordinary query owns its clock.
@@ -441,17 +445,18 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         block["query_state"] = state
         block["refresh_skip"] = skipped
         previous = cached.get(provider)
-        # A failed prerequisite can explain a pause without being a new
-        # query. Use the actual claim even for errors during preparation.
-        unclaimed = recovery_attempt is not None and not recovery_attempt.get("id")
-        if skipped or unclaimed or schedule_cancelled:
+        # The recovery opportunity is prepaid. An explicit refusal before
+        # the quota RPC must not advance the ordinary query clock.
+        unsent = recovery_attempt is not None and (not recovery_attempt.get("id")
+                                                  or recovery_attempt.get("rpc_started") is False)
+        if skipped or unsent or schedule_cancelled:
             if previous and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label):
                 block["refresh_attempted_at"] = previous.get("refresh_attempted_at")
         else:
             block["refresh_attempted_at"] = datetime.now(timezone.utc).isoformat()
         if previous and account and accounts.quota_identity(provider, previous.get("account_id"), previous.get("account_label")) == accounts.quota_identity(provider, account.account_id, account.label) and quota_time(previous, provider) > quota_time(block, provider):
             block = {**previous, **{key: block.get(key) for key in ("refresh_error", "refresh_failure", "signed_out", "query_state", "refresh_attempted_at", "refresh_skip")}}
-        if schedule and not schedule_cancelled and (not unclaimed or skipped):
+        if schedule and not schedule_cancelled and (not unsent or skipped):
             schedule.record(block, provider, account, automatic_batch, early)
             schedule.native_checked(provider, account, regular_native, block)
         if previous and account and (previous.get("account_id"), previous.get("account_label")) == (account.account_id, account.label):
@@ -511,8 +516,7 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
                               and row.get("account_id") == native.get("account_id")
                               and row.get("account_label") == native.get("account_label")), None)
             if recovered and not _discovered_pause(root, accounts.Account(native["account_id"], native["account_label"]))[0]:
-                native = dict(recovered)
-                native.pop("account_profile", None)
+                native = _native_row(recovered)
         if any((row.get("refresh_pause") or {}).get("id") for row in [native, *managed]):
             from agent_monitor.accounts.upstream_controls import Controls
             state = Controls(root / "state/upstream_controls").read("codex")
@@ -537,6 +541,13 @@ def rate_limits(refresh=False, *, blocked_accounts=None, use_cache=False, root=N
         schedule.finish()
     egress_recheck.reconcile(root, result)
     return result
+
+
+def _native_row(recovered):
+    # Project the same login without renaming its receipt or observation.
+    row = dict(recovered)
+    row.pop("account_profile", None)
+    return row
 
 
 def _check_native_coverage(native, managed):
@@ -790,6 +801,11 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         # Share a current read, not an old native clock. A fixed profile can
         # still owe a query when the native login is waiting for new activity.
         same_home = profile.home.resolve() == accounts.CODEX_AUTH.parent.resolve()
+        # Never let discovery adopt a new registration or a different pause
+        # after the native pass already considered this same directory.
+        checked_native = same_home and schedule and schedule.native_hold_checked
+        if checked_native:
+            do_refresh = False
         fixed_query = scheduled and automatic_batch and enrollment and fixed and same_credential
         fixed_alias = egress_recheck.shared_native_source(account, profile.home) if fixed_query else None
         if same_home and refresh_check_time(native) and accounts.quota_identity("codex", native.get("account_id"), native.get("account_label")) == accounts.quota_identity("codex", account.account_id, account.label):
@@ -813,7 +829,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
         elif pause:
             _show_discovered_pause(block, pause, projection)
             if (refresh and scheduled and enrollment and automatic_batch and enrolled and not (schedule and schedule.only_early)
-                    and not projection.get("scope") and identity_key not in queried
+                    and not checked_native and not projection.get("scope") and identity_key not in queried
                     and quota_settings.dispatch_selected(profile, selection.get('_records', []), root, allow_used=False)
                     and time.monotonic() + quota_refresh.TIMEOUT + 2 <= deadline):
                 from agent_monitor.quota import quota_unavailable
@@ -830,7 +846,7 @@ def managed_codex_rate_limits(session_links=None, *, refresh=False, root=None, b
                     block["refresh_error"] = str(exc)
                 else:
                     if recovered is not None:
-                        block = recovered
+                        block = dict(recovered, account_profile=profile.account["name"])
                         queried[identity_key] = block
                         if schedule and admitted.get("id"):
                             schedule.fixed_checked(fixed_alias, block.get("refresh_attempted_at"))
@@ -1254,10 +1270,14 @@ def _merge_managed_accounts(old_rows, new_rows, *, incoming_metadata=True):
     return list(merged.values())
 
 
+_PAUSE_FIELDS = ("query_state", "refresh_error", "refresh_failure")
+
+
 def remember_pre_pause_query(block):
     if block.get("query_state") != "paused":
-        block["pre_pause_query"] = {key: block.get(key) for key in
-                                    ("query_state", "refresh_error", "refresh_failure")}
+        # A passive login can have no prior check. Absent and null differ:
+        # publishing refresh_error=None asserts an active query succeeded.
+        block["pre_pause_query"] = {key: block[key] for key in _PAUSE_FIELDS if key in block}
 
 
 def clear_pause_projection(block, *, shared_only=False):
@@ -1269,9 +1289,14 @@ def clear_pause_projection(block, *, shared_only=False):
         return
     prior = block.pop("pre_pause_query", None)
     if isinstance(prior, dict):
-        for key in ("query_state", "refresh_error", "refresh_failure"):
-            block[key] = prior.get(key)
-        block["query_state"] = block["query_state"] or "unknown"
+        # Older collectors padded a passive login's absent fields with nulls.
+        if prior == dict.fromkeys(_PAUSE_FIELDS):
+            prior = {}
+        for key in _PAUSE_FIELDS:
+            if key in prior:
+                block[key] = prior[key]
+            else:
+                block.pop(key, None)
     elif block.get("refresh_failure"):
         block["query_state"] = "failed"
     else:

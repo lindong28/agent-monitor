@@ -1,0 +1,13 @@
+# Keep the original recheck when a native login is registered
+
+Accepted 2026-12-30 after independent review. This refines [scheduled recovery](20261229-ed91-native-peer-recovery.md) and applies the [native operation lock](20261217-a24d-native-registration-lock.md) and [source evidence](20261217-9a41-source-incident-evidence.md) to an existing shared pause.
+
+A member can use several machines and several logins. Another machine can supply a current balance. Only the original machine can resolve its own pause. At 9cdb39d a fixture with a selected profile and an authorized transport recheck read once, skipped a repeat and read once in a later cycle. Registering the same native directory after the failure left it paused through all three collections. Both orders respected revocation. A trial that ignored profile selection also sent a recheck on an unselected directory.
+
+A stable registration of the same directory can meet the current scheduling requirement. Keep the original event, location, member, grant, route, client and applicable credential checks. Use the original native login for a native event and keep its recovery receipt native. Require one verified owner and the existing selection for rechecks on a registered directory. Coordinate with that owner's operation lock. A link to a credential file alone establishes a possible conflict, insufficient evidence of a shared execution directory. Keep named failures bound to their original profile.
+
+Registration itself starts no work. If ownership changes during preparation, stop this round. A spent opportunity stays spent even if the quota RPC never leaves the client. Distinguish that opportunity from an ordinary scheduled read. Keep the independent ordinary native and fixed schedules and report the actual producer of the next reading. An unrelated login's activity cannot verify that result.
+
+Always requiring manual recovery would strand authorized work based on setup order. Redirecting the recovery to a new name would change the request the original card can verify. Merging on member or credential alone could switch environments. Reusing the existing collector avoids another queue, setting or retry budget.
+
+Upgrading can let an already authorized pause use its outstanding opportunity at a later eligible cycle. Verify both error types, original receipts, contention, changing eligibility, the next ordinary collection and the visible guidance separately. Implementation, deployment and live observations remain to be checked at decision time. Rolling back restores the scheduling limitation. It cannot undo an issued request or replenish an attempt.

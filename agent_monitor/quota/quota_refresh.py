@@ -240,6 +240,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     before_start=before_start, **options)
         if admitted_probe is not None and probe_pause_id is not None:
             admitted_probe.update(lease.state['pause']['probe_attempt'])
+            if temporary_503:
+                admitted_probe["rpc_started"] = False
     except (upstream_controls.Paused, upstream_controls.Busy, NetworkError) as exc:
         failure = None
         if isinstance(exc, upstream_controls.Paused):
@@ -414,6 +416,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 target["codex_home"] = str(Path(codex_home).absolute())
             elif check_native:
                 target["codex_home"] = str(auth_path.absolute().parent)
+            if temporary_503 and admitted_probe is not None:
+                # No result from the child leaves dispatch unknown.
+                admitted_probe.pop("rpc_started", None)
             output, _ = child.communicate(json.dumps(target),
                                           timeout=max(0, deadline - time.monotonic()) + 2)
         except BaseException:
@@ -437,6 +442,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 from agent_monitor.quota.codex_quota import safe_auth_recovery
                 admitted_probe["authentication_recovery"] = safe_auth_recovery(payload.get("authentication_recovery"))
             if child.returncode or payload.get("error"):
+                if temporary_503 and admitted_probe is not None and payload.get("probe_rpc_started") is False:
+                    admitted_probe["rpc_started"] = False
                 detail = diagnostics.safe_failure(payload.get("failure"))
                 transport_rpc_failure = payload.get("quota_transport_failure") is True
                 reader_block = detail.pop("transport_recheck_block", None)
@@ -1172,6 +1179,7 @@ def _codex(account, *, recovery=None, on_windows=None):
                             raise LocalUnavailable("原配额凭据已变化，未发出复查请求。")
                         if context["native"]:
                             check_query_schedule(context, identity)
+                        context["rpc_started"] = True
                         send({"id": sequence, "method": method, "params": params})
                 elif replacement:
                     from agent_monitor.quota import quota_settings
@@ -1332,6 +1340,7 @@ if __name__ == "__main__":
         # `signed_out` is the class, carried as data because the parent runs in a
         # different process and only sees this line.
         print(json.dumps({"replacement_rpc_started": (target.get("replacement") or {}).get("rpc_started", False),
+                          "probe_rpc_started": (target.get("temporary_503") or {}).get("rpc_started", False),
                           "error": str(exc), "signed_out": isinstance(exc, NotSignedIn),
                           "local_unavailable": isinstance(exc, LocalUnavailable),
                           "schedule_changed": isinstance(exc, ScheduleChanged),
@@ -1345,6 +1354,7 @@ if __name__ == "__main__":
     except Exception as exc:
         # External errors can contain request headers or provider payloads.
         print(json.dumps({"replacement_rpc_started": (target.get("replacement") or {}).get("rpc_started", False),
+                          "probe_rpc_started": (target.get("temporary_503") or {}).get("rpc_started", False),
                           "error": "配额请求失败，请检查这台机器的网络与登录状态后刷新。",
                           "failure": diagnostics.failure_details(exc), "windows": windows, "authentication_recovery": recovery,
                           "official_quota_rejection": getattr(exc, "official_quota_rejection", False),

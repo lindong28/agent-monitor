@@ -199,6 +199,7 @@ class Collection:
         self.clocks = {}
         self.changed_clocks = {}
         self.only_early = False
+        self.native_hold_checked = False
         self.started = time.time()
         self.interval = hub_config.quota_interval()
 

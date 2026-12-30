@@ -705,15 +705,15 @@
       state = value; form.textContent = "";
       intro.hidden = false;
       const nativePolicy = value.native_codex_quota_after_use_since
-        ? "原生 Codex 仅在这台机器有新的使用记录时按周期复查。"
-        : "原生 Codex 按固定周期复查。";
-      intro.textContent = nativePolicy + `下列额外登录账号可每 ${Math.round(value.interval_seconds / 60)} 分钟查询一次配额；请求通过 ${machine} 的 Agent Monitor 路由桥。不会发送消息。`;
+        ? "原生 Codex 有新使用且缺少对应读数时，才按周期查询。"
+        : "原生 Codex 按固定周期查询。";
+      intro.textContent = nativePolicy + `下列账号每 ${Math.round(value.interval_seconds / 60)} 分钟可查询一次配额，使用 ${machine} 的 Agent Monitor 路由桥，不发送消息。`;
       const followLabel = document.createElement("label"), follow = document.createElement("input");
       follow.type = "checkbox"; follow.dataset.followRunning = ""; follow.checked = Boolean(value.follow_running);
       followLabel.append(follow, document.createTextNode(" 自动跟随运行中的 codex-account 账号（含以后新增的账号）"));
       const followLine = document.createElement("p"); followLine.append(followLabel); form.append(followLine);
       const explanation = document.createElement("p");
-      explanation.textContent = "任务运行期间按上述周期查询，最后一个任务退出后停止跟随。下列固定勾选的账号退出后仍会查询。只检测新版启动器登记的任务。";
+      explanation.textContent = "只跟随新版启动器登记的任务，最后一个任务退出后停止跟随。固定勾选后，空闲时也按周期查询。原生登录也登记在下方时，固定勾选或正在跟随的任务可让已授权的暂停按周期复查。";
       form.append(explanation);
       if (typeof value.follow_used === "boolean") {
         const used = document.createElement("input"), label = document.createElement("label"), line = document.createElement("p");
@@ -1328,14 +1328,17 @@
     }
     if (policy.grant === "unknown") return ["定时复查授权状态未核实", "请在原机器查看授权记录，再更新状态。"];
     if (policy.state === "insufficient_evidence") return ["原暂停的复查证据不足", "保持暂停。只有能核对原自动查询、账号、凭据及出口的记录才能定时复查。" + handoff];
-    if (policy.state === "not_selected") return ["此账号未参加自动查询", "当前设置会保留暂停。要启用，请在“采集与诊断 → 自动刷新”展开原机器，选择此账号并保存。"];
+    const entry = policy.selection_profile ? `登记名为“${policy.selection_profile}”的账号` : "此账号";
+    if (policy.state === "not_selected") {
+      return ["登记账号未选中，本次暂停不会自动复查", `如需定时复查，请在“采集与诊断 → 自动刷新”展开原机器，选择${entry}并保存。` + (canProbe ? "也可在此卡确认出口后手动检查配额。" : "")];
+    }
     const due = Number.isFinite(policy.due_at) ? `最早复查时间为 ${when(policy.due_at * 1000)}。` : "";
     if (policy.grant === "enabled" && policy.state === "native_after_use") {
       return ["原生 Codex 按使用情况复查", due + "原机有新的使用记录且缺少对应读数时，才会在采集周期核对复查条件。其他机器已覆盖这次使用时，读数过期也不会触发复查。"
         + (canProbe ? "要立即检查配额，可在此卡确认出口后手动检查。" : "")];
     }
     if (policy.state === "used_recovery_not_authorized") return ["新使用的配额查询受暂停保护", "按使用更新配额的设置只允许正常查询。本次暂停需另行处理，请核对原机器、账号和出口，再从恢复卡继续。"];
-    if (policy.state === "follow_running") return ["复查随账号的运行状态安排", due + "原机器已启用跟随运行。只有此账号运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。"];
+    if (policy.state === "follow_running") return ["复查随账号的运行状态安排", due + `原机器已启用跟随运行。只有${entry}运行任务且轮到下一次正常采集时才会核对条件。可在“采集与诊断 → 自动刷新”查看原机器的账号选择。`];
     if (policy.state === "conditions_changed") return ["定时复查条件已变化", "当前条件与原暂停不匹配，保留暂停。" + handoff];
     if (policy.grant === "disabled") return ["未授权定时复查", "可由原机器的维护者查看并启用授权"
       + (canProbe ? "，或从此卡确认出口后手动检查配额。" : "。")];

@@ -768,6 +768,13 @@ try {
     await bt('open',url);
     await until('shared hold without a verified schedule',()=>read(`document.querySelector('${hold}')?.checkVisibility()`));
     assert(!await read(`document.querySelector('${hold}').innerText.includes('可等待')`));
+    await configure({paused:true,recovery_state:'not_selected'});
+    await bt('open',url);
+    await until('unselected registered login',()=>read(`document.querySelector('${hold}')?.checkVisibility()`));
+    assert.doesNotMatch(await read(`document.querySelector('${hold}').innerText`),/可等待/);
+    await click(hold+' a', "document.querySelector('#codex-recovery-history[open]')?.innerText.includes('登记账号未选中，本次暂停不会自动复查')");
+    assert.match(await read("document.querySelector('#codex-recovery-history').innerText"),/自动刷新.*选择登记名为“portable”的账号并保存.*手动检查配额/);
+    assert(await read(`document.querySelector('#codex-recovery-body [data-recovery-action="probe"]')?.checkVisibility()`));
     await configure({paused:true,recovery_state:'after_use'});
     await bt('open',url);
     await until('usage-dependent check',()=>read(`document.querySelector('${hold}')?.innerText.includes('缺少对应读数')`));
@@ -1155,7 +1162,8 @@ try {
     await until('settings read', () => read(`document.querySelectorAll('${group} [data-quota-profile]').length === 2`));
     const panel = await read(`document.querySelector('${group}').innerText`);
     assert.match(panel, /本机暂无待更新的使用/);
-    assert.match(panel, /原生 Codex 仅在这台机器有新的使用记录时按周期复查/);
+    assert.match(panel, /原生 Codex 有新使用且缺少对应读数时，才按周期查询/);
+    assert.match(panel, /固定勾选后，空闲时也按周期查询.*原生登录.*正在跟随.*已授权的暂停/);
     assert.match(panel, /alpha@example.test[^\n]*同账号在其他机器取得的读数可用至/);
     assert.match(panel, /beta@example.test[^\n]*使用后的读数待更新/);
     assert.equal((await stats()).provider_requests, 0);

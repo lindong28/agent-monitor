@@ -163,15 +163,23 @@ def member_block(root, account):
     return "此账号已由用户停用。" if disabled else None
 
 
-def _native_selected(root, account, auth):
-    """A login that became a profile cannot inherit an independent reader's grant."""
+def _native_event(failure):
+    return failure.get("native_source") is True and not failure.get("account_profile")
+
+
+def _native_owner(root, account, auth):
+    """Capture the current scheduler without changing the original recovery source."""
     from agent_monitor.quota import quota_service
-    if member_block(root, account):
-        return False
-    try:
-        return quota_service._native_registration(auth, account)[1] is None
-    except quota_refresh.LocalUnavailable:
-        return False
+    if member_block(root, account) or auth.resolve() != accounts.CODEX_AUTH.resolve():
+        raise quota_refresh.LocalUnavailable("原生登录已变化或停用，保留暂停。")
+    home, owner = quota_service._native_registration(auth, account)
+    if owner is None:
+        return {}
+    directory, device, inode, modified, name = owner
+    if (directory / "codex").resolve() != home:
+        raise quota_refresh.LocalUnavailable("登记账号只共用凭据文件，无法确认原登录目录。")
+    # Use the same directory metadata as the operation guard, including in the reader process.
+    return {"profile": name, "revision": [device, inode, modified]}
 
 
 def eligible(pause, account, profile, auth, root):
@@ -186,8 +194,7 @@ def eligible(pause, account, profile, auth, root):
     if not transport and not (failure.get("official_quota_503") is True and failure.get("http_status") == 503
                               and not failure.get("quota_retry") and not failure.get("official_quota_transport")):
         return False
-    return (enabled(root, transport=transport) and binding_matches(pause, account, profile, auth, root, transport)
-            and (bool(profile) or _native_selected(root, account, auth)))
+    return enabled(root, transport=transport) and binding_matches(pause, account, profile, auth, root, transport)
 
 
 def transport_status(root, pause, account, profile, auth):
@@ -219,6 +226,13 @@ def transport_status(root, pause, account, profile, auth):
         elif not binding_matches(pause, account, profile, auth, root, True) or type(pause.get("at")) not in (float, int):
             result["state"] = "conditions_changed"
         else:
+            if not profile:
+                try:
+                    profile = _native_owner(root, account, auth).get("profile")
+                except quota_refresh.LocalUnavailable:
+                    return {**result, "state": "conditions_changed"}
+                if profile and not _native_event(failure):
+                    return {**result, "state": "insufficient_evidence"}
             state = "awaiting_cycle"
             if profile:
                 selection = quota_settings.read(root, include_activity=False)
@@ -229,12 +243,12 @@ def transport_status(root, pause, account, profile, auth):
                     state = "conditions_changed"
                 elif not row["enabled"]:
                     state = "follow_running" if selection["follow_running"] else ("used_recovery_not_authorized" if selection.get("follow_used") else "not_selected")
-            elif not _native_selected(root, account, auth):
-                state = "conditions_changed"
             elif hub_config.configuration().get("native_codex_quota_after_use_since"):
                 # This is a condition on the next check, not evidence of pending use.
                 state = "native_after_use"
             result["state"] = state
+            if state in {"not_selected", "follow_running"}:
+                result["selection_profile"] = profile
             if state in {"awaiting_cycle", "follow_running", "native_after_use"}:
                 result["due_at"] = pause["at"] + hub_config.quota_interval()
         return result
@@ -254,15 +268,16 @@ def dispatch(root, account, auth, context):
             raise quota_refresh.LocalUnavailable("配额复查授权已变化。")
         if context["native"] and auth.resolve() != accounts.CODEX_AUTH.resolve():
             raise quota_refresh.LocalUnavailable("本机默认账号来源已变化。")
-        if context["native"] and not context["profile"] and not _native_selected(root, account, auth):
-            raise quota_refresh.LocalUnavailable("原生登录已停用或目录归属无法核实，保留暂停。")
+        if "native_owner" in context and _native_owner(root, account, auth) != context["native_owner"]:
+            raise quota_refresh.LocalUnavailable("原生登录的目录登记已变化，保留暂停。")
         if context["profile"]:
             from parsers import codex_profiles
             profile = next((p for p in codex_profiles.discover() if p.account
                             and p.account["name"] == context["profile"]
                             and (p.home / "auth.json").resolve() == auth.resolve()
                             and (p.account["account_id"], p.account["email"]) == (account.account_id, account.label)), None)
-            if not profile or not quota_settings.dispatch_selected(profile, context["records"], root, allow_used=False):
+            if not profile or not quota_settings.dispatch_selected(
+                    profile, context["records"], root, allow_used=False, original=context["selection"]):
                 raise quota_refresh.LocalUnavailable("此账号的自动查询已关闭。")
         if context["source_digest"] != codex_quota.recovery_source_digest(auth):
             raise quota_refresh.LocalUnavailable("配额原事件的账号来源已变化。")
@@ -314,27 +329,46 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, nat
     if expected_pause_id is not None and (pause or {}).get("id") != expected_pause_id:
         return None
 
-    def saved_block():
+    def source_profile(event):
+        if (profile and _native_event(event.get("failure") or {})
+                and auth.parent.resolve() == accounts.CODEX_AUTH.parent.resolve()):
+            return None
+        return profile
+
+    def saved_block(current):
+        # Reuse the actual source, even when the new selection has a name.
+        name = source_profile(current["last_pause"])
         snapshot = quota_service.read_cache(root / "state/quota_snapshot.json").get("codex") or {}
-        rows = snapshot.get("managed_accounts", []) if profile else [snapshot]
+        rows = snapshot.get("managed_accounts", []) if name else [snapshot]
         for row in rows:
             if ((row.get("account_profile"), row.get("account_id"), row.get("account_label"))
-                    == (profile, account.account_id, account.label) and quota_applicability.current_window(row)):
+                    == (name, account.account_id, account.label) and quota_applicability.current_window(row)):
                 return dict(row)
         raise quota_refresh.LocalUnavailable("本周期已复查此账号，尚未读取到已保存的结果。")
 
     if not pause:
-        return saved_block() if recent_success(state, account) else None
+        return saved_block(state) if recent_success(state, account) else None
+    failure = pause.get("failure") or {}
     try:
-        allowed = not state.get("active") and eligible(pause, account, profile, auth, root)
+        origin = source_profile(pause)
+        if origin != profile:
+            auth = accounts.CODEX_AUTH
+        allowed = not state.get("active") and eligible(pause, account, origin, auth, root)
+        if allowed and not origin:
+            owner = _native_owner(root, account, auth)
+            allowed = owner.get("profile") == profile
         if allowed and profile:
             from parsers import codex_activity
             selection = quota_settings.read(root, include_activity=False)
             row = next((item for item in selection['accounts'] if
                         (item['profile'], item['account_id'], item['account_label']) ==
                         (profile, account.account_id, account.label)), None)
-            allowed = bool(row and row.get('disabled', False) is False and (row['enabled']
-                           or (selection['follow_running'] and codex_activity.live(records))))
+            # Only choices that qualified at admission can carry this check.
+            initial = {"fixed_key": row["key"] if row and row["enabled"] else None,
+                       "follow_running": selection["follow_running"] and codex_activity.live(records)}
+            allowed = bool(row and row.get("disabled", False) is False and any(initial.values()))
+            # A late peer reading settles standby use, not a selected profile's probe.
+            before_claim = None
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         allowed = False
     if not allowed:
@@ -343,40 +377,51 @@ def scheduled(root, account, profile, auth, records, batch, *, native=False, nat
         current = controls.read("codex")
         if (not current.get("pause") and (current.get("last_pause") or {}).get("id") == pause["id"]
                 and recent_success(current, account)):
-            return saved_block()
+            return saved_block(current)
         raise quota_refresh.ObservedHold("本轮查询受原暂停保护。")
-    failure = pause["failure"]
     context = {"root": str(root.absolute()), "profile": profile, "native": native, "records": records,
                "source_digest": failure["source_digest"], "installation": failure["quota_installation_sha256"]}
+    if profile:
+        context["selection"] = initial
+    if not origin:
+        context["native_owner"] = owner
     if native:
         context.update(native_schedule(root, native_since))
     if transport_failure(failure):
         context.update(policy="transport", transport_credential_sha256=failure["transport_credential_sha256"],
                        transport_client_version=failure["transport_client_version"])
-    try:
-        with dispatch(root, account, auth, context):
-            if native:
-                quota_refresh.check_query_schedule(context, account)
-    except codex_quota.ReadingError as exc:
-        raise quota_refresh.LocalUnavailable("配额复查无法核实原账号或凭据来源，保留暂停。",
-                                            failure=exc.failure) from None
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise quota_refresh.LocalUnavailable("配额复查无法核实本机授权，保留暂停。",
-                                            failure=diagnostics.failure_details(exc, stage="admission")) from None
+
+    def check_selection():
+        try:
+            with dispatch(root, account, auth, context):
+                if native:
+                    quota_refresh.check_query_schedule(context, account)
+        except codex_quota.ReadingError as exc:
+            raise quota_refresh.LocalUnavailable("配额复查无法核实原账号或凭据来源，保留暂停。",
+                                                failure=exc.failure) from None
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise quota_refresh.LocalUnavailable("配额复查无法核实本机授权，保留暂停。",
+                                                failure=diagnostics.failure_details(exc, stage="admission")) from None
+
+    check_selection()
     batch.environment()
     if not batch.quota_egress or batch.quota_egress[1] != failure["quota_egress_sha256"]:
         raise quota_refresh.LocalUnavailable("当前出口与原配额事件不一致，保留暂停。")
+    # The batch can block. A cancelled probe needs no quota-only route.
+    if (controls.read("codex").get("pause") or {}).get("id") != pause["id"]:
+        raise quota_refresh.ObservedHold("原暂停事件已变化，未继续准备复查。")
+    check_selection()
     if context.get("policy") == "transport":
         context.update(quota_route=batch.quota_egress[0], quota_generation=batch.quota_generation)
     env = batch.replacement_environment()
-    request = {"profile": profile, "pause_id": pause["id"], "account_id": account.account_id,
+    request = {"profile": origin, "pause_id": pause["id"], "account_id": account.account_id,
                "account_label": account.label, "mode": "temporary_quota_transport" if context.get("policy") == "transport" else "temporary_quota_503"}
     admitted = admitted_probe if admitted_probe is not None else {}
     error = {"kind": "interrupted"}
     try:
         with network_policy.using_route(env[network_policy.INTERNAL]):
             block = quota_service.recover_codex_quota(account.label, pause["id"], expected_id=account.account_id,
-                root=root, admitted_probe=admitted, profile=profile, temporary_503=context, before_claim=before_claim)
+                root=root, admitted_probe=admitted, profile=origin, temporary_503=context, before_claim=before_claim)
         error = None
         return block
     except (quota_refresh.RefreshError, automatic_egress.Skipped) as exc:

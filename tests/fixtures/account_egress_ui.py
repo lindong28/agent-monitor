@@ -200,7 +200,7 @@ def main():
                             quota_observation={'source': 'active_query', 'observed_at': first_read})
                     rows[0].update(quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}],
                                    reset_credits={'available_count': 2, 'credits': [{'expires_at': None}, {'expires_at': None}]})
-                    if state['recovery_state'] in ('scheduled', 'after_use'):
+                    if state['recovery_state'] in ('scheduled', 'after_use', 'not_selected'):
                         for row in rows[:2]:
                             row.update(machines=['fixture-hub'], quota_updates=[{'machine': 'fixture-hub', 'last_used_at': new_use}])
                     rows[1].update(seven_day_used_pct=5, reset_credits={'available_count': 0, 'credits': []})
@@ -302,13 +302,18 @@ def main():
                 if state['recovery_state'] == 'unavailable':
                     self.send(dict(error='Synthetic state read failure'), status=503)
                     return
+                recheck = {}
+                if state['paused']:
+                    if state['recovery_state'] == 'not_selected':
+                        recheck['transport_recheck'] = dict(grant='enabled', state='not_selected', selection_profile='portable')
+                    elif state['recovery_state'] in ('scheduled', 'after_use'):
+                        mode = 'native_after_use' if state['recovery_state'] == 'after_use' else 'awaiting_cycle'
+                        recheck['transport_recheck'] = dict(grant='enabled', state=mode, due_at=now.timestamp()+3600)
                 self.send(dict(machine='fixture-hub', source_host_identity='fixture-host', observed_at='2026-10-28T00:00:00Z',
                     pause=(dict(id='unreadable') if state['recovery_state']=='unreadable' else pause()) if state['paused'] else None,
                     active=dict(id='active') if state['recovery_state']=='active' else None,
                     account=dict(account_id='' if state['recovery_state']=='identity' else 'workspace-0', account_label='fixture0@example.test', source='managed' if state['recovery_state']=='auth' else 'default', auth_recovery_available=state['recovery_state']=='auth', quota_profile='monitor-fixture' if state['recovery_state']=='auth' else '', credential_path='/fixture/.codex/auth.json'),
-                    **({'transport_recheck': {'grant': 'enabled', 'due_at': now.timestamp()+3600,
-                       'state': 'native_after_use' if state['recovery_state'] == 'after_use' else 'awaiting_cycle'}}
-                       if state['recovery_state'] in ('scheduled', 'after_use') and state['paused'] else {}),
+                    **recheck,
                     last_recovery=state['last_recovery']))
             elif self.path == '/fixture/quota':
                 self.send(quota())

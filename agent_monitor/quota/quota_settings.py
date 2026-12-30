@@ -368,8 +368,12 @@ def dispatch_selected(profile, records, root=None, *, allow_used=True, original=
     row = next((row for row in current['accounts'] if
                 (row['profile'], row['account_id'], row['account_label']) ==
                 (profile.account['name'], profile.account['account_id'], profile.account['email'])), None)
-    return bool(row and row['disabled'] is False and (row['enabled'] or (follow and codex_activity.live(records))
-                         or (used and row['last_used_at'] is not None and (row['usage_pending'] or row.get('legacy_running_tasks', 0) > 0 or codex_activity.live(records, coding_only=True)))))
+    if not row or row['disabled'] is not False:
+        return False
+    fixed = row['enabled'] and (original is None or original.get("fixed_key") == row["key"])
+    return bool(fixed or (follow and codex_activity.live(records))
+                or (used and row['last_used_at'] is not None and (row['usage_pending']
+                    or row.get('legacy_running_tasks', 0) > 0 or codex_activity.live(records, coding_only=True))))
 
 
 def renewal_authorized(root, profile, account, auth_path, *, activity_records=(), replacement=False):
