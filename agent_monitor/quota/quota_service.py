@@ -1116,16 +1116,22 @@ def save_cache(cache_path, result, *, session_links=None, initial_checks=None, b
                         "refresh_attempted_at": block.get("refresh_attempted_at"),
                         "subscription_confirmation": block.get("subscription_confirmation"),
                     })
-            if (old and block and (old.get("egress_recheck") or block.get("egress_recheck"))
-                    and accounts.quota_identity(provider, old.get("account_id"), old.get("account_label"))
-                    == accounts.quota_identity(provider, block.get("account_id"), block.get("account_label"))):
-                # Another export can finish after a recheck, even when the
-                # balance itself hasn't changed. Keep the newer *check*.
-                current = previous[provider] = dict(previous[provider])
-                if check_timestamp(old) > check_timestamp(block):
-                    copy_check_outcome(current, old)
-                    current["signed_out"] = old.get("signed_out", False)
-                egress_recheck.preserve_receipt(current, block, old)
+            if (old and block and accounts.quota_identity(
+                    provider, old.get("account_id"), old.get("account_label")) == accounts.quota_identity(
+                    provider, block.get("account_id"), block.get("account_label"))):
+                # A direct operation can finish writing after a later check.
+                # Scheduled writes reconcile current restrictions above.
+                receipt = old.get("egress_recheck") or block.get("egress_recheck")
+                direct = (provider == "codex" and initial_checks is None
+                          and block.get("account_id") and block.get("account_label"))
+                if receipt or direct:
+                    checked = check_timestamp(block)
+                    current = previous[provider] = dict(previous[provider])
+                    if (receipt or checked) and check_timestamp(old) > checked:
+                        copy_check_outcome(current, old)
+                        current["signed_out"] = old.get("signed_out", False)
+                    if receipt:
+                        egress_recheck.preserve_receipt(current, block, old)
             if provider == "codex" and block is not None and ("managed_accounts" in block or "managed_accounts" in (old or {})):
                 managed = _merge_managed_accounts(
                     (old or {}).get("managed_accounts"), block.get("managed_accounts")

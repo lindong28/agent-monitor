@@ -891,6 +891,73 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(written[provider]["refresh_error"], "Quota request timed out")
             self.assertIs(written[provider]["signed_out"], False)
 
+    def test_account_operation_keeps_the_newer_codex_check_on_both_rows(self):
+        from agent_monitor.accounts.codex_accounts import Manager
+        from parsers.codex_profiles import SessionLinks
+
+        manager = Manager(self.root / "state/codex-accounts")
+        self.addCleanup(manager.close)
+        account = accounts.Account("fixture-workspace", "fixture@example.test")
+        entry = manager.add(account.label, account.account_id)
+        directory = manager.directory(entry["id"])
+        record = manager.read(directory)
+        record["operation"] = {"id": "fixture", "stage": "checking"}
+        cache = self.root / "state/quota_snapshot.json"
+        before, checked, after = ("2026-11-18T%02d:00:00+00:00" % hour for hour in (12, 13, 14))
+        for state in ("succeeded", "failed", "paused", "skipped"):
+            for observed in (before, after):
+                with self.subTest(state=state, observed=observed):
+                    cache.unlink(missing_ok=True)
+                    prior = quota_service.rate_limit_block(RateLimits(8, None, 41, None,
+                        updated_at=checked, quota_observation={"source": "active_query", "observed_at": checked}),
+                        account)
+                    prior.update(query_state=state, signed_out=state == "failed",
+                        refresh_error=None if state == "succeeded" else "previous check",
+                        refresh_failure={"stage": "login"} if state == "failed" else None,
+                        refresh_pause={"id": "held"} if state == "paused" else None,
+                        refresh_attempted_at=before if state == "skipped" else checked,
+                        refresh_skip={"checked_at": checked} if state == "skipped" else None)
+                    prior["managed_accounts"] = [dict(prior, account_profile="monitor-" + entry["id"])]
+                    quota_service.save_cache(cache, {"codex": prior}, session_links=SessionLinks())
+                    manager.update(directory, record, before={"observed_at": observed, "seven_day_used_pct": 19})
+                    saved = quota_service.read_cache(cache)["codex"]
+                    native, managed = saved, saved["managed_accounts"][0]
+                    for row in (native, managed):
+                        self.assertEqual(row["seven_day_pct"], 41 if observed == before else 19)
+                        self.assertEqual(row["query_state"], state if observed == before else "succeeded")
+                        self.assertEqual(row["refresh_attempted_at"],
+                                         prior["refresh_attempted_at"] if observed == before else after)
+                        for field in ("refresh_skip", "refresh_failure", "refresh_error", "refresh_pause"):
+                            self.assertEqual(row.get(field), prior[field] if observed == before else None, field)
+                    self.assertEqual(native["signed_out"], observed == before and state == "failed")
+
+    def test_codex_direct_writes_separate_usage_from_check_and_keep_current_limits(self):
+        from parsers.codex_profiles import SessionLinks
+
+        cache = self.root / "state/quota_snapshot.json"
+        account = accounts.Account("fixture-workspace", "fixture@example.test")
+        before, checked, after = ("2026-11-18T%02d:00:00+00:00" % hour for hour in (12, 13, 14))
+        prior = quota_service.rate_limit_block(RateLimits(8, None, 41, None, updated_at=checked), account)
+        prior.update(refresh_attempted_at=checked, query_state="succeeded", signed_out=False, refresh_error=None)
+        for reason, attempted, label, expected in (
+                ("paused", before, account.label, "succeeded"),
+                ("blocked", None, account.label, "blocked"),
+                ("paused", checked, account.label, "paused"),
+                ("paused", before, "other@example.test", "paused")):
+            with self.subTest(reason=reason, attempted=attempted, label=label):
+                cache.unlink(missing_ok=True)
+                quota_service.save_cache(cache, {"codex": prior}, session_links=SessionLinks())
+                incoming = dict(prior, updated_at=after, seven_day_pct=19, account_label=label,
+                                refresh_attempted_at=attempted, query_state=reason, refresh_error=reason)
+                if reason == "paused":
+                    incoming.update(refresh_pause={"id": "hold"}, pre_pause_query={"query_state": "failed"})
+                quota_service.save_cache(cache, {"codex": incoming}, session_links=SessionLinks())
+                saved = quota_service.read_cache(cache)["codex"]
+                self.assertEqual((saved["account_label"], saved["seven_day_pct"]), (label, 19))
+                self.assertEqual(saved["query_state"], expected)
+                self.assertEqual(saved.get("refresh_pause") is not None, expected == "paused")
+                self.assertEqual("pre_pause_query" in saved, expected == "paused")
+
     def test_scheduled_passive_cache_save_keeps_newer_observation_and_active_outcome(self):
         from parsers.codex_profiles import SessionLinks
         account = accounts.Account("fixture-workspace", "fixture@example.test", "pro")

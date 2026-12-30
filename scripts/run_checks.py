@@ -20,6 +20,8 @@ QUOTA_TESTS = (
     "test_quota_refresh.ProviderTests.test_bridge_denial_after_child_is_skip_not_provider_pause",
     "test_quota_refresh.ProviderTests.test_batch_revocation_does_not_erase_completed_provider_result",
     "test_quota_refresh.ProviderTests.test_batch_denial_keeps_identity_parse_and_unknown_failures",
+    "test_quota_refresh.ProviderTests.test_account_operation_keeps_the_newer_codex_check_on_both_rows",
+    "test_quota_refresh.ProviderTests.test_codex_direct_writes_separate_usage_from_check_and_keep_current_limits",
     "test_quota_applicability.QuotaApplicabilityTests.test_observed_overview_and_collection_apply_newer_confirmation_without_persisting",
     "test_overview_api_shape.OverviewApiShapeTests.test_observed_route_uses_the_admitted_snapshot_without_collection_or_memory_writes",
     "test_codex_account_http.AccountHttpTests.test_observed_cards_use_current_membership_without_materializing_or_reconciling",
