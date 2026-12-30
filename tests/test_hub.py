@@ -75,6 +75,42 @@ class HubTests(unittest.TestCase):
             hub.collect()
         save.assert_called_once_with()
 
+    def test_only_the_loaded_collection_timer_can_recheck(self):
+        from agent_monitor.runtime import rollup_service
+        timer = rollup_service.definition("collect", 120)
+        with (mock.patch.object(rollup_service, "owned_definition", return_value=timer),
+              mock.patch.object(rollup_service, "loaded_info") as loaded):
+            loaded.return_value = {"pid": str(os.getppid()), "run interval": "120 seconds"}
+            self.assertEqual(hub._collection_timer(), 120)
+            loaded.return_value["pid"] = "999999999"
+            self.assertIsNone(hub._collection_timer())
+            loaded.return_value = {"pid": str(os.getppid()), "run interval": "3600 seconds"}
+            self.assertIsNone(hub._collection_timer())
+            loaded.side_effect = ValueError("no loaded identity")
+            self.assertIsNone(hub._collection_timer())
+
+    def test_scheduled_quota_becomes_due_during_rollup(self):
+        from agent_monitor.runtime import rollup_service
+        self.marker.write_text("node-c")
+        (self.root / "state").mkdir()
+        done = threading.Event()
+        due = mock.Mock(side_effect=[False, True, False])
+        def slow_rollup():
+            self.assertTrue(done.wait(3), "automatic quota starved behind rollup")
+        def collect_quota(*args, **kwargs):
+            done.set()
+            return {}, True
+        timer = rollup_service.definition("collect", 1)
+        with (mock.patch.object(hub, "ROOT", self.root),
+              mock.patch.object(rollup_service, "owned_definition", return_value=timer),
+              mock.patch.object(rollup_service, "loaded_info", return_value={"pid": str(hub.os.getppid()), "run interval": "1 seconds"}),
+              mock.patch.object(hub, "quota_due", due),
+              mock.patch.object(hub, "scheduled_quota", side_effect=collect_quota) as query,
+              mock.patch("agent_monitor.accounting.rollup.run", side_effect=slow_rollup),
+              mock.patch("agent_monitor.runtime.account_backup.after_collection")):
+            hub.collect()
+        query.assert_called_once()
+
     def test_manual_quota_request_during_directory_backup(self):
         self.marker.write_text("node-c")
         (self.root / "state").mkdir()

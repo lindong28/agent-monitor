@@ -13,6 +13,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 QUOTA_TESTS = (
     "test_quota_explorer",
+    "test_hub.HubTests.test_scheduled_quota_becomes_due_during_rollup",
+    "test_hub.HubTests.test_only_the_loaded_collection_timer_can_recheck",
+    "test_hub.HubTests.test_manual_quota_request_during_directory_backup",
     "test_quota_current_state",
     "test_quota_account_scope.ScopedReauthorizationTests.test_settled_shared_incident_status_and_operator_permission",
     "test_independent_quota",

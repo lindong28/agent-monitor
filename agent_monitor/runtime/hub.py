@@ -262,6 +262,26 @@ def request_quota_refresh(*, timeout=QUOTA_REQUEST_TIMEOUT, blocked_accounts=Non
 
 
 
+def _collection_timer():
+    """Only the running launchd job may service a missed timer tick."""
+    from agent_monitor.runtime import rollup_service
+    try:
+        job = rollup_service.owned_definition(rollup_service.plist_path())
+        if not job or job["ProgramArguments"][-1] != "collect":
+            return None
+        seconds = job.get("StartInterval")
+        if type(seconds) is not int or seconds <= 0:
+            return None
+        loaded = rollup_service.loaded_info(job) or {}
+        # The CLI shell owns the launchd job and waits for this Python process.
+        if (loaded.get("pid") in {str(os.getpid()), str(os.getppid())}
+                and loaded.get("run interval") == f"{seconds} seconds"):
+            return seconds
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def collect():
     """Save local statistics independently of any optional backup transfer."""
     from agent_monitor.accounting import rollup
@@ -301,10 +321,18 @@ def collect():
             if request is None and (ROOT / "state/client-accounts").is_dir():
                 from agent_monitor.accounts.client_accounts import refresh_scheduled
                 refresh_scheduled(ROOT)
+            # launchd does not start another copy while the statistics writer
+            # is busy. Coalesce elapsed ticks and keep explicit requests first.
+            cadence = _collection_timer() if not stopping.is_set() else None
+            next_tick = time.monotonic() + cadence if cadence else None
             while not stopping.wait(QUOTA_POLL_INTERVAL):
                 request = _pending_quota_request()
                 if request is not None:
                     query(request)
+                elif next_tick is not None and time.monotonic() >= next_tick:
+                    if quota_due(root=ROOT) and not stopping.is_set():
+                        query(None)
+                    next_tick = time.monotonic() + cadence
         except Exception as exc:
             failures.append(exc)
 
