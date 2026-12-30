@@ -162,6 +162,7 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
       const checkbox = card(id)+' input[data-client-select]';
       await click(checkbox,exists(checkbox+':checked'));
     }
+    await until('quota batch ready after selecting targets',()=>read(visible(toolbar+'.btn-primary:not(:disabled)')));
     await click(toolbar+'.btn-primary',visible(dialog));
     await click(dialog,'!document.querySelector("dialog[open]")');
     const cancelled = boundary === 'cancel';
@@ -350,6 +351,8 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
   }
   try {
     await bt('open',url+'/accounts');
+    await until('managed directory has Grok',()=>read("document.querySelector('#managed-index tbody')?.innerText.includes('Grok')"));
+    await click('#managed-index button', "document.querySelector('#managed-index').classList.contains('show-tools')");
     await until('both account owners',()=>read(title('hub')+' && '+visible(selector)));
     await probe();
     await verifyRestored('hub');

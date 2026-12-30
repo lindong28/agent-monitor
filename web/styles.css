@@ -2050,7 +2050,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
   #quota-accounts .quota-machines-cell { min-width: 86px; max-width: 155px; }
   #quota-accounts .quota-machines-cell span { display: inline-block; max-width: 100%; }
   #quota-accounts td[data-label="套餐"] { min-width: 92px; }
-  .quota-updated-cell .quota-observation-details[open] { min-width: 210px; }
+  .quota-table:not(.balances) .quota-updated-cell .quota-observation-details[open] { min-width: 210px; }
 }
 
 .session-back { display: inline-flex; align-items: center; gap: 8px; }
@@ -2126,7 +2126,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 
 .quota-search-label .visually-hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 #quota-explorer .quota-mobile-sort { align-items: center; gap: 4px; font-size: 12px; }
-#quota-explorer :is(#quota-window-control, #quota-most-weekly, #quota-credits-control)[hidden] { display: none; }
+#quota-explorer :is(.quota-mobile-sort, #quota-window-control, #quota-most-weekly, #quota-credits-control, #quota-diagnostics-control)[hidden] { display: none; }
 #quota-accounts[data-short-unknown="true"] [data-window="five_hour"]:not([data-metric="reset"]),
 #quota-accounts[data-short-reset-unknown="true"] [data-window="five_hour"][data-metric="reset"] { display: none; }
 #quota-window-status { margin: 0 0 6px; font-weight: 600; color: var(--ink); }
@@ -2361,3 +2361,109 @@ summary.codex-account-heading:hover .account-name, summary.codex-account-heading
 /* Keep each source's explanation and destination together on narrow screens. */
 .network-provider + .network-provider { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
 .network-provider h3 { font-size: 14px; margin: 0 0 8px; }
+
+/* Dashboard navigation and reading surfaces */
+body{--canvas:#f5f5f6;--surface-sunken:#f6f6f8;--line:#e0e2e7;--ink:#19202d;--ink-muted:#525b6e;--r-lg:12px;--nav-marker:#3158cf;--pad-card:20px;--accent:#3158cf;--accent-ink:#234cb6;--primary:#3158cf;--accent-bg:#e9efff;background:var(--canvas)}
+body .sidebar{background:#ffffff;gap:6px;padding:16px 14px}
+body .app-header{background:transparent;gap:12px}
+body .brand-mark{background:#3158cf;border-radius:9px}
+body .top-nav,body .top-nav a[data-area=guide]{display:none}
+.app-shell:has(.guide-main) .top-nav{display:flex;order:3}
+body .nav[hidden],body .nav{display:flex!important;gap:2px}
+body .nav a[aria-current=page]{background:#e9efff;color:#2248b8;font-weight:650}
+body .nav-group{display:block;font-weight:600;font-size:12px;color:#60697a;padding:12px 11px 5px}
+body .page-title{font-size:23px;letter-spacing:-.025em}
+body .page-toolbar{margin-bottom:18px;min-height:64px}
+body .kpi-group-title{font-size:16px;color:var(--ink);letter-spacing:0;line-height:1.45}
+body .overview-cost .kpi-card{background:none;border-radius:0;border:0;padding:6px 18px;min-height:72px}
+body .overview-cost .kpi-card+.kpi-card{border-left:1px solid var(--line)}
+body .overview-cost .kpi-card:first-child{padding-left:0}
+body .guide-article{max-width:1000px;margin-inline:0}
+body .guide-article li,body .guide-article td,body .guide-article p{line-height:1.8}
+body #query-summary,body #network-checked-host{background:#f3f5fb;color:#273c68;padding:10px 14px;border-radius:7px}
+body .panel-head h2{letter-spacing:-.01em}
+body #session-list-panel tbody tr.session-row:hover{background:#f4f6fc}
+body .session-title,body .guide-article a,body .panel-link{color:#244dbe}
+@media(max-width:960px){.sidebar,body .sidebar{position:static;top:auto;height:auto}body .sidebar{display:block;width:auto;padding:10px 14px}body .app-header{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:0 0 8px}body .nav,body .nav[hidden]{flex-direction:row;flex-wrap:wrap;gap:4px}body .nav-group{display:none}body .nav a{min-height:32px;padding:4px 8px;font-size:13px}body .nav a:before{display:none}body .kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}body .kpi-card .kpi-value{font-size:clamp(17px,4vw,25px)}body .overview-cost .kpi-card{padding:4px 8px;overflow-wrap:anywhere}}
+@media(max-width:650px){body{--pad-card:13px}body .page-toolbar{flex-wrap:wrap}body .kpi-card .kpi-label{font-size:12px}}
+body .overview-cost{padding-bottom:12px}
+body .overview-cost .kpi-grid{margin-bottom:0}
+@media(max-width:650px){body .nav a{min-height:36px}}
+
+/* One workspace frame and one level of location labels. */
+body .workspace-label,body .breadcrumb-separator{display:none}
+body .sidebar .nav a{min-height:38px}
+body .main{min-width:0}
+body .panel-head h2,body .guide-article h2{font-size:17px;line-height:1.45}
+body .panel-head{align-items:center;flex-wrap:wrap;gap:8px}
+body .guide-article :is(h3,h4){line-height:1.55}
+body .guide-article .panel{padding-block:24px}
+body .guide-article p,body .guide-article li{max-width:48em}
+body .guide-article td,body .guide-article th{vertical-align:top;text-align:left}
+body .guide-article tr:hover,body .analysis-page tbody tr:hover{background:var(--surface-sunken)}
+body .overview-quota-jump{display:inline-flex;padding:4px 10px;border-radius:6px;background:var(--accent-bg)}
+body .quota-provider-filter{flex-wrap:wrap;gap:3px;border:0;background:var(--surface-sunken);padding:3px;border-radius:9px;max-width:100%}
+body .quota-provider-filter .btn{border:0;border-radius:6px;background:transparent;padding-inline:11px;color:var(--ink-muted)}
+body .quota-provider-filter .btn:hover{background:var(--bg-active)}
+body .quota-provider-filter .btn[aria-pressed=true]{background:var(--primary);color:white}
+body .quota-explorer{align-items:center;gap:10px}
+body #quota-search{width:100%;min-width:0}
+body .quota-search-label{flex:1 1 200px;min-width:0}
+#managed-index:not(.show-tools)~:is(#codex-account-actions,#client-account-actions),#managed-index.show-tools :is(input,select,span,table),#managed-index[hidden]{display:none!important}
+#managed-index{scroll-margin-top:90px}
+#managed-index .manage-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+#managed-index input,#managed-index select{height:36px;border:1px solid #cdd5e1;border-radius:7px;padding:6px 10px;font:inherit;max-width:100%}
+#managed-index span{color:#64748b;font-size:13px}
+#managed-index button{margin-left:auto}
+#managed-index table{width:100%;min-width:0;table-layout:fixed;border-collapse:collapse}
+#managed-index :is(th,td){text-align:left;border-bottom:1px solid #e4e8ef;padding:10px 6px;overflow-wrap:anywhere;white-space:normal}
+#managed-index th:first-child{width:43%}
+@media(max-width:680px){#managed-index thead{display:none}#managed-index :is(table,tbody){display:block}#managed-index tr{display:grid;grid-template-columns:1fr 1fr auto;border-bottom:1px solid #dde4ea}#managed-index td{border:none;padding:3px}#managed-index td:first-child{grid-column:1/3;font-weight:600}#managed-index td:last-child{grid-column:3;grid-row:1/3;align-self:center}}
+/* Keep the same reading order for different account types. */
+#quota-snapshot .quota-mobile-sort:not([hidden]) { display:inline-flex; align-items:center; gap:6px; }
+#quota-unregistered:not([hidden]) { display:flex; gap:12px; flex-wrap:wrap; margin-block:10px; }
+#quota-accounts.balances { width:100%; min-width:0; table-layout:fixed; }
+#quota-accounts.balances th, #quota-accounts.balances .quota-row > td {
+  width:auto; min-width:0; white-space:normal; text-align:left; padding:12px 5px;
+  vertical-align:top; overflow-wrap:anywhere;
+}
+#quota-accounts.balances th:first-child { width:23%; }
+#quota-accounts.balances th:nth-child(4) { width:9%; }
+#quota-accounts.balances th:nth-child(6) { width:15%; }
+.balances .quota-periods { display:grid; grid-template-columns:26% 33% 41%; }
+.balances .period-heading { display:none; }
+.balances .quota-periods > div { min-height:36px; min-width:0; overflow-wrap:anywhere; white-space:normal; font-variant-numeric:tabular-nums; padding-right:4px; }
+#quota-accounts.balances .quota-row .quota-window-cell { text-align:left; }
+#quota-accounts.balances .quota-row .quota-account-label { white-space:normal; overflow-wrap:anywhere; }
+#quota-accounts.balances .quota-updated-cell { white-space:normal; min-width:0; }
+#quota-accounts.balances .quota-row .quota-history-note { display:block; white-space:normal; }
+#quota-accounts.balances .quota-row .expired-value { text-decoration:line-through; color:var(--ink-muted); }
+#quota-accounts.balances .quota-row .account-tier { margin-top:4px; color:var(--ink-muted); font-size:12px; }
+#quota-accounts.balances .quota-row .btn { font-size:13px; white-space:normal; min-height:26px; height:auto; color:var(--accent); padding:2px; }
+#quota-accounts.balances .quota-row .quota-account-links { flex-wrap:wrap; }
+#quota-accounts.balances .quota-row details[hidden] { display:none; }
+#quota-accounts.balances .quota-row .quota-window-reset { white-space:normal; }
+@media(max-width:1050px) {
+  #quota-accounts.balances, #quota-accounts.balances tbody { display:block; }
+  #quota-accounts.balances thead { position:absolute; width:1px; height:1px; clip-path:inset(100%); overflow:hidden; }
+  #quota-accounts.balances tr.quota-row { display:grid; grid-template-columns:26% 34% 40%; gap:0; border-top:1px solid var(--line); padding:10px 0; }
+  #quota-accounts.balances tr.quota-row > td[data-label] { grid-area:auto; display:block; min-width:0; max-width:none; border:none; padding:5px 2px; }
+  #quota-accounts.balances tr.quota-row > td[data-label]::before { display:none; }
+  #quota-accounts.balances tr.quota-row > td[data-label="配额"] { grid-area:2/1/3/4; }
+  .balances .period-heading { display:block; color:var(--ink-muted); font-size:11px; margin-bottom:5px; }
+  #quota-accounts.balances tr.quota-row > td[data-label="额外重置次数"]::before { display:block; content:attr(data-label); color:var(--ink-muted); font-size:11px; margin-bottom:5px; }
+  #quota-accounts.balances tr.quota-row > td[data-label="账号"] { grid-area:1/1/2/3; }
+  #quota-accounts.balances tr.quota-row > td[data-label="客户端"] { grid-area:1/3; text-align:right; }
+  #quota-accounts.balances tr.quota-row > td[data-label="机器"] { grid-area:3/1; }
+  #quota-accounts.balances tr.quota-row > td[data-label="更新"] { grid-area:3/2; }
+  #quota-accounts.balances tr.quota-row > td[data-label="操作"] { grid-area:3/3; text-align:right; }
+  #quota-accounts.balances tr.quota-row > td[data-label="额外重置次数"] { grid-area:4/1/5/4; }
+  #quota-accounts.balances tr.quota-row > td[data-label="更新"]:has(details[open]) { grid-area:5/1/6/4; }
+}
+
+
+.balances .sort-periods { display:flex; gap:4px; flex-wrap:wrap; }
+#quota-accounts.balances .sort-periods button { width:auto; min-height:22px; padding:0; font-size:11px; }
+.balances .quota-row td[data-label="客户端"] { overflow-wrap:anywhere; }
+#quota-accounts.balances .sort-periods button[hidden], #quota-accounts.balances tbody[hidden] { display:none; }
+@media(max-width:1050px) { #quota-accounts.balances .sort-periods { display:none; } }

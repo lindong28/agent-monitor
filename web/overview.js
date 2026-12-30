@@ -336,6 +336,12 @@
           const module = await import('/web/client-accounts.js' + (assetVersion ? `?v=${encodeURIComponent(assetVersion)}` : ''));
           if (!current() || signal.aborted) return;
           await module.loadPassive(container, {fetcher: (...args) => platform.fetch(...args),
+            onGroups: groups => {
+              if (current() && !signal.aborted) {
+                container.groups = groups;
+                container.dispatchEvent(new window.Event("accounts-loaded"));
+              }
+            },
             signal, runtime, current: () => current() && !signal.aborted, document, returnTo: '/#quota-explorer'});
         }, profileController.signal);
         if (current()) note('#client-quota-status', '');
@@ -580,7 +586,15 @@
       if (restoreQuotaReading) {
         restoreQuotaReading = false;
         const open = new Set(restored.getAll("quota_observation"));
-        qsa(".quota-observation-details").forEach(node => { if (open.has(node.dataset.observationKey)) node.open = true; });
+        const diagnostics = qs("#quota-show-diagnostics");
+        qsa(".quota-observation-details").forEach(node => {
+          if (!open.has(node.dataset.observationKey)) return;
+          if (node.hidden && diagnostics) {
+            diagnostics.checked = true;
+            diagnostics.dispatchEvent(new Event("change"));
+          }
+          node.open = true;
+        });
         const offset = restored.get("quota_offset");
         const explorer = qs("#quota-explorer");
         if (window.location.hash === "#quota-explorer" && offset !== null && Number.isFinite(Number(offset)) && explorer) {

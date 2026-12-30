@@ -38,14 +38,17 @@
           <button class="header-search" id="open-page-search" type="button" aria-haspopup="dialog" aria-controls="page-search"><span aria-hidden="true">⌕</span> 搜索页面与帮助</button>
         </header>
         <nav class="nav" aria-label="控制台导航">
+          <span class="nav-group">用量分析</span>
           <a data-nav href="/">总览</a>
           <a data-nav href="/explore">透视</a>
           <a data-nav href="/sessions">会话</a>
+          <span class="nav-group">管理与诊断</span>
           <a data-nav href="/accounts">账号管理</a>
           <a data-nav href="/collection">采集与诊断</a>
           <a data-nav href="/network">网络</a>
         </nav>
-        <nav class="nav guide-nav" aria-label="使用与接入导航" hidden>
+        <nav class="nav guide-nav" aria-label="使用与接入导航">
+          <span class="nav-group">使用与接入</span>
           <a href="/guide/sources">数据来源</a>
           <a href="/guide/collection">采集状态</a>
           <a href="/guide/setup">首次接入</a>
@@ -164,7 +167,11 @@
                 <button type="button" class="btn" data-quota-provider="all" aria-pressed="true">全部</button>
                 <button type="button" class="btn" data-quota-provider="claude" aria-pressed="false">Claude</button>
                 <button type="button" class="btn" data-quota-provider="codex" aria-pressed="false">Codex</button>
+                <button type="button" class="btn" data-quota-provider="grok" aria-pressed="false">Grok</button>
+                <button type="button" class="btn" data-quota-provider="kimi" aria-pressed="false">Kimi Code</button>
+                <button type="button" class="btn" data-quota-provider="agy" aria-pressed="false">Antigravity</button>
               </div>
+              <select id="quota-machine" aria-label="筛选机器"><option value="">全部机器</option></select>
               <label class="quota-search-label" for="quota-search"><span class="visually-hidden">搜索账号、套餐或机器</span>
                 <input id="quota-search" type="search" autocomplete="off" placeholder="搜索账号、套餐或机器">
               </label>
@@ -172,27 +179,28 @@
               <label class="quota-mobile-sort" for="quota-sort">排序 <select id="quota-sort"><option value="default">原始顺序</option><option value="remaining_desc">剩余额度多优先</option><option value="remaining">剩余额度少优先</option><option value="reset" selected>即将重置优先</option><option value="reset_desc">较晚重置优先</option><option value="observed">最近观测优先</option><option value="observed_asc">较早观测优先</option></select></label>
               <label class="quota-mobile-sort" id="quota-window-control" for="quota-window">窗口 <select id="quota-window" aria-label="排序窗口"><option value="five_hour">5 小时</option><option value="seven_day" selected>7 天</option></select></label>
               <label id="quota-credits-control"><input id="quota-compare-credits" type="checkbox">比较额外重置次数</label>
+              <label id="quota-diagnostics-control" hidden><input id="quota-show-diagnostics" type="checkbox">显示采集详情</label>
               <button id="quota-clear" type="button" class="btn" hidden>重置筛选与排序</button>
             </div>
+            <div id="quota-unregistered" hidden></div>
             <p id="quota-match-count" class="quota-scope" role="status" aria-live="polite"></p>
             <p id="quota-channel-pause" class="quota-scope" hidden><span></span> <a data-nav href="/accounts#codex-recovery-history">查看通道状态与恢复</a></p>
             <p id="quota-signed-out" class="quota-scope" hidden></p>
-            <details class="quota-metric-guide"><summary id="quota-window-guide">怎样读配额</summary><p>余量是最近一次读到的剩余百分比。条形越满，余量越多。点余量可查精确值和已用比例。余量 0% 表示该窗口用尽；未知表示没有读数，不能据此判断可用。窗口重置后，旧值不能用来判断当前余量。余量排序只比较所选窗口的记录，不代表不同套餐的实际可用量。还要看其他窗口、使用限制和更新时间。实际调用还取决于登录和网络。</p></details>
+            <details class="quota-metric-guide"><summary id="quota-window-guide">怎样读配额</summary><p>余量按各客户端提供的单位展示。条形越满，余量越多。点百分比可查已用比例。余量 0% 表示该窗口用尽；未知表示没有读数，不能据此判断可用。窗口重置后，旧值不能用来判断当前余量。余量排序只比较所选窗口的记录，不代表不同套餐的实际可用量。还要看其他窗口、使用限制和更新时间。实际调用还取决于登录和网络。</p></details>
             <p id="quota-window-status" class="quota-scope" role="status" hidden></p>
             <div class="quota-table-wrap" tabindex="0" role="region" aria-label="按账号的配额">
-            <table id="quota-accounts" class="quota-table" aria-describedby="quota-window-status quota-window-guide">
+            <table id="quota-accounts" class="quota-table balances" aria-describedby="quota-window-status quota-window-guide">
               <thead>
                 <tr>
-                  <th scope="col" class="quota-identity">账号</th>
-                  <th scope="col">服务商</th>
-                  <th scope="col" class="numeric" data-window="five_hour"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour">5 小时余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
-                  <th scope="col" data-window="five_hour" data-metric="reset"><button type="button" class="quota-sort-button" data-quota-sort="reset" data-quota-window="five_hour">5 小时重置 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
-                  <th scope="col" class="numeric"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day">7 天余量 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
-                  <th scope="col" aria-sort="ascending"><button type="button" class="quota-sort-button" data-quota-sort="reset" data-quota-window="seven_day">7 天重置 <span class="quota-sort-icon" aria-hidden="true">↑</span></button></th>
-                  <th id="quota-credits-heading" scope="col" hidden>额外重置次数</th>
-                  <th scope="col" class="quota-plan-heading">套餐</th>
-                  <th scope="col" class="quota-machines-heading">关联机器</th>
-                  <th scope="col"><button type="button" class="quota-sort-button" data-quota-sort="observed">配额更新 <span class="quota-sort-icon" aria-hidden="true">↕</span></button></th>
+                  <th scope="col">账号</th>
+                  <th scope="col">客户端</th>
+                  <th scope="col">机器</th>
+                  <th scope="col">周期</th>
+                  <th scope="col">剩余额度<div class="sort-periods"><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="five_hour" aria-label="按5h剩余额度排序">5h<span class="quota-sort-icon" aria-hidden="true">↕</span></button><button type="button" class="quota-sort-button" data-quota-sort="usage" data-quota-window="seven_day" aria-label="按7d剩余额度排序">7d<span class="quota-sort-icon" aria-hidden="true">↕</span></button></div></th>
+                  <th scope="col">重置时间<div class="sort-periods"><button type="button" class="quota-sort-button" data-quota-sort="reset" data-quota-window="five_hour" aria-label="按5h重置时间排序">5h<span class="quota-sort-icon" aria-hidden="true">↕</span></button><button type="button" class="quota-sort-button" data-quota-sort="reset" data-quota-window="seven_day" aria-label="按7d重置时间排序">7d<span class="quota-sort-icon" aria-hidden="true">↕</span></button></div></th>
+                  <th scope="col" id="quota-credits-heading" hidden>额外重置次数</th>
+                  <th scope="col">更新<div class="sort-periods"><button type="button" class="quota-sort-button" data-quota-sort="observed" aria-label="按更新排序"><span class="quota-sort-icon" aria-hidden="true">↕</span></button></div></th>
+                  <th scope="col">操作</th>
                 </tr>
               </thead>
             </table>

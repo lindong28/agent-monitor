@@ -55,16 +55,22 @@
   let quotaStateTargets = "";
   let initialQuotaHistoryExpanded = false;
   let accountRefreshes = new Map();
-  const defaultQuotaFilter = { provider: "all", search: "", window: "seven_day", sort: "reset" };
+  const defaultQuotaFilter = { provider: "all", machine: "", search: "", window: "seven_day", sort: "reset" };
+  let creditsChosen = false;
   const quotaFilter = { ...defaultQuotaFilter, credits: true };
 
   function restoreQuotaFilter(params) {
-    if (!params.has("quota_provider")) return;
+    if (!params.has("quota_provider")) {
+      creditsChosen = false;
+      return;
+    }
     const provider = params.get("quota_provider");
     const window = params.get("quota_window");
     const sort = params.get("quota_sort");
-    quotaFilter.provider = ["all", "claude", "codex"].includes(provider) ? provider : defaultQuotaFilter.provider;
+    quotaFilter.provider = ["all", "claude", "codex", "grok", "kimi", "agy"].includes(provider) ? provider : defaultQuotaFilter.provider;
+    quotaFilter.machine = params.get("quota_machine") || "";
     quotaFilter.search = params.get("quota_search") || "";
+    creditsChosen = params.has("quota_credits");
     quotaFilter.credits = params.get("quota_credits") !== "0";
     quotaFilter.window = ["five_hour", "seven_day"].includes(window) ? window : defaultQuotaFilter.window;
     quotaFilter.sort = ["default", "remaining", "remaining_desc", "reset", "reset_desc", "observed", "observed_asc"].includes(sort) ? sort : defaultQuotaFilter.sort;
@@ -490,6 +496,7 @@
   }
 
   function quotaMatches(provider, account) {
+    if (quotaFilter.machine && !(account.machines || []).includes(quotaFilter.machine)) return false;
     if (quotaFilter.provider !== "all" && quotaFilter.provider !== provider.key) return false;
     const terms = quotaFilter.search.trim().toLowerCase().split(/\s+/).filter(Boolean);
     account = quotaDisplayReading(provider, account);
@@ -550,17 +557,19 @@
       const active = directions.includes(order.sort)
         && (!button.dataset.quotaWindow || button.dataset.quotaWindow === order.window);
       const ascending = ["remaining", "observed_asc", "reset"].includes(order.sort);
-      button.parentNode.setAttribute("aria-sort", active ? (ascending ? "ascending" : "descending") : "none");
+      const heading = button.closest?.("th") || button.parentNode;
+      if (active || !button.previousElementSibling) heading.setAttribute("aria-sort", active ? (ascending ? "ascending" : "descending") : "none");
       button.querySelector(".quota-sort-icon").textContent = active ? (ascending ? "↑" : "↓") : button.disabled ? "" : "↕";
     });
     return order;
   }
 
   function comparingResetCredits() {
-    return quotaFilter.credits && quotaFilter.provider !== "claude";
+    return quotaFilter.credits && ["all","codex"].includes(quotaFilter.provider);
   }
 
   function quotaColumnCount() {
+    if (qs("#quota-machine")) return comparingResetCredits() ? 9 : 8;
     return comparingResetCredits() ? 10 : 9;
   }
 
@@ -568,8 +577,16 @@
     const explorer = qs("#quota-explorer");
     if (!explorer || boundQuotaExplorer === explorer) return;
     boundQuotaExplorer = explorer;
+    const diagnostics = qs("#quota-show-diagnostics");
+    diagnostics?.addEventListener("change", () => {
+      for (const details of qs("#quota-accounts").querySelectorAll("[data-routine]")) {
+        if (!diagnostics.checked) details.open = false;
+        details.hidden = !diagnostics.checked;
+      }
+    });
     const compare = qs("#quota-compare-credits");
     compare?.addEventListener("change", () => {
+      creditsChosen = true;
       quotaFilter.credits = compare.checked;
       renderQuotaAccounts(renderedQuotaRateLimits);
     });
@@ -590,6 +607,9 @@
     }));
     const search = qs("#quota-search");
     const buttons = explorer.querySelectorAll("[data-quota-provider]");
+    const machine = qs("#quota-machine");
+    machine?.addEventListener("change", () => { quotaFilter.machine = machine.value; refresh(); });
+    qs("#client-quota-accounts")?.addEventListener?.("accounts-loaded", () => renderQuotaAccounts(renderedQuotaRateLimits));
     search.value = quotaFilter.search;
     ["window", "sort"].forEach((key) => {
       const select = qs("#quota-" + key);
@@ -861,8 +881,13 @@
     const table = qs("#quota-accounts");
     const credits = qs("#quota-compare-credits");
     if (credits) {
+      if (qs("#quota-machine") && !creditsChosen) {
+        const codex = QUOTA_PROVIDERS.find(p => p.key === "codex");
+        quotaFilter.credits = (rateLimits?.codex?.accounts || []).some(a =>
+          Number.isInteger(quotaDisplayReading(codex,a).reset_credits?.available_count));
+      }
       credits.checked = quotaFilter.credits;
-      qs("#quota-credits-control").hidden = quotaFilter.provider === "claude";
+      qs("#quota-credits-control").hidden = !["all","codex"].includes(quotaFilter.provider);
       qs("#quota-credits-heading").hidden = !comparingResetCredits();
     }
     if (!table) {
@@ -900,6 +925,9 @@
     let pendingStatus = 0;
     const unavailable = [];
     const count = qs("#quota-match-count");
+    const nativeEntries = qs("#quota-machine") ? clientQuotaEntries(qs("#client-quota-accounts"), rateLimits) : [];
+    const clients = nativeEntries.filter(entry => !entry.account.disabled);
+    const disabledClients = nativeEntries.filter(entry => entry.account.disabled);
     QUOTA_PROVIDERS.forEach((provider) => {
       const block = rateLimits?.[provider.key];
       const sourceAccounts = block?.accounts || [];
@@ -927,7 +955,7 @@
 
     // History has its own readings. Expanding it must not reconfigure the
     // active comparison or make an unavailable sort look meaningful.
-    const group = currentEntries.length ? currentEntries : remembered;
+    const group = currentEntries.length || clients.length ? currentEntries : remembered;
     const readings = group.map(({provider, account}) => ({
       provider, account:quotaDisplayReading(provider, account)
     }));
@@ -937,7 +965,7 @@
       && applicable.every(({account}) => !quotaUsage(account.five_hour_used_pct).known);
     const missingReset = missing && applicable.every(({account}) =>
       quotaResetState(account.five_hour_resets_at, Date.now()) === "unknown");
-    table.dataset.shortUnknown = String(missing);
+    table.dataset.shortUnknown = String(missing && (!qs("#quota-machine") || missingReset));
     table.dataset.shortResetUnknown = String(missingReset);
     const status = qs("#quota-window-status");
     if (status) {
@@ -946,6 +974,19 @@
         + " · 5 小时余量暂无读数" + (missingReset ? "，重置时间未知" : "") : "";
     }
     const order = syncQuotaSort(readings);
+    // The two period shortcuts describe the standard windows only.
+    const historyOnly = !currentEntries.length && !clients.length && !remembered.length && disabledClients.length > 0;
+    const clientOnly = historyOnly || (!currentEntries.length && clients.length > 0);
+    const sortControl = qs("#quota-sort")?.closest?.("label");
+    if (sortControl) sortControl.hidden = historyOnly;
+    if (clientOnly) {
+      qs("#quota-window-control").hidden = true;
+      qs("#quota-most-weekly").hidden = true;
+    }
+    for (const button of quotaSortButtons()) {
+      button.hidden = historyOnly || (clientOnly && Boolean(button.dataset.quotaWindow));
+      if (button.hidden) button.closest?.("th")?.removeAttribute("aria-sort");
+    }
     const updateWindowGuide = expanded => {
       const entries = expanded ? currentEntries.concat(remembered) : currentEntries;
       const channelNotice = qs("#quota-channel-pause");
@@ -969,25 +1010,27 @@
     };
     updateWindowGuide(rememberedExpanded);
     if (count) {
-      const historical = remembered.some(({ provider, account }) => quotaAccountDisabled(provider, account))
+      const historical = disabledClients.length || remembered.some(({ provider, account }) => quotaAccountDisabled(provider, account))
         ? "已停用与历史" : "历史";
       const checking = new Set(currentEntries.filter(({ provider }) => provider.key === "codex")
         .flatMap(({ account }) => account.machines || []).filter(machine => quotaMachinePending.has(machine)));
-      let summary = `当前 ${currentEntries.length - pendingStatus} 个 · ${historical} ${remembered.length} 个`;
+      let summary = `当前 ${currentEntries.length + clients.length - pendingStatus} 个 · ${historical} ${remembered.length + disabledClients.length} 个`;
       if (pendingStatus) summary += ` · 停用状态待核 ${pendingStatus} 个`;
       if (checking.size) summary += ` · 正在核对 ${checking.size} 台机器的自动查询暂停状态，可继续筛选和排序。`;
       if (count.textContent !== summary) count.textContent = summary;
     }
-    if (currentEntries.length) {
+    if (currentEntries.length || clients.length) {
       const body = document.createElement("tbody");
-      sortQuotaEntries(currentEntries, undefined, order).forEach(({provider, account}) => body.appendChild(quotaAccountRow(provider, account)));
+      const entries = sortQuotaEntries(currentEntries, undefined, order);
+      const rows = clients.length ? sortCombined(entries, clients, order) : entries;
+      for (const entry of rows) body.appendChild(entry.client ? clientQuotaRow(entry) : quotaAccountRow(entry.provider,entry.account));
       table.appendChild(body);
     }
     unavailable.forEach(body => table.appendChild(body));
     renderQuotaMachineRecords(rateLimits);
-    appendRememberedAccounts(table, sortQuotaEntries(remembered, undefined, order), rememberedExpanded, updateWindowGuide);
-    if (remembered.length) initialQuotaHistoryExpanded = false;
-    if (!currentEntries.length && !remembered.length && (quotaFilter.provider !== "all" || quotaFilter.search.trim())) {
+    appendRememberedAccounts(table, sortQuotaEntries(remembered, undefined, order).concat(disabledClients), rememberedExpanded, updateWindowGuide);
+    if (remembered.length || disabledClients.length) initialQuotaHistoryExpanded = false;
+    if (!nativeEntries.length && !currentEntries.length && !remembered.length && (quotaFilter.machine || quotaFilter.provider !== "all" || quotaFilter.search.trim())) {
       const body = document.createElement("tbody");
       body.className = "quota-filter-empty";
       const cell = document.createElement("td");
@@ -998,6 +1041,8 @@
       body.appendChild(row);
       table.appendChild(body);
     }
+    const diagnosticsControl = qs("#quota-diagnostics-control");
+    if (diagnosticsControl) diagnosticsControl.hidden = !table.querySelector("[data-routine]");
     const isOverview = Boolean(qs('#quota-explorer'));
     QUOTA_PROVIDERS.forEach((provider) => {
       if (isOverview) return;
@@ -1008,7 +1053,10 @@
       }
     });
     Array.from(table.querySelectorAll?.(".quota-observation-details") || []).forEach((node) => {
-      if (node.tagName === "DETAILS") node.open = openObservations.has(node.dataset.observationKey);
+      if (node.tagName === "DETAILS") {
+        node.open = openObservations.has(node.dataset.observationKey);
+        if (node.open) node.hidden = false;
+      }
       if (focusedObservation && node.dataset.observationKey === focusedObservation) {
         const action = focusedAction && Array.from(node.closest("tr").querySelectorAll("[data-reader-state]"))
           .find(button => button.dataset.readerState === focusedAction.dataset.readerState);
@@ -2871,7 +2919,7 @@
     toggle.className = "quota-toggle quota-past-toggle";
     toggle.setAttribute("aria-expanded", String(expanded));
     toggle.setAttribute("aria-controls", "quota-past-accounts");
-    toggle.textContent = `${entries.some(({provider, account}) => quotaAccountDisabled(provider, account)) ? "已停用与历史账号" : "历史账号"}（${entries.length}）`;
+    toggle.textContent = `${entries.some(({client, provider, account}) => client ? account.disabled : quotaAccountDisabled(provider, account)) ? "已停用与历史账号" : "历史账号"}（${entries.length}）`;
     summaryCell.appendChild(toggle);
     summaryRow.appendChild(summaryCell);
     summaryBody.appendChild(summaryRow);
@@ -2880,7 +2928,11 @@
     historyBody.id = "quota-past-accounts";
     historyBody.className = "quota-history";
     historyBody.hidden = !expanded;
-    entries.forEach(({ provider, account }) => {
+    entries.forEach(({ client, provider, account }) => {
+      if (client) {
+        historyBody.appendChild(clientQuotaRow({client,account}));
+        return;
+      }
       const row = quotaAccountRow(provider, account);
       // Historical values can be present even when that column is absent
       // from the current group. Keep them directly readable in the history row.
@@ -2920,6 +2972,231 @@
     return body;
   }
 
+  // Each provider keeps its own measurement units, owner and authorization.
+  // Only the presentation and the account filters are shared.
+  function quotaPart(tag, text, cls) {
+    const part = document.createElement(tag);
+    if (text != null) part.textContent = text;
+    if (cls) part.className = cls;
+    return part;
+  }
+
+  function clientQuotaEntries(container, rateLimits) {
+    if (!container) return [];
+    const groups = container.groups || [];
+    const machine = qs("#quota-machine");
+    const names = new Set(groups.map(p => p.machine));
+    for (const provider of QUOTA_PROVIDERS) {
+      for (const account of rateLimits?.[provider.key]?.accounts || []) {
+        for (const host of account.machines || []) names.add(host);
+      }
+    }
+    if (quotaFilter.machine) names.add(quotaFilter.machine);
+    const machines = [...names].filter(Boolean).sort();
+    if (machine.dataset.names !== JSON.stringify(machines)) {
+      const option = name => {
+        const item = quotaPart("option",name || "全部机器");
+        item.value = name;
+        return item;
+      };
+      machine.replaceChildren(option(""), ...machines.map(option));
+      machine.dataset.names = JSON.stringify(machines);
+    }
+    machine.value = quotaFilter.machine;
+    const terms = quotaFilter.search.toLowerCase().trim().split(/\s+/);
+    const rows = [];
+    const empty = qs("#quota-unregistered");
+    empty.replaceChildren();
+    for (const p of groups) {
+      if (quotaFilter.provider !== "all" && quotaFilter.provider !== p.id) continue;
+      if (quotaFilter.machine && p.machine !== quotaFilter.machine) continue;
+      const matches = text => terms.every(t => [p.name,p.id,p.machine,text].join(" ").toLowerCase().includes(t));
+      if (!p.accounts.length && matches("")) {
+        const link = quotaPart(p.register ? "a" : "span", p.name + " · " + p.machine +
+          (p.pause ? " 暂停：" + p.pause.reason : p.installed === false ? " 未安装" : p.register ? " 登记" : " 暂无账号"));
+        if (p.register) {
+          link.href = p.register;
+          link.addEventListener("click", () => {
+            const url = new URL(link.href);
+            url.searchParams.set("return", dependencies.quotaReturnUrl(true));
+            link.href = url.href;
+          });
+        }
+        empty.append(link);
+      }
+      for (const a of p.accounts) {
+        if (matches([a.identityText,a.id,a.plan].join(" "))) rows.push({client:p,account:a});
+      }
+    }
+    empty.hidden = !empty.childElementCount;
+    return rows;
+  }
+
+  function sortCombined(entries, clients, order) {
+    const rows = entries.concat(clients);
+    const first = clients[0]?.account.quota?.windows?.[0];
+    const comparable = !entries.length && first && first.unit !== "unknown" && clients.every(({client,account}) => {
+      const windows = account.quota?.windows;
+      return client.id === clients[0].client.id && windows?.length === 1 && windows[0].unit === first.unit
+        && windows[0].label === first.label && windows[0].model === first.model;
+    });
+    const observed = order.sort.startsWith("observed");
+    const reset = order.sort.startsWith("reset");
+    const windowKey = order.window;
+    if (clients.length && !entries.length) {
+      for (const option of qs("#quota-sort").options) {
+        option.disabled = !comparable && !["default", "observed", "observed_asc"].includes(option.value);
+      }
+      if (!observed && !comparable) qs("#quota-sort").value = "default";
+    }
+    if (!entries.length && !clients.length) return rows;
+    const status = qs("#quota-window-status");
+    if (!observed && order.sort !== "default" && clients.length && (entries.length || comparable)) {
+      const note = comparable ? first.label : (windowKey === "seven_day" ? "7 天" : "5 小时") + "，其他周期列在后面";
+      status.textContent = (status.hidden ? "" : status.textContent + " · ") + "排序窗口：" + note;
+      status.hidden = false;
+    }
+    if (order.sort === "default" || (!observed && !comparable)) return rows;
+    const now = Date.now();
+    function key({client, provider, account}) {
+      if (!client) return Date.parse(quotaDisplayReading(provider, account).updated_at);
+      if (observed) return Date.parse(account.quota?.observed_at);
+      const w = account.quota.windows[0];
+      const time = Date.parse(w.reset_at);
+      if (w.disabled || time <= now) return NaN;
+      return reset ? time : w.remaining;
+    }
+    const sign = ["observed", "remaining_desc", "reset_desc"].includes(order.sort) ? -1 : 1;
+    return rows.sort((a,b) => {
+      const x = key(a), y = key(b);
+      return Number.isFinite(x) && Number.isFinite(y) ? sign*(x-y) : Number.isFinite(y)-Number.isFinite(x);
+    });
+  }
+
+  function quotaRowCells(row, {identity, agent, machine, windows, credits, updated, actions}) {
+    const columns = ["账号", "客户端", "机器", "配额", "更新", "操作"];
+    const periods = quotaPart("td");
+    periods.colSpan = 3;
+    const grid = quotaPart("div",null,"quota-periods");
+    for (const label of ["周期","剩余额度","重置时间"]) grid.append(quotaPart("span",label,"period-heading"));
+    for (const fields of windows) grid.append(...fields);
+    if (!windows.length) grid.append(quotaPart("div","—"));
+    periods.append(grid);
+    const cells = [identity, agent, machine, periods, updated, actions];
+    if (comparingResetCredits()) {
+      columns.splice(4,0,"额外重置次数");
+      cells.splice(4,0,credits || quotaPart("td","—"));
+    }
+    cells.forEach((cell, i) => {cell.dataset.label = columns[i]; row.append(cell);});
+    return row;
+  }
+
+  function clientQuotaRow({client, account}) {
+    const row = quotaPart("tr", null, "quota-row");
+    row.dataset.provider = client.id;
+    const identity = quotaPart("td", null, "quota-identity");
+    const email = account.identity?.email;
+    const unique = email && client.accounts.filter(a => a.identity?.email === email).length === 1;
+    const name = quotaPart("strong", unique ? email : account.identityText, "quota-account-label");
+    name.title = account.identityText;
+    identity.append(name);
+    const quota = account.quota;
+    for (const message of [account.disabled && "已停用", client.pause?.reason && "客户端暂停：" + client.pause.reason,
+      account.hold?.reason && "账号暂停：" + account.hold.reason, account.quota_notice,
+      !quota?.windows?.length && !account.quota_notice && "暂无已核实读数",
+      quota?.observed_email && "终端上报 " + quota.observed_email + "，登录身份未核实"]) {
+      if (message) identity.append(quotaPart("small",message,"quota-history-note"));
+    }
+    const actions = quotaPart("td");
+    if (account.href) {
+      const manage = quotaPart("a","管理");
+      const update = () => {
+        const url = new URL(account.href, window.location.origin);
+        url.searchParams.set("return", dependencies.quotaReturnUrl(true));
+        manage.href = url.pathname + url.search;
+      };
+      update();
+      for (const event of ["focus","pointerdown","click","contextmenu"]) manage.addEventListener(event, update);
+      actions.append(manage);
+    } else actions.append(quotaPart("span","只读"));
+    const windows = (quota?.windows || []).map(w => {
+      const reading = client.reading(w);
+      const reset = Date.parse(w.reset_at);
+      const value = quotaPart("div", reading.value.replace(/^剩余 /, ""), reading.expired ? "expired-value" : "");
+      const time = quotaPart("div", reading.expired ? "重置时间已过" : Number.isFinite(reset) ? formatQuotaReset(reset/1000) : "未知");
+      time.title = reading.reset;
+      return [quotaPart("div",[w.label,w.model].filter(Boolean).join(" · ")),value,time];
+    });
+    const updated = quotaPart("td",quota?.observed_at ? quotaObservationAge(quota.observed_at) : "—");
+    if (quota?.observed_at) updated.title = [formatDate(quota.observed_at),quota.source].filter(Boolean).join(" · ");
+    return quotaRowCells(row,{identity,agent:quotaPart("td",client.name),machine:quotaPart("td",client.machine || "未知"),windows,updated,actions});
+  }
+
+  function comparisonRow(row, provider, account, display, updated, details) {
+    const identity = quotaAccountCell(provider, account, comparisonException(provider,display));
+    const plan = quotaPlanCell(display,provider);
+    const tier = quotaPart("div",null,"account-tier");
+    tier.dataset.label = "套餐";
+    if (plan.textContent !== "—") {
+      if (plan.querySelector(".unknown-origin")) tier.textContent = quotaPlanLabel(display.account_plan,provider) + "（待核实）";
+      else tier.append(...plan.childNodes);
+      identity.append(tier);
+    }
+    const actions = quotaPart("td");
+    const controls = identity.querySelector(".quota-account-links");
+    const profile = provider.key === "codex" && codexProfile(account);
+    if (profile?.id) {
+      const manage = quotaPart("button","管理","btn");
+      manage.type = "button";
+      manage.onclick = () => window.AgentMonitor.openCodexAccount(profile.id);
+      actions.append(manage);
+    }
+    if (controls) actions.append(controls);
+    if (!actions.textContent) actions.textContent = "只读";
+    function field(cell,label) {
+      cell.dataset.label = label;
+      return cell;
+    }
+    const windows = QUOTA_COLUMNS.map(spec=>{
+      const label = spec.key === "5h" ? "5 小时" : "7 天";
+      const period = quotaPart("div",label);
+      period.dataset.window = spec.key === "5h" ? "five_hour" : "seven_day";
+      return [period,field(quotaWindowCell(provider,spec,display,"div"),label+"余量"),
+        field(quotaResetCell(provider,spec,display,"div"),label+"重置")];
+    });
+    for (const w of extraWindows(display)) {
+      const label = quotaDuration(w.minutes);
+      const expired = quotaResetState(w.resets_at, Date.now()) === "passed";
+      windows.push([quotaPart("div",label),quotaPart("div", Number.isFinite(w.used_pct) ? +(100-w.used_pct).toFixed(2)+"%" : "未知", expired ? "expired-value" : ""),
+        quotaPart("div",expired ? "重置时间已过" : formatQuotaReset(w.resets_at))]);
+    }
+    const history = quotaPresence(account) === "remembered" || row.dataset.disabled === "true" || display.quota_status && display.quota_status !== "current";
+    if (!comparingResetCredits() && provider.key === "codex" && display.reset_credits) {
+      const extra = quotaResetCreditsCell(provider,display,"div");
+      extra.dataset.quotaField = "额外重置次数";
+      extra.prepend(quotaPart("span","额外重置次数 "));
+      details.append(extra);
+    }
+    if (!history) {
+      const age = quotaPart("span",quotaObservationAge(display.updated_at),"reading-time");
+      if (display.updated_at) age.title = [formatDate(display.updated_at),quotaReadingSource(display)].join(" · ");
+      updated.prepend(age);
+      const summary = details.querySelector("summary");
+      summary.textContent = "诊断";
+      summary.setAttribute("aria-label","查看 " + quotaAccountName(account) + " 的诊断");
+      // Routine evidence stays available on request. A restriction, recovery
+      // action or unresolved notice keeps its own direct path.
+      if (!display.unverified_session && !updated.querySelector("a:not(.quota-source-link),button:not(.quota-reset-credit-count)")
+          && updated.children.length === 2 && !identity.querySelector(".quota-assessment")) {
+        details.dataset.routine = "true";
+        details.hidden = !qs("#quota-show-diagnostics")?.checked;
+      }
+    }
+    const credits = comparingResetCredits() ? quotaResetCreditsCell(provider,display,"td") : null;
+    return quotaRowCells(row,{identity,agent:quotaProviderCell(provider),machine:quotaMachinesCell(account),windows,credits,updated,actions});
+  }
+
+
   function quotaAccountRow(provider, account) {
     const row = document.createElement("tr");
     row.className = "quota-row";
@@ -2950,6 +3227,7 @@
 
     const updated = quotaUpdatedCell(provider, display, quotaRefreshNotice(provider, account));
     const details = updated.children[0];
+    if (qs?.("#quota-machine")) return comparisonRow(row,provider,account,display,updated,details);
     row.appendChild(quotaAccountCell(provider, account, comparisonException(provider, display)));
     row.appendChild(quotaProviderCell(provider));
     QUOTA_COLUMNS.forEach(spec => {
@@ -3124,6 +3402,7 @@
         : typeof account.reading_plan === "string" && account.reading_plan ? ""
         : typeof account.credential_plan === "string" && account.credential_plan ? ""
         : "来源未记录";
+      if (source.textContent === "来源未记录") source.className += " unknown-origin";
       if (source.textContent) cell.appendChild(source);
     }
     return cell;
@@ -3419,8 +3698,8 @@
     return { label, exact };
   }
 
-  function quotaWindowCell(provider, spec, account) {
-    const cell = document.createElement("td");
+  function quotaWindowCell(provider, spec, account, tag = "td") {
+    const cell = document.createElement(tag);
     cell.className = "numeric quota-window-cell";
     cell.dataset.window = spec.key === "5h" ? "five_hour" : "seven_day";
     if (account.quota_status === "no_subscription") {
@@ -3497,8 +3776,8 @@
     return cell;
   }
 
-  function quotaResetCell(provider, spec, account) {
-    const cell = document.createElement("td");
+  function quotaResetCell(provider, spec, account, tag = "td") {
+    const cell = document.createElement(tag);
     cell.dataset.window = spec.key === "5h" ? "five_hour" : "seven_day";
     cell.dataset.metric = "reset";
     cell.className = "quota-reset-cell";

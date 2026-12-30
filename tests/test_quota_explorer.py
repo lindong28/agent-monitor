@@ -439,7 +439,7 @@ nodes['#quota-most-weekly'].click();
 assert.equal(ui.quotaFilter.sort,'remaining_desc');
 assert.equal(ui.quotaFilter.window,'seven_day');
 assert.equal(nodes['#quota-most-weekly'].hidden,true);
-assert.equal(headers[2].parentNode.getAttribute('aria-sort'),'descending');
+assert.equal(headers[1].parentNode.getAttribute('aria-sort'),'descending');
 ui.renderQuotaAccounts({codex:{accounts:[
   {...account('unknown'),seven_day_used_pct:null}, {...account('full'),seven_day_used_pct:100},
   {...account('unused'),seven_day_used_pct:60}, {...account('expired'),seven_day_used_pct:0,seven_day_resets_at:1},

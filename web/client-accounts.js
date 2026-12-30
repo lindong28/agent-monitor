@@ -186,7 +186,19 @@ export async function loadPassive(container, options = {}) {
     passiveSources.set(container, saved);
     const snapshot = mergeReceiptSources(saved.hub, saved.local);
     // With no successful read, preserve an existing rendered record as evidence.
-    if (saved.hub || saved.local) renderPassive(container, snapshot, renderOptions);
+    if (saved.hub || saved.local) {
+      if (renderOptions.onGroups) {
+        const groups = [...(snapshot.providers || []).map(p => ({...p, machine:p.machine || snapshot.management_machine, managed:true})),
+          ...(snapshot.observed || []).map(p => ({...p, id:p.agent_id, managed:false}))];
+        renderOptions.onGroups(groups.map(p => ({
+          ...p, name:label(p), reading:quotaWindowText,
+          register:p.managed ? "/accounts?" + new URLSearchParams({agent:p.id,return:renderOptions.returnTo,
+            ...(p.account_owner === "local" ? {account_owner:"local"} : {})}) : null,
+          accounts:(p.accounts || []).map(a => ({...a, identityText:identityText(a),
+            href:p.managed ? accountUrl(p.id,a.id,renderOptions.returnTo,p.account_owner) : null})),
+        })));
+      } else renderPassive(container, snapshot, renderOptions);
+    }
     const doc = renderOptions.document || globalThis.document;
     container.querySelector("[data-client-read-error]")?.remove();
     if (errors.length) {const notice = node(doc, "p", errors.join("；"), "quota-scope"); notice.dataset.clientReadError = "true"; container.prepend(notice);}
@@ -786,6 +798,10 @@ export function createAccountController({root, document, window, fetcher, curren
   function update(data) {
     if (!alive() || !Array.isArray(data.providers)) return;
     snapshot = {...data};
+    root.updateDirectory?.(data.providers.flatMap(p => p.accounts.map(a => ({
+      id:p.id, label:label(p), machine:data.management_machine, profile:a.id, search:identityText(a),
+      name:identityText(a) || a.id,
+    }))));
     delete snapshot.challenge_token; delete snapshot.operation_id;
     for (const provider of data.providers) {
       const view = views.get(provider.id) || createView(provider); views.set(provider.id, view); view.provider = provider;
@@ -858,6 +874,7 @@ export async function createAccountPage({root, document, window, fetcher, monito
     for (const cleanup of ownerCleanups) cleanup(); ownerCleanups = []; ui = null;
   }
   function resetOwnerSurface() {
+    root.updateDirectory?.(null);
     root.querySelector("#client-account-groups").replaceChildren(); root.querySelector("#client-account-observed").replaceChildren();
     notice.textContent = ""; connectionStatus.textContent = ""; deviceCancel.hidden = true;
     root.querySelector("#client-accounts-reload").disabled = false;

@@ -281,10 +281,10 @@ sync(); assert.equal(consoleLink.href,"/?range=7d");
 for (const query of ["?range=custom&start=2026-10-01&end=2026-10-14&session=s1&session_machine=m1&sort=tokens&page=2", "?range=7d&machine=m2&model=a%2Fb&sort=cost"]) {
   Object.assign(window.location,{pathname:"/sessions",search:query,hash:"#detail"}); sync();
   const expected="/sessions"+query+"#detail";
-  assert.equal(consoleLink.href,expected); assert.equal(consoleNav.hidden,false); assert.equal(guideNav.hidden,true);
+  assert.equal(consoleLink.href,expected); assert.equal(consoleNav.hidden,false); assert.equal(guideNav.hidden,false);
   Object.assign(window.location,{pathname:"/guide/setup",search:"?range=30d",hash:""}); sync(); sync();
   assert.equal(consoleLink.href,expected,"guide must not normalize the return URL");
-  assert.equal(consoleNav.hidden,true); assert.equal(guideNav.hidden,false); assert.equal(guideLink['aria-current'],"page");
+  assert.equal(consoleNav.hidden,false); assert.equal(guideNav.hidden,false); assert.equal(guideLink['aria-current'],"page");
   assert.equal(chapter.href,"/guide/setup?range=30d");
   assert.equal(chapter["aria-current"],"page");
   for (const path of ["/guide/sources", "/guide/collection", "/guide/questions"]) {
@@ -1591,7 +1591,7 @@ process.stdout.write(JSON.stringify({
         self.assertIn('自周一 00:00', js)
         self.assertIn('日期按 GMT+8', (ROOT / 'web/index.html').read_text())
 
-    def test_overview_quota_is_a_table_with_a_column_per_window(self):
+    def test_overview_compares_all_clients_in_shared_columns(self):
         """Alignment across rows is what the reader compares on. A table gives
         it by construction; the card layout it replaced needed fixed CSS slots
         to simulate it, and got it wrong by 260px before that."""
@@ -1602,11 +1602,11 @@ process.stdout.write(JSON.stringify({
         self.assertIn('<table id="quota-accounts"', prose)
         header = re.search(r"<thead>\s*<tr>(.*?)</tr>\s*</thead>", prose).group(1)
         self.assertEqual(
-            [re.sub(r"<[^>]+>", "", cell).replace("↕", "").replace("↑", "").strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
-            ["账号", "服务商", "5 小时余量", "5 小时重置", "7 天余量", "7 天重置", "额外重置次数", "套餐", "关联机器", "配额更新"],
+            [cell.split("<div")[0].strip() for cell in re.findall(r"<th[^>]*>(.*?)</th>", header)],
+            ["账号", "客户端", "机器", "周期", "剩余额度", "重置时间", "额外重置次数", "更新", "操作"],
         )
         # Two files decide one thing. The header row is static markup; the cells
-        # under it are emitted in QUOTA_COLUMNS order. Reorder one and every
+        # under it stack windows in QUOTA_COLUMNS order. Reorder one and every
         # figure lands under the wrong heading with nothing failing — the values
         # are all still there, just relabelled.
         columns = re.search(r"const QUOTA_COLUMNS = \[([^\]]+)\]", js).group(1)

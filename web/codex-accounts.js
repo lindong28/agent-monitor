@@ -1183,6 +1183,8 @@ export function init({ autoLoad = true } = {}) {
   }
 
   function render() {
+    root.updateDirectory?.(accounts.map(a => ({id:"codex",label:"Codex",machine:managementMachine,
+      name:rosterName(a) || a.id,profile:a.id,search:a.account_id})));
     renderBatch();
     updateRefreshAllButton();
     const quotaHelp = root.querySelector("#codex-quota-help");

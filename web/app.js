@@ -198,8 +198,8 @@
     });
     const consoleNav = qs(".sidebar .nav");
     const guideNav = qs(".guide-nav");
-    if (consoleNav) consoleNav.hidden = guide;
-    if (guideNav) guideNav.hidden = !guide;
+    if (consoleNav) consoleNav.hidden = false;
+    if (guideNav) guideNav.hidden = false;
     // Guide pages share the date context while keeping console return state separate.
     qsa(".guide-nav a").forEach((link) => {
       const url = new URL(link.href, window.location.origin);
@@ -406,13 +406,13 @@
   const charts = modules.charts({ platform, palette, OTHER_COLOR, qs });
   const { excludedRollupText, money, moneyPrecise, costCoverageText, costReading, integer, compactNumber, barValueLabels, shortText, chart, dataset, chartOptions, categoryTick, chartMoneyTick, chartReading, costTableReading, renderChartTable, SERIES_LIMIT, destroyCharts, agentLabel, accountLabel } = charts;
 
-  const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, collectionUrl, updateSyncOverviewLink, formatDate });
+  const quota = modules.quota({ platform, fmtAbs, qs, api, hubUrl, currentPageUrl, quotaReturnUrl, collectionUrl, updateSyncOverviewLink, formatDate });
   const { latestCodexQuotaReading, updateCodexQuotaReadings, codexSessionAccountLabel, renderQuotaAccounts, renderQuotaSignedOut, formatQuotaReset, renderQuotaMachineRecords, quotaFilter, resetQuotaReadings } = quota;
 
   function currentPageUrl() {
     const query = params();
     if (window.location.pathname === "/") {
-      for (const key of ["provider", "search", "window", "sort"]) query.set("quota_" + key, quotaFilter[key]);
+      for (const key of ["provider", "search", "window", "sort", "machine"]) query.set("quota_" + key, quotaFilter[key]);
       if (quotaFilter.credits) query.set("quota_credits", "1");
       else query.set("quota_credits", "0");
       query.delete("quota_columns");
@@ -875,7 +875,83 @@
   // of markup that actually differed. The flash that produced is what this
   // removes; it is not a data cache, and every page still fetches its own API
   // data exactly as before.
+  function bindAccountDirectory() {
+    const panel = qs("#managed-index");
+    if (!panel) return;
+    const lookup = panel.querySelector("input");
+    const filter = panel.querySelector("select");
+    const toggle = panel.querySelector("button");
+    const status = panel.querySelector("[role=status]");
+    const body = panel.querySelector("tbody");
+    const buckets = new Map();
+    const query = params();
+    lookup.value = query.get("find") || "";
+    filter.value = query.get("client") || "";
+    let tools = Boolean(window.location.hash || query.has("tools") || query.has("profile") || query.has("agent") || query.has("task"));
+    function showTools() {
+      panel.classList.toggle("show-tools", tools);
+      toggle.textContent = tools ? "全部受管账号" : "批量操作与登记";
+    }
+    toggle.onclick = () => {
+      tools = !tools;
+      const url = new URL(window.location.href);
+      if (tools) url.searchParams.set("tools","1");
+      else {
+        for (const key of ["profile","task","agent","tools"]) url.searchParams.delete(key);
+        url.hash = "";
+      }
+      window.history.replaceState(window.history.state, "", url);
+      showTools();
+      if (!tools) lookup.focus();
+    };
+    showTools();
+    let stamp;
+    function update() {
+      const terms = lookup.value.toLowerCase().trim().split(/\s+/);
+      const rows = [...buckets.values()].flat().filter(row => (!filter.value || row.id === filter.value)
+        && terms.every(term => [row.name,row.search,row.machine,row.profile,row.label].join(" ").toLowerCase().includes(term)));
+      rows.sort((a,b) => a.name.localeCompare(b.name));
+      const next = JSON.stringify([rows,lookup.value,filter.value,buckets.size,qs("#client-account-owner")?.value]);
+      if (next === stamp) return;
+      stamp = next;
+      status.textContent = rows.length + " 个账号" + (buckets.size < 2 ? " · 部分来源待确认" : "");
+      body.replaceChildren();
+      for (const row of rows) {
+        const tr = body.insertRow();
+        for (const text of [row.name,row.label,row.machine || "未知"]) tr.insertCell().textContent = text;
+        const link = document.createElement("a");
+        const url = new URL("/accounts",window.location.origin);
+        if (row.id === "codex") url.searchParams.set("task","manage");
+        else {
+          url.searchParams.set("agent",row.id);
+          if (qs("#client-account-owner")?.value === "local") url.searchParams.set("account_owner","local");
+        }
+        if (lookup.value) url.searchParams.set("find",lookup.value);
+        if (filter.value) url.searchParams.set("client",filter.value);
+        if (query.has("return")) url.searchParams.set("return",query.get("return"));
+        url.searchParams.set("profile",row.profile);
+        link.href = url.pathname + url.search;
+        link.className = "btn";
+        link.textContent = "管理";
+        link.setAttribute("aria-label", "管理 " + row.label + " " + row.name);
+        tr.insertCell().append(link);
+      }
+    }
+    lookup.oninput = filter.onchange = update;
+    for (const id of ["codex-account-actions","client-account-actions"]) {
+      const node = qs("#" + id);
+      node.updateDirectory = rows => {
+        if (rows) buckets.set(id,rows);
+        else buckets.delete(id);
+        update();
+      };
+    }
+    update();
+  }
+
+
   async function initAccounts() {
+    bindAccountDirectory();
     const current = pageScope();
     await runtimeContext();
     if (!current()) return;

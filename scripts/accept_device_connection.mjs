@@ -134,11 +134,17 @@ async function browserCommand(argv, cleanup=false, pin=true) {
 }
 const bt=(...argv)=>browserCommand(argv);
 async function read(expression) { return (await bt('eval',expression)).data.result; }
+async function openEvidence(selector) {
+  if (await read(`document.querySelector('${selector}').hidden`)) {
+    await click('#quota-show-diagnostics',`document.querySelector('${selector} > summary').checkVisibility()`);
+  }
+  await click(selector+' > summary',`document.querySelector('${selector}').open`);
+}
 async function click(selector, expect) {
   // Reconcile the native session with a read before dispatching the next write.
   // A verified popup effect does not imply that its CLI daemon is already idle.
   const started=Date.now();
-  assert.equal(await read(`(() => {const e=document.querySelector(${JSON.stringify(selector)});return !!e && !e.disabled && !e.hidden})()`),true,'control ready');
+  assert.equal(await read(`(() => {const e=document.querySelector(${JSON.stringify(selector)});return !!e && !e.disabled && !e.hidden})()`),true,'control ready: '+selector);
   console.log('Native readiness read: '+selector+' ('+(Date.now()-started)+' ms).');
   assert.notEqual(await read(expect),true,'click result must not already hold');
   await bt('scrollintoview',selector);
@@ -156,7 +162,7 @@ async function cancelSend(trigger) {
     `!document.querySelector('dialog[open]') && document.querySelector(${feedback})?.textContent === '已取消，本次未发送。'`);
 }
 async function originalSend() {
-  await bt('open', url + '/accounts?return='+encodeURIComponent('/?quota_provider=all&quota_search=&quota_window=seven_day&quota_sort=reset&quota_credits=1&quota_history=false&account_actions=false#quota-explorer'));
+  await bt('open', url + '/accounts?tools=1&return='+encodeURIComponent('/?quota_provider=all&quota_search=&quota_window=seven_day&quota_sort=reset&quota_credits=1&quota_history=false&account_actions=false#quota-explorer'));
   const currentBatch = async () => (await (await fetch(url+'/api/codex-accounts',
     {headers:{'X-Agent-Monitor':'codex-accounts'}})).json()).batch;
   const original = await currentBatch();
@@ -874,7 +880,7 @@ try {
         })()`);
         assert.deepEqual(layout,[true,1],'compare all columns with an unbroken credits heading');
         const summary=row+' .quota-observation-details > summary';
-        await click(summary,`document.querySelector('${row} details').open`);
+        await openEvidence(row+' .quota-observation-details');
         await until('opened details readable beside the account',()=>read(`(() => {
           const info=document.querySelector('${row} .quota-observation-details');
           const region=info.closest('.quota-table-wrap');
@@ -908,22 +914,23 @@ try {
     await until('same row consumed its new reading',async()=>await balance(row)==='83%');
     assert.equal(await balance(peer),'95%');
     assert(!await read(`document.querySelector('${row}').innerText.includes('使用后的余量待更新')`));
-    assert(await read(`document.querySelector('${row} [data-window="five_hour"]').innerText.includes('93%')`));
+    assert(await read(`document.querySelector('${row} [data-label="5 小时余量"]').innerText.includes('93%')`));
     assert.equal(new URL((await bt('get','url')).data.url).pathname,'/');
     const visibleQuota = await read(`(() => {
       const cells = [...document.querySelector('${row}').cells];
-      const field = label => cells.find(cell => cell.dataset.label === label);
+      const field = label => document.querySelector('${row} [data-label="'+label+'"]');
       return {
-        provider: field('服务商').innerText.trim(),
-        columns: cells.length,
+        provider: field('客户端').innerText.trim(),
+        columns: cells.reduce((total,cell)=>total+cell.colSpan,0),
         remaining: field('7 天余量').querySelector('.quota-window-value').innerText,
         reset: field('7 天重置').querySelector('button').checkVisibility(),
       };
     })()`);
-    assert.deepEqual(visibleQuota, {provider:'Codex', columns:10, remaining:'83%', reset:true});
+    assert.deepEqual(visibleQuota, {provider:'Codex', columns:9, remaining:'83%', reset:true});
     assert.deepEqual(await creditValues(),['3 次','0 次','未知','上次 1 次 · 到期后待更新'],'compare the fresh response on the same account');
     await bt('screenshot',path.join(root,'quota-refresh-overview.png'));
     await bt('open',url+'/accounts');
+    await click('#managed-index button', "document.querySelector('#managed-index').classList.contains('show-tools')");
     await until('account page',()=>read("!!document.querySelector('[data-reader-state=\"codex-account:1:refresh\"]')"));
     assert(!await read("document.querySelector('article[data-id=\"0\"] .account-quota-summary').checkVisibility()"));
     await openAccount('2');
@@ -1124,12 +1131,14 @@ try {
       if (width===390) {
         await bt('scrollintoview','#quota-window-guide');
         await bt('screenshot',path.join(root,'quota-no-short-'+width+'.png'));
-        const aligned=await read(`['账号','服务商','7 天余量','7 天重置'].every(label=>{
-          const header=[...document.querySelectorAll('${table} th')].find(node=>node.innerText.includes(label));
-          const cell=document.querySelector('${rows} [data-label="'+label+'"]');
-          return header?.checkVisibility() && cell?.checkVisibility() && Math.abs(header.getBoundingClientRect().left-cell.getBoundingClientRect().left)<2;
+        const aligned=await read(`[...document.querySelectorAll('${rows}')].every(row=>{
+          const cells=[...row.querySelectorAll('.period-heading')];
+          const fields=[...row.querySelectorAll('.quota-periods > div')].filter(element=>element.checkVisibility());
+          return cells.map(c=>c.innerText).join('/')==='周期/剩余额度/重置时间' && fields.length===3
+            && fields[0].textContent==='7 天' && fields.every((field,i)=>cells[i].checkVisibility()
+            && Math.abs(field.getBoundingClientRect().top-fields[0].getBoundingClientRect().top)<2);
         })`);
-        assert(aligned,'the account, provider and weekly readings each sit below their own visible heading');
+        assert(aligned,'weekly values and reset share a line with the visible period and column labels');
       }
       await bt('fill','#quota-search','restricted');
       const details=restricted+' .quota-observation-details';
@@ -1140,10 +1149,11 @@ try {
   } else if (args['peer-coverage-only']) {
     const home = "#quota-accounts";
     await until('two account readings', () => read(`document.querySelectorAll('${home} tr[data-account-label]').length === 2`));
+    assert(await read(`[...document.querySelectorAll('#quota-accounts [data-routine]')].every(node=>!node.checkVisibility())`));
     const reading = name => home + ' tr[data-account-label*="'+name+'@"] .quota-observation-details';
     assert.doesNotMatch(await read(`document.querySelector('${home}').innerText`), /本轮共用其他机器|新使用后再查|历史出口握手失败/);
     for (const name of ['alpha','beta']) {
-      await click(reading(name) + ' > summary', `document.querySelector('${reading(name)}').open`);
+      await openEvidence(reading(name));
       assert.doesNotMatch(await read(`document.querySelector('${reading(name)}').innerText`), /本轮共用其他机器|新使用后再查|历史出口握手失败/);
       await click(reading(name)+' .quota-source-link', "document.querySelector('#quota-source-details')?.innerText.includes('采集详情')");
       const evidence=await read("document.querySelector('#quota-source-details').innerText");
@@ -1205,7 +1215,7 @@ try {
         assert.match(text,/本轮尚未查询.*查看诊断/);
       } else {
         assert.doesNotMatch(text,/已到期，未更新|查看诊断|超过采集周期/);
-        await click(cycle+' .quota-observation-details > summary',`document.querySelector('${cycle} details').open`);
+        await openEvidence(cycle+' .quota-observation-details');
       }
       await click(cycle+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('cycle@example.test')");
       const details = await read("document.querySelector('#quota-source-details').innerText");
@@ -1223,7 +1233,7 @@ try {
     assert.doesNotMatch(mixed,/未到期/);
     assert.equal(await read(`document.querySelectorAll('${row("mixed")} a[href*="quota-source"]').length`),1);
     const time=row('shared')+' .quota-observation-details';
-    await click(time+' > summary',`document.querySelector('${time}').open`);
+    await openEvidence(time);
     assert.match(await visible('shared'),/同机查询间隔未到期/);
     assert.equal((await visible('shared')).split('最近查询尝试').length,2);
     await click(time+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('shared@example.test')");
@@ -1249,7 +1259,7 @@ try {
     await bt('open',url);
     await until('native reading',()=>read("document.body.innerText.includes('native@example.test')"));
     const native=row('native')+' .quota-observation-details';
-    await click(native+' > summary',`document.querySelector('${native}').open`);
+    await openEvidence(native);
     await click(native+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('native@example.test')");
     const nativeDetails=await read("document.querySelector('#quota-source-details').innerText");
     assert.match(nativeDetails,/Claude.*DNS.*未发出额度查询.*自动复查一次出口/s);
@@ -1266,13 +1276,13 @@ try {
     await until('recovered reading',()=>read("document.body.innerText.includes('recovered@example.test')"));
     assert.doesNotMatch(await visible('recovered'),/待自动复查|查看诊断|超过采集周期/);
     const recovered=row('recovered')+' .quota-observation-details';
-    await click(recovered+' > summary',`document.querySelector('${recovered}').open`);
+    await openEvidence(recovered);
     await click(recovered+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('recovered@example.test')");
     assert.match(await read("document.querySelector('#quota-source-details').innerText"),/代理设置.*出口复查通过.*已取得新额度读数/s);
     await bt('open',url);
     await until('original overview row',()=>read("document.body.innerText.includes('alpha@example.test')"));
     const sourceDetails=row('alpha')+' .quota-observation-details';
-    await click(sourceDetails+' > summary',`document.querySelector('${sourceDetails}').open`);
+    await openEvidence(sourceDetails);
     const source=await visible('alpha');
     assert.match(source,/来源机器：reader/);
     assert.doesNotMatch(source,/fixture-machine.*跳过/);
@@ -1356,7 +1366,7 @@ try {
     const alphaRow='#quota-accounts tr[data-account-label*="alpha@example.test"]';
     const alphaDetails=alphaRow+' .quota-observation-details';
     await until('affected account',()=>read(`!!document.querySelector('${alphaDetails}')`));
-    await click(alphaDetails+' > summary',`document.querySelector('${alphaDetails}').open`);
+    await openEvidence(alphaDetails);
     assert.doesNotMatch(await read(`document.querySelector('${alphaDetails}').innerText`),/legacy-machine \/ alpha|正常采集间隔/);
     const targets = await read(`[...document.querySelectorAll('${alphaDetails} a')].filter(a=>a.checkVisibility() && a.hash.startsWith('#quota-recovery=')).map(a=>[a.innerText,new URLSearchParams(a.hash.slice(1)).get('quota-recovery')])`);
     for (const machine of ['fixture-machine','other-machine','legacy-machine']) {
@@ -1368,7 +1378,7 @@ try {
     assert.match(facts,/legacy-machine \/ alpha · 旧版启动器登记的任务已退出，尚缺退出后的配额读数，待正常周期更新/);
     await click('#collection-return',`document.querySelector('${alphaDetails}')?.open`);
     const pausedRow = '#quota-accounts tr[data-account-label*="beta@example.test"]';
-    await click(pausedRow+' .quota-observation-details > summary',`document.querySelector('${pausedRow} details').open`);
+    await openEvidence(pausedRow+' .quota-observation-details');
     await click(pausedRow+' .quota-source-link',"document.querySelector('#quota-source-details')?.innerText.includes('已到配额窗口重置时间')");
     const diagnostic = '#quota-source-details details.note-disclosure';
     assert.match(await read(`document.querySelector('${diagnostic} > summary').innerText`),/beta · 查看采集诊断原文/);
@@ -1627,6 +1637,7 @@ try {
     await bt('open', url);
     await until('matching quota after source change', () => read("!!document.querySelector('.quota-past-toggle')"));
     await click('a[data-nav][href^="/accounts"]',"!!document.querySelector('#codex-account-actions')");
+    await click('#managed-index button', "document.querySelector('#managed-index').classList.contains('show-tools')");
     await until('account controls',()=>read("!!document.querySelector('#codex-account-list') && document.querySelector('#codex-account-list').innerText.includes('尚无可操作账号')"));
     await click('#accounts-return',"!!document.querySelector('.quota-past-toggle')");
     await click('.quota-past-toggle',"!document.querySelector('#quota-past-accounts').hidden");
@@ -2069,7 +2080,7 @@ try {
   failure=error;
   if (browserAttempted && fs.existsSync(pidFile)) {
     try {
-      const observed=await read(`({url:location.href,hidden:document.hidden,recovery:document.querySelector('#codex-recovery-body .quota-recovery-panel')?.innerText,quota:document.querySelector('tr[data-account-id="workspace-0"]')?.innerText,cards:document.querySelectorAll('.codex-account-card').length,selection:document.querySelector('#codex-selection-count')?.textContent,batchPanelHidden:document.querySelector('#codex-batch-panel')?.hidden,batchNext:{text:document.querySelector('#codex-batch-next')?.textContent,disabled:document.querySelector('#codex-batch-next')?.disabled},pause:document.querySelector('[data-codex-pause-id="fixture-pause"]')?.textContent,dialog:document.querySelector('dialog[open]')?.textContent,buttons:[...document.querySelectorAll('dialog button')].map(e=>({text:e.textContent,disabled:e.disabled,rect:e.getBoundingClientRect().toJSON()}))})`);
+      const observed=await read(`({url:location.href,hidden:document.hidden,resources:performance.getEntriesByType("resource").filter(e=>/runtime-context|timezone/.test(e.name)).map(e=>[e.responseStatus,e.duration]),overview:["overview-context-status","overview-quota-status","quota-match-count","client-quota-status"].map(id=>document.getElementById(id)?.innerText),recovery:document.querySelector('#codex-recovery-body .quota-recovery-panel')?.innerText,quota:document.querySelector('tr[data-account-id="workspace-0"]')?.innerText,cards:document.querySelectorAll('.codex-account-card').length,selection:document.querySelector('#codex-selection-count')?.textContent,batchPanelHidden:document.querySelector('#codex-batch-panel')?.hidden,batchNext:{text:document.querySelector('#codex-batch-next')?.textContent,disabled:document.querySelector('#codex-batch-next')?.disabled},pause:document.querySelector('[data-codex-pause-id="fixture-pause"]')?.textContent,dialog:document.querySelector('dialog[open]')?.textContent,buttons:[...document.querySelectorAll('dialog button')].map(e=>({text:e.textContent,disabled:e.disabled,rect:e.getBoundingClientRect().toJSON()}))})`);
       console.error('Fixture failure evidence: '+JSON.stringify({counts:((s)=>({pairs:s.pair_requests,status:s.status_requests,previews:s.previews,starts:s.starts?.length,recoveries:s.recoveries?.length,resumes:s.resumes?.length,writes:s.writes}))(await stats()),page:observed}));
     } catch { console.error('Fixture page failure evidence unavailable; original error retained.'); }
   }

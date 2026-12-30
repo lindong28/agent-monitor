@@ -38,14 +38,17 @@
           <button class="header-search" id="open-page-search" type="button" aria-haspopup="dialog" aria-controls="page-search"><span aria-hidden="true">⌕</span> 搜索页面与帮助</button>
         </header>
         <nav class="nav" aria-label="控制台导航">
+          <span class="nav-group">用量分析</span>
           <a data-nav href="/">总览</a>
           <a data-nav href="/explore">透视</a>
           <a data-nav href="/sessions">会话</a>
+          <span class="nav-group">管理与诊断</span>
           <a data-nav href="/accounts" aria-current="page">账号管理</a>
           <a data-nav href="/collection">采集与诊断</a>
           <a data-nav href="/network">网络</a>
         </nav>
-        <nav class="nav guide-nav" aria-label="使用与接入导航" hidden>
+        <nav class="nav guide-nav" aria-label="使用与接入导航">
+          <span class="nav-group">使用与接入</span>
           <a href="/guide/sources">数据来源</a>
           <a href="/guide/collection">采集状态</a>
           <a href="/guide/setup">首次接入</a>
@@ -56,6 +59,14 @@
         <div class="page-toolbar"><h1 class="page-title">账号管理</h1>
           <div class="account-page-tools"><a id="accounts-return" href="/#quota-explorer">返回配额列表</a><button id="accounts-reload" class="btn" type="button">更新账号状态</button></div>
         </div>
+        <section id="managed-index" aria-label="受管账号">
+          <div class="manage-controls">
+            <input type="search" aria-label="查找受管账号" placeholder="搜索账号或工作区">
+            <select aria-label="筛选客户端"><option value="">全部客户端</option><option value="codex">Codex</option><option value="grok">Grok</option><option value="kimi">Kimi Code</option><option value="agy">Antigravity</option></select>
+            <span role="status"></span><button type="button" class="btn">批量操作与登记</button>
+          </div>
+          <table aria-label="受管账号"><thead><tr><th>账号</th><th>客户端</th><th>管理机器</th><th>操作</th></tr></thead><tbody></tbody></table>
+        </section>
             <section id="codex-account-actions" class="codex-account-actions">
               <div class="panel-head"><h2 id="codex-accounts-heading">Codex 账号</h2><span id="codex-account-count" class="quota-scope" role="status"></span></div>
               <div id="codex-upstream-pause" class="quota-scope" hidden>
