@@ -182,6 +182,8 @@ docs/                                   使用、架构、运维与核算指南
 | 搭建开发环境并选择检查项 | [贡献与验证](CONTRIBUTING.md) |
 | 查找开发任务的本机证据与产物 | [贡献指南：任务材料](CONTRIBUTING.md#local-task-evidence) |
 | 理解核算规则与解析器边界 | [核算契约](docs/references/metrics.md) |
+| 按主题查找设计决定和后续修订 | [决策索引](docs/adr/README.md) |
+| 在自动化中调用部署命令 | [发布接口与命令映射](docs/public-usage.md#release-interface)（`service-release/v1`，mapped） |
 | 报告敏感问题 | [安全政策](SECURITY.md) |
 
 `.venv/`、`.runtime/`、`web/vendor/`、`state/` 和 `*.local.json` 属于本地运行时或配置，不纳入源码版本控制。更新时应保留已有状态目录的软链接和身份信息。
@@ -191,5 +193,3 @@ docs/                                   使用、架构、运维与核算指南
 ## 作者与来源
 
 由 Dong Lin 创建。agent-monitor 延续了从 ai-agent-config 提交 `3d61487d5386dfe9bb6ba7d26807005bbf0bd7f2` 中提取的 `tt-web` 实现。这一来源关系不构成运行时依赖。第三方包保留各自的许可证。
-
-For reusable deployment automation, use the [release interface and command mapping](docs/public-usage.md#release-interface) (`service-release/v1`, mapped).

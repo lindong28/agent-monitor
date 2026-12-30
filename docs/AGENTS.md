@@ -6,6 +6,7 @@ Public installation and first-use instructions live in [the README](../README.md
 | --- | --- |
 | [public-usage.md](public-usage.md) | Configure data sources, use optional features, update and diagnose an installation |
 | [public-architecture.md](public-architecture.md) | Understand runtime ownership, storage and consumer boundaries |
+| [adr/README.md](adr/README.md) | Find a decision by topic and follow later corrections |
 | [operations/services.md](operations/services.md) | Interpret runtime diagnostics and run isolated backend measurements |
 | [references/metrics.md](references/metrics.md) | Preserve accounting and upstream parser boundaries |
 | [design.md](design.md) | Maintain the shared dashboard presentation |
