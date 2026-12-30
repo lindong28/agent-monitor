@@ -402,6 +402,48 @@ class ProviderTests(unittest.TestCase):
         batch.environment.assert_not_called()
         self.assertEqual(controls.read("claude")["pause"], before)
 
+    def test_recovery_rechecks_disabled_after_save(self):
+        self.check_recovery_revocation(False)
+
+    def test_recovery_rechecks_disabled_before_save(self):
+        self.check_recovery_revocation(True)
+
+    def check_recovery_revocation(self, before_save):
+        from agent_monitor.accounts.upstream_controls import Controls
+        from agent_monitor.quota import quota_settings
+        controls = Controls(self.root / "state/upstream_controls")
+        lease = controls.acquire("codex")
+        lease.pause("original")
+        lease.close()
+        pause_id = controls.read("codex")["pause"]["id"]
+        account = accounts.Account("workspace", "expected@example.test")
+        accounts.CODEX_AUTH.parent.mkdir()
+        accounts.CODEX_AUTH.write_text("{}")
+        value = RateLimits(None, None, None, None, updated_at="2026-10-22T00:00:00Z",
+                           additional_windows=[dict(minutes=90, used_pct=20, resets_at=4102444800)])
+        disabled = set()
+        save = quota_service.save_cache
+
+        def deliver(*args, **kwargs):
+            if before_save:
+                disabled.add((account.account_id, account.label))
+            return value
+
+        def revoke(path, payload):
+            self.assertFalse(before_save)
+            save(path, payload)
+            disabled.add((account.account_id, account.label))
+
+        with mock.patch.object(accounts, "codex_account", return_value=account), mock.patch.object(
+                quota_settings, "disabled_status", return_value=(disabled, None)), mock.patch.object(
+                quota_refresh, "load_rate_limits", side_effect=deliver) as reader, mock.patch.object(
+                quota_service, "save_cache", side_effect=revoke):
+            for _ in range(2):
+                with self.assertRaisesRegex(quota_refresh.LocalUnavailable, "停用"):
+                    exporter.recover_codex_quota(account.label, pause_id)
+            self.assertEqual(reader.call_count, 1)
+        self.assertEqual(controls.read("codex")["pause"]["id"], pause_id)
+
     def test_recovery_keeps_pause_until_cache_saved_and_reads_only_codex(self):
         from agent_monitor.accounts.upstream_controls import Controls; from agent_monitor.accounts.upstream_controls import Paused
         controls = Controls(self.root / "state/upstream_controls")
@@ -518,7 +560,7 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(result["signed_out"], signed_out)
                     self.assertEqual(result["refresh_error"], None if signed_out else "still offline")
 
-    def codex_cli(self, response, account_id="account-a", error=None, error_id=2, changed_account=None, explicit_home=False, client_log="", client_info=None, on_windows=None):
+    def codex_cli(self, response, account_id="account-a", error=None, error_id=2, changed_account=None, explicit_home=False, client_log="", client_info=None, on_windows=None, recovery_mode=None):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             import base64
@@ -531,6 +573,7 @@ class ProviderTests(unittest.TestCase):
             shim.write_text("#!%s\nimport sys,json,os,pathlib\nresponse=%r\nerror=%r\nerror_id=%r\nchanged_account=%r\nclient_log=%r\nclient_info=%r\n" %
                             (sys.executable, response, error, error_id, changed_account, client_log, client_info or {}) +
                             "for line in sys.stdin:\n m=json.loads(line)\n if 'id' in m:\n"
+                            f"  if m['id']==2: pathlib.Path({str(self.root / 'rpc-calls')!r}).write_text(m['method'])\n"
                             "  if m['id']==2: sys.stderr.write(client_log);sys.stderr.flush()\n"
                             "  if m['id']==2 and changed_account:\n"
                             "   p=pathlib.Path(os.environ['CODEX_HOME'])/'auth.json'\n"
@@ -542,6 +585,19 @@ class ProviderTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"CODEX_HOME": str(auth.parent)}),\
                     mock.patch.object(quota_refresh.network_policy, "endpoint", return_value="http://agent-monitor:synthetic-test-capability@127.0.0.1:9"):
                 target = {"account_id": account_id, "label": "fixture@example.com"}
+                if recovery_mode:
+                    from agent_monitor.quota import codex_quota
+                    data = json.loads(auth.read_text())
+                    data["tokens"]["access_token"] = "fixture-one"
+                    auth.write_text(json.dumps(data))
+                    target["ordinary_recovery"] = {
+                        "root": str(self.root), "source": codex_quota.recovery_source_digest(auth),
+                        "credential": codex_quota.credential_digest(auth)}
+                    self.assertTrue(all(target["ordinary_recovery"].values()))
+                    target["recovery_probe"] = True
+                    if recovery_mode == "changed":
+                        data["tokens"]["access_token"] = "fixture-two"
+                        auth.write_text(json.dumps(data))
                 if explicit_home:
                     target["codex_home"] = str(auth.parent)
                 return quota_refresh._codex(target, on_windows=on_windows)
@@ -641,6 +697,21 @@ class ProviderTests(unittest.TestCase):
                 with self.assertRaises(quota_refresh.LocalUnavailable):
                     quota_refresh.load_rate_limits("codex", accounts.Account("a"), codex_home=home, root=self.root)
                 run.assert_not_called()
+
+    def test_recovery_rechecks_disabled_at_rpc(self):
+        from agent_monitor.quota import quota_settings
+        calls = self.root / "rpc-calls"
+        with mock.patch.object(quota_settings, "disabled_status", return_value=({("account-a", "fixture@example.com")}, None)) as check:
+            with self.assertRaisesRegex(quota_refresh.RefreshError, "复查授权"):
+                self.codex_cli({}, recovery_mode="normal")
+        check.assert_called()
+        self.assertFalse(calls.exists())
+        with self.assertRaisesRegex(quota_refresh.RefreshError, "复查授权"):
+            self.codex_cli({}, recovery_mode="changed")
+        self.assertFalse(calls.exists())
+        self.codex_cli({"accountId": "account-a", "rateLimits": {"primary": {
+            "windowDurationMins": 300, "usedPercent": 10}}}, recovery_mode="normal")
+        self.assertEqual(calls.read_text().splitlines(), ["account/rateLimits/read"])
 
     def test_codex_uses_window_duration_and_matching_account(self):
         reading = self.codex_cli({"accountId": "account-a", "rateLimits": {

@@ -28,6 +28,7 @@ def account_quota_entry(provider, entry):
             entry["recorded_at"] = entry["updated_at"]  # Account-memory deletion compares this exact stored value.
         if not entry.get("credential_plan"):
             entry["plan_verification"] = "unverified"
+        entry.pop("additional_windows", None)
         entry.update(dict.fromkeys(NUMERIC_FIELDS))
         entry.update(updated_at=None, reset_credits=None, reading_plan=None,
                      account_plan=entry.get("credential_plan"), unverified_session=True)
@@ -52,6 +53,7 @@ def remembered_rate_limit_entry(record):
         "five_hour_resets_at": quota_number(record["five_hour_resets_at"]),
         "seven_day_used_pct": quota_number(record["seven_day_used_pct"]),
         "seven_day_resets_at": quota_number(record["seven_day_resets_at"]),
+        **({"additional_windows": extra} if (extra := quota_applicability.additional_windows(record)) else {}),
         "updated_at": record["observed_at"],
         "machines": [],
         # Null, and present: a remembered row has no machine behind it at all,
@@ -159,6 +161,7 @@ def account_entry(block, machines, self_machine=None, reading_from=None):
         "updated_at": (quota_applicability.observation(block.get("quota_observation")) or {}).get("observed_at") or block.get("updated_at"),
         "quota_observation": quota_applicability.observation(block.get("quota_observation")),
         "reset_credits": reset_credits.normalize(block.get("reset_credits")),
+        **({"additional_windows": windows} if (windows := quota_applicability.additional_windows(block)) else {}),
         "refresh_error": diagnostics.saved_error_text(text(block.get("refresh_error"))),
         "machines": sorted(machines),
         # Marked so a row can say which account the session in front of the
@@ -194,8 +197,8 @@ def codex_quota_update(block, machine, evidence):
     skip = block.get("refresh_skip")
     read_at = None
     if (evidence and quota_applicability.codex_observation_rank(block) > 0
-            and any((pct := quota_number(block.get(key))) is not None and 0 <= pct <= 100
-                    for key in ("five_hour_pct", "seven_day_pct"))):
+            and (quota_applicability.additional_windows(block) or any((pct := quota_number(block.get(key))) is not None and 0 <= pct <= 100
+                    for key in ("five_hour_pct", "seven_day_pct")))):
         read_at = evidence.get("observed_at")
     return {**update, **egress_recheck.diagnostic(block), "machine": machine, "profile": profile,
             "update_reason": text(policy.get("update_reason")), "eligibility_error": text(policy.get("eligibility_error")),
@@ -647,6 +650,9 @@ class QuotaView:
                 entry["updated_at"] = record["observed_at"]
                 # Memory v2 has no reset-credit observation. Never attach the
                 # replaced live reading's details to this older window snapshot.
+                entry.pop("additional_windows", None)
+                if extra := quota_applicability.additional_windows(record):
+                    entry["additional_windows"] = extra
                 entry["reset_credits"] = None
                 entry["quota_observation"] = stored_evidence
                 if record.get("legacy_observation"):

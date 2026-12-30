@@ -60,7 +60,9 @@ function usage(value) {
 }
 
 function usageSummary(reading) {
-  return `5 小时 ${usage(reading.five_hour_used_pct)} · 7 天 ${usage(reading.seven_day_used_pct)}`;
+  const extras = (reading.additional_windows || []).map(w =>
+    `${w.minutes} 分钟 ${usage(w.used_pct)}（${new Date(w.resets_at * 1000).toLocaleString()} 重置）`);
+  return [`5 小时 ${usage(reading.five_hour_used_pct)} · 7 天 ${usage(reading.seven_day_used_pct)}`, ...extras].join(" · ");
 }
 
 function expiredQuotaWindows(reading) {

@@ -1343,7 +1343,7 @@ def record_codex_reading(cache_path, account, reading, *, account_profile=None, 
                        ordinary_usage_allowed=reading.get("ordinary_usage_allowed"),
                        spend_control_reached=reading.get("spend_control_reached"),
                        rate_limit_reached_type=reading.get("rate_limit_reached_type"),
-                       reset_credits=reading.get("reset_credits"))
+                       reset_credits=reading.get("reset_credits"), additional_windows=reading.get("additional_windows"))
     fresh = rate_limit_block(value, account)
     fresh.update(refresh_attempted_at=reading["observed_at"], refresh_skip=None, refresh_error=None, refresh_failure=None,
                  signed_out=False, query_state="succeeded")
@@ -1589,7 +1589,28 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
             options["source_digest"] = source_digest
     guard = nullcontext() if profile else _native_recovery_guard(auth_path, account)
     with guard as check_native:
-        if check_native:
+        original_digest = codex_quota.credential_digest(auth_path)
+        original_source = codex_quota.recovery_source_digest(auth_path)
+
+        def check_binding():
+            from agent_monitor.quota import quota_settings
+            disabled, unavailable = quota_settings.disabled_status(root)
+            if unavailable or (account.account_id, str(account.label).casefold()) in disabled:
+                raise quota_refresh.LocalUnavailable("账号停用或无法核实查询权限，暂停保留。")
+            if check_native:
+                check_native()
+            if (original_source != codex_quota.recovery_source_digest(auth_path)
+                    or original_digest != codex_quota.credential_digest(auth_path)
+                    or (profile and recovery_home(profile, root, **({"discovered": True} if discovered else {})) != home)):
+                raise quota_refresh.LocalUnavailable("授权后登录来源或凭据已变化，暂停保留。")
+
+        if not temporary_503:
+            check_binding()
+            options["check_native"] = check_binding
+            if not replacement:
+                options["ordinary_recovery"] = {
+                    "root": str(root.absolute()), "source": original_source, "credential": original_digest}
+        elif check_native:
             options["check_native"] = check_native
         value = quota_refresh.load_rate_limits("codex", account, probe_pause_id=pause_id, root=root,
                                                codex_home=home, account_profile=profile or None, **options)
@@ -1612,6 +1633,8 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                 raise quota_refresh.LocalUnavailable("当前原生登录凭据仍不可用，原暂停保留。")
         if replacement and codex_quota.credential_digest(home / "auth.json") != replacement["digest"]:
             raise quota_refresh.LocalUnavailable("复验期间凭据已变化，暂停保留。")
+        if renew_auth:
+            original_digest = codex_quota.credential_digest(auth_path)
         block = rate_limit_block(value, account)
         if not quota_applicability.current_window(block):
             raise quota_refresh.RefreshError("探测未返回当前有效额度窗口；暂停保留。")
@@ -1653,6 +1676,7 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                 selected_controls.resume("codex", pause_id, saved_quota_503=True, before_resume=verify_release)
             return block
         cache = root / "state/quota_snapshot.json"
+        check_binding()
         save_cache(cache, payload)
         if not _saved_recovery(cache, block, profile):
             raise quota_refresh.LocalUnavailable("复查的新读数未在本机保存，原暂停保留。")
@@ -1665,7 +1689,7 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
             reading["plan"] = value.plan
             reading.update(observed_at=value.updated_at,
                            **{key: getattr(value, key, None) for key in (
-                               "codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type", "reset_credits")})
+                               "codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type", "reset_credits", "additional_windows")})
             try:
                 Manager(root / "state/codex-accounts").record_quota_recovery(
                     profile.removeprefix("monitor-"), recovery_operation or source.get("operation_id"), pause_id, reading,
@@ -1674,7 +1698,13 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
                 raise quota_refresh.LocalUnavailable(str(exc)) from None
         if check_native:
             check_native()
-        selected_controls.resume("codex", pause_id)
+
+        def verify_ordinary_release(current_pause):
+            check_binding()
+            if (current_pause.get("id") != pause_id or current_pause.get("source") != pause.get("source")
+                    or not _saved_recovery(cache, block, profile)):
+                raise quota_refresh.LocalUnavailable("原暂停或已保存的读数已变化，暂停保留。")
+        selected_controls.resume("codex", pause_id, before_resume=verify_ordinary_release)
         return block
 
 

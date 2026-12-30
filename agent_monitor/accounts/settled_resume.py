@@ -72,7 +72,7 @@ def login_interruption(shared, local, record, account):
     reading = record["operation"]["after"]
     saved = record.get("last_quota") or {}
     if any(saved.get(key) != reading.get(key) for key in (
-            "observed_at", "five_hour_used_pct", "five_hour_resets_at", "seven_day_used_pct", "seven_day_resets_at")):
+            "observed_at", "five_hour_used_pct", "five_hour_resets_at", "seven_day_used_pct", "seven_day_resets_at", "additional_windows")):
         return False
     observed = quota_applicability.timestamp(reading["observed_at"])
     for pause in (shared["pause"], local["last_pause"]):

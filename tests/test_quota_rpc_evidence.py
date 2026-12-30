@@ -7,6 +7,19 @@ from agent_monitor.quota.codex_quota import rpc_failure
 
 
 class RpcEvidenceTests(unittest.TestCase):
+    def test_mixed_windows_follow_duration_and_reset(self):
+        from agent_monitor.quota import quota_applicability
+        day = {"windowDurationMins": 1440, "usedPercent": 23, "resetsAt": 200}
+        for minutes, key in ((300, "five_hour"), (10080, "seven_day")):
+            standard = dict(day, windowDurationMins=minutes, usedPercent=0, resetsAt=100)
+            for first, second in ((day, standard), (standard, day)):
+                row = codex_quota.decode({"accountId": "a", "rateLimits": {
+                    "primary": first, "secondary": second}}, "a")
+                self.assertEqual(row[key + "_used_pct"], 0)
+                self.assertEqual(row["additional_windows"], [dict(minutes=1440, used_pct=23, resets_at=200)])
+                self.assertTrue(quota_applicability.current_window(row, 150))
+                self.assertFalse(quota_applicability.current_window(row, 200))
+
     def test_selected_windows_explain_missing_data_without_copying_response(self):
         state = {}
 
@@ -31,7 +44,9 @@ class RpcEvidenceTests(unittest.TestCase):
             response["rateLimitsByLimitId"]["codex"] = {"primary": week, "secondary": slot}
             reading = codex_quota.decode(response, "fixture-private", on_windows=capture)
             self.assertEqual(entries()[-1], {"at": reading["observed_at"], "primary": "7d_reported",
-                                             "secondary": reason})
+                                             "secondary": reason,
+                                             **({"secondary_minutes": 30, "secondary_valid_usage": False}
+                                                if reason == "other_duration" else {})})
             self.assertEqual(reading["seven_day_used_pct"], 0)
             self.assertEqual(reading["five_hour_used_pct"], 100 if slot == short else None)
         capture("fixture-private", {"bucket": "missing"})

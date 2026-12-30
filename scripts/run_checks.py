@@ -29,6 +29,7 @@ QUOTA_TESTS = (
     "test_hub_actions.HubActionsTests.test_observed_client_accounts_preserve_owner_and_permissions",
     "test_overview_release.ReaderTests",
     "test_verify_quota_updates",
+    "test_quota_rpc_evidence.RpcEvidenceTests",
     "test_quota_503.RecheckTests",
     "test_quota_503.TransportRecheckTests",
     "test_managed_codex_profiles.ManagedCodexTests.test_independent_native_grant_and_scheduled_refusal",

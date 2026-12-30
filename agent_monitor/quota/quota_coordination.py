@@ -39,7 +39,7 @@ def _entry(block, now, interval):
         return None
     # Carry the earliest known reset. A newer incomplete reading invalidates
     # an older one; it cannot provide coverage on its own.
-    resets = []
+    resets = [w["resets_at"] for w in quota_applicability.additional_windows(block)]
     for prefix in ("five_hour", "seven_day"):
         used = block.get(prefix + "_pct")
         if used is None:
@@ -177,7 +177,8 @@ def local_coverage(pair, account_id, label, *, interval_seconds, last_used_at=No
             # The Hub also takes the earliest bound among equal observations.
             until = min(until, local[1])
         if local and any(_number(reset) and observed < reset <= now
-                         for reset in (block.get("five_hour_resets_at"), block.get("seven_day_resets_at"))):
+                         for reset in (block.get("five_hour_resets_at"), block.get("seven_day_resets_at"),
+                                       *(w["resets_at"] for w in quota_applicability.additional_windows(block)))):
             return None
     return current_coverage({"observed_at": observed, "valid_until": until}, now=now,
                             last_used_at=last_used_at, coverage_required_after=coverage_required_after)

@@ -58,7 +58,7 @@ def _keep_native_reading(current, incoming, provider):
         return False
     if not left["observed_at"] or left["observed_at"] != right["observed_at"]:
         return False
-    windows = ("five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at")
+    windows = ("additional_windows", "five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at")
     access = ("codex_quota_available", "ordinary_usage_allowed", "spend_control_reached", "rate_limit_reached_type")
     return (all(current.get(k) == incoming.get(k) for k in windows)
             and any(current.get(k) is not None for k in access)

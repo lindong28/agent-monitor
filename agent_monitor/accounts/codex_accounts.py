@@ -2469,7 +2469,9 @@ class Manager:
                 raise ActionError("发送前服务端明确限制了额度使用；本次未发送消息，可仅刷新配额查看。", 409, "usageLimitExceeded")
             if recheck_quota and before.get("ordinary_usage_allowed") is not True:
                 raise ActionError("本次配额查询未明确允许使用，未发送消息。请在取得明确许可后继续。", 502, "quotaPermissionUnknown")
-            if any(before.get(key) is not None and before[key] >= 100 for key in ("five_hour_used_pct", "seven_day_used_pct")):
+            from agent_monitor.quota import quota_applicability
+            if (any(before.get(key) is not None and before[key] >= 100 for key in ("five_hour_used_pct", "seven_day_used_pct"))
+                    or any(w["used_pct"] >= 100 for w in quota_applicability.additional_windows(before))):
                 raise ActionError("发送前目标窗口已显示 100%，本次保守跳过发送；这不是服务端明确拒绝。可稍后仅刷新配额。", 409, "quotaAtCapacity")
             configuration = rpc.request("config/read", {"includeLayers": True, "cwd": str(directory / "work")},
                                         min(deadline, time.monotonic() + 20))

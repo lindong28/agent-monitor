@@ -173,7 +173,8 @@ def load_rate_limits(provider, account, *, codex_home=None, **options):
 def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_account_id=None, admitted_probe=None,
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
                      post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
-                     check_native=None, recheck_current=None, query_schedule=None, before_claim=None, coverage=None):
+                     check_native=None, recheck_current=None, query_schedule=None, before_claim=None, coverage=None,
+                     ordinary_recovery=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -261,6 +262,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
     replacement_unspent = False
     replacement_dispatched = False
     bridge_explainable = False
+    isolated_window = False
     account_rejection = None
     transport_binding = None
     transport_block = None
@@ -406,6 +408,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 target["temporary_503"] = temporary_503
             if probe_pause_id is not None:
                 target["recovery_probe"] = True
+                if ordinary_recovery is not None:
+                    target["ordinary_recovery"] = ordinary_recovery
             if source_digest:
                 target["source_digest"] = source_digest
             if renew_auth:
@@ -445,6 +449,12 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 if temporary_503 and admitted_probe is not None and payload.get("probe_rpc_started") is False:
                     admitted_probe["rpc_started"] = False
                 detail = diagnostics.safe_failure(payload.get("failure"))
+                if (scheduled_file and detail.get("stage") == "quota_parse" and detail.get("kind") == "missing_windows"
+                        and (payload.get("windows") or {}).get("unsupported_only") is True and source_at_start
+                        and source_at_start == codex_quota.recovery_source_digest(auth_path)
+                        and (not native_source or native_source == quota_settings.native_renewal_source(root))):
+                    codex_quota.check_identity(auth_path, account.account_id, account.label)
+                    isolated_window = True
                 transport_rpc_failure = payload.get("quota_transport_failure") is True
                 reader_block = detail.pop("transport_recheck_block", None)
                 if transport_binding and reader_block:
@@ -590,7 +600,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             try:
                 no_new = (pause_scope == "account" and renew_auth and admitted_probe is not None
                     and (admitted_probe.get("authentication_recovery") or {}).get("outcome") == "no_new_credentials")
-                if scheduled_file and account_rejection:
+                if scheduled_file and (account_rejection or isolated_window):
                     # The shared lane remains locked while binding the account's
                     # hold. Failure to establish the narrower hold falls back to
                     # the already-held machine protection.
@@ -598,11 +608,12 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                         local = account_holds.controls(root / "state", account.account_id, account.label).acquire("codex")
                     except (OSError, upstream_controls.Paused, upstream_controls.Busy):
                         account_rejection = None
+                        isolated_window = False
                     else:
                         lease = account_holds.ScopedLease(local, lease)
                 if account_rejection:
                     lease.state.setdefault("rejected_credentials", {}).setdefault(account_rejection, datetime.now(timezone.utc).isoformat())
-                pause = lease.pause_local if no_new or account_rejection else lease.pause
+                pause = lease.pause_local if no_new or account_rejection or isolated_window else lease.pause
                 if temporary_503:
                     # Preserve the original pause and its spent opportunity across restarts.
                     lease.state["pause"]["probe_attempt"]["failure"] = facts
@@ -614,7 +625,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     try:
                         pause("quotaRefreshFailed", failure=facts)
                     except OSError:
-                        if not (scheduled_file and account_rejection):
+                        if not (scheduled_file and (account_rejection or isolated_window)):
                             raise
                         lease.shared.pause("quotaRefreshFailed", failure=facts)
                         raise
@@ -724,13 +735,13 @@ def _number(value):
     return value
 
 
-def _reading(five, seven, *, plan=None):
+def _reading(five, seven, *, plan=None, additional_windows=None):
     five_pct, five_reset = five
     seven_pct, seven_reset = seven
-    if five_pct is None and seven_pct is None:
+    if five_pct is None and seven_pct is None and not additional_windows:
         raise RefreshError("服务商没有返回任何配额窗口，请重新刷新。",
                            failure={"stage": "quota_parse", "kind": "missing_windows"})
-    return RateLimits(five_pct, five_reset, seven_pct, seven_reset,
+    return RateLimits(five_pct, five_reset, seven_pct, seven_reset, additional_windows=additional_windows,
                       updated_at=datetime.now(timezone.utc).isoformat(), plan=plan)
 
 
@@ -1201,6 +1212,15 @@ def _codex(account, *, recovery=None, on_windows=None):
                         send({"id": sequence, "method": method, "params": params})
                 else:
                     with admission or nullcontext(), _query_selection(query_schedule):
+                        if proof := account.get("ordinary_recovery"):
+                            from agent_monitor.quota import quota_settings
+                            disabled, unavailable = quota_settings.disabled_status(Path(proof["root"]))
+                            if (unavailable or (identity.account_id, str(identity.label).casefold()) in disabled
+                                    or proof["source"] != codex_quota.recovery_source_digest(auth_path)
+                                    or (not account.get("renew_auth") and
+                                        proof["credential"] != codex_quota.credential_digest(auth_path))):
+                                raise LocalUnavailable("复查授权或登录已变化，未发送请求。")
+                            codex_quota.check_identity(auth_path, identity.account_id, identity.label)
                         if query_schedule:
                             try:
                                 check_query_schedule(query_schedule, identity)
@@ -1249,7 +1269,8 @@ def _codex(account, *, recovery=None, on_windows=None):
         if transport_probe and not _transport_auth_matches(auth_path, identity, binding, deadline):
             raise LocalUnavailable("配额复查期间原文件发生变化，未采纳读数。")
         value = _reading((reading["five_hour_used_pct"], reading["five_hour_resets_at"]),
-                         (reading["seven_day_used_pct"], reading["seven_day_resets_at"]), plan=reading["plan"])
+                         (reading["seven_day_used_pct"], reading["seven_day_resets_at"]), plan=reading["plan"],
+                         additional_windows=reading.get("additional_windows"))
         if retry.get("receipt"):
             value = dataclasses.replace(value, quota_observation={"quota_retry": retry["receipt"]})
         return dataclasses.replace(value, **{key: reading[key] for key in (

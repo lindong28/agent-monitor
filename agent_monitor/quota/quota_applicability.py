@@ -103,6 +103,23 @@ def unavailable(note):
     return bool(note and not note.get("restored_at"))
 
 
+def additional_windows(reading):
+    """Only expose complete nonstandard Codex windows from this observation."""
+    windows = reading.get("additional_windows")
+    if not isinstance(windows, list) or len(windows) > 2:
+        return []
+    result = []
+    for item in windows:
+        if not isinstance(item, dict):
+            continue
+        minutes, used, reset = (item.get(k) for k in ("minutes", "used_pct", "resets_at"))
+        if (type(minutes) is int and 0 < minutes < 2**53 and minutes not in (300, 10080)
+                and type(used) in (int, float) and 0 <= used <= 100
+                and type(reset) in (int, float) and 0 < reset < 253402300800):
+            result.append(dict(minutes=minutes, used_pct=used, resets_at=reset))
+    return result
+
+
 def current_window(reading, now=None):
     now = datetime.now(timezone.utc).timestamp() if now is None else now
     for prefix in ("five_hour", "seven_day"):
@@ -111,7 +128,7 @@ def current_window(reading, now=None):
         if (type(used) in (int, float) and math.isfinite(used) and 0 <= used <= 100
                 and type(reset) in (int, float) and math.isfinite(reset) and reset > now):
             return True
-    return False
+    return any(w["resets_at"] > now for w in additional_windows(reading))
 
 
 def supersedes(reading, note, now=None):

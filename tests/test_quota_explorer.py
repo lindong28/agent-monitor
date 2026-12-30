@@ -109,6 +109,11 @@ const initialSort=ui.quotaFilter.sort;
 ui.quotaFilter.sort='remaining_desc';
 assert.deepEqual(ui.sortQuotaAccounts({key:'codex'},rawAccounts).map(row=>row.account_id),['own-query','unknown-source']);
 ui.quotaFilter.sort=initialSort;
+ui.renderQuotaAccounts({codex:{accounts:[{...account('daily'),additional_windows:[
+  {minutes:1440,used_pct:23,resets_at:1900000000},{minutes:90,used_pct:0,resets_at:100}]}]}});
+const daily=table.tBodies.flatMap(b=>b.children).find(r=>r.dataset.accountId==='daily');
+assert(daily.textContent.includes('1 天 已用 23%'));
+assert(daily.textContent.includes('90 分钟 已用 0%（已过重置时间）'));
 // The selected action reading carries its own plan to the final cell.
 for (const [value, label, detail] of [
   [null, '未知', '尚未取得额外重置次数'],

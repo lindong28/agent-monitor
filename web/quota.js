@@ -3877,6 +3877,13 @@
     const observation = accountQuotaObservedAt(provider, account);
     const age = quotaObservationAge(account.updated_at);
     summary.textContent = historicalOnly ? "历史配额与状态" : observation ? "上次读数 " + age : age;
+    const extra = Array.isArray(account.additional_windows) ? account.additional_windows : [];
+    for (const w of extra) {
+      const duration = w.minutes % 1440 === 0 ? w.minutes / 1440 + " 天" :
+        w.minutes % 60 === 0 ? w.minutes / 60 + " 小时" : w.minutes + " 分钟";
+      const expired = w.resets_at * 1000 <= Date.now();
+      summary.textContent += ` · ${duration} 已用 ${w.used_pct}%${expired ? "（已过重置时间）" : ""}`;
+    }
     summary.setAttribute("aria-label", `配额更新：${summary.textContent}，查看时间和来源`);
     // Opening this last column can widen the table. Only follow the reader's
     // own activation, never a polling redraw that restores an open disclosure.
@@ -3909,6 +3916,7 @@
       item.textContent = text;
       details.appendChild(item);
     };
+    for (const w of extra) more(`${w.minutes} 分钟窗口重置时间 ${formatDate(new Date(w.resets_at * 1000).toISOString())}`);
     const delayed = new Set();
     if (provider.key === "codex" && !historicalOnly && quotaPresence(account) === "in_use") {
       const used = updates.filter(item => !item.usage_error && item.disabled !== true
@@ -3969,8 +3977,8 @@
     };
     if (provider.key === "codex" && quotaPresence(account) === "in_use" && quotaAccountDisabled(provider, account) === false) {
       const observedAt = account.account_state === "known" && !historicalOnly ? observation : null;
-      const currentWindow = observedAt && QUOTA_COLUMNS.some(spec => quotaUsage(account[spec.used]).known
-        && windowRecency(account, spec, Date.now()) === "future");
+      const currentWindow = observedAt && (extra.some(w => w.resets_at * 1000 > Date.now()) || QUOTA_COLUMNS.some(spec => quotaUsage(account[spec.used]).known
+        && windowRecency(account, spec, Date.now()) === "future"));
       const notices = new Set();
       if (delayed.size) notices.add([...delayed].join("、") + " 同步待核实，余量可能已变");
       if (!historicalOnly && account.account_state === "known") {

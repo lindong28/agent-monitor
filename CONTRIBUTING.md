@@ -69,6 +69,7 @@ Before publishing a change to quota messages, ordering or merged readings, run t
 
 | Reader question | Regression checks |
 | --- | --- |
+| Does a new Codex period work without changing existing limits? | Run the quota task. Check mixed windows in either order, saved readings and the rendered duration. Only a verified isolated failure may hold one account. An unknown failure keeps shared protection. |
 | Which balance or reset comes first? Is a warning actionable? | `test_quota_explorer` exercises the renderer. Routine waits and covered use stay out of the row. An elapsed interval alone stays in the time disclosure. A current skip, failed check or pause stays visible when another source is waiting. Follow the same member through deferral and a new balance in the browser check. |
 | Does the selected reading still carry its restrictions? | `test_independent_quota` exercises the Hub merge and reload with missing permissions, same-reading repairs and out-of-order replies. A different reading must not inherit old access flags. |
 | Can a late account action hide a newer check? | Use `test_quota_refresh` to save an older account reading after a newer success, failure, pause or skip. Reopen the snapshot and compare both rows for the same member. Reverse the order and check the usage, outcome and check time separately. |

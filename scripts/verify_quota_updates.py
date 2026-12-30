@@ -49,7 +49,7 @@ def required_at(rows):
 
 
 def elapsed_reset(row, now):
-    deadlines = []
+    deadlines = [w["resets_at"] for w in evidence.additional_windows(row) if w["resets_at"] <= now]
     for prefix in ("five_hour", "seven_day"):
         used = row.get(prefix + "_used_pct", row.get(prefix + "_pct"))
         reset = row.get(prefix + "_resets_at")

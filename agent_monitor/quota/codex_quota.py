@@ -673,7 +673,8 @@ def read_bound(request, auth_path, account_id, label, *, renew_auth=False, recov
             if not quota_applicability.current_window(reading):
                 raise ReadingError("自动复查未返回当前有效额度窗口，已保留上次读数。", "missing_windows", "quota_parse")
         if (not allow_empty_first_read or (retry and retry.get("used"))) and (
-                reading["five_hour_used_pct"] is None and reading["seven_day_used_pct"] is None):
+                reading["five_hour_used_pct"] is None and reading["seven_day_used_pct"] is None
+                and not reading.get("additional_windows")):
             raise ReadingError("服务端未返回可用配额窗口，本次保留上次读数。", "missing_windows", "quota_parse")
     except Exception as exc:
         if renewal_guard:
@@ -714,7 +715,26 @@ def window_shape(limit):
             return duration + "_invalid_usage"
         return duration + "_reported"
 
-    return {name: slot(limit.get(name)) for name in ("primary", "secondary")}
+    shape = {name: slot(limit.get(name)) for name in ("primary", "secondary")}
+    for name in ("primary", "secondary"):
+        if shape[name] == "other_duration":
+            item = limit[name]
+            minutes = item["windowDurationMins"]
+            if type(minutes) in (int, float) and minutes < 2**53:
+                shape[name + "_minutes"] = minutes
+            shape[name + "_valid_usage"] = (type(item.get("usedPercent")) in (float, int)
+                                             and 0 <= item["usedPercent"] <= 100)
+    others = [limit[k] for k in ("primary", "secondary") if shape[k] == "other_duration"]
+    if others and all(shape[k] in ("absent", "other_duration") for k in ("primary", "secondary")):
+        # Only a complete, fresh response with an unrepresentable duration
+        # can isolate this failure. Historical slot labels are insufficient.
+        shape["unsupported_only"] = all(
+            type(w.get("usedPercent")) in (int, float) and 0 <= w["usedPercent"] <= 100
+            and type(w.get("resetsAt")) in (int, float)
+            and datetime.now(timezone.utc).timestamp() < w["resetsAt"] < 253402300800
+            and type(w["windowDurationMins"]) is float and 0 < w["windowDurationMins"] < 2**53
+            and not w["windowDurationMins"].is_integer() for w in others)
+    return shape
 
 
 def record_windows(state, observed_at, shape):
@@ -733,6 +753,15 @@ def record_windows(state, observed_at, shape):
         observed_at = datetime.fromisoformat(observed_at).isoformat()
     except (TypeError, ValueError, OverflowError):
         return
+    for key in ("primary", "secondary"):
+        if slots.get(key) != "other_duration":
+            continue
+        minutes = shape.get(key + "_minutes")
+        if type(minutes) in (int, float) and 0 < minutes < 2**53:
+            slots[key + "_minutes"] = minutes
+        valid = shape.get(key + "_valid_usage")
+        if type(valid) is bool:
+            slots[key + "_valid_usage"] = valid
     history = state.get("recent_quota_windows")
     history = history[-31:] if isinstance(history, list) else []
     state["recent_quota_windows"] = history + [{"at": observed_at, **slots}]
@@ -748,6 +777,13 @@ def decode(result, account_id, *, on_windows=None):
     if on_windows is not None:
         on_windows(reading["observed_at"], window_shape(limit))
     limit = limit or {}
+    from agent_monitor.quota import quota_applicability
+    extra = quota_applicability.additional_windows({"additional_windows": [
+        dict(minutes=int(m) if type(m := w.get("windowDurationMins")) is float and m.is_integer() else m,
+             used_pct=w.get("usedPercent"), resets_at=w.get("resetsAt"))
+        for key in ("primary", "secondary") if isinstance(w := limit.get(key), dict)]})
+    if extra:
+        reading["additional_windows"] = extra
     allowed = result.get("ordinaryUsageAllowed")
     reading["ordinary_usage_allowed"] = allowed if type(allowed) is bool else None
     spent = limit.get("spendControlReached")

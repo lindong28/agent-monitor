@@ -463,6 +463,32 @@ runpy.run_module(sys.argv[0], run_name="__main__")
 
 
 class RecheckTests(ScheduledReaderFixture):
+    def window_response(self, minutes, used=17):
+        self.response.write_text(json.dumps({"result": {"accountId": "workspace", "rateLimits": {
+            "primary": {"usedPercent": used, "resetsAt": int(time.time())+7200, "windowDurationMins": minutes}}}}))
+
+    def test_additional_window(self):
+        self.window_response(1440)
+        result = self.tick()
+        self.assertEqual(result["additional_windows"][0]["minutes"], 1440)
+        self.assertEqual(self.count(), 1)
+        self.assertFalse(self.controls.read("codex").get("pause"))
+
+    def test_fractional_window_only_holds_account(self):
+        self.window_response(1.5)
+        self.tick()
+        self.assertEqual(self.count(), 1)
+        self.assertFalse(self.controls.read("codex").get("pause"))
+        from agent_monitor.accounts import account_holds
+        held = account_holds.controls(self.root / "state", self.account.account_id, self.account.label)
+        self.assertEqual(held.read("codex")["pause"]["failure"]["kind"], "missing_windows")
+        self.assertFalse(account_holds.controls(self.root / "state", "other", "two@example.test").read("codex").get("pause"))
+
+    def test_bad_usage_is_not_isolated(self):
+        self.window_response(1.5, 101)
+        self.tick()
+        self.assertTrue(self.controls.read("codex").get("pause"))
+
     def test_native_503_after_registration(self):
         policy.change(self.root, "enable")
         self.check_later_registration(self.initial, standby=False)

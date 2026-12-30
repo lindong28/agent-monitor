@@ -80,6 +80,8 @@ def account_memory_entry(provider, entry):
     if evidence and evidence["observed_at"]:
         record["quota_observation"] = evidence
         record["reading_from"] = text(entry.get("reading_from"))
+    if provider == "codex" and (extra := quota_applicability.additional_windows(entry)):
+        record["additional_windows"] = extra
     return account_key(provider, record), record
 
 
@@ -101,7 +103,10 @@ def valid_account_memory(payload):
     for key, record in accounts.items():
         if not isinstance(key, str) or not isinstance(record, dict):
             return False
-        if not ENTRY_FIELDS <= set(record) or not set(record) <= ENTRY_FIELDS | {"quota_observation", "reading_from", "legacy_observation"}:
+        if not ENTRY_FIELDS <= set(record) or not set(record) <= ENTRY_FIELDS | {"additional_windows", "quota_observation", "reading_from", "legacy_observation"}:
+            return False
+        if "additional_windows" in record and (record.get("provider") != "codex"
+                or record["additional_windows"] != quota_applicability.additional_windows(record)):
             return False
         if "quota_observation" in record and quota_applicability.observation(record["quota_observation"]) is None:
             return False
