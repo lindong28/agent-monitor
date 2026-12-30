@@ -68,9 +68,34 @@ function installReleaseReads(origin, pages, fail) {
       if (client) pending--;
     }
   }
+  // The verifier opens the unfiltered overview. Match each observed client
+  // to its rendered rows, including disabled accounts, or its empty state.
+  function renderedClients(groups) {
+    if (!Array.isArray(groups) || !groups.length) return false;
+    const rows = [...document.querySelectorAll('#quota-accounts tr[data-provider]:not([data-account-label])')];
+    const empty = [...document.querySelectorAll('#quota-unregistered > *')];
+    for (const group of groups) {
+      if (!group.accounts.length) {
+        const index = empty.findIndex(el => el.textContent.startsWith(group.name + ' · ' + group.machine + ' '));
+        if (index < 0) return false;
+        empty.splice(index, 1);
+      }
+      for (const account of group.accounts) {
+        const index = rows.findIndex(row => row.dataset.provider === group.id
+          && row.cells[2]?.textContent === (group.machine || '未知')
+          && row.querySelector('.quota-account-label')?.title === account.identityText
+          && !!row.closest('#quota-past-accounts') === !!account.disabled);
+        if (index < 0) return false;
+        rows.splice(index, 1);
+      }
+    }
+    return !rows.length && !empty.length;
+  }
   function ready() {
     if (document.querySelector('[data-client-read-error]')) fail('observed endpoint unavailable');
-    const passive = document.querySelector('#client-quota-accounts, #client-account-records');
+    const overview = document.querySelector('#client-quota-accounts');
+    if (overview && !renderedClients(overview.groups)) return false;
+    const passive = document.querySelector('#client-account-records');
     const directory = document.querySelector('#client-account-groups');
     return !pending && (!passive || passive.querySelector('.client-passive-group'))
       && (!directory || directory.querySelector('.client-account-provider'));

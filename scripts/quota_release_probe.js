@@ -151,6 +151,8 @@ function installReleaseQuota(origin, expectedFactory, installReads) {
         && Object.hasOwn(a, 'reading_from')
         && a.presence === 'remembered' && Array.isArray(a.machines) && !a.machines.length))
       return history(provider, members);
+    const diagnostics = select('#quota-show-diagnostics');
+    if (visible(diagnostics) && !diagnostics.checked) diagnostics.click();
     const candidates = rows().filter(row => row.dataset.provider === provider && visible(row)
       && current(row) && row.querySelector('.quota-source-link'));
     const row = candidates.find(r => r.querySelector('.quota-source-link').innerText.includes('查看诊断')) || candidates[0];
@@ -207,6 +209,8 @@ function installReleaseQuota(origin, expectedFactory, installReads) {
     const response = data.get('/api/codex-accounts');
     const list = select('#codex-account-list');
     if (!response || !list) return;
+    const toggle = select('#managed-index button');
+    if (visible(toggle) && !select('#managed-index').classList.contains('show-tools')) toggle.click();
     const accounts = response.accounts;
     const cards = [...list.querySelectorAll(':scope > article.codex-account-card')];
     if (!accounts?.length || response.unavailable_accounts?.length) return failure('incomplete account directory');

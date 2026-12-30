@@ -1164,6 +1164,7 @@ details > .supplementary-body { border: 1px solid var(--line); border-radius: va
   margin: 0;
 }
 
+.chart-box > canvas { max-width: 100%; }
 .chart-box {
   position: relative;
   height: 320px;
