@@ -419,8 +419,9 @@ class ProviderTests(unittest.TestCase):
         account = accounts.Account("workspace", "expected@example.test")
         accounts.CODEX_AUTH.parent.mkdir()
         accounts.CODEX_AUTH.write_text("{}")
-        value = RateLimits(None, None, None, None, updated_at="2026-10-22T00:00:00Z",
-                           additional_windows=[dict(minutes=90, used_pct=20, resets_at=4102444800)])
+        from agent_monitor.quota.active_limits import ActiveRateLimits
+        value = ActiveRateLimits(None, None, None, None, updated_at="2026-10-22T00:00:00Z",
+                                 additional_windows=[dict(minutes=90, used_pct=20, resets_at=4102444800)])
         disabled = set()
         save = quota_service.save_cache
 
@@ -573,7 +574,7 @@ class ProviderTests(unittest.TestCase):
             shim.write_text("#!%s\nimport sys,json,os,pathlib\nresponse=%r\nerror=%r\nerror_id=%r\nchanged_account=%r\nclient_log=%r\nclient_info=%r\n" %
                             (sys.executable, response, error, error_id, changed_account, client_log, client_info or {}) +
                             "for line in sys.stdin:\n m=json.loads(line)\n if 'id' in m:\n"
-                            f"  if m['id']==2: pathlib.Path({str(self.root / 'rpc-calls')!r}).write_text(m['method'])\n"
+                            f"  if m['id']==2: pathlib.Path({str((self.root if recovery_mode else home) / 'rpc-calls')!r}).write_text(m['method'])\n"
                             "  if m['id']==2: sys.stderr.write(client_log);sys.stderr.flush()\n"
                             "  if m['id']==2 and changed_account:\n"
                             "   p=pathlib.Path(os.environ['CODEX_HOME'])/'auth.json'\n"

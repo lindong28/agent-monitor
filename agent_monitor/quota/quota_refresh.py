@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_monitor.contracts.usage import RateLimits
+from agent_monitor.quota.active_limits import ActiveRateLimits
 from parsers.codex import select_codex_rate_limit
 from parsers.accounts import Account, quota_identity
 from agent_monitor.network import network_policy, automatic_egress
@@ -508,7 +509,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                 if (probe_file != _file_digest(auth_path)
                         or not _transport_auth_matches(auth_path, account, temporary_503, deadline)):
                     raise LocalUnavailable("复查期间原配额文件或凭据已变化，未采纳读数。")
-            reading = RateLimits(**payload["reading"])
+            reader_type = ActiveRateLimits if "additional_windows" in payload["reading"] else RateLimits
+            reading = reader_type(**payload["reading"])
             retry_receipt = diagnostics.safe_failure({"quota_retry": (reading.quota_observation or {}).get("quota_retry")}).get("quota_retry")
             if retry_receipt:
                 lease.state["last_quota_retry"] = {"account_id": account.account_id, "account_label": account.label,
@@ -741,7 +743,7 @@ def _reading(five, seven, *, plan=None, additional_windows=None):
     if five_pct is None and seven_pct is None and not additional_windows:
         raise RefreshError("服务商没有返回任何配额窗口，请重新刷新。",
                            failure={"stage": "quota_parse", "kind": "missing_windows"})
-    return RateLimits(five_pct, five_reset, seven_pct, seven_reset, additional_windows=additional_windows,
+    return ActiveRateLimits(five_pct, five_reset, seven_pct, seven_reset, additional_windows=additional_windows,
                       updated_at=datetime.now(timezone.utc).isoformat(), plan=plan)
 
 

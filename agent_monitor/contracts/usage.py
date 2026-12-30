@@ -65,7 +65,6 @@ class RateLimits:
     rate_limit_reached_type: Optional[str] = None
     # Same observation clock as the quota windows; absent in passive/old data.
     reset_credits: Optional[dict] = None
-    additional_windows: Optional[list] = None
 
 
 USAGE_QUALITIES = frozenset(("unknown", "incomplete", "observed"))

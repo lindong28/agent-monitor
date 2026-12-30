@@ -14,7 +14,7 @@ from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_monitor.contracts.usage import RateLimits
+from agent_monitor.quota.active_limits import ActiveRateLimits
 from agent_monitor.quota.quota_messages import write_message
 from agent_monitor.snapshots import sync_process
 from agent_monitor import diagnostics
@@ -39,7 +39,7 @@ def _time(value):
 
 # rate_limit_block publishes RateLimits with plan renamed to reading_plan.
 # Membership, credential metadata and the latest attempt have separate clocks.
-_CODEX_READING = tuple("reading_plan" if f.name == "plan" else f.name for f in fields(RateLimits))
+_CODEX_READING = tuple("reading_plan" if f.name == "plan" else f.name for f in fields(ActiveRateLimits))
 
 
 def _keep_native_reading(current, incoming, provider):

@@ -19,6 +19,7 @@ from agent_monitor.quota import egress_recheck, quota_applicability
 from agent_monitor.quota import quota_refresh
 from agent_monitor.network import automatic_egress
 from agent_monitor.contracts.usage import RateLimits
+from agent_monitor.quota.active_limits import ActiveRateLimits
 from parsers import accounts, claude_status, codex
 from agent_monitor.paths import PROJECT_ROOT
 
@@ -1334,7 +1335,7 @@ def monitor_profile_matches(profile, account_id, label, *, profile_root):
 
 def record_codex_reading(cache_path, account, reading, *, account_profile=None, profile_root=None):
     """Publish an account action's observation to already known collection targets."""
-    value = RateLimits(reading.get("five_hour_used_pct"), reading.get("five_hour_resets_at"),
+    value = ActiveRateLimits(reading.get("five_hour_used_pct"), reading.get("five_hour_resets_at"),
                        reading.get("seven_day_used_pct"), reading.get("seven_day_resets_at"),
                        updated_at=reading["observed_at"], plan=reading.get("plan"),
                        quota_observation=quota_applicability.observation({"source": "active_query", "observed_at": reading["observed_at"],
