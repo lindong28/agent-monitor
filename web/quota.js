@@ -3006,14 +3006,18 @@
     const terms = quotaFilter.search.toLowerCase().trim().split(/\s+/);
     const rows = [];
     const empty = qs("#quota-unregistered");
+    const expanded = empty.querySelector("details")?.open;
     empty.replaceChildren();
+    const missing = [];
     for (const p of groups) {
       if (quotaFilter.provider !== "all" && quotaFilter.provider !== p.id) continue;
       if (quotaFilter.machine && p.machine !== quotaFilter.machine) continue;
       const matches = text => terms.every(t => [p.name,p.id,p.machine,text].join(" ").toLowerCase().includes(t));
-      if (!p.accounts.length && matches("")) {
+      const accounts = p.accounts.filter(a => !a.setup_only);
+      if (!accounts.length && matches("")) {
         const link = quotaPart(p.register ? "a" : "span", p.name + " · " + p.machine +
-          (p.pause ? " 暂停：" + p.pause.reason : p.installed === false ? " 未安装" : p.register ? " 登记" : " 暂无账号"));
+          (p.pause ? " 暂停：" + p.pause.reason : p.installed === false ? " 未检测到客户端" :
+            p.installed && p.register ? (p.id === "grok" ? " 已安装 · 查看接入方式" : " 已安装 · 接入账号") : p.register ? " 登记" : " 暂无账号"));
         if (p.register) {
           link.href = p.register;
           link.addEventListener("click", () => {
@@ -3022,11 +3026,21 @@
             link.href = url.href;
           });
         }
-        empty.append(link);
+        link.dataset.provider = p.id;
+        link.dataset.machine = p.machine;
+        if (p.installed === false && !p.pause) missing.push(link);
+        else empty.append(link);
       }
-      for (const a of p.accounts) {
-        if (matches([a.identityText,a.id,a.plan].join(" "))) rows.push({client:p,account:a});
+      for (const a of accounts) {
+        if (matches([a.identityText,a.quota?.observed_email,a.id,a.plan].join(" "))) rows.push({client:p,account:a});
       }
+    }
+    if (missing.length) {
+      const details = quotaPart("details");
+      details.open = Boolean(expanded);
+      details.append(quotaPart("summary","未安装（" + missing.length + "）"));
+      for (const item of missing) details.append(item, quotaPart("br"));
+      empty.append(details);
     }
     empty.hidden = !empty.childElementCount;
     return rows;
@@ -3063,7 +3077,7 @@
       if (observed) return Date.parse(account.quota?.observed_at);
       const w = account.quota.windows[0];
       const time = Date.parse(w.reset_at);
-      if (w.disabled || time <= now) return NaN;
+      if (w.disabled || time <= now || clientHistorical(client, account)) return NaN;
       return reset ? time : w.remaining;
     }
     const sign = ["observed", "remaining_desc", "reset_desc"].includes(order.sort) ? -1 : 1;
@@ -3091,25 +3105,42 @@
     return row;
   }
 
+  function clientHistorical(client, account) {
+    const at = account.quota?.observed_at;
+    const last = account.last?.quota;
+    // A passive snapshot does not carry the owner's interruption or failure state.
+    return !client.managed || quotaIsStale(at) || !Number.isFinite(Date.parse(at))
+      || Date.parse(at) > Date.now() || client.pause || account.hold || account.conflict || account.disabled
+      || (last && last.status !== "completed" && Date.parse(last.updated_at) >= Date.parse(at));
+  }
+
   function clientQuotaRow({client, account}) {
     const row = quotaPart("tr", null, "quota-row");
     row.dataset.provider = client.id;
     const identity = quotaPart("td", null, "quota-identity");
-    const email = account.identity?.email;
-    const unique = email && client.accounts.filter(a => a.identity?.email === email).length === 1;
-    const name = quotaPart("strong", unique ? email : account.identityText, "quota-account-label");
-    name.title = account.identityText;
-    identity.append(name);
+    row.dataset.profile = account.id;
     const quota = account.quota;
-    for (const message of [account.disabled && "已停用", client.pause?.reason && "客户端暂停：" + client.pause.reason,
-      account.hold?.reason && "账号暂停：" + account.hold.reason, account.quota_notice,
-      !quota?.windows?.length && !account.quota_notice && "暂无已核实读数",
-      quota?.observed_email && "终端上报 " + quota.observed_email + "，登录身份未核实"]) {
-      if (message) identity.append(quotaPart("small",message,"quota-history-note"));
-    }
+    const label = a => a.name || a.identity?.email || a.quota?.observed_email || a.id;
+    const same = client.accounts.filter(a => label(a) === label(account));
+    const suffix = account.identity?.workspace;
+    const unique = suffix && same.filter(a => a.identity?.workspace === suffix).length === 1;
+    const title = same.length > 1 ? label(account) + " · " + (unique ? suffix : account.id.slice(-6)) : label(account);
+    const name = quotaPart("strong", title, "quota-account-label");
+    name.title = title;
+    identity.append(name);
+    const pause = account.hold || client.pause;
+    const action = {quota:"恢复查询", send:"核对发送", login:"核对登录"}[pause?.action] || "查看暂停";
+    const affected = pause?.profile_id === account.id;
+    const stale = clientHistorical(client, account);
     const actions = quotaPart("td");
+    for (const message of [account.disabled && "已停用", account.conflict && "账号已变更，需核对",
+      pause?.action === "send" && "请勿重复发送", account.quota_notice,
+      !quota?.windows?.length && !account.quota_notice && !pause && "暂无额度",
+      quota?.observed_email && !title.includes(quota.observed_email) && "上次上报 " + quota.observed_email]) {
+      if (message) actions.append(quotaPart("small",message,"quota-history-note"));
+    }
     if (account.href) {
-      const manage = quotaPart("a","管理");
+      const manage = quotaPart("a",pause ? (affected ? action : "查看暂停") : "管理");
       const update = () => {
         const url = new URL(account.href, window.location.origin);
         url.searchParams.set("return", dependencies.quotaReturnUrl(true));
@@ -3122,13 +3153,19 @@
     const windows = (quota?.windows || []).map(w => {
       const reading = client.reading(w);
       const reset = Date.parse(w.reset_at);
-      const value = quotaPart("div", reading.value.replace(/^剩余 /, ""), reading.expired ? "expired-value" : "");
+      const value = quotaPart("div", (reading.expired && !stale ? "上次 " : "") + reading.value.replace(/^剩余 /, ""), reading.expired || stale ? "expired-value" : "");
       const time = quotaPart("div", reading.expired ? "重置时间已过" : Number.isFinite(reset) ? formatQuotaReset(reset/1000) : "未知");
       time.title = reading.reset;
       return [quotaPart("div",[w.label,w.model].filter(Boolean).join(" · ")),value,time];
     });
     const updated = quotaPart("td",quota?.observed_at ? quotaObservationAge(quota.observed_at) : "—");
-    if (quota?.observed_at) updated.title = [formatDate(quota.observed_at),quota.source].filter(Boolean).join(" · ");
+    if (quota?.observed_at) {
+      const source = !client.managed ? "原机快照" : quota.observed_email ? "终端上报" : "";
+      const note = [source, stale && "历史值"].filter(Boolean).join(" · ");
+      if (note) updated.append(quotaPart("small", note, "quota-history-note"));
+      updated.title = [formatDate(quota.observed_at),quota.source,
+        client.managed && (account.automatic ? "自动查询已启用" : "未启用自动查询")].filter(Boolean).join(" · ");
+    }
     return quotaRowCells(row,{identity,agent:quotaPart("td",client.name),machine:quotaPart("td",client.machine || "未知"),windows,updated,actions});
   }
 

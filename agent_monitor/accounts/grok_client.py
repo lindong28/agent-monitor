@@ -27,7 +27,7 @@ ORIGINS: dict[str, tuple[str, ...]] = {
 
 REGISTRATION_NOTICE = (
     "可以登记账号名称。Monitor 尚不能核实 Grok 当前使用的账号和服务，"
-    "暂不启动受管登录、额度查询或试发。请在 Grok 交互终端输入 /usage 查看套餐用量。"
+    "暂不启动受管登录、额度查询或试发。请在 Grok 交互终端输入 /session-info 核对登录方式和团队，输入 /usage 查看套餐用量。"
 )
 _SEND_LIMIT = (
     "Grok 等待响应超时后可能重新提交请求。Monitor 尚不能核实服务端总尝试次数，"

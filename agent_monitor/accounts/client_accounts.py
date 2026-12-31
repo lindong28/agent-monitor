@@ -101,6 +101,13 @@ class Manager:
                         row["quota_notice"] = notice
                     if row.get("launch") and not state.get("active") and not p.get("identity"):
                         row["observe_launch"] = agy_terminal.COMMAND
+            # Track the slot itself. Saving a sibling also changes the directory revision.
+            # Names and missing credentials never identify a placeholder.
+            if (row.get("unregistered") is True and row["id"] == "native" and row["name"] == "原生默认"
+                    and not any(row.get(key) for key in ("bound", "identity", "conflict", "last", "hold",
+                                                       "quota", "quota_notice", "disabled", "expected_identity"))
+                    and (state["pause"] or {}).get("profile_id") != row["id"]):
+                row["setup_only"] = True
             rows.append(row)
         return {"id": client.id, "label": client.label, "installed": runtime.installed,
                 "registration_notice": getattr(getattr(runtime, "adapter", None), "REGISTRATION_NOTICE", None),
@@ -170,6 +177,7 @@ class Manager:
                         p["rename_fingerprints"] = [*history, target]
                     elif name != p["name"]:
                         p.pop("rename_fingerprints", None)
+                    p.pop("unregistered", None)
                     p["name"] = name
             elif endpoint == "set-model":
                 p = _find(state, pid)

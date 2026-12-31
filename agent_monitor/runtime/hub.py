@@ -313,14 +313,18 @@ def collect():
         mark_quota_collected(root=ROOT)
         queried.set()
 
+    def scheduled_clients():
+        if (ROOT / "state/client-accounts").is_dir():
+            from agent_monitor.accounts.client_accounts import refresh_scheduled
+            refresh_scheduled(ROOT)
+
     def serve_quota():
         try:
             request = _pending_quota_request()
             if quota_due_now or request is not None:
                 query(request)
-            if request is None and (ROOT / "state/client-accounts").is_dir():
-                from agent_monitor.accounts.client_accounts import refresh_scheduled
-                refresh_scheduled(ROOT)
+            if request is None:
+                scheduled_clients()
             # launchd does not start another copy while the statistics writer
             # is busy. Coalesce elapsed ticks and keep explicit requests first.
             cadence = _collection_timer() if not stopping.is_set() else None
@@ -332,6 +336,8 @@ def collect():
                 elif next_tick is not None and time.monotonic() >= next_tick:
                     if quota_due(root=ROOT) and not stopping.is_set():
                         query(None)
+                    if not stopping.is_set():
+                        scheduled_clients()
                     next_tick = time.monotonic() + cadence
         except Exception as exc:
             failures.append(exc)

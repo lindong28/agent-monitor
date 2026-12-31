@@ -233,6 +233,16 @@ class TerminalTests(unittest.TestCase):
         with self.store.acquire(), self.assertRaises(ActionError):
             terminal.save(self.store, self.reading())
 
+    def test_builtin_line_is_preserved_and_customizations_are_not_replaced(self):
+        config = self.store.client.native_home() / "settings.json"
+        config.parent.mkdir(parents=True)
+        for change, permitted in [({}, True), ({"enabled": False}, False), ({"enabled": 1}, False),
+                                  ({"command": "other"}, False), ({"extra": 1}, False)]:
+            raw = json.dumps({"statusLine": {"type": "", "command": "", "enabled": True, **change}})
+            config.write_text(raw)
+            self.assertEqual(terminal._safe_settings(config), permitted)
+            self.assertEqual(config.read_text(), raw)
+
     def test_no_following_links_or_changing_an_existing_status_command(self):
         home = self.store.client.native_home()
         home.mkdir(parents=True)

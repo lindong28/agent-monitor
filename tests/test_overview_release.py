@@ -220,10 +220,11 @@ global.document = {querySelector: () => null};
 (async function() {
   for (const pages of [new Set(["/"]), new Set(["/", "/collection", "/accounts"])]) {
     const sent = [], failures = [];
+    const group = {id: "client", accounts: [{id:"native",setup_only:true}]};
     global.window = {fetch: async (url, options) => {
       assert.equal(options.redirect, "error");
       sent.push(url.pathname + url.search);
-      return Response.json({management_machine: "owner", providers: [{id: "client", accounts: []}]});
+      return Response.json({management_machine: "host", providers: [group]});
     }};
     const guard = installReleaseReads(origin, pages, error => failures.push(error));
     const panel = {};
@@ -232,20 +233,29 @@ global.document = {querySelector: () => null};
     const rows = [], empty = [];
     global.document.querySelectorAll = key => key.startsWith("#quota-accounts ") ? rows : empty;
     assert.equal(guard.ready(), false);
-    const group = {id: "client", name: "Client", machine: "host", accounts: []};
+    const observe = () => guard.fetch(new Request(new URL("/api/client-accounts", origin)));
+    await observe();
     panel.groups = [group];
     assert.equal(guard.ready(), false);
-    empty.push({textContent: "Client · host 登记"});
+    empty.push({dataset:{provider:"client",machine:"host"},textContent: "Client · host 登记"});
     assert.ok(guard.ready());
-    group.accounts.push({identityText: "Ada", disabled: true});
+    rows.push({dataset:{provider:"client",profile:"native"}});
+    assert.equal(guard.ready(), false);
+    rows.pop();
+    group.accounts = [{id:"real",name: "Ada", disabled: true}];
+    await observe();
+    sent.length = 0;
     empty.pop();
     assert.equal(guard.ready(), false);
-    const row = {dataset: {provider: "client"}, cells: [{}, {}, {textContent: "host"}],
-      querySelector: () => ({title: "Ada"}), closest: () => null};
+    const row = {dataset: {provider: "client",profile:"real"}, cells: [{textContent:"Ada"}, {}, {textContent: "host"}],
+      querySelector: () => ({textContent: "Ada"}), closest: () => null};
     rows.push(row);
     assert.equal(guard.ready(), false);
     row.closest = () => ({});
     assert.ok(guard.ready());
+    row.cells[0].textContent = "Ada internal id";
+    assert.equal(guard.ready(), false);
+    row.cells[0].textContent = "Ada";
     row.cells[2].textContent = "other";
     assert.equal(guard.ready(), false);
     panel.groups = [];

@@ -1096,6 +1096,28 @@ class ManagedAccounts(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate({**row, "agent_id": "codex"})
 
+    def test_only_unsaved_native_slot_is_setup(self):
+        for agent in ("grok", "agy", "kimi"):
+            self.agent = agent
+            self.assertTrue(self.view()["accounts"][0]["setup_only"])
+            sibling = self.add("Sibling")
+            rows = {p["id"]: p for p in self.view()["accounts"]}
+            self.assertTrue(rows["native"]["setup_only"])
+            self.assertNotIn("setup_only", rows[sibling])
+            store = Store(self.root, client_registry.CLIENTS[agent], self.owner)
+            with store.edit() as state:
+                state["pause"] = {"id": "f" * 32, "profile_id": sibling, "action": "quota",
+                                  "operation_id": "a" * 32, "reason": "interrupted", "created_at": "2026-12-01T12:00:00+00:00"}
+            paused = self.view()
+            self.assertEqual(paused["pause"]["profile_id"], sibling)
+            self.assertTrue(next(p for p in paused["accounts"] if p["id"] == "native")["setup_only"])
+            with store.edit() as state:
+                state["pause"] = None
+            self.do("set-name", profile_id="native", expected="原生默认", name="My account")
+            self.assertNotIn("setup_only", self.view()["accounts"][0])
+            self.do("set-name", profile_id="native", expected="My account", name="原生默认")
+            self.assertNotIn("setup_only", self.view()["accounts"][0])
+
     def test_scheduled_quota_separate_consent_no_test_no_repeat(self):
         a, b = self.enroll("A", "B")
         run = lambda: self.manager.scheduled(self.owner, 3600, route_factory=lambda *_: self.conn)

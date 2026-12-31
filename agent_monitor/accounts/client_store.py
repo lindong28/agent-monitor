@@ -105,7 +105,7 @@ class Store:
             raise ActionError(str(exc), 409) from None
         if value is None:
             return {"version": 1, "agent_id": self.client.id, "owner": self.owner, "revision": "initial",
-                    "profiles": {"native": new_profile("native", "原生默认")},
+                    "profiles": {"native": dict(new_profile("native", "原生默认"), unregistered=True)},
                     "pause": None, "batches": {"send": None, "quota": None}, "active": None}
         return value
 

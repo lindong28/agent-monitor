@@ -43,7 +43,15 @@ def _safe_settings(path):
             return False
         with path.open("rb") as stream:
             data = agy_client._json(stream.read(MAX_BYTES + 1))
-        return isinstance(data, dict) and all(k.casefold() != "statusline" for k in data)
+        if not isinstance(data, dict):
+            return False
+        # 1.6.7 can persist an enabled built-in line without a custom command.
+        lines = [k for k in data if k.casefold() == "statusline"]
+        if not lines:
+            return True
+        line = data.get("statusLine")
+        return (lines == ["statusLine"] and isinstance(line, dict) and line.get("enabled") is True
+                and line == {"type": "", "command": "", "enabled": True})
     except (OSError, ValueError):
         return False
 

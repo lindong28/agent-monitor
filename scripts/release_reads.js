@@ -9,6 +9,7 @@ function installReleaseReads(origin, pages, fail) {
     support.add('/api/cost-diagnostics');
   }
   const clients = new Map();
+  const sources = new Map();
   for (const base of ['/api/client-accounts', '/api/local-client-accounts']) {
     clients.set(base, base + '/observed');
     clients.set(base + '/receipts', base + '/observed');
@@ -59,6 +60,7 @@ function installReleaseReads(origin, pages, fail) {
         const data = response.ok && await response.clone().json();
         if (!data?.management_machine || !Array.isArray(data.providers) || !data.providers.length
             || data.observation_error) throw new Error('Invalid observed account response');
+        if (!request.signal.aborted) sources.set(client, data);
       }
       return response;
     } catch (error) {
@@ -68,22 +70,45 @@ function installReleaseReads(origin, pages, fail) {
       if (client) pending--;
     }
   }
-  // The verifier opens the unfiltered overview. Match each observed client
-  // to its rendered rows, including disabled accounts, or its empty state.
-  function renderedClients(groups) {
-    if (!Array.isArray(groups) || !groups.length) return false;
+  // Derive the expected directory from the observed responses, independently
+  // of the page's projection. A receipt from the owner supersedes a snapshot.
+  function renderedClients() {
+    if (pending || !sources.size) return false;
+    const expected = new Map();
+    for (const data of sources.values()) {
+      for (const p of data.observed || []) expected.set(JSON.stringify([p.machine,p.agent_id]), p);
+    }
+    for (const data of sources.values()) {
+      for (const p of data.providers) expected.set(JSON.stringify([data.management_machine,p.id]), p);
+    }
+    if (!expected.size) return false;
     const rows = [...document.querySelectorAll('#quota-accounts tr[data-provider]:not([data-account-label])')];
-    const empty = [...document.querySelectorAll('#quota-unregistered > *')];
-    for (const group of groups) {
-      if (!group.accounts.length) {
-        const index = empty.findIndex(el => el.textContent.startsWith(group.name + ' · ' + group.machine + ' '));
+    const empty = [...document.querySelectorAll('#quota-unregistered [data-provider]')];
+    for (const [key, group] of expected) {
+      const [machine, id] = JSON.parse(key);
+      if (!Array.isArray(group.accounts)) return false;
+      const accounts = [];
+      for (const account of group.accounts) {
+        if (account.unregistered && account.name === "原生默认" && !account.quota && !account.identity &&
+            !account.bound && !account.disabled && !account.hold && !account.conflict && group.pause?.profile_id !== account.id &&
+            !account.quota_notice && !account.expected_identity &&
+            !Object.keys(account.last || {}).length && !account.setup_only) return false;
+        if (account.setup_only !== true) accounts.push(account);
+        else if (account.id !== 'native' || account.identity || account.quota || account.bound ||
+            account.disabled || account.hold || account.conflict || group.pause?.profile_id === account.id ||
+            Object.keys(account.last || {}).length) return false;
+      }
+      if (!accounts.length) {
+        const index = empty.findIndex(el => el.dataset.provider === id && el.dataset.machine === machine
+          && el.textContent.includes(machine) && (group.installed !== false || el.textContent.includes("未检测到")));
         if (index < 0) return false;
         empty.splice(index, 1);
       }
-      for (const account of group.accounts) {
-        const index = rows.findIndex(row => row.dataset.provider === group.id
-          && row.cells[2]?.textContent === (group.machine || '未知')
-          && row.querySelector('.quota-account-label')?.title === account.identityText
+      for (const account of accounts) {
+        const index = rows.findIndex(row => row.dataset.provider === id && row.dataset.profile === account.id
+          && row.cells[2]?.textContent === machine
+          && row.querySelector('.quota-account-label')?.textContent?.startsWith(account.name)
+          && row.cells[0].textContent === row.querySelector('.quota-account-label').textContent
           && !!row.closest('#quota-past-accounts') === !!account.disabled);
         if (index < 0) return false;
         rows.splice(index, 1);
@@ -94,7 +119,7 @@ function installReleaseReads(origin, pages, fail) {
   function ready() {
     if (document.querySelector('[data-client-read-error]')) fail('observed endpoint unavailable');
     const overview = document.querySelector('#client-quota-accounts');
-    if (overview && !renderedClients(overview.groups)) return false;
+    if (overview && !renderedClients()) return false;
     const passive = document.querySelector('#client-account-records');
     const directory = document.querySelector('#client-account-groups');
     return !pending && (!passive || passive.querySelector('.client-passive-group'))

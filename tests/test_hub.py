@@ -92,24 +92,28 @@ class HubTests(unittest.TestCase):
     def test_scheduled_quota_becomes_due_during_rollup(self):
         from agent_monitor.runtime import rollup_service
         self.marker.write_text("node-c")
-        (self.root / "state").mkdir()
+        (self.root / "state/client-accounts").mkdir(parents=True)
         done = threading.Event()
         due = mock.Mock(side_effect=[False, True, False])
         def slow_rollup():
             self.assertTrue(done.wait(3), "automatic quota starved behind rollup")
         def collect_quota(*args, **kwargs):
-            done.set()
             return {}, True
+        def clients(root):
+            if query.called:
+                done.set()
         timer = rollup_service.definition("collect", 1)
         with (mock.patch.object(hub, "ROOT", self.root),
               mock.patch.object(rollup_service, "owned_definition", return_value=timer),
               mock.patch.object(rollup_service, "loaded_info", return_value={"pid": str(hub.os.getppid()), "run interval": "1 seconds"}),
               mock.patch.object(hub, "quota_due", due),
+              mock.patch("agent_monitor.accounts.client_accounts.refresh_scheduled", side_effect=clients) as refresh,
               mock.patch.object(hub, "scheduled_quota", side_effect=collect_quota) as query,
               mock.patch("agent_monitor.accounting.rollup.run", side_effect=slow_rollup),
               mock.patch("agent_monitor.runtime.account_backup.after_collection")):
             hub.collect()
         query.assert_called_once()
+        self.assertGreaterEqual(refresh.call_count, 2)
 
     def test_manual_quota_request_during_directory_backup(self):
         self.marker.write_text("node-c")
