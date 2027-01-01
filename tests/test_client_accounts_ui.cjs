@@ -390,6 +390,17 @@ test('launch commands render as literal text, copy only, and cannot become marku
   assert.equal(f.calls.length,1); f.dispose();
 });
 
+test('passive account details retain a historical quota warning exactly once', () => {
+  const f = fixture();
+  const container = f.document.createElement('div');
+  for (const diagnostics of [false,true]) {
+    const row = account('native', {managed:false, quota_historical:true, quota:{
+      windows:[{label:'week',unit:'percent',remaining:70}], observed_at:'2026-01-01T00:00:00Z'}});
+    renderPassive(container,{observed:[{agent_id:'agy',machine:'peer',accounts:[row]}]}, {document:f.document,diagnostics});
+    assert.equal((container.textContent.match(/历史值/g)||[]).length,1);
+  }
+});
+
 test('one-session agy launch and terminal observation stay independent from account identity', async () => {
   const command = 'agent-monitor client agy native';
   const row = account('native', {identity:null, managed:false, name:'My label', launch:'agy', observe_launch:command,
@@ -568,6 +579,7 @@ test('shared egress dialog names native-client scope without promising Codex beh
     assert.match(dialog.textContent,/Kimi Code/); assert.match(dialog.textContent,/api.fixture.invalid/);
     assert.match(dialog.textContent,/不能证明其他客户端业务域名/);
     assert.match(dialog.textContent,/最多发起 3 次模型请求/); assert.match(dialog.textContent,/每个账号发送 1 条/);
+    assert.match(dialog.textContent,/2\.12\.0 限制为单步、单次尝试/);
     assert.equal(dialog.textContent.includes('随机抽取'),false); assert.equal(dialog.textContent.includes('补读一次配额'),false);
     assert.equal(dialog.textContent.includes('ChatGPT 业务'),false);
     await buttons(dialog).find(item=>item.textContent==='确认发送消息').emit('click');

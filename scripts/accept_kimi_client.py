@@ -42,7 +42,7 @@ def check(binary):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append((self.path, request.get("stream"), not request.get("tools"),
                           request.get("model") == "fixture"))
-            if case != "ok":
+            if case not in ("ok", "malformed"):
                 self.send_error(int(case))
                 return
 
@@ -56,13 +56,15 @@ def check(binary):
 
             response = (frame({"role": "assistant", "content": "OK"}) +
                         frame({}, "stop") + "data: [DONE]\n\n").encode()
+            if case == "malformed":
+                response = b"data: {not-json}\n\ndata: [DONE]\n\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(response)))
             self.end_headers()
             self.wfile.write(response)
 
-    for case in ("ok", "403", "429", "503", "proxy"):
+    for case in ("ok", "403", "429", "503", "malformed", "proxy"):
         calls, connects = [], []
         with contextlib.ExitStack() as stack:
             base = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=Path.home()))).resolve()
@@ -88,7 +90,7 @@ def check(binary):
             cancel = threading.Event()
             deadline = time.monotonic() + 25
             env = client_process.environment(home, work, client.environment(home, managed=True, region="global"), Route())
-            if not client_process.verified_version(binary, client, work, deadline, cancel):
+            if not client_process.verified_version(binary, client, work, deadline, cancel, action="send"):
                 raise RuntimeError("Unexpected CLI version. Verify the adapter before enabling a new version.")
             client.prepare("send", home, work)
             args = client.command("send", home, model="fixture", message=MESSAGE, operation_id="fixture", region="global")
@@ -97,6 +99,11 @@ def check(binary):
             if case == "proxy":
                 assert not calls and connects == [(True, True)] and outcome["status"] != "completed", (calls, connects)
                 print("Verified a single authenticated proxy attempt, rejected locally. No provider call.")
+                continue
+            if case == "malformed":
+                assert not connects and calls == [("/v1/chat/completions", True, True, True)], len(calls)
+                assert outcome["status"] != "completed"
+                print("Malformed model stream produced no success and one tool-free request.")
                 continue
             assert not connects and calls == [("/v1/chat/completions", True, True, True)], (case, calls, connects)
             source = client_registry.UsageSource("kimi", "native", home)
@@ -116,7 +123,7 @@ def check(binary):
             print(f"Verified {case}: one synthetic request, zero tools, {len(entries)} usage records.")
 
 
-def run_terminal(args, env, pass_fds, *, on_ready=None):
+def run_terminal(args, env, pass_fds, *, on_ready=None, after_first=None):
     """Drive a real Kimi TUI only inside this new disposable project."""
     import fcntl
     import pty
@@ -139,6 +146,19 @@ def run_terminal(args, env, pass_fds, *, on_ready=None):
         stage = 0
         output = b""
         deadline = time.monotonic() + 30
+
+        def submit_turn(callback):
+            nonlocal deadline, output
+            if callback is not None:
+                callback()
+                assert process.poll() is None
+            deadline = time.monotonic() + 30
+            output = b""
+            time.sleep(.3)  # Keep the Enter key distinct from pasted text.
+            os.write(master, b"Reply with OK.")
+            time.sleep(.3)
+            os.write(master, b"\r")
+
         try:
             while process.poll() is None and time.monotonic() < deadline:
                 if not select.select([master], [], [], .25)[0]:
@@ -159,16 +179,13 @@ def run_terminal(args, env, pass_fds, *, on_ready=None):
                     stage = 1
                 # The same disposable project can already be trusted on restart.
                 elif stage in (0, 1) and b"WelcometoKimiCode" in text and b"context:" in text:
-                    if on_ready is not None:
-                        on_ready()
-                        assert process.poll() is None
-                        deadline = time.monotonic() + 30
-                    time.sleep(.3)  # Keep the Enter key distinct from pasted text.
-                    os.write(master, b"Reply with OK.")
-                    time.sleep(.3)
-                    os.write(master, b"\r")
+                    submit_turn(on_ready)
                     stage = 2
                 elif stage == 2 and b"Workedfor" in text:
+                    if after_first is not None:
+                        submit_turn(after_first)
+                        after_first = None
+                        continue
                     time.sleep(.3)
                     os.write(master, b"/exit")
                     time.sleep(.3)
@@ -222,19 +239,38 @@ def check_managed(binary, *, quota_only=False):
                                    "expires_in": 90, "interval": 1})
             if self.path == "/api/oauth/token":
                 renewing = b"refresh_token" in raw
-                if delayed_renewal and renewing:
+                # The two fixture hosts share a loopback port. Enforce the
+                # grant from the actual preview at the synthetic auth route.
+                if active_origins is not None and auth_origin not in active_origins:
+                    denied.append("refresh" if renewing else "login")
+                    return self.reply({}, 403)
+                ttl = 86400
+                if renewing:
                     renewals.append(subject)
                     time.sleep(1.5)
-                ttl = 303 if delayed_renewal and not renewing else 86400
+                elif renew_after is not None:
+                    ttl = 300 + renew_after
+                    renewal_times.append(time.monotonic() + renew_after + 1.5)
                 return self.reply({"token_type": "Bearer", "access_token": "fixture-" + subject,
                                    "refresh_token": "discard", "expires_in": ttl})
-            if quota_only and self.path == "/coding/v1/client_configs/batch":
-                return self.reply({}, 404)
-            if self.path in ("/coding/v1/client_configs", "/coding/v1/resource_configs", "/coding/v1/tools"):
+            if self.path in ("/coding/v1/client_configs", "/coding/v1/client_configs/batch",
+                             "/coding/v1/resource_configs", "/coding/v1/tools"):
                 return self.reply({}, 404)
             if self.path == "/coding/v1/chat/completions":
                 req = json.loads(raw)
-                calls.append((self.who(), not req.get("tools"), req.get("stream") is True))
+                # The 2.12 TUI can request a next-prompt prediction after a
+                # response. Only the same native turn may do this, once.
+                fmt = req.get("response_format") or {}
+                prediction = (fmt.get("type") == "json_schema"
+                              and fmt.get("json_schema", {}).get("name") == "next_prompt_prediction")
+                if prediction:
+                    if (native_turn is None or len(calls) != native_turn + 1
+                            or not self.who() or self.who() != calls[-1][0] or native_turn in predictions
+                            or req.get("stream") is not True):
+                        unexpected.append("unexpected prediction")
+                    predictions.add(native_turn)
+                else:
+                    calls.append((self.who(), not req.get("tools"), req.get("stream") is True))
                 if failure:
                     return self.reply({"error": {"message": "fixture"}}, failure)
 
@@ -246,7 +282,8 @@ def check_managed(binary, *, quota_only=False):
                         chunk["usage"] = {"prompt_tokens": 48, "completion_tokens": 3, "total_tokens": 51}
                     return "data: " + json.dumps(chunk) + "\n\n"
 
-                body = (frame({"role": "assistant", "content": "OK"}) +
+                content = json.dumps({"show": False, "message": ""}) if prediction else "OK"
+                body = (frame({"role": "assistant", "content": content}) +
                         frame({}, "stop") + "data: [DONE]\n\n").encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -305,33 +342,52 @@ def check_managed(binary, *, quota_only=False):
                 self.store.consume(token, action, selected, expected)
                 return self
 
+            def restricted(self, origins):
+                nonlocal active_origins
+                assert active_origins == [auth_origin, api_origin]
+                assert list(origins) == [api_origin]
+                child = Route()
+                child.targets = list(origins)
+                return child
+
             def check_before_start(self):
-                pass
+                nonlocal active_origins
+                active_origins = getattr(self, "targets", [auth_origin, api_origin])
 
         region = "mainland-cn"
-        approved = client.origins("login", region=region)
+        auth_origin, api_origin = client._REGION_ORIGINS[region]
+        approved = {name: client.origins(name, region=region) for name in ("login", "quota", "send")}
         # The owner and installed client run unchanged apart from the two local
         # fixture origins, executable discovery and simulated browser consent.
         stack.enter_context(mock.patch.object(client_registry.Client, "executable", return_value=binary))
         stack.enter_context(mock.patch.object(client_network.hub, "browser_route", return_value=Route()))
         stack.enter_context(mock.patch.object(accounts.account_egress, "preview", return_value={"targets": []}))
-        stack.enter_context(mock.patch.object(client, "origins", return_value=approved))
+        stack.enter_context(mock.patch.object(client, "origins", side_effect=lambda name, *a, **kw: approved[name]))
         stack.enter_context(mock.patch.dict(client._REGION_ORIGINS, {region: (address, address)}))
         stack.enter_context(mock.patch.object(client_registry, "root_path", return_value=profiles))
         stack.enter_context(mock.patch.object(client_registry.hub_config, "local_machine", return_value="local"))
         store = Store(profiles, client_registry.CLIENTS["kimi"], "local")
         pids, devices, subjects, reads, calls, unexpected = {}, [], [], [], [], []
+        native_turn, predictions = None, set()
+        active_origins, denied = None, []
         failure = reject = None
-        delayed_renewal = False
-        renewals = []
+        renew_after = None
+        renewal_times, renewals = [], []
 
-        def perform(action, *, recheck=False):
+        def enter_renewal_window():
+            # Cross Kimi's five-minute refresh threshold for this fixture grant.
+            time.sleep(max(0, renewal_times[-1] - time.monotonic()))
+
+        def perform(action, *, recheck=False, mismatch=False):
+            nonlocal active_origins
             manager = accounts.Manager(profiles, spacing=0)
             params = {"agent_id": "kimi", "action": action, "profile_ids": [pids[subject]]}
             if recheck:
                 params["recheck_identity"] = True
             preview = manager.action("egress-preview", params, "local")
             assert bool(preview.get("recheck_identity")) == recheck
+            active_origins = preview["origins"]
+            assert active_origins == [auth_origin, api_origin]
             operation = manager.action("start", dict(params, confirmation=preview["confirmation"]), "local")
             saw_challenge = False
             try:
@@ -348,11 +404,12 @@ def check_managed(binary, *, quota_only=False):
                     raise TimeoutError("Kimi fixture did not settle")
             finally:
                 manager.close()
+                active_origins = None
             row = store.snapshot()["profiles"][pids[subject]]
             result = row["last"][action]
             assert result["id"] == operation["operation_id"]
             assert bool(result.get("identity_recheck")) == recheck
-            expected_status = "not_sent" if reject else ("unknown" if failure else "completed")
+            expected_status = "not_sent" if reject or mismatch else ("unknown" if failure else "completed")
             assert result["status"] == expected_status, (
                 action, result["status"], result.get("failure_type"), result.get("reason"))
             if action == "login":
@@ -368,8 +425,9 @@ def check_managed(binary, *, quota_only=False):
         normal = root / "unchanged-native-home"
         normal.mkdir()
 
-        def native(selected, project, on_ready=None):
+        def native(selected, project, on_ready=None, after_first=None):
             def guarded_native(command, *, env, pass_fds):
+                nonlocal native_turn
                 assert command == [str(binary)]
                 home = Path(env["KIMI_CODE_HOME"])
                 assert home == client_registry.profile_home(profiles, store.client, pids[selected])
@@ -379,7 +437,26 @@ def check_managed(binary, *, quota_only=False):
                 safe.update(HOME=str(project), TMPDIR=str(project), SHELL="/usr/bin/false", LANG="en_US.UTF-8",
                             PATH="/usr/bin:/bin", KIMI_CODE_NO_AUTO_UPDATE="1", KIMI_DISABLE_TELEMETRY="1")
                 args = client_process.guarded_command(binary, (), home.parent, project, Route.endpoint)
-                return run_terminal(args, safe, pass_fds, on_ready=on_ready)
+
+                def begin_turn():
+                    nonlocal native_turn
+                    if on_ready is not None:
+                        on_ready()
+                    native_turn = len(calls)
+
+                def switch_turn():
+                    nonlocal native_turn
+                    assert len(calls) == native_turn + 1
+                    after_first()
+                    native_turn = len(calls)
+
+                try:
+                    process = run_terminal(args, safe, pass_fds, on_ready=begin_turn,
+                                           after_first=switch_turn if after_first else None)
+                    assert len(calls) == native_turn + 1 and not unexpected, (len(calls), unexpected)
+                    return process
+                finally:
+                    native_turn = None
 
             project.mkdir(exist_ok=True)
             prior = Path.cwd()
@@ -393,15 +470,12 @@ def check_managed(binary, *, quota_only=False):
             assert not list(normal.iterdir())
 
         if quota_only:
-            # Seed only the disposable account via the loopback login fixture.
-            # Restore the production version policy before either quota read.
-            delayed_renewal = True
+            renew_after = 3
             subject = "A"
             data = {"agent_id": "kimi", "name": subject, "region": region}
             pids[subject] = accounts.Manager(profiles).action("add", data, "local")["profile_id"]
-            with mock.patch.object(client, "VERSION_OUTPUT", "2.12.0"):
-                perform("login")
-            time.sleep(4.5)
+            perform("login")
+            enter_renewal_window()
             perform("quota", recheck=True)
             assert renewals == ["A"] and subjects == ["A"] * 3 and reads == ["A"]
             perform("quota")
@@ -481,9 +555,8 @@ def check_managed(binary, *, quota_only=False):
         runtime = Runtime(store)
         work = root / "switch"
         work.mkdir()
-        def switch(selected):
-            nonlocal subject
-            subject = selected
+
+        def logout_a():
             profile = store.snapshot()["profiles"][pids["A"]]
             home = runtime.home(profile)
             env = client_process.environment(home, work, client.environment(home, managed=True, region=region), Route())
@@ -496,6 +569,12 @@ def check_managed(binary, *, quota_only=False):
                     response = conn.getresponse()
                     assert response.status == 200
                     response.read()
+            return profile
+
+        def switch(selected):
+            nonlocal subject
+            subject = selected
+            profile = logout_a()
             runtime.selection("login", [profile])
             result = runtime.run("login", profile, "d"*32, Route(), threading.Event(), lambda *_: None, lambda *_: None)
             assert result["status"] == "completed" and result["identity"]["account_id"] == selected
@@ -512,46 +591,85 @@ def check_managed(binary, *, quota_only=False):
             forbidden.assert_not_called()
         assert start == (len(subjects), len(reads), len(calls))
         assert not next(s for s in client_registry.usage_sources() if s.profile_id == pids["A"]).account
+        renew_after = 10
         switch("A")
         perform("quota")
         assert reads[-1] == "A"
-        native("A", project)
-        assert len(calls) == 8 and calls[-1][0] == "A" and not unexpected
-        print("Managed Kimi launch after an A to B switch blocked without a request. Verified A and resumed the same command.")
-        # An external CLI can change a login while the old TUI is still
-        # running. Check both the immediate and delayed collection paths.
+
+        # Force a different authenticated subject on the next token refresh
+        # without logging out and removing the active model from the TUI.
+        def change_subject():
+            nonlocal subject
+            assert len(calls) == 8 and calls[-1][0] == "A" and not renewals and not unexpected
+            print("Managed launch blocked after the switch. Verified A and resumed the same command.")
+            subject = "B"
+            enter_renewal_window()
+
         known = {s["session_id"] for s in native_sources.discover([]).sessions}
-        native("A", project, on_ready=lambda: switch("B"))
-        assert len(calls) == 9 and calls[-1][0] == "B" and not unexpected
+        native("A", project, after_first=change_subject)
+        assert len(calls) == 9 and calls[-1][0] == "B" and renewals == ["B"] and not unexpected
         scan = native_sources.discover([])
         affected, = [s for s in scan.sessions if s["session_id"] not in known]
         assert affected["account"] is None
 
-        def switched_step(entries):
-            step, = [e for e in entries if e.session_id == affected["session_id"]]
-            assert (step.agent_id, step.project, step.input_tokens, step.output_tokens) == ("kimi", str(project), 48, 3)
-            return step.dedup_key
+        def switched_steps(entries):
+            steps = [e for e in entries if e.session_id == affected["session_id"]]
+            assert len(steps) == 2
+            assert all((e.agent_id, e.project, e.input_tokens, e.output_tokens) == ("kimi", str(project), 48, 3)
+                       for e in steps)
+            return {e.dedup_key for e in steps}
 
-        original_step = switched_step([e for path in scan.files for e in scan.parse(path, [])])
-        delayed_renewal = True
-        switch("A")
+        original_steps = switched_steps([e for path in scan.files for e in scan.parse(path, [])])
+        assert len(original_steps) == 2
+
+        # A fresh service must notice B, stop before quota or dispatch and
+        # retain the conflict even after the exact account hold is released.
+        subject = "A"
+        before_users, before_reads = len(subjects), len(reads)
+        perform("send", mismatch=True)
+        row = store.snapshot()["profiles"][pids["A"]]
+        assert row["conflict"] and not row["bound"] and not row.get("verification") and not row["automatic"]
+        assert row["identity"]["account_id"] == "A" and row["hold"]["operation_id"] == row["last"]["send"]["id"]
+        assert subjects[before_users:] == ["B"] and len(reads) == before_reads and len(calls) == 9
+        manager = accounts.Manager(profiles)
+        manager.action("release", {"agent_id": "kimi", "profile_id": pids["A"],
+                                   "pause_id": row["hold"]["id"]}, "local")
+        for action in ("send", "quota"):
+            try:
+                manager.action("egress-preview", {"agent_id": "kimi", "action": action,
+                                                  "profile_ids": [pids["A"]]}, "local")
+            except ActionError:
+                continue
+            raise AssertionError("Account conflict admitted another managed action")
+        try:
+            launch(store, pids["A"], runner=forbidden)
+        except ActionError:
+            forbidden.assert_not_called()
+        else:
+            raise AssertionError("Account conflict admitted another terminal")
+        assert subjects[before_users:] == ["B"] and len(reads) == before_reads and len(calls) == 9
+        print("B answered the identity check. The managed send, quota and next launch stayed blocked.")
+
+        renew_after = 3
+        logout_a()
+        perform("login")
         # Cross the client's five-minute renewal window after login. A slow
         # local OAuth response lands during the first identity lookup.
-        time.sleep(4.5)
+        enter_renewal_window()
         before_users, before_reads = len(subjects), len(reads)
         perform("quota", recheck=True)
         assert subjects[before_users:] == ["A", "A"] and reads[before_reads:] == ["A"]
-        assert renewals == ["A"] and len(calls) == 9 and not unexpected
-        delayed_renewal = False
+        assert renewals == ["B", "A"] and len(calls) == 9 and not unexpected
+        renew_after = None
         for previous in ([], [affected]):
             scan = native_sources.discover([])
             entries = [e for path in scan.files for e in scan.parse(path, [])]
-            assert switched_step(entries) == original_step
+            assert switched_steps(entries) == original_steps
             scan.preview_changes([], entries)
             restored = scan.merge_sessions(previous, scan.sessions, {}, [])
             original, = [s for s in restored if s["session_id"] == affected["session_id"]]
             assert original["account"] is None
-        print("A running terminal used the switched identity. One 51-token step remained unattributed after A returned.")
+        print("A renewal switched the running terminal from A to B. Both steps stayed unattributed after A returned.")
         print("Same-user renewal used one extra identity check and one quota read. No model call was made.")
 
         # A fresh binding needs to survive a real TUI start and the next
@@ -579,12 +697,24 @@ def check_managed(binary, *, quota_only=False):
         assert len(calls) == 11 and calls[-1] == ("B", True, True) and not unexpected, (calls, unexpected)
         assert store.snapshot()["pause"]
         print("Managed Kimi rate limit caused one attempt and a durable pause without automatic replay.")
+        accounts.Manager(profiles).action("release", {"agent_id": "kimi", "pause_id": store.snapshot()["pause"]["id"]},
+                                          "local")
+        subject = "A"
+        failure = 401
+        before_users, before_reads = len(subjects), len(reads)
+        assert not denied
+        perform("send")
+        assert len(calls) == 12 and calls[-1] == ("A", True, True) and not unexpected
+        assert subjects[before_users:] == ["A"] and reads[before_reads:] == ["A"]
+        assert denied == ["refresh"] and renewals == ["B", "A"] and store.snapshot()["pause"]
+        print("A 401 attempted renewal outside the confirmed send origins. One model request, no replay.")
+        print(f"Verified {len(predictions)} additional predictions on the corresponding native turns only.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True, help="Absolute path to the installed Kimi Code executable")
-    parser.add_argument("--quota-only", action="store_true", help="Test 2.12.0 quota reads and renewal only")
+    parser.add_argument("--quota-only", action="store_true", help="Test quota reads and renewal without any model turns")
     args = parser.parse_args()
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error("An absolute path to the installed binary is required.")

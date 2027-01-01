@@ -209,7 +209,5 @@ def verified_version(binary, adapter, work, deadline, cancelled, *, action=None)
     with child(binary, ("--version",), empty / "unused", empty, env,
                min(deadline, time.monotonic() + 10), cancelled) as peer:
         rc, value, _ = peer.read(adapter)
-    versions = (adapter.VERSION_OUTPUT,)
-    if action == "quota":
-        versions = getattr(adapter, "QUOTA_VERSIONS", versions)
+    versions = getattr(adapter, "ACTION_VERSIONS", {}).get(action, (adapter.VERSION_OUTPUT,))
     return rc == 0 and value.strip() in versions

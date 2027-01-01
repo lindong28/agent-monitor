@@ -2254,6 +2254,7 @@ details[open] > summary::before, .quota-toggle[aria-expanded="true"]::before { t
 #codex-return-selection:not([hidden]) { position: sticky; bottom: 8px; z-index: 1; display: block; margin: 8px auto; box-shadow: 0 1px 4px var(--line); }
 #codex-account-list :focus { scroll-margin-bottom: 56px; }
 #codex-account-list .codex-account-card { scroll-margin-top: var(--sp-5); }
+.codex-account-card[hidden] { display: none; }
 .account-column-headings, .codex-account-card {
   display: grid; grid-template-columns: var(--account-check) minmax(0, 1fr) var(--account-switch);
   align-items: start; overflow-wrap: anywhere; border-bottom: 1px solid var(--line);

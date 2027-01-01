@@ -1,5 +1,11 @@
 # Changelog
 
+## 2027-01-01
+
+- Native agy can report its quota from an optional terminal session or check the shared login independently on a supported Mac. Automatic checks require separate consent.
+- An optional Grok session can report the last observed account and team without assigning past work or enabling account actions.
+- Supported Kimi Code 2.12.0 installations can log in and send a test from a managed profile. Occupied profiles defer scheduled checks until the terminal releases the lock.
+
 ## 2026-12-30
 
 - A Codex balance from another machine can satisfy a usage check while the original machine remains paused. At the next eligible fixed check, that machine can use its existing one-time recovery permission. See [paused Codex quota queries](docs/operations/services.md#paused-codex-quota-queries).

@@ -63,10 +63,12 @@ export async function previewEgress(request, targets, signal, payload = {}) {
         ? "将开始所选账号的官方登录。请在官方页面核对最终账号、组织和地区；授权网页使用浏览器自己的网络。登录完成后不会自动发送测试消息。"
         : payload.action === "send"
           ? `${payload.resume_id ? "只继续原批次中明确未发送且当前允许操作的成员；已完成或结果未知的成员不会重发。" : "这是新一次测试，之前已发送的所选账号也会再次发送。"}每个账号发送 1 条简短测试消息，可能消耗上游额度。发送结果未知时保留原回执，不自动重发。`
-          : "只查询所列账号的额度，不发送测试消息。";
+          : payload.allow_shared_read ? "本次只读取 agy 额度，不发送测试消息。" : "只查询所列账号的额度，不发送测试消息。";
     dialog.append(node("p", scope, "quota-scope"));
+    if (payload.allow_shared_read) dialog.append(node("p",
+      "agy 使用本机共享登录，查询可能续期。如果已经换号，官方程序可能先查询新账号。Monitor 发现不符会丢弃本次结果并关闭自动查询。" + (payload.action === "auto" ? "自动查询最短间隔一小时。" : ""), "quota-scope"));
     if (payload.recheck_identity) dialog.append(node("p", (payload.action === "auto" ? "已允许每次自动查询时补核一次身份，关闭自动查询即撤销。" : "已选择再次核实身份。") + "首次核实为原账号且只有认证目录发生更新时，将在原时限内重新启动官方客户端，再核实一次身份。若已经换号，可能读到新账号身份。身份不符或状态再变就停止，最多查询 1 次额度。", "quota-scope"));
-    if (payload.action === "send" && payload.agent_id === "kimi") dialog.append(node("p", "当前适配的 Kimi Code 2.11.0 可能在客户端内部作认证恢复和格式恢复，最多发起 3 次模型请求。发送前核实身份、官方模型及额度，发送后补查一次额度。", "quota-scope"));
+    if (payload.action === "send" && payload.agent_id === "kimi") dialog.append(node("p", "Kimi Code 2.11.0 内部恢复时最多发起 3 次模型请求。2.12.0 限制为单步、单次尝试。服务端实际计费次数无法确认。发送前核实身份、模型及额度，发送后补查额度。", "quota-scope"));
   }
   if (!nativeClient && ["refresh", "refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {
     dialog.append(node("p", "普通配额读取仅在身份、认证有效期和原出口条件已核实时，允许同次操作内最多一次诊断复读；总时限不延长，已有暂停不会自动解除。", "quota-scope"));
@@ -207,6 +209,10 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       receipt = data.confirmation || null;
       status.textContent = `出站设备：${data.checked_host} · 探测不会登录、发送消息或读取额度。`;
       if (nativeClient) {
+        if (payload.allow_shared_read && (targets.length !== 1 || !data.shared_login
+            || data.shared_login !== targets[0].account_id.toLowerCase())) {
+          throw new Error("共享登录信息已变化，请更新原机账号状态并重新确认。");
+        }
         if (Boolean(payload.recheck_identity) !== (data.recheck_identity === true)) {
           throw new Error("账号所属机器未确认本次核实范围。请更新账号状态，或取消勾选后按原方式刷新。");
         }

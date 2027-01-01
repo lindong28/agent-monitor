@@ -256,6 +256,58 @@ if not memory.upsert({"codex":{"accounts":[data]}}, expected_delete_epoch=0):
         self.assertEqual(agy_terminal.read(target), quota)
         self.assertTrue(agy_terminal._eligible(target.read()))
 
+    def test_accepted_native_subject_survives_switch_backup_and_restore(self):
+        from agent_monitor.accounts import agy_terminal, agy_native
+        source, target = self.client(self.old, "agy"), self.client(self.new, "agy")
+        def report(mail):
+            data = json.dumps({"email":mail, "quota":{"week":{"remaining_fraction":0.5}}})
+            return agy_terminal.parse(data.encode(), NOW)
+        a = report("original@example.org")
+        with source.edit() as state:
+            state["profiles"]["native"].update(name="Registered", quota=dict(a, source=agy_native.SOURCE),
+                                                 automatic=True)
+        self.assertTrue(agy_terminal.save(source, report("other@example.org")))
+        snap = self.capture()
+        self.assertNotIn("other@example.org", json.dumps(snap))
+        restored = self.plan(snap, "agy")
+        self.assertEqual(self.apply(restored), "native")
+        profile = target.read()["profiles"]["native"]
+        self.assertFalse(profile["automatic"])
+        self.assertEqual(profile["restored_email"], "original@example.org")
+        self.assertTrue(agy_terminal.save(target, a))
+        self.assertEqual(agy_native.expected(target, profile), "original@example.org")
+
+    def test_existing_grok_report_survives_empty_restore_and_add(self):
+        from agent_monitor.accounts import grok_terminal, grok_metrics
+        source, target = self.client(self.old, "grok"), self.client(self.new, "grok")
+        with source.edit() as state:
+            state["profiles"] = {}
+        empty = self.plan(self.capture(), "grok")
+        token = empty.preview()[1]
+        with source.edit() as state:
+            state["profiles"] = {"d"*32: new_profile("d"*32, "Independent")}
+        register = self.plan(self.capture(), "grok")
+        stale = register.preview()[1]
+        value = dict(account_id="user1", workspace="dept", observed_at=NOW.isoformat(), source=grok_metrics.SOURCE)
+        self.assertTrue(grok_terminal.save(target, value, "initial"))
+        for action, confirm in [(empty, token), (register, stale)]:
+            with self.assertRaises(meta.BackupError):
+                action.apply(confirm)
+        self.assertEqual(empty.preview()[0], "keep")
+        pid = self.apply(register)
+        self.assertEqual(set(target.read()["profiles"]), {"native", pid})
+        self.assertEqual(grok_terminal.observation(target)[0]["account_id"], "user1")
+
+    def test_restored_grok_name_allows_only_a_new_observation(self):
+        from agent_monitor.accounts import grok_terminal
+        source, target = self.client(self.old, "grok"), self.client(self.new, "grok")
+        with source.edit() as state:
+            state["profiles"]["native"].update(name="My terminal")
+        self.assertEqual(self.apply(self.plan(self.capture(), "grok")), "native")
+        self.assertTrue(grok_terminal.eligible(target.read()))
+        self.assertIsNone(grok_terminal.observation(target)[0])
+        self.assertFalse(target.read()["profiles"]["native"]["bound"])
+
     def test_explicit_empty_registry_never_removes_live_registrations(self):
         with self.store.edit() as state:
             state["profiles"] = {}

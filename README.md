@@ -4,7 +4,7 @@
 
 用命令行或中文 Web 仪表盘查看 **Codex、Grok、Kimi Code、Antigravity CLI（agy）和 Claude Code** 的本地用量、估算费用和会话。你还可以对比已有的额度记录，管理支持的账号，排查采集和网络故障。
 
-[账号管理](docs/public-usage.md#native-client-accounts)保留原生默认账号。受管 Kimi Code 可在符合条件的 macOS 上单独登录、查额度、试发和续办，登录后从账号行复制启动命令到原机项目目录。Grok 与 agy 可查看历史、登记和停用配置，受管登录、额度和试发仍有限制。没有读到用量的会话仍会标明缺口。
+[账号管理](docs/public-usage.md#native-client-accounts)保留原生默认账号。受管 Kimi Code 可在符合条件的 macOS 上单独登录、查额度、试发和续办，登录后从账号行复制启动命令到原机项目目录。支持的 agy 可单次接入终端，也可单独启用共享登录的定时查额。Grok 可选单次接入，只展示匹配该会话的账号观察。两者均不代为切换共享登录。没有读到用量的会话仍会标明缺口。
 
 agent-monitor 读取本地 agent 日志，也可以通过 SSH 汇总你明确配置的机器快照。它不转发模型请求，也不依赖其他项目的服务或配置。
 

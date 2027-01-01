@@ -17,6 +17,8 @@ function node(document, tag, text, className) {
 }
 function identityText(account) {
   const identity = account.identity;
+  const seen = account.observed_identity;
+  if (seen) return [...new Set([account.name, seen.email, seen.account_id, seen.workspace].filter(Boolean))].join(" · ");
   return identity?.account_id ? [...new Set([account.name, identity.email, identity.account_id].filter(Boolean))].join(" · ")
     : [account.name || account.id, account.expected_identity, "登录身份未核实"].filter(Boolean).join(" · ");
 }
@@ -24,7 +26,8 @@ export function accountBinding(machine, agent, account) {
   const identity = account.identity;
   return JSON.stringify([machine, agent, account.id, account.name, identity?.account_id || null,
     identity?.email || null, identity?.organization || null, identity?.workspace || null, identity?.service || null,
-    account.region || identity?.region || null, account.model || null]);
+    account.region || identity?.region || null, account.model || null, account.quota?.observed_email || null,
+    account.observed_identity?.account_id || null, account.observed_identity?.workspace || null]);
 }
 export function actionBlocked(provider, account, action, queuedOperation = null, resuming = false) {
   if (!provider.installed) return "此机器尚未安装客户端，请安装后更新账号状态。";
@@ -33,7 +36,9 @@ export function actionBlocked(provider, account, action, queuedOperation = null,
       && !(kind === action && op.status === "pending" && op.id === queuedOperation))) return "此客户端有操作进行中，请等待回执。";
   if (provider.pause || account.hold) return (account.hold || provider.pause).reason || "操作已暂停，请先查看原因。";
   if (account.unavailable?.[action]) return account.unavailable[action];
-  if (action !== "login" && !account.identity?.account_id) return "登录身份未核实，请先完成官方登录。";
+  const sharedRead = provider.id === "agy" && account.id === "native" && account.quota?.observed_email
+    && (action === "quota" || action === "auto");
+  if (action !== "login" && !account.identity?.account_id && !sharedRead) return "登录身份未核实，请先完成官方登录。";
   if (action === "send" && account.last?.send?.status === "unknown") return "上次发送结果未知，可能已消耗额度；请核实原回执，不要重发。";
   if (!resuming && action === "send" && provider.batches?.send?.remaining?.includes(account.id)) {
     return "此账号在原批次中尚未发送。请先从原批次继续，或结束余下操作。";
@@ -67,9 +72,27 @@ function interruptedReading(account) {
 
 export function appendQuota(document, parent, account) {
   const quota = account.quota;
+  const clocks = [["终端上报", account.terminal_observed_at], ["原生查询", account.native_query_at],
+    ["快照发布", account.snapshot_published_at]].filter(([, at]) => at);
+  if (clocks.length) parent.append(node(document, "p", clocks.map(([what, at]) => what + " " + time(at)).join(" · "), "quota-scope"));
+  if (account.observed_identity && !quota) {
+    parent.append(node(document, "p", "终端观察于 " + time(account.observed_identity.observed_at)
+      + "。当前登录可能已变化。请在 Grok 用 /usage 查看额度。", "quota-scope"));
+    return;
+  }
+  if (!quota && account.identity_observed_at) {
+    parent.append(node(document, "p", "原机核实身份于 " + time(account.identity_observed_at) + "，尚无额度读数。", "quota-scope"));
+    return;
+  }
   if (!quota?.windows?.length) { parent.append(node(document, "p", account.quota_notice || "尚无已核实的额度读数。", "quota-scope")); return; }
+  if (interruptedReading(account)) {
+    parent.append(node(document, "p", account.managed && account.bound === false ? "历史值。请重新登录后刷新额度。" : "历史值。刷新额度后查看新读数。", "quota-scope"));
+  }
+  if (account.quota_notice) parent.append(node(document, "p", account.quota_notice, "quota-scope"));
   if (quota.observed_email) {
-    parent.append(node(document, "p", `终端上次上报的账号为 ${quota.observed_email}。读数仅供参考，不核实当前登录身份。`, "quota-scope"));
+    const who = quota.source === "agy 原生查询" ? `查询时的共享登录为 ${quota.observed_email}。此读数不能用于切换账号或发送消息。`
+      : `终端上次上报的账号为 ${quota.observed_email}。读数仅供参考，不核实当前登录身份。`;
+    parent.append(node(document, "p", who, "quota-scope"));
   }
   const list = node(document, "dl", undefined, "client-quota-windows");
   for (const window of quota.windows) {
@@ -422,13 +445,17 @@ export function createAccountController({root, document, window, fetcher, curren
       }).filter(([, reason]) => reason);
       if (blocked.length) throw Error(blocked.map(([account, reason]) => `${account.name}：${reason}`).join("；"));
       const payload = {agent_id: agent, action, profile_ids: ids, connection, batch, ...(resumeId ? {resume_id: resumeId} : {})};
+      if (agent === "agy" && (action === "quota" || action === "auto") && ids.includes("native")) {
+        payload.allow_shared_read = true;
+      }
       if (recheckIdentity && agent === "kimi" && (action === "quota" || action === "auto") && !batch && targets.length === 1
           && targets[0].managed && targets[0].identity?.account_id) payload.recheck_identity = true;
       const approvalAction = action === "send" ? (resumeId ? "batch-retry" : "batch-start")
         : action === "quota" ? (resumeId ? "refresh-retry" : "refresh-selected") : action === "auto" ? "quota-settings" : "login";
       const previewRequest = (endpoint) => request(endpoint, payload);
       const confirmation = await previewEgress(previewRequest, targets.map(account => ({...account,
-        email: account.identity?.email || account.name, account_id: account.identity?.account_id || "身份待核实"})), controller.signal,
+        email: account.identity?.email || account.name,
+        account_id: account.identity?.account_id || (payload.allow_shared_read && account.quota?.observed_email) || "身份待核实"})), controller.signal,
       {...payload, approval_action: approvalAction, provider_label: label(provider), management_machine: snapshot.management_machine});
       if (!confirmation || !alive()) { notify("已取消，本次操作未提交。"); return; }
       let data;
@@ -468,9 +495,12 @@ export function createAccountController({root, document, window, fetcher, curren
   }
   function matches(view, account) {
     const term = view.search.value.trim().toLowerCase();
-    if (term && ![account.name, account.id, ...Object.values(account.identity || {})].join(" ").toLowerCase().includes(term)) return false;
+    if (term && ![account.name, account.id, ...Object.values(account.identity || {}),
+        account.observed_identity?.email, account.observed_identity?.account_id, account.observed_identity?.workspace,
+        account.quota?.observed_email].join(" ").toLowerCase().includes(term)) return false;
     const filters = {all: true, enabled: !account.disabled, disabled: account.disabled, picked: view.selected.has(account.id),
-      login: !account.identity?.account_id, restricted: Boolean(account.hold || view.provider.pause || Object.keys(account.unavailable || {}).length),
+      login: !account.identity?.account_id && !account.observed_identity && !account.quota?.observed_email,
+      restricted: Boolean(account.hold || view.provider.pause || Object.keys(account.unavailable || {}).length),
       busy: Object.values(account.last || {}).some(operation => ACTIVE.has(operation?.status))};
     return Boolean(filters[view.filter.value]);
   }
@@ -565,7 +595,7 @@ export function createAccountController({root, document, window, fetcher, curren
     const rules = node(document, "details", undefined, "note-disclosure"); rules.append(node(document, "summary", "发送规则与额度消耗"));
     const ruleBody = node(document, "div", undefined, "disclosure-body supplementary-body");
     ruleBody.append(node(document, "p", "每个所选账号发送 1 条简短测试消息，可能消耗上游额度。结果未知时不自动重发；继续原批次只处理服务端允许的未派发成员。"));
-    if (provider.id === "kimi") ruleBody.append(node(document, "p", "当前适配的 Kimi Code 2.11.0 可能在客户端内部作认证恢复和格式恢复，最多发起 3 次模型请求。发送前核实身份、官方模型及额度，发送后补查一次额度。"));
+    if (provider.id === "kimi") ruleBody.append(node(document, "p", "Kimi Code 试发可能消耗额度。2.11.0 内部恢复时最多发起 3 次模型请求，2.12.0 限制为单步、单次尝试。以服务端实际计费为准。"));
     ruleBody.append(node(document, "p", "登录完成后只核实身份。自动查询使用账号所属机器的独立授权和原查询间隔，不发送消息。")); rules.append(ruleBody);
     section.append(head, unavailable, pause, receipts, toolbar, review, blocked, columns, list, empty, registration, rules);
     const view = {section, heading, count, pause, receipts, search, filter, actions, review, selection, blocked, all, list, empty, add, unavailable, registrationNote,
@@ -659,19 +689,18 @@ export function createAccountController({root, document, window, fetcher, curren
     // Keep the editor and its focus intact while the account is unchanged.
     const now = Date.now();
     const expired = quota?.windows?.map(item => quotaWindowText(item, now).expired);
-    const signature = JSON.stringify([quota, quota_notice, expired, interruptedReading(account)]);
+    const signature = JSON.stringify([quota, quota_notice, expired, interruptedReading(account), account.terminal_observed_at,
+      account.native_query_at, account.snapshot_published_at, account.observed_identity?.observed_at]);
     if (section.dataset.signature === signature) return;
     section.replaceChildren(node(document, "h4", "额度读数"));
-    if (quota?.windows?.length && interruptedReading(account)) {
-      section.append(node(document, "p", account.bound === false ? "历史值。请重新登录后刷新额度。" : "历史值。刷新额度后查看新读数。", "quota-scope"));
-    }
     appendQuota(document, section, account);
     section.dataset.signature = signature;
   }
   function renderAccount(view, account) {
     const key = `${view.provider.id}:${account.id}`, challenge = challenges.get(key);
     if (challenge && !ACTIVE.has(account.last?.login?.status)) { clearTimer(challenge.timer); challenges.delete(key); }
-    const {quota, quota_notice, ...cardState} = account;
+    const {quota, quota_notice, terminal_observed_at, native_query_at, snapshot_published_at, ...cardState} = account;
+    if (cardState.observed_identity) cardState.observed_identity = {...cardState.observed_identity, observed_at:undefined};
     const signature = JSON.stringify([snapshot.management_machine, cardState, view.provider.pause, view.provider.busy,
       view.provider.batches?.send?.remaining?.includes(account.id), challenges.get(key)?.challenge]);
     const old = view.cards.get(account.id);
@@ -690,8 +719,8 @@ export function createAccountController({root, document, window, fetcher, curren
     const details = node(document, "details", undefined, "note-disclosure"); details.id = `client-profile-${view.provider.id}-${encodeURIComponent(account.id)}`; details.open = Boolean(open);
     details.addEventListener("toggle", saveDraft);
     const heading = node(document, "summary", undefined, "codex-account-heading");
-    heading.append(node(document, "span", account.name, "account-name"),
-      node(document, "span", account.identity?.workspace || account.identity?.organization || "工作区未知", "codex-workspace"),
+    heading.append(node(document, "span", account.observed_identity?.email || account.name, "account-name"),
+      node(document, "span", account.observed_identity ? "终端观察" : account.identity?.workspace || account.identity?.organization || "工作区未知", "codex-workspace"),
       node(document, "span", account.last?.send ? `${STATUSES[account.last.send.status] || "状态未知"} · ${time(account.last.send.updated_at)}` : "尚无发送记录", "account-last-result"));
     const body = node(document, "div", undefined, "disclosure-body");
     body.append(node(document, "p", identityText(account), "quota-scope"));
@@ -804,7 +833,9 @@ export function createAccountController({root, document, window, fetcher, curren
         }));
       };
       addCommand(account.launch, "复制启动命令", `在 ${snapshot.management_machine || "账号所属机器"} 的终端执行：`);
-      if (account.observe_launch) addCommand(account.observe_launch, "复制本次同步额度的命令",
+      if (account.observe_launch && view.provider.id === "grok") addCommand(account.observe_launch, "复制本次接入命令",
+        "新开一次独立 Grok 会话，仅使用原生登录，不回退到 API 密钥。正常退出后保留匹配的账号、团队和观察时间，随统计同步到已配置的 Hub。不读取对话，不改变原命令或全局设置。");
+      else if (account.observe_launch) addCommand(account.observe_launch, "复制本次同步额度的命令",
         "仅本次同步额度。Monitor 会保留终端上报的最近一次邮箱和额度。配置 Hub 后，读数会随统计快照共享。原命令和全局设置保持不变。");
     } else launch.append(node(document, "p", account.unavailable?.launch || "尚无已核实的账号启动方式。", "quota-scope"));
     body.append(launch);

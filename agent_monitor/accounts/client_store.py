@@ -7,8 +7,10 @@ from disk on its own.
 
 from contextlib import contextmanager
 import copy
+import fcntl
 import json
 import os
+import stat
 import uuid
 
 from agent_monitor import client_registry as registry
@@ -221,6 +223,25 @@ class Store:
         if not (pid == "native" or registry.valid_id(pid)):
             raise ActionError("账号不存在。", 404)
         return lock_file(self.folder / (pid + ".lock"))
+
+    def in_use(self, pid):
+        """A momentary display hint. Admission always checks the exclusive lock."""
+        if not registry.valid_id(pid):
+            return False
+        try:
+            fd = os.open(self.folder / (pid + ".lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return False
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+        return False
 
     def create_home(self, profile):
         home = registry.profile_home(self.root, self.client, profile["id"])

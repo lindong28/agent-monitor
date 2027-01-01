@@ -1,4 +1,4 @@
-"""Kimi Code 2.11.0 account adapter; no processes or network calls here.
+"""Kimi Code 2.11.0 and 2.12.0 account adapter; no processes or network calls here.
 
 Account operations use the official ``kimi web --json`` KAP REST interface,
 whose schema is served at /openapi.json. Never submit /usage as a prompt:
@@ -28,18 +28,21 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
+# Existing verification stamps include VERSION. Keep the binding format stable
+# when accepting an additional executable for an independently tested action.
 VERSION = "2.11.0"
 VERSION_OUTPUT = VERSION
-QUOTA_VERSIONS = (VERSION, '2.12.0')
+ACTION_VERSIONS = {
+    "login": (VERSION, "2.12.0"),
+    "quota": (VERSION, "2.12.0"),
+    "send": (VERSION, "2.12.0"),
+    "launch": (VERSION, "2.12.0"),
+}
 PROVIDER = "managed:kimi-code"
 REGIONS = ("mainland-cn", "global")
 _REGION_ORIGINS = {
     "mainland-cn": ("https://auth.kimi.com", "https://api.kimi.com"),
     "global": ("https://auth.kimi.ai", "https://api.kimi.ai"),
-}
-ORIGINS = {
-    action: tuple(origin for pair in _REGION_ORIGINS.values() for origin in pair)
-    for action in ("login", "identity", "quota", "model", "send")
 }
 _PROVIDER_QUERY = "?provider=managed%3Akimi-code"
 _AGENT_FILE = "agent-monitor-kimi.md"
@@ -67,12 +70,22 @@ def _region(region: str) -> tuple[str, str]:
 
 def origins(action: str, home: Path | None = None, *, region: str) -> tuple[str, ...]:
     auth, api = _region(region)
-    if action in {"login", "identity", "quota", "send"}:
+    if action == "send":
+        # A 401 can trigger a refresh and replay inside the CLI, before Monitor
+        # can check the new identity. The confirmed proxy must deny that refresh.
+        return (api,)
+    if action in {"login", "identity", "quota"}:
         # Kimi may refresh its own OAuth credential for a signed-in request.
         return (auth, api)
     if action in {"login_poll", "login_cancel", "model", "launch"}:
         return ()
     raise ValueError("不支持的 Kimi 操作")
+
+
+ORIGINS = {
+    action: tuple(origin for region in REGIONS for origin in origins(action, region=region))
+    for action in ("login", "identity", "quota", "model", "send")
+}
 
 
 def identity(home: Path) -> None:

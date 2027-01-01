@@ -25,7 +25,8 @@ sys.addaudithook(loopback_only)
 def main():
     import requests
     from agent_monitor import http_server as server, client_registry
-    from agent_monitor.accounts import agy_terminal, client_accounts, client_policy, codex_accounts
+    from agent_monitor.accounts import agy_native, agy_terminal, client_accounts, client_policy, codex_accounts
+    from agent_monitor.accounts import grok_metrics, grok_terminal
     from agent_monitor.accounts.client_store import Store
     from agent_monitor.network import client_network, account_egress, network_policy
     from tests.test_client_accounts import Fake
@@ -64,7 +65,29 @@ def main():
     interrupt_next = {}
 
     class NativeFixture(Fake):
+        binary = Path("/fixture/grok")
+
+        def shared_quota(self, profile):
+            return self.store.client.id == "agy" and agy_native.slot(profile)
+
+        def shared_read_current(self, profile):
+            return agy_native.current(self.store, profile)
+
+        def selection(self, action, profiles):
+            if action in ("auto", "quota") and self.shared_quota(profiles[0]):
+                self.shared_epoch = agy_native.epoch(self.store)
+                self.shared_login = agy_native.expected(self.store, profiles[0])
+                return client_policy.digest([self.store.owner, self.shared_login, self.shared_epoch, action])
+            return super().selection(action, profiles)
+
         def run(self, action, p, op, route, cancel, challenge, dispatched):
+            if action == "quota" and self.shared_quota(p):
+                dispatched()
+                self.calls.append((action, p["id"]))
+                quota = agy_terminal.parse(json.dumps({"email": self.shared_login,
+                    "quota": {"weekly": {"remaining_fraction": 0.43}}}), datetime.now(timezone.utc))
+                return dict(agy_native.result(self.shared_login, quota, {self.shared_login}, True),
+                            native_epoch=self.shared_epoch)
             if action == "quota" and self.store.client.id == "kimi" and self.store.owner in interrupt_next:
                 boundary = interrupt_next.pop(self.store.owner)
                 if boundary in ("during", "cancel"):
@@ -78,7 +101,9 @@ def main():
             return super().run(action, p, op, route, cancel, challenge, dispatched)
 
         def unavailable(self, action, profile):
-            if self.store.client.id == "agy" and not profile["managed"] and action == "launch":
+            if self.store.client.id == "grok" and profile["id"] == "native" and action == "launch":
+                return None
+            if self.shared_quota(profile) and action in ("launch", "quota"):
                 return None
             return super().unavailable(action, profile)
 
@@ -96,6 +121,7 @@ def main():
     from agent_monitor.accounts.account_metadata import snapshot
     from agent_monitor.accounts.account_restore import Restore, selections
 
+    grok_terminal.supported = lambda binary: binary == NativeFixture.binary
     for machine in calls:
         target = args.artifacts / machine
         manager = client_accounts.Manager(target / "state/client-accounts", runtime=fake, spacing=0)
@@ -122,6 +148,11 @@ def main():
         store = Store(manager.root, client_registry.CLIENTS["agy"], machine)
         if not agy_terminal.save(store, agy_terminal.parse(json.dumps(sample), datetime.now(timezone.utc))):
             raise RuntimeError("Missing terminal fixture")
+        native = Store(manager.root, client_registry.CLIENTS["grok"], machine)
+        if not grok_terminal.save(native, dict(account_id=machine+"-grok-subject", workspace="team-A",
+                email=machine+"@grok.invalid", source=grok_metrics.SOURCE,
+                observed_at=datetime.now(timezone.utc).isoformat()), native.read()["revision"]):
+            raise RuntimeError("Missing Grok observation")
         role.facade = machine == "local"
         expected = {"account_id": machine + "-previous", "region": "mainland-cn"}
         previous = dict(name="Lost", id="d"*32, identity=expected, region="mainland-cn",
@@ -133,7 +164,8 @@ def main():
         assert action.owner == machine
         action.apply(action.preview()[1])
         limits = client_quota.attach({}, manager.root)
-        snapshots.append(SimpleNamespace(host=machine, meta={"rate_limits": limits}))
+        snapshots.append(SimpleNamespace(host=machine, meta={"rate_limits": limits,
+            "published_at": datetime.now(timezone.utc).isoformat()}))
         role.facade = False
 
     class Owner:
@@ -176,8 +208,10 @@ def main():
                               for aid, client in client_registry.CLIENTS.items()} for k, manager in managers.items()}
                 kimi = {key: Store(m.root, client_registry.CLIENTS["kimi"], key).read()["profiles"]
                         for key, m in managers.items()}
+                agy = {key: Store(m.root, client_registry.CLIENTS["agy"], key).read()["profiles"]["native"]
+                       for key, m in managers.items()}
                 return self._send_json({"batches": result, "calls": calls, "ids": profile_ids, "kimi": kimi,
-                                        "forwarded": dict(forwarded)})
+                                        "agy": agy, "forwarded": dict(forwarded)})
             if path in ("/fixture/hub", "/fixture/local"):
                 route = routes[path.split("/")[-1]]
                 return self._send_json({"id": route.id, "capability": route.browser, "label": route.label})

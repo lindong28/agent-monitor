@@ -121,9 +121,11 @@ def restrictions(state, p, runtime):
     if not runtime.installed:
         return dict.fromkeys(ACTIONS, "账号所属机未找到官方客户端。安装后再更新。")
     reasons = {}
+    shared = getattr(runtime, "shared_quota", lambda p: False)(p)
     for action in ("login", "quota", "send", "launch"):
         problem = runtime.unavailable(action, p)
-        if not problem and action not in ("login", "launch") and not p.get("bound"):
+        if (not problem and action not in ("login", "launch") and not p.get("bound")
+                and not (action == "quota" and shared)):
             problem = "请先核实已登录账号，再执行本次操作。"
         if not problem and action == "send" and exhausted(p):
             problem = "当前额度已用尽。恢复后请先刷新配额。"
@@ -137,6 +139,10 @@ def restrictions(state, p, runtime):
             reasons[action] = problem
     if "quota" in reasons:
         reasons["auto"] = reasons["quota"]
+    elif shared and (not p.get("quota") or p.get("quota_historical")
+                     or p.get("last", {}).get("quota", {}).get("status") != "completed"
+                     or not runtime.shared_read_current(p)):
+        reasons["auto"] = "请先手动刷新，核对共享登录与额度。"
     elif not runtime.representatives(p):
         reasons["auto"] = "原机尚未核实该服务与探测目标的出口关系，仍可单独确认后手动刷新。"
     return reasons
@@ -167,15 +173,33 @@ def finish(state, p, op, result, label):
     reason = reason if printable(reason, 512) else ""
     scope = result.get("scope")
     action = op["action"]
+    native = state["agent_id"] == "agy" and p["id"] == "native" and action == "quota"
+    if native:
+        from agent_monitor.accounts import agy_native
+        if result.get("revoke"):
+            agy_native.revoke(p, reason)
+        if result.get("reconnect"):
+            # An independent query can discover a switch before the terminal.
+            # Releasing the hold alone must not revalidate the old observation.
+            p["native_reconnect_after"] = datetime.now(timezone.utc).isoformat()
+        if p.get("quota"):
+            p["quota_historical"] = True
     if status == "completed":
         try:
-            if action == "login" or result.get("identity") is not None:
+            if native:
+                value = agy_native.reading(result.get("native_quota"))
+                if not value or not agy_native.slot(p) or result.get("identity") is not None:
+                    raise ActionError("未取得本次原生登录的额度。")
+                p.update(quota=value, quota_historical=False, native_epoch=result["native_epoch"])
+                p.pop("native_reconnect_after", None)
+                p.pop("automatic_notice", None)
+            elif action == "login" or result.get("identity") is not None:
                 bind(p, result.get("identity"), state["profiles"])
                 op["identity"] = p["identity"]
                 if state["agent_id"] == "kimi" and action in ("login", "quota") and result.get("verified_context"):
                     from agent_monitor.accounts import kimi_binding
                     kimi_binding.confirm(p, state["owner"], result["verified_context"], now())
-            if action == "quota":
+            if action == "quota" and not native:
                 rows = windows(result.get("windows"))
                 if not rows:
                     raise ActionError("未取得可验证的额度窗口，保留上次读数。")

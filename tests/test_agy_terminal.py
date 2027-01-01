@@ -88,6 +88,33 @@ class TerminalTests(unittest.TestCase):
         self.assertTrue(terminal.save(self.store, self.reading(1.5, quota={"bucket": changed})))
         self.assertEqual(terminal.read(self.store)["windows"][0]["remaining"], 14)
 
+    def test_redraw_does_not_move_or_resurrect_a_relative_deadline(self):
+        def report(seconds, *, delay=120, email="developer@example.com", **extra):
+            bucket = {"remaining_fraction": .5, "reset_in_seconds": delay, **extra}
+            reading = self.reading(seconds, quota={"one": bucket}, email=email)
+            self.assertTrue(terminal.save(self.store, reading))
+            saved = terminal.read(self.store)
+            self.assertEqual(saved["observed_at"], reading["observed_at"])
+            self.assertNotIn("reset_in_seconds", json.dumps(saved))
+            return saved["windows"][0]["reset_at"]
+
+        first = report(0)
+        self.assertEqual(report(60), first)
+        self.assertIsNone(report(120))
+        self.assertIsNone(report(3600))
+        self.assertIsNone(report(7200))
+        self.assertEqual(report(7201, delay=119), "2026-07-01T02:02:00+00:00")
+        self.assertEqual(report(7202, delay=119, email="new@example.net"), "2026-07-01T02:02:01+00:00")
+        self.assertEqual(report(7300, reset_time="2026-07-02T12:00:00Z"), "2026-07-02T12:00:00+00:00")
+
+    def test_redraw_of_legacy_record_does_not_advance_same_countdown(self):
+        window = {"remaining_amount": 12, "reset_in_seconds": 3600}
+        legacy = terminal.display(self.reading(quota={"bucket": window}))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"version": 1, "owner": "worker", "quota": legacy}))
+        self.assertTrue(terminal.save(self.store, self.reading(1800, quota={"bucket": window})))
+        self.assertEqual(terminal.read(self.store)["windows"], legacy["windows"])
+
     def test_identical_redraw_advances_the_order_guard_even_if_a_different_callback_is_late(self):
         for offset, email in enumerate(("developer@example.com", "other@example.test")):
             at = offset * 3
@@ -240,7 +267,7 @@ class TerminalTests(unittest.TestCase):
                                   ({"command": "other"}, False), ({"extra": 1}, False)]:
             raw = json.dumps({"statusLine": {"type": "", "command": "", "enabled": True, **change}})
             config.write_text(raw)
-            self.assertEqual(terminal._safe_settings(config), permitted)
+            self.assertEqual(terminal._renderer(config) is not None, permitted)
             self.assertEqual(config.read_text(), raw)
 
     def test_no_following_links_or_changing_an_existing_status_command(self):
@@ -258,6 +285,49 @@ class TerminalTests(unittest.TestCase):
         self.assertTrue(self.path.is_symlink())
         with self.assertRaises(ActionError):
             launch(Store(self.root, registry.CLIENTS["grok"], "worker"), "native", runner=self.fail)
+
+    def test_existing_isolated_python_line_gets_original_input_without_a_shell(self):
+        app = self.folder / "installation"
+        for module in ("agent_monitor", "parsers", "proxy_runtime"):
+            shutil.copytree(PROJECT_ROOT / module, app / module, ignore=shutil.ignore_patterns("__pycache__"))
+        config = self.store.client.native_home() / "settings.json"
+        config.parent.mkdir(parents=True)
+        line = self.folder / "local" / "renderer.py"
+        line.parent.mkdir()
+        line.write_text("import sys\nprint('original', len(sys.stdin.buffer.read()))\n")
+        command = 'python3 -ISB "$HOME/local/renderer.py"'
+
+        def configure(value):
+            body = {"type": "command", "enabled": True, "command": value}
+            config.write_text(json.dumps({"statusLine": body}))
+
+        for bad in (command + "; echo BAD", command.replace("local", ".."),
+                    command.replace("local", "$(echo bad)"), command.replace("-ISB", "-c")):
+            configure(bad)
+            with self.assertRaisesRegex(ActionError, "状态栏"):
+                launch(self.store, "native", runner=self.fail)
+        configure(command)
+        line.chmod(0o666)
+        with self.assertRaisesRegex(ActionError, "状态栏"):
+            launch(self.store, "native", runner=self.fail)
+        line.chmod(0o600)
+        settings = config.read_bytes()
+
+        def run(argv, *, env):
+            line = json.loads(argv[3])["statusLine"]
+            self.assertFalse(line.get("stack_with_default", False))
+            for data in (b'{"quota":null}', payload(repository="private").encode()):
+                output = subprocess.run(["/bin/sh", "-c", line["command"]], input=data, cwd=self.folder,
+                                        env=env, capture_output=True, timeout=5)
+                self.assertEqual(output.returncode, 0, output.stderr)
+                self.assertEqual(output.stdout, f"original {len(data)}\n".encode())
+            return SimpleNamespace(returncode=0)
+        with patch.object(terminal, "PROJECT_ROOT", app):
+            self.assertEqual(launch(self.store, "native", runner=run), 0)
+        self.assertEqual(settings, config.read_bytes())
+        saved = (app / "state/client-accounts/agy/terminal-quota.json").read_text()
+        self.assertNotIn("private", saved)
+        self.assertEqual(json.loads(saved)["quota"]["observed_email"], "developer@example.com")
 
     def test_shell_callback_uses_the_installation_even_in_an_unrelated_project(self):
         app = self.folder / "installation ' with spaces"

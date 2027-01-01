@@ -1,4 +1,4 @@
-"""Grok Build 1.0.116 account adapter; execution belongs to the caller.
+"""Grok Build 1.0.116 and 1.0.122 account adapter; the caller handles execution.
 
 Evidence: bundled user-guide/02-authentication.md (device login),
 14-headless-mode.md (JSON result and model retries), 17-sessions.md (usage),
@@ -10,6 +10,9 @@ Neither setting verifies total hosted attempts, so test sends stay disabled.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, DecimalException
 import json
 import math
 from pathlib import Path
@@ -106,7 +109,7 @@ def command(action: str, home: Path, *, model: str, message: str,
     """Build official CLI arguments without executing or changing state.
 
     The caller checks unavailable and origins before any execution. Quota argv
-    is retained for contract completion once its endpoint/schema are verified.
+    is retained for offline checks. The daemon and origin remain unverified.
     """
     route = native_args(home)
     if action == "login":
@@ -167,7 +170,150 @@ def _numeric(value: object) -> bool:
             and (not isinstance(value, float) or math.isfinite(value)))
 
 
-def result(action: str, returncode: int, stdout: str, stderr: str) -> dict:
+@dataclass(frozen=True)
+class QuotaSubject:
+    """Trusted owner observations, never fields from the usage JSON or a Web request.
+
+    The owner must independently establish the effective team and the daemon
+    instance that actually served this query. A chosen team, socket pathname,
+    login directory or successful terminal command cannot establish them.
+    """
+
+    account_id: str
+    team_id: str
+    daemon_id: str
+
+
+@dataclass(frozen=True)
+class PlanUsage:
+    """Unattributed plan facts, deliberately not an account operation receipt."""
+
+    status: str
+    period: str | None = None
+    used_percent: Decimal | None = None
+    reset_at: str | None = None
+    partial_failure: bool = False
+
+
+_NO_PLAN = {
+    "managedByTeam": "额度由团队管理，请在团队中查看。",
+    "apiKey": "API 密钥登录没有返回个人套餐额度。",
+    "modelEndpoint": "当前模型端点没有返回个人套餐额度。",
+    "selfMetered": "当前部署自行计量用量，没有返回个人套餐额度。",
+    "noBillingData": "Grok 暂无可报告的套餐用量。",
+}
+_PERIODS = {"weekly": "每周套餐额度", "monthly": "每月套餐额度", None: "套餐额度（周期未知）"}
+_PLAN_FIELDS = {"status", "plan", "period", "usedPercent", "resetsAt", "payAsYouGo", "partialFailure"}
+_UTC_TIME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?(?:[Zz]|\+00:00)")
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError("not a JSON number")
+
+
+def _plan_number(value: object) -> bool:
+    return isinstance(value, Decimal) and value.is_finite() and value >= 0
+
+
+def _valid_billing(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    mode = value.get("mode")
+    if mode in ("disabled", "unknown"):
+        return len(value) == 1
+    if not _plan_number(value.get("usedCents")):
+        return False
+    if mode == "limited":
+        return len(value) == 3 and _plan_number(value.get("limitCents"))
+    return mode in ("unlimited", "noPersonalLimit") and len(value) == 2
+
+
+def _reset_at(value: object) -> str | None:
+    if value is None:
+        return None
+    match = _UTC_TIME.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError("expected a UTC reset time")
+    # Python 3.10 accepts only 3 or 6 fractional digits.
+    micros = (match[2] or "")[:6].ljust(6, "0")
+    return datetime.fromisoformat(f"{match[1]}.{micros}+00:00").isoformat()
+
+
+def parse_plan_usage(returncode: int, stdout: str) -> PlanUsage | None:
+    """Read the single plan object from the bundled 17-sessions.md usage contract.
+
+    No free text, billing amounts, session totals or unverified identity fields
+    are returned. A non-null partialFailure has no documented per-field mapping.
+    """
+    if type(returncode) is not int or returncode != 0 or not isinstance(stdout, str) or len(stdout) > 2_000_000:
+        return None
+    try:
+        # Check the documented range and subtract before rounding. Otherwise a
+        # value either side of 100 can be mistaken for an exhausted plan.
+        payload = json.loads(stdout, object_pairs_hook=_unique_object, parse_constant=_invalid_constant,
+                             parse_int=Decimal, parse_float=Decimal)
+        if not isinstance(payload, dict) or not isinstance(payload.get("status"), str):
+            return None
+        status = payload["status"]
+        if status != "ok":
+            return PlanUsage(status) if status in _NO_PLAN and len(payload) == 1 else None
+        if payload.keys() != _PLAN_FIELDS:
+            return None
+        plan, period, used = payload["plan"], payload["period"], payload["usedPercent"]
+        if plan is not None and not (isinstance(plan, str) and plan.isprintable() and plan.strip()):
+            return None
+        if period not in ("weekly", "monthly", None):
+            return None
+        if used is not None and (not _plan_number(used) or used > 100):
+            return None
+        # Pay-as-you-go is separate from the plan. Never turn cents into a
+        # request count, a second plan window or permission to spend.
+        partial = payload["partialFailure"] is not None
+        if not partial and not _valid_billing(payload["payAsYouGo"]):
+            return None
+        return PlanUsage(status, period, used, _reset_at(payload["resetsAt"]), partial)
+    except (ValueError, DecimalException, RecursionError):
+        return None
+
+
+def _quota_result(returncode: int, stdout: str, expected: QuotaSubject | None,
+                  observed: QuotaSubject | None) -> dict:
+    unknown = {"status": "unknown", "scope": "shared", "windows": []}
+    if (not isinstance(expected, QuotaSubject) or not isinstance(observed, QuotaSubject)
+            or not all(_safe_id(v) for v in (expected.account_id, expected.team_id, expected.daemon_id))):
+        return dict(unknown, reason=_QUOTA_LIMIT)
+    if expected != observed:
+        return dict(unknown, reason="本次查询的 Grok 账号、团队或后台服务与预期不符。请在对应终端用 /usage 核对。")
+    usage = parse_plan_usage(returncode, stdout)
+    if usage is None:
+        return dict(unknown, reason="未取得可识别的 Grok 套餐结果。请在对应终端用 /usage 核对。")
+    if usage.status != "ok":
+        return {"status": "failed", "scope": "none", "reason": _NO_PLAN[usage.status], "windows": []}
+    if usage.partial_failure:
+        return dict(unknown, scope="account", reason="Grok 只返回了部分用量。请在对应终端用 /usage 核对。")
+    if usage.used_percent is None:
+        return dict(unknown, scope="account", reason="Grok 未提供套餐已用比例。请在对应终端用 /usage 核对。")
+    remaining = float(100 - usage.used_percent)
+    if remaining == 0 and usage.used_percent != 100:
+        return dict(unknown, scope="account", reason="Grok 剩余额度过小，无法准确展示。请在对应终端用 /usage 核对。")
+    # Carry the verified account and effective team to client_policy.finish:
+    # the recipient must match even if two concurrent results are swapped.
+    who = {"account_id": observed.account_id, "service": "grok", "workspace": observed.team_id}
+    return {"status": "completed", "scope": "none", "identity": who, "windows": [{
+        "label": _PERIODS[usage.period], "unit": "percent",
+        "remaining": remaining, "reset_at": usage.reset_at,
+    }]}
+
+
+def result(action: str, returncode: int, stdout: str, stderr: str, *,
+           expected: QuotaSubject | None = None, observed: QuotaSubject | None = None) -> dict:
     """Normalize a documented final JSON object, excluding text/thought/errors.
 
     num_turns is not an attempt count. Provider errors and malformed output do
@@ -182,8 +328,7 @@ def result(action: str, returncode: int, stdout: str, stderr: str) -> dict:
                        else "登录命令未正常完成；保留本次操作并核对登录状态后接续。"),
         }
     if action == "quota":
-        return {"status": "unknown", "scope": "shared", "reason": _QUOTA_LIMIT,
-                "windows": []}
+        return _quota_result(returncode, stdout, expected, observed)
     unknown = {"status": "unknown", "scope": "shared",
                "reason": "未取得可核实的 Grok 发送终态；核对原操作回执，勿自动重发。"}
     if action != "send" or not isinstance(stdout, str) or len(stdout) > 2_000_000:

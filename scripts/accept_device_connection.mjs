@@ -146,7 +146,7 @@ async function click(selector, expect) {
   const started=Date.now();
   assert.equal(await read(`(() => {const e=document.querySelector(${JSON.stringify(selector)});return !!e && !e.disabled && !e.hidden})()`),true,'control ready: '+selector);
   console.log('Native readiness read: '+selector+' ('+(Date.now()-started)+' ms).');
-  assert.notEqual(await read(expect),true,'click result must not already hold');
+  assert.notEqual(await read(expect),true,'click result must not already hold: '+selector);
   await bt('scrollintoview',selector);
   let receiptError;
   try {await bt('click',selector);} catch(error) {receiptError=error;}

@@ -41,6 +41,28 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await until(owner+' selected', () => read(title(owner)));
     assert.equal(await read('new URL(location.href).searchParams.get("account_owner")'),owner === 'local' ? 'local' : null);
   }
+  async function verifyGrok(owner) {
+    const card = '#client-accounts-grok article[data-id="native"]';
+    const before = (await stats()).calls;
+    if (!(await read(visible(card+' code')))) await click(card+' > details > summary',visible(card+' code'));
+    const facts = await read('(' + function(selector) {
+      const row = document.querySelector(selector);
+      return {text:row.innerText, codes:Array.from(row.querySelectorAll("code"),e=>e.innerText),
+        blocked:["quota","send"].every(k=>row.querySelector('[data-client-action="'+k+'"]').disabled),
+        observed:document.querySelector("#client-account-observed").innerText};
+    }.toString()+')('+JSON.stringify(card)+')');
+    assert.deepEqual(facts.codes, ['grok','agent-monitor client grok native']);
+    assert(facts.blocked && facts.text.includes(owner+'@grok.invalid') && facts.text.includes('/usage'));
+    for (const [value, expected] of [['missing-account@example.invalid',false],[owner+'@grok.invalid',true],['',true]]) {
+      await read(`(() => { const input = document.querySelector('#client-accounts-grok input[type="search"]');
+        input.value = ${JSON.stringify(value)}; input.dispatchEvent(new Event('input',{bubbles:true})); return true; })()`);
+      const result = await read(`(() => { const row = document.querySelector(${JSON.stringify(card)});
+        return {hidden:row.hidden, visible:row.checkVisibility()}; })()`);
+      assert.deepEqual(result,{hidden:!expected,visible:expected},'Grok search '+JSON.stringify(result));
+    }
+    if (owner === "hub") assert(facts.observed.includes("local@grok.invalid") && facts.observed.includes("快照发布"));
+    assert.deepEqual((await stats()).calls,before);
+  }
   async function verifyTerminal(owner, changeReading = false) {
     const card = '#client-accounts-agy article[data-id="native"]';
     const before = (await stats()).calls;
@@ -63,12 +85,17 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     const expired = 'document.querySelectorAll(' + JSON.stringify(card+' [data-client-reset].is-stale') + ').length';
     assert.equal(await read(expired),1);
     await read('window.fixtureClock = Date.now; Date.now = () => Date.parse("2099-01-02T00:00:00Z"); true');
+    const showExpiry = async count => {
+      // A periodic passive receipt refresh may already have caught up with the clock.
+      await bt('click','#client-accounts-reload');
+      await until('reset labels after clock change',()=>read(expired+' === '+count+' && '+visible(card+' code')));
+    };
     try {
-      await click('#client-accounts-reload', expired+' === 2 && '+visible(card+' code'));
+      await showExpiry(2);
     } finally {
       await read('Date.now = window.fixtureClock; delete window.fixtureClock; true');
     }
-    await click('#client-accounts-reload', expired+' === 1 && '+visible(card+' code'));
+    await showExpiry(1);
     if (owner==='hub') assert(facts.observed.includes('local@fixture.invalid') && facts.observed.includes('26%'),facts.observed.slice(0,260));
     await read('window.fixtureCopy=null;Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async s=>{window.fixtureCopy=s;}}}); true');
     await click(card+' .account-detail-section:last-child button:last-child','window.fixtureCopy === "agent-monitor client agy native"');
@@ -83,6 +110,34 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     }
     assert.deepEqual((await stats()).calls,before);
     console.log('Verified '+owner+' optional agy command, separate email, units, expiry and no provider action.');
+  }
+  async function verifySharedQuota(owner) {
+    const card = '#client-accounts-agy article[data-id="native"]';
+    const action = name => card+' button[data-client-action="'+name+'"]';
+    const before = (await stats()).calls[owner].agy;
+    assert(await read(exists(action('auto')+':disabled')));
+    for (const step of ['quota','auto']) {
+      await until('shared '+step+' available',()=>read(exists(action(step)+':enabled')));
+      await click(action(step),visible(dialog));
+      const confirmation = await read('document.querySelector("dialog[open]").innerText');
+      assert(confirmation.includes('共享登录') && confirmation.includes(owner+'@fixture.invalid')
+        && confirmation.includes('Fixture '+owner),confirmation);
+      assert.equal(confirmation.includes("自动查询最短间隔一小时"),step==="auto");
+      await click(dialog,'!document.querySelector("dialog[open]")');
+      await until('shared '+step+' receipt', async()=>{
+        const row = (await stats()).agy[owner];
+        return step==='quota' ? row.quota?.source==='agy 原生查询' : row.automatic;
+      });
+    }
+    await bt('reload');
+    await until('shared observation on reload',()=>read(title(owner)+' && '+exists(action('send')+':disabled')));
+    const stored = await stats();
+    const p = stored.agy[owner];
+    assert.equal(p.bound,false);
+    assert.equal(p.quota.observed_email,owner+'@fixture.invalid');
+    assert.equal(p.quota.windows[0].remaining,43);
+    assert.deepEqual(stored.calls[owner].agy,[...before,['quota','native']]);
+    console.log('Verified '+owner+' shared login preview, manual quota, separate enrollment and no send.');
   }
   async function verify(agent, owner) {
     const section = '#client-accounts-'+agent;
@@ -160,6 +215,15 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     if (await read(selected)) await click(toolbar+':first-of-type','!'+selected);
     for (const id of [a,c]) {
       const checkbox = card(id)+' input[data-client-select]';
+      // An expanded batch or receipt can put the next row behind the sticky
+      // toolbar. Verify the hit target before the single physical click.
+      await until('unobscured member', () => read('(' + function(q) {
+        const input = document.querySelector(q);
+        if (!input || input.disabled) return false;
+        input.scrollIntoView({block:'center',behavior:'instant'});
+        const r = input.getBoundingClientRect();
+        return document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===input;
+      }.toString() + ')('+JSON.stringify(checkbox)+')'));
       await click(checkbox,exists(checkbox+':checked'));
     }
     await until('quota batch ready after selecting targets',()=>read(visible(toolbar+'.btn-primary:not(:disabled)')));
@@ -357,20 +421,30 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await probe();
     await verifyRestored('hub');
     await verifyTerminal('hub');
+    await verifyGrok('hub');
     for (const agent of ['grok','kimi','agy']) await verify(agent,'hub');
     const hubState = await stats();
     assert.equal(hubState.forwarded['POST /api/client-accounts/start'],6);
     await selectOwner('local');
     await verifyRestored('local');
     await verifyTerminal('local',true);
+    await verifyGrok('local');
     await verify('kimi','local');
     const localState = await stats();
     assert.equal(localState.forwarded['POST /api/client-accounts/start'],6);
     assert.deepEqual(hubState.batches.hub,localState.batches.hub);
+    await verifySharedQuota('local');
     // Start from the filtered overview, without a preselected owner or a prepared return URL.
     await bt('open',url+'/#quota-explorer');
     const entry = '#quota-accounts tr[data-provider="kimi"][data-profile="'+ids.local.kimi[0]+'"] a';
     await until('local Kimi overview link',()=>read(visible(entry)));
+    await bt('fill','#quota-search','local-grok-subject');
+    const observed = '#quota-accounts tr[data-provider="grok"][data-profile="native"]';
+    await until('Grok is searchable by its non-displayed native subject',()=>read(visible(observed)));
+    const facts = await read('Array.from(document.querySelectorAll('+JSON.stringify(observed)+'),e=>e.innerText)');
+    assert.equal(facts.length,1);
+    assert(facts[0].includes('local@grok.invalid') && facts[0].includes('终端观察')
+      && !facts[0].includes('local-grok-subject') && !facts[0].includes('登录身份未核实'));
     await bt('fill','#quota-search','kimi');
     await until('only Kimi remains',()=>read(visible(entry)+' && !'+exists('#quota-accounts tr[data-provider="agy"]')));
     await click(entry,title('local'));
@@ -393,6 +467,7 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     await verifyInterruptedQuota('hub','cancel');
     assert.deepEqual(missingFollowup,[]);
     await verifyTerminal('hub',true);
+    await verifySharedQuota('hub');
     for (const width of [390,1366]) {
       await bt('set','viewport',String(width),'844');
       await until('account layout at '+width,()=>read('innerWidth === '+width));

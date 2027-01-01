@@ -300,6 +300,36 @@ class NetworkTests(unittest.TestCase):
         with self.assertRaises(client_network.NetworkError):
             client_network.confirmation({'generation': 0, 'routes': {'https://controlled.test': 'DIRECT'}})
 
+    def test_kimi_dispatch_can_only_narrow_the_confirmed_origins(self):
+        from agent_monitor.accounts import kimi_client
+        connector, route, seen = self.connector(b'device-A')
+        for region in kimi_client.REGIONS:
+            origins = kimi_client.origins('quota', region=region)
+            auth, api = (origin.removeprefix('https://') + ':443' for origin in origins)
+            token = route.issue(['kimi/one'], None, 'service-send', preview=route.observe(origins=origins))
+            confirmed = route.consume(token, ['kimi/one'], None, 'service-send')
+            dispatch = confirmed.restricted(kimi_client.origins('send', region=region))
+            for invalid in ((), ('https://foreign.test',), (*origins, 'https://foreign.test')):
+                with self.assertRaises(client_network.NetworkError):
+                    dispatch.restricted(invalid)
+            with self.assertRaises(client_network.NetworkError):
+                dispatch.restricted(origins)
+            seen.clear()
+            for phase, targets in ((confirmed, (auth,)), (dispatch, (api,)), (confirmed, (auth, api))):
+                phase.check_before_start()
+                with network_policy.using_route(phase.endpoint):
+                    endpoint = network_policy.child_environment({}, scope='b' * 32)[network_policy.INTERNAL]
+                for target in targets:
+                    with client_connector.connect_via(endpoint, target, scope='b' * 32) as sock:
+                        self.assertEqual(sock.recv(8), b'device-A')
+                if phase is dispatch:
+                    with self.assertRaises(client_network.NetworkError):
+                        client_connector.connect_via(endpoint, auth, scope='b' * 32)
+            self.assertEqual(seen, [auth, api, auth, api])
+        self.change_fixture(connector, route='PROXY 127.0.0.1:1')
+        with self.assertRaises(client_network.ConfirmationChanged):
+            dispatch.check_before_start()
+
     def test_service_confirmation_pins_actual_connector_target_scope_and_route(self):
         connector, route, seen = self.connector(b'device-A')
         origins = ('https://controlled.test',)

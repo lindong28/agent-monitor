@@ -3074,7 +3074,7 @@
     const now = Date.now();
     function key({client, provider, account}) {
       if (!client) return Date.parse(quotaDisplayReading(provider, account).updated_at);
-      if (observed) return Date.parse(account.quota?.observed_at);
+      if (observed) return Date.parse(account.quota?.observed_at ?? account.observed_identity?.observed_at ?? account.identity_observed_at);
       const w = account.quota.windows[0];
       const time = Date.parse(w.reset_at);
       if (w.disabled || time <= now || clientHistorical(client, account)) return NaN;
@@ -3120,7 +3120,8 @@
     const identity = quotaPart("td", null, "quota-identity");
     row.dataset.profile = account.id;
     const quota = account.quota;
-    const label = a => a.name || a.identity?.email || a.quota?.observed_email || a.id;
+    const label = a => a.observed_identity?.email || (a.observed_identity && a.name === "原生默认" ? "Grok 原生账号" : a.name)
+      || a.identity?.email || a.quota?.observed_email || a.id;
     const same = client.accounts.filter(a => label(a) === label(account));
     const suffix = account.identity?.workspace;
     const unique = suffix && same.filter(a => a.identity?.workspace === suffix).length === 1;
@@ -3136,7 +3137,8 @@
     for (const message of [account.disabled && "已停用", account.conflict && "账号已变更，需核对",
       pause?.action === "send" && "请勿重复发送", account.quota_notice,
       !quota?.windows?.length && !account.quota_notice && !pause && "暂无额度",
-      quota?.observed_email && !title.includes(quota.observed_email) && "上次上报 " + quota.observed_email]) {
+      quota?.observed_email && !title.includes(quota.observed_email)
+        && (quota.source === "agy 原生查询" ? "上次查询 " : "上次上报 ") + quota.observed_email]) {
       if (message) actions.append(quotaPart("small",message,"quota-history-note"));
     }
     if (account.href) {
@@ -3158,9 +3160,15 @@
       time.title = reading.reset;
       return [quotaPart("div",[w.label,w.model].filter(Boolean).join(" · ")),value,time];
     });
+    const identityAt = account.observed_identity?.observed_at || account.identity_observed_at;
     const updated = quotaPart("td",quota?.observed_at ? quotaObservationAge(quota.observed_at) : "—");
+    if (!quota && identityAt) {
+      updated.textContent = quotaObservationAge(identityAt);
+      updated.append(quotaPart("small",account.observed_identity ? "终端观察" : "核实身份","quota-history-note"));
+      updated.title = formatDate(identityAt);
+    }
     if (quota?.observed_at) {
-      const source = !client.managed ? "原机快照" : quota.observed_email ? "终端上报" : "";
+      const source = !client.managed ? "原机快照" : quota.source === "agy 原生查询" ? "原生查询" : quota.observed_email ? "终端上报" : "";
       const note = [source, stale && "历史值"].filter(Boolean).join(" · ");
       if (note) updated.append(quotaPart("small", note, "quota-history-note"));
       updated.title = [formatDate(quota.observed_at),quota.source,

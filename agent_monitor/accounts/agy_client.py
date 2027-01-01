@@ -129,7 +129,17 @@ def _reset(value: object) -> str | None:
 
 
 def _quota(payload: dict) -> dict:
-    groups = payload.get("groups")
+    # 1.6.7 wraps a built-in command in the same envelope as a model
+    # turn. The envelope's usage totals are not the plan allowance.
+    if "command" in payload:
+        command = payload.get("command")
+        valid = (payload.get("status") == "SUCCESS" and type(payload.get("num_turns")) is int
+                 and payload["num_turns"] == 0 and "groups" not in payload
+                 and isinstance(command, dict) and command.get("name") == "usage"
+                 and isinstance(command.get("data"), dict))
+        groups = command["data"].get("groups") if valid else None
+    else:
+        groups = payload.get("groups") if "status" not in payload else None
     if not isinstance(groups, list):
         return {"status": "unknown", "scope": "shared", "windows": [],
                 "reason": "agy 额度输出结构未识别，需核实对应版本的输出后接续。"}

@@ -137,6 +137,15 @@ class ConfirmedRoute:
     def require(self):
         self._route.require()
 
+    def restricted(self, origins):
+        """Issue a child capability with a subset of the original pinned routes."""
+        selected = validated_origins(origins)
+        routes = self._confirmation["routes"]
+        if not self._confirmation.get("strict_origins") or not set(selected) <= routes.keys():
+            raise NetworkError("本次操作超出已确认的服务目标。请重新查看出口。")
+        return ConfirmedRoute(self._route, {**self._confirmation,
+                              "routes": {key: routes[key] for key in selected}})
+
     def check_before_start(self):
         """Local admission only; callers run this before creating any RPC peer."""
         options = {"origins": tuple(self._confirmation["routes"])} if self._confirmation.get("strict_origins") else {}

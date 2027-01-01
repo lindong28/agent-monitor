@@ -1,12 +1,14 @@
-"""Synthetic Kimi 2.11.0 protocol fixtures; no CLI, auth store, or network."""
+"""Synthetic Kimi protocol fixtures; no CLI, auth store, or network."""
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_monitor.accounts import kimi_client as kimi
+from agent_monitor.accounts import client_process, kimi_client as kimi
 
 
 def envelope(data):
@@ -38,6 +40,22 @@ class KimiClientTest(unittest.TestCase):
         with patch.object(Path, "open", side_effect=AssertionError("no auth reads")):
             self.assertIsNone(kimi.identity(self.home))
 
+    def test_only_verified_actions_accept_a_new_release(self):
+        with patch.object(client_process, "child") as child:
+            def accepts(action, version, status=0):
+                child.return_value.__enter__.return_value.read.return_value = (status, version + "\n", "")
+                return client_process.verified_version(Path("/fixture/kimi"), kimi, self.root,
+                                                       time.monotonic() + 10, threading.Event(), action=action)
+
+            for action in ("login", "quota", "send", "launch"):
+                with self.subTest(action=action):
+                    self.assertTrue(accepts(action, "2.11.0"))
+                    self.assertTrue(accepts(action, "2.12.0"))
+                    self.assertFalse(accepts(action, "2.12.0", status=1))
+                    self.assertFalse(accepts(action, "2.12.0-preview"))
+                    with patch.dict(kimi.ACTION_VERSIONS, {"quota": ("2.99.0",)}):
+                        self.assertEqual(accepts(action, "2.99.0"), action == "quota")
+
     def test_regions_and_native_environment_are_separate(self):
         for region, suffix in (("mainland-cn", "com"), ("global", "ai")):
             with self.subTest(region=region):
@@ -52,6 +70,8 @@ class KimiClientTest(unittest.TestCase):
                 self.assertEqual(kimi.environment(self.home, managed=False, region=region), native)
                 self.assertEqual(kimi.origins("quota", region=region),
                                  (f"https://auth.kimi.{suffix}", f"https://api.kimi.{suffix}"))
+                self.assertEqual(kimi.origins("login", region=region), kimi.origins("quota", region=region))
+                self.assertEqual(kimi.origins("send", region=region), (f"https://api.kimi.{suffix}",))
                 self.assertNotIn("HTTP_PROXY", env)
         with self.assertRaises(ValueError):
             kimi.environment(self.home, managed=True, region="guess")

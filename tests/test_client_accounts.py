@@ -1118,6 +1118,33 @@ class ManagedAccounts(unittest.TestCase):
             self.do("set-name", profile_id="native", expected="My account", name="原生默认")
             self.assertNotIn("setup_only", self.view()["accounts"][0])
 
+    def test_held_terminal_is_visible_and_other_due_accounts_can_proceed(self):
+        a, b = self.enroll("A", "B")
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        self.start("auto", [a])
+        self.start("auto", [b])
+
+        def rows():
+            return {row["id"]: row for row in self.view()["accounts"]}
+
+        def tick():
+            self.manager.scheduled(self.owner, 3600, route_factory=lambda *_: self.conn)
+
+        path = store.folder / (a + ".lock")
+        path.unlink(missing_ok=True)
+        self.assertNotIn("quota_notice", rows()[a])
+        self.assertFalse(path.exists())
+        with store.profile_lock(a):
+            self.assertIn("使用中", rows()[a]["quota_notice"])
+            self.assertNotIn("quota_notice", rows()[b])
+            tick()
+            tick()
+            self.assertIn("使用中", rows()[a]["quota_notice"])
+            self.assertEqual(self.calls[2:], [("quota", "B")])
+        self.assertNotIn("quota_notice", rows()[a])
+        tick()
+        self.assertEqual(self.calls[2:], [("quota", "B"), ("quota", "A")])
+
     def test_scheduled_quota_separate_consent_no_test_no_repeat(self):
         a, b = self.enroll("A", "B")
         run = lambda: self.manager.scheduled(self.owner, 3600, route_factory=lambda *_: self.conn)
@@ -1191,7 +1218,8 @@ class ManagedAccounts(unittest.TestCase):
             called.append(True)
             return NS(returncode=0)
 
-        with patch.object(client_registry.Client, "executable", return_value=Path("/fake/kimi")):
+        with patch.object(client_registry.Client, "executable", return_value=Path(__file__)), \
+                patch("agent_monitor.accounts.client_process.verified_version", return_value=False) as version:
             real = accounts.Manager(self.root)
             self.addCleanup(real.close)
             def read():
@@ -1200,6 +1228,11 @@ class ManagedAccounts(unittest.TestCase):
             self.assertIn("launch", read())
             self.assertNotIn("verification", read())
             self.assertNotIn(before["verification"]["stamp"], json.dumps(self.manager.view(self.owner)))
+            with self.assertRaisesRegex(ActionError, "版本"):
+                launch(store, a, runner=runner)
+            self.assertEqual(version.call_args.kwargs["action"], "launch")
+            self.assertFalse(called)
+            version.return_value = True
             self.assertEqual(launch(store, a, runner=runner), 0)
             self.do("set-name", profile_id=a, expected="A", name="renamed")
             self.assertEqual(launch(store, a, runner=runner), 0)
@@ -1356,6 +1389,7 @@ class ManagedAccounts(unittest.TestCase):
                 self.start("quota", [selected.parent.name])
             return NS(returncode=0)
         with patch.object(client_registry.Client, "executable", return_value=Path("/fake/kimi")), \
+             patch("agent_monitor.accounts.client_runtime.Runtime.launch_verified", return_value=True), \
              patch.dict(os.environ, KIMI_API_KEY="private", KIMI_CODE_HOME="original"):
             for pid in (a, b, a):
                 self.assertEqual(launch(store, pid, runner=runner), 0)
@@ -1364,6 +1398,26 @@ class ManagedAccounts(unittest.TestCase):
         self.do("set-disabled", profile_id=b, disabled=True)
         with patch.object(client_registry.Client, "executable", return_value=Path("/fake/kimi")), self.assertRaises(ActionError):
             launch(store, b, runner=runner)
+
+    def test_verified_login_can_be_observed_without_claiming_an_unread_quota(self):
+        pid, = self.enroll("A")
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        profile = store.read()["profiles"][pid]
+        received = client_quota.attach({}, self.root)
+        incoming = NS(admitted=[NS(meta={"rate_limits": received}, host="mac")], config=NS())
+        first = client_quota.observations(incoming, "hub")[0]["accounts"][0]
+        self.assertEqual(first["identity"], profile["identity"])
+        self.assertEqual(first["identity_observed_at"], profile["last"]["login"]["updated_at"])
+        self.assertIsNone(first["quota"])
+        self.assertTrue(client_quota._row(dict(profile, automatic=True), store.client, owner=True)["automatic"])
+        self.assertNotIn("last", first)
+        for change in ({"bound": False}, {"conflict": True}, {"last": {}},
+                       {"identity": {"account_id": "someone-else"}}):
+            with store.edit() as state:
+                state["profiles"][pid] = dict(profile, **change)
+            self.assertNotIn("client_accounts", client_quota.attach({}, self.root))
+        first["identity_observed_at"] = "invalid"
+        self.assertIsNone(client_quota._row(first, store.client))
 
     def test_no_leak_in_stats_snapshot_and_cross_machine_projection(self):
         a, = self.enroll("A")

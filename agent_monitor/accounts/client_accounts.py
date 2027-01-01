@@ -10,7 +10,8 @@ import secrets
 import threading
 
 from agent_monitor import client_registry as registry
-from agent_monitor.accounts import agy_terminal, client_policy as policy, client_receipts
+from agent_monitor.accounts import agy_native, agy_terminal, client_policy as policy, client_receipts
+from agent_monitor.accounts import grok_terminal
 from agent_monitor.accounts.client_runtime import AutomaticRoute, Runtime
 from agent_monitor.accounts.client_store import Store, new_profile, operation, record_item
 from agent_monitor.accounts.codex_accounts import ActionError, START_INTERVAL_SECONDS, now
@@ -92,25 +93,44 @@ class Manager:
             elif not p["managed"]:
                 row["launch"] = client.id
             reasons[p["id"]] = row["unavailable"] = policy.restrictions(state, row, runtime)
+            row.pop("native_epoch", None)
+            row.pop("native_reconnect_after", None)
             row.pop("verification", None)
             if "launch" in row["unavailable"]:
                 row.pop("launch", None)
+            if (p["managed"] and p["bound"] and not state.get("active") and not p["disabled"]
+                    and not state.get("pause") and not p.get("hold") and store.in_use(p["id"])):
+                row["quota_notice"] = ("账号使用中，退出后按自动查询周期补查。" if p["automatic"]
+                                       and "auto" not in row["unavailable"] else "账号使用中，退出后可更新额度。")
             if not row["bound"]:
                 if p.get("restore_source"):
                     expected = policy.identity(p.get("identity")) or {}
                     row["expected_identity"] = expected.get("email") or expected.get("account_id") or p.get("restored_email")
                 row["identity"] = None
                 if client.id == "agy" and p["id"] == "native" and not row["conflict"]:
-                    row["quota"], notice = agy_terminal.observation(store)
+                    facts, notice = agy_native.facts(store, p)
+                    row.update(facts)
                     if notice:
                         row["quota_notice"] = notice
+                        if row["quota"]:
+                            row["quota_historical"] = True
                     if row.get("launch") and not state.get("active") and not p.get("identity"):
                         row["observe_launch"] = agy_terminal.COMMAND
+                if client.id == "grok" and p["id"] == "native" and not row["conflict"] and not p["identity"]:
+                    observed_account, notice = grok_terminal.observation(store)
+                    if observed_account:
+                        row["observed_identity"] = observed_account
+                    if notice:
+                        row["quota_notice"] = notice
+                    elif (row.get("launch") and grok_terminal.eligible(state)
+                          and grok_terminal.supported(getattr(runtime, "binary", None))):
+                        row["observe_launch"] = grok_terminal.COMMAND
             # Track the slot itself. Saving a sibling also changes the directory revision.
             # Names and missing credentials never identify a placeholder.
             if (row.get("unregistered") is True and row["id"] == "native" and row["name"] == "原生默认"
                     and not any(row.get(key) for key in ("bound", "identity", "conflict", "last", "hold",
-                                                       "quota", "quota_notice", "disabled", "expected_identity"))
+                                                       "quota", "quota_notice", "disabled", "expected_identity",
+                                                       "observed_identity"))
                     and (state["pause"] or {}).get("profile_id") != row["id"]):
                 row["setup_only"] = True
             rows.append(row)
@@ -245,6 +265,10 @@ class Manager:
         elif old and old["remaining"] and (batch or (action == "send" and ids[0] in old["remaining"])):
             raise ActionError("原批次仍有未完成成员，请先从原批次继续或结束余下操作。", 409)
         profiles = [_find(state, pid) for pid in ids]
+        shared = (store.client.id == "agy" and action in ("quota", "auto")
+                  and any(agy_native.slot(p) for p in profiles))
+        if data.get("allow_shared_read", False) is not shared or (shared and len(ids) != 1):
+            raise ActionError("请单独确认本次 agy 共享登录查询范围。")
         recheck = data.get("recheck_identity", False)
         if type(recheck) is not bool or (recheck and (
                 action not in ("quota", "auto") or batch or store.client.id != "kimi"
@@ -281,6 +305,7 @@ class Manager:
             token = route.issue([binding], state["revision"], "client-" + action, preview=preview)
             return {**preview, "confirmation": token, "origins": list(origins), "management_machine": store.owner,
                     "profile_names": [p["name"] for p in profiles], "approval_action": action,
+                    **({"shared_login": runtime.shared_login} if getattr(runtime, "shared_login", None) else {}),
                     **({"recheck_identity": True} if runtime.recheck_identity else {})}
         lease = ExitStack()
         try:
@@ -291,10 +316,16 @@ class Manager:
             confirmed.check_before_start()
             if action == "auto":
                 p = profiles[0]
+                confirmed_epoch = getattr(runtime, "shared_epoch", None)
+                enrollment = _enrollment(runtime, p, runtime.recheck_identity)
+                if store.client.id == "agy" and agy_native.slot(p) and (
+                        not confirmed_epoch or confirmed_epoch != runtime.shared_epoch
+                        or not runtime.shared_login or not agy_native.current(store, p)):
+                    raise ActionError(agy_native.MISMATCH, 409)
                 if p.get("automatic_notice") and p.get("quota") and "quota_historical" not in p:
                     p["quota_historical"] = True
                 p.pop("automatic_notice", None)
-                p.update(automatic=True, enrollment=_enrollment(runtime, p, runtime.recheck_identity))
+                p.update(automatic=True, enrollment=enrollment)
                 if runtime.recheck_identity:
                     p["automatic_recheck"] = True
                 else:
@@ -404,8 +435,16 @@ class Manager:
                 route.check_before_start()
                 result = runtime.run(op["action"], p, op["id"], route, cancelled, challenge, dispatched)
         except automatic_egress.Skipped:
-            result = {"status": "not_sent", "scope": "none",
-                      "reason": "自动读取未能核实原机出口，已跳过。下个周期按原授权重新检查。"}
+            if (store.client.id == "agy" and p["id"] == "native" and op["action"] == "quota"
+                    and op.get("automatic") and op["status"] == "running"):
+                result = {"status": "failed", "scope": "none",
+                          "reason": "本次出口变化，查询是否到达服务未知。保留历史值，下个周期核实后另查。"}
+            elif op["status"] == "running":
+                result = {"status": "unknown", "scope": "shared",
+                          "reason": "查询期间出口发生变化，未采用本次结果。请在原机核对。"}
+            else:
+                result = {"status": "not_sent", "scope": "none",
+                          "reason": "自动读取未能核实原机出口，已跳过。下个周期按原授权重新检查。"}
         except Exception as exc:
             sent = op["status"] == "running" and op.get("phase") == "dispatch"
             op["failure_type"] = type(exc).__name__
@@ -462,9 +501,17 @@ class Manager:
                     runtime = self.runtime(store)
                     due = []
                     for p in state["profiles"].values():
-                        if not p["automatic"] or not p["managed"] or not p["bound"]:
+                        shared = client.id == "agy" and p["id"] == "native"
+                        if not p["automatic"] or not (shared or (p["managed"] and p["bound"])):
                             continue
-                        if policy.restrictions(state, p, runtime).get("auto"):
+                        if shared and (not runtime.installed or not agy_native.slot(p)
+                                       or not agy_native.current(store, p)
+                                       or not agy_native.expected(store, p)
+                                       or not agy_native.complete(agy_native.reading(p.get("quota")))):
+                            agy_native.revoke(p, agy_native.VERIFY)
+                            store.save(state)
+                            continue
+                        if not shared and policy.restrictions(state, p, runtime).get("auto"):
                             continue
                         recheck = client.id == "kimi" and p.get("automatic_recheck") is True
                         if _enrollment(runtime, p, recheck) != p.get("enrollment"):
@@ -476,9 +523,11 @@ class Manager:
                             p["automatic_notice"] = "原授权的客户端、身份或出口关系已变化，请重新确认。"
                             store.save(state)
                             continue
+                        if shared and policy.restrictions(state, p, runtime).get("quota"):
+                            continue
                         last = p["last"].get("quota", {}).get("updated_at")
                         age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() if last else float("inf")
-                        if age >= interval:
+                        if age >= (max(interval, agy_native.MIN_INTERVAL) if shared else interval):
                             due.append((-age, p["id"], p))
                     for _, pid, p in sorted(due):
                         try:

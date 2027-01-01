@@ -1,4 +1,4 @@
-"""Start a managed profile or observe this terminal's native agy session."""
+"""Start a managed profile or observe a native agy or Grok invocation."""
 
 import argparse
 import os
@@ -13,6 +13,9 @@ from agent_monitor.accounts.codex_accounts import ActionError
 
 
 def launch(store, pid, *, runner=subprocess.run):
+    if store.client.id == "grok" and pid == "native":
+        from agent_monitor.accounts import grok_terminal
+        return grok_terminal.launch(store, Runtime(store), runner)
     if store.client.id == "agy" and pid == "native":
         from agent_monitor.accounts import agy_terminal
         return agy_terminal.launch(store, Runtime(store), runner)
@@ -47,6 +50,8 @@ def launch(store, pid, *, runner=subprocess.run):
         command = [str(runtime.binary), *adapter.native_args(home)]
         # Recheck after acquiring the profile lease, immediately before exec.
         if runtime.client.id == "kimi":
+            if not runtime.launch_verified():
+                raise ActionError("客户端版本与已核验版本不一致。请核对原机版本。")
             problem = runtime.unavailable("launch", profile)
             if problem:
                 raise ActionError(problem)
@@ -56,9 +61,9 @@ def launch(store, pid, *, runner=subprocess.run):
 
 def main():
     parser = argparse.ArgumentParser(prog="agent-monitor client",
-        description="在当前项目中启动受管账号。用 agy native 仅在本次原生会话中同步额度。")
+        description="启动受管账号，或用 native 接入本次 agy 额度或 Grok 账号观察。")
     parser.add_argument("agent", choices=tuple(registry.CLIENTS), help="原生客户端")
-    parser.add_argument("profile", help="账号详情中的配置编号，或 agy 的 native")
+    parser.add_argument("profile", help="账号详情中的配置编号，或 agy、grok 的 native")
     args = parser.parse_args()
     try:
         store = Store(registry.root_path(), registry.CLIENTS[args.agent], hub_config.local_machine() or "self")

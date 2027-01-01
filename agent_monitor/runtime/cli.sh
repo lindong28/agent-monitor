@@ -41,6 +41,7 @@ fi
 usage() {
   echo "Managed client in this project: agent-monitor client AGENT PROFILE_ID"
   echo "Share this native agy session's quota: agent-monitor client agy native"
+  echo "Observe one new Grok session's account: agent-monitor client grok native"
   echo "Saved bundle content: agent-monitor bundle-read --help"
   echo "Offline catalog projection: agent-monitor catalog-export --help"
   echo "Encrypted account directory: agent-monitor account-backup --help"

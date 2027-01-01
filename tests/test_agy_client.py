@@ -48,6 +48,24 @@ class AgyClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client.command(action, self.home, **args)
 
+    def test_quota_envelope_requires_a_successful_zero_turn_usage_command(self):
+        data = {"groups": [{"name": "One", "buckets": [{"name": "Weekly", "remaining_fraction": .25}]}]}
+        command = {"name": "usage", "data": data}
+        envelope = {"command": command, "status": "SUCCESS", "num_turns": 0, "response": "private",
+                    "conversation_id": "private", "usage": {"total_tokens": 0}}
+        good = client.result("quota", 0, json.dumps(envelope), "")
+        self.assertEqual(good["status"], "completed")
+        self.assertEqual(good["windows"][0]["remaining"], 25)
+        self.assertNotIn("private", json.dumps(good))
+        self.assertNotIn("identity", good)
+        for delta in ({"status": "ERROR"}, {"num_turns": 1}, {"num_turns": False},
+                      {"command": dict(command, name="other")}, {"command": None},
+                      {"command": dict(command, data=None)}, {"groups": data["groups"]}):
+            with self.subTest(delta=delta):
+                result = client.result("quota", 0, json.dumps({**envelope, **delta}), "")
+                self.assertNotEqual(result["status"], "completed")
+                self.assertEqual(result["windows"], [])
+
     def test_model_groups_keep_each_quota_window(self):
         body = {"groups": [
             {"name": "Gemini", "buckets": [

@@ -1,3 +1,5 @@
 # Runtime dependencies inherited from ai-agent-config 3d61487d.
 requests[socks]
 colorama
+# Local, metrics-only decoding for optional native Grok sessions. No SDK or exporter.
+opentelemetry-proto>=1.25,<2

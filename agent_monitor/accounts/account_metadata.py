@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from agent_monitor import client_registry as registry, hub_config
-from agent_monitor.accounts import agy_terminal, client_policy as policy, codex_accounts as codex
+from agent_monitor.accounts import agy_native, agy_terminal, client_policy as policy, codex_accounts as codex
 from agent_monitor.accounts.client_store import Store
 from agent_monitor.paths import PROJECT_ROOT
 from agent_monitor.quota.account_memory import AccountMemory
@@ -117,7 +117,11 @@ def _clients(state, owner):
             if agent == "agy" and pid == "native":
                 observation, notice = agy_terminal.observation(store)
                 require(not notice, "原机的 agy 观察记录无法核实，未更新清单。")
-                observed = (observation or {}).get("observed_email") or profile.get("restored_email")
+                saved = agy_native.reading(profile.get("quota"))
+                require(not profile.get("quota") or saved, "原机的 agy 查询记录无法核实，未更新清单。")
+                observed = agy_native.registered_email(profile) or (observation or {}).get("observed_email")
+                require(not saved or saved["observed_email"].casefold() == observed.casefold(),
+                        "原机的 agy 登记与查询主体不一致，未更新清单。")
             rows.append(dict(id=pid, name=profile["name"], disabled=profile["disabled"],
                              region=profile.get("region"), identity=identity, observed_email=observed,
                              restricted=bool(record.get("pause") or profile.get("hold") or profile.get("conflict"))))

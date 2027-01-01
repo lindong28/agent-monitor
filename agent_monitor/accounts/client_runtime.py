@@ -2,10 +2,11 @@
 
 from pathlib import Path
 import tempfile
+import threading
 import time
 
 from agent_monitor import client_registry as registry
-from agent_monitor.accounts import client_policy as policy, client_process, kimi_binding
+from agent_monitor.accounts import agy_native, client_policy as policy, client_process, kimi_binding
 from agent_monitor.accounts.codex_accounts import LOGIN_SECONDS, SEND_SECONDS, now
 from agent_monitor.network import automatic_egress, network_policy
 
@@ -58,6 +59,14 @@ class Runtime:
         self._approved_binary = None
         self._preflight = {}
         self.recheck_identity = False
+        self.shared_login = None
+        self.shared_epoch = None
+
+    def shared_quota(self, p):
+        return self.client.id == "agy" and agy_native.slot(p)
+
+    def shared_read_current(self, p):
+        return agy_native.current(self.store, p)
 
     def home(self, p):
         return registry.profile_home(self.store.root, self.client, p["id"])
@@ -71,8 +80,14 @@ class Runtime:
     def origins(self, action, p):
         if action == "auto":
             action = "quota"
+        if action == "quota" and self.shared_quota(p):
+            return agy_native.ORIGINS
         if hasattr(self.adapter, "origins"):
-            return self.adapter.origins(action, self.home(p), **self.options(p))
+            targets = self.adapter.origins(action, self.home(p), **self.options(p))
+            if self.client.id == "kimi" and action == "send":
+                # Preview covers identity, dispatch and the follow-up quota read.
+                return tuple(dict.fromkeys((*self.origins("quota", p), *targets)))
+            return targets
         return self.adapter.ORIGINS.get(action, ())
 
     def representatives(self, p):
@@ -82,8 +97,21 @@ class Runtime:
         stat = self.binary.stat()
         return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
+    def launch_verified(self):
+        identity = self._binary_identity()
+        with tempfile.TemporaryDirectory(prefix="agent-monitor-launch-") as work:
+            return (client_process.verified_version(self.binary, self.adapter, Path(work).resolve(),
+                                                     time.monotonic() + 10, threading.Event(), action="launch")
+                    and self.binary == self.client.executable() and self._binary_identity() == identity)
+
     def selection(self, action, profiles):
         self._approved_binary = self._binary_identity()
+        if action in {"quota", "auto"} and any(self.shared_quota(p) for p in profiles):
+            self.shared_epoch = agy_native.epoch(self.store)
+            self.shared_login = agy_native.expected(self.store, profiles[0])
+            return policy.digest([agy_native.SCOPE, self.store.owner, action, self.shared_login, self.shared_epoch,
+                                  self._approved_binary, agy_native.BUILD, agy_native.ORIGINS, agy_native.MIN_INTERVAL,
+                                  self.representatives(profiles[0]) if action == "auto" else None])
         return policy.digest([self._approved_binary, action,
                               [(p["id"], p["identity"], self.origins(action, p),
                                 self.representatives(p) if action == "auto" else None) for p in profiles]])
@@ -107,6 +135,12 @@ class Runtime:
             return problem
         if not client_process.guard_available():
             return "原机需要可验证的网络与工具隔离。当前只提供本地记录。"
+        if action == "quota" and self.shared_quota(p):
+            if not agy_native.expected(self.store, p):
+                return agy_native.VERIFY
+            if not agy_native.supported(self.binary):
+                return "本机 agy 版本未验证，仍可用终端接入。"
+            return None
         if not p["managed"]:
             return "默认目录无法独立验证本次操作的账号身份，请使用原生客户端。"
         if not self.origins(action, p):
@@ -118,9 +152,20 @@ class Runtime:
 
     def run(self, action, profile, operation_id, route, cancelled, challenge, dispatched):
         home = self.home(profile)
-        if (not profile["managed"] or not self.binary or self.binary != self.client.executable()
+        if (not self.binary or self.binary != self.client.executable()
                 or self._approved_binary != self._binary_identity()):
             return _blocked("请重新核实原机官方客户端及账号。")
+        if not profile["managed"]:
+            if (action == "quota" and self.shared_quota(profile) and self.shared_login
+                    and self.shared_epoch and self.shared_epoch == agy_native.epoch(self.store)
+                    and self.shared_login == agy_native.expected(self.store, profile)):
+                result = agy_native.query(self.binary, home, self.shared_login, route, cancelled, dispatched)
+                if self.shared_epoch != agy_native.epoch(self.store):
+                    return dict(status="failed", scope="none", revoke=True, reason=agy_native.MISMATCH)
+                if result.get("status") == "completed":
+                    result["native_epoch"] = self.shared_epoch
+                return result
+            return _blocked("原生账号已变化，请核实后再操作。")
         deadline = time.monotonic() + {"login": LOGIN_SECONDS, "quota": QUOTA_SECONDS, "send": SEND_SECONDS}[action]
         with tempfile.TemporaryDirectory(prefix="agent-monitor-client-") as directory:
             work = Path(directory).resolve()
@@ -150,6 +195,14 @@ class Runtime:
                     return result
                 model = result["model"]
                 route.check_before_start()
+                if self.client.id == "kimi":
+                    # A 401 must not let the model client renew into another
+                    # account. Only the two separate read phases may renew.
+                    dispatch_route = route.restricted(self.adapter.origins(
+                        "send", home, **self.options(profile)))
+                    dispatch_route.check_before_start()
+                    env = client_process.environment(home, work, self.adapter.environment(
+                        home, managed=True, **self.options(profile)), dispatch_route)
             else:
                 if action != "login":
                     current = policy.subject(self.discover(profile))

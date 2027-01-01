@@ -4,7 +4,8 @@ let override;
 const bridge = createBridge(async url => {
   const target = new URL(url);
   if (process.argv[3] && target.port === process.argv[3]) return `PROXY 127.0.0.1:${process.argv[2]}; PROXY 127.0.0.1:${process.argv[2]}; DIRECT`;
-  if (['controlled.test', 'chatgpt.com', 'auth.openai.com', 'login.openai.com'].includes(target.hostname)) return override || `PROXY 127.0.0.1:${process.argv[2]}`;
+  if (['controlled.test', 'chatgpt.com', 'auth.openai.com', 'login.openai.com',
+       'auth.kimi.com', 'api.kimi.com', 'auth.kimi.ai', 'api.kimi.ai'].includes(target.hostname)) return override || `PROXY 127.0.0.1:${process.argv[2]}`;
   if (target.hostname === '127.0.0.1') return 'DIRECT';
   throw new Error('fixture forbids external targets');
 }, 'fixture-local-capability', {recoveryDebug: process.env.FIXTURE_RECOVERY_DEBUG === '1'});

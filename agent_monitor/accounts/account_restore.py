@@ -5,7 +5,7 @@ from pathlib import Path
 import uuid
 
 from agent_monitor import client_registry as registry, hub_config
-from agent_monitor.accounts import agy_terminal, client_policy as policy, codex_accounts as codex
+from agent_monitor.accounts import agy_terminal, client_policy as policy, codex_accounts as codex, grok_terminal
 from agent_monitor.accounts.account_metadata import BackupError, codex_records, require, validate_snapshot
 from agent_monitor.accounts.client_store import Store, new_profile
 from agent_monitor.paths import PROJECT_ROOT
@@ -46,11 +46,12 @@ def _client_state(store):
         # Do not infer permission from surviving homes or previously saved jobs.
         return "missing", None  # Deliberately not a clean installation.
     kind = "existing" if path.exists() else "new"
-    if kind == "new" and store.client.id == "agy":
+    if kind == "new" and store.client.id in ("agy", "grok"):
         # A one-session status report is a live native registration, even if
         # no one has edited the account directory yet. save() uses this lock.
-        observation, notice = agy_terminal.observation(store)
-        require(not notice, "请先在原机核对 agy 原生额度记录，未更改账号。")
+        adapter = agy_terminal if store.client.id == "agy" else grok_terminal
+        observation, notice = adapter.observation(store)
+        require(not notice, f"请先在原机核对 {store.client.id} 原生观察记录，未更改账号。")
         if observation:
             kind = "observed"
     return kind, store.read()
