@@ -45,6 +45,11 @@ class Skipped(RuntimeError):
             message = _GUARD_MESSAGES[guard_reason] + "本批剩余自动查询已停止。"
         super().__init__(message)
 
+    def interrupted_reason(self):
+        # The client already started. "Skipped" or "route changed" alone
+        # could wrongly suggest that nothing was sent, or a known cause.
+        return _GUARD_MESSAGES.get(self.details.get("guard_reason"), "无法确认本次查询的出口保持有效。")
+
     def for_reader(self, stage):
         # Batch.skipped is shared even with a sibling whose reader already ran.
         skip = Skipped(self.details["reason"], guard_reason=self.details.get("guard_reason"))

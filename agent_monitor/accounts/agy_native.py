@@ -132,6 +132,10 @@ def revoke(p, reason):
         p["quota_historical"] = True
 
 
+def complete_profile(p):
+    return complete(reading(p.get("quota")))
+
+
 def complete(value):
     return value and all(w["disabled"] or w["remaining"] is not None for w in value["windows"])
 

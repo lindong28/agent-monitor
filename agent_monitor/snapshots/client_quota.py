@@ -4,7 +4,7 @@ import logging
 
 from agent_monitor import client_registry as registry, hub_config
 from agent_monitor.accounts import agy_native, agy_terminal, client_policy as policy
-from agent_monitor.accounts import grok_metrics, grok_terminal
+from agent_monitor.accounts import grok_metrics, grok_observe
 from agent_monitor.accounts.client_store import Store
 from agent_monitor.accounts.codex_accounts import ActionError
 from agent_monitor.contracts.session import timestamp
@@ -24,10 +24,21 @@ def _row(p, client, *, owner=False):
     if "observed_identity" in p:
         value = grok_metrics.display(p["observed_identity"])
         if (not value or client.id != "grok" or p["id"] != "native"
-                or p.get("identity") is not None or quota is not None):
+                or p.get("identity") is not None):
             return None
-        return {"id": "native", "name": p["name"], "identity": None, "quota": None,
-                "disabled": p.get("disabled") is True, "automatic": False, "observed_identity": value}
+        plan = grok_observe.reading(quota)
+        if quota is not None and (not plan or plan["observed_identity"] != value):
+            return None
+        result = {"id": "native", "name": p["name"], "identity": None, "quota": plan,
+                  "disabled": p.get("disabled") is True, "automatic": bool(plan and p.get("automatic") is True),
+                  "observed_identity": value}
+        if plan:
+            result["native_query_at"] = plan["observed_at"]
+            if at := timestamp(p.get("terminal_observed_at")):
+                result["terminal_observed_at"] = at
+            if p.get("quota_historical") is True:
+                result["quota_historical"] = True
+        return result
     if isinstance(quota, dict) and ("observed_email" in quota or quota.get("source") == agy_terminal.SOURCE):
         if client.id != "agy" or p["id"] != "native" or p.get("identity") is not None:
             return None
@@ -93,9 +104,11 @@ def attach(limits, root):
             if client.id == "grok":
                 native = state["profiles"].get("native")
                 if native and not native["bound"] and not native["conflict"]:
-                    observation, _ = grok_terminal.observation(store)
-                    if observation and (row := _row(dict(native, observed_identity=observation), client)):
-                        rows.append(row)
+                    facts, notice = grok_observe.facts(store, native)
+                    if facts.get("observed_identity"):
+                        historical = bool(notice or native.get("quota_historical") or native.get("hold") or state.get("pause"))
+                        if row := _row({**native, **facts, "quota_historical": historical}, client):
+                            rows.append(row)
             if rows:
                 block[client.id] = rows
         except (ActionError, OSError, ValueError, KeyError, TypeError) as exc:

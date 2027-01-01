@@ -401,6 +401,86 @@ test('passive account details retain a historical quota warning exactly once', (
   }
 });
 
+test('Grok native account observation gets its own confirmation and cannot send or enroll', async () => {
+  const row = account('native', {identity:null, managed:false, name:'原生默认', unregistered:true,
+    can_observe:true, setup_only:true, launch:'grok', observe_launch:'agent-monitor client grok native'});
+  const f = fixture(snapshot('grok',[row]), {approval:false});
+  await f.ui.load();
+  const main = card(f,'native');
+  assert.equal(button(main,'发测试消息').disabled,true);
+  assert.equal(button(main,'刷新额度').disabled,true);
+  const control = button(main,'读取当前账号');
+  assert.equal(control.disabled,false);
+  await control.emit('click');
+  assert.equal(f.previews.length,1);
+  const preview = f.previews[0];
+  assert.equal(preview.payload.approval_action,'observe');
+  assert.equal(preview.payload.action,'observe');
+  assert.equal(preview.targets[0].account_id,'当前原生登录');
+  assert.equal(f.calls.some(call => call.url.endsWith('/start')),false);
+  f.dispose();
+});
+
+test('Grok reads the current device without promising to find the last observer', async () => {
+  const previous = {account_id:'past',workspace:'past-team',email:'old@fixture.invalid',source:'Grok 登录记录'};
+  for (const hasEmail of [true, false]) {
+    const seen = {...previous, email:hasEmail ? previous.email : null};
+    const row = account('native',{identity:null,managed:false,can_observe:true,observed_identity:seen,
+      unavailable:{login:"请在原机终端用 grok 登录，再读取当前账号。", send:"此处不能发送。"}});
+    const f = fixture(snapshot('grok',[row]), {approval:false}); await f.ui.load();
+    const main = card(f,'native');
+    assert.doesNotMatch(main.textContent, /请在原机终端用 grok 登录/);
+    if (!hasEmail) assert.doesNotMatch(main.textContent, /可在原机刷新额度/);
+    await f.ui.start('grok','observe',['native']);
+    const {targets} = f.previews.at(-1);
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].account_id,'当前原生登录');
+    assert.doesNotMatch(JSON.stringify(targets), /old@fixture|past-team/);
+    assert.equal(f.calls.some(call=>call.url.endsWith('/start')),false);
+    f.dispose();
+  }
+});
+
+test('Grok refresh and enrollment preview bind the original account, team and email, never a send', async () => {
+  const {previewEgress} = require('../web/account-egress.js');
+  const who = {account_id:'person-A',workspace:'team-A',email:'A@fixture.invalid',source:'Grok 原生登录'};
+  const row = account('native',{identity:null,managed:false,observed_identity:who,can_observe:true});
+  const f = fixture(snapshot('grok',[row]), {approval:false}); await f.ui.load();
+  const main = card(f,'native');
+  assert.equal(button(main,'发测试消息').disabled,true);
+  const previousDocument = globalThis.document;
+  f.document.body = f.document.createElement('body'); globalThis.document = f.document;
+  try {
+    for (const [action,label] of [['quota','查询所选账号配额'], ['auto','启用所选账号的自动查询']]) {
+      await f.ui.start('grok',action,['native']);
+      const {targets,payload} = f.previews.at(-1);
+      assert.equal(payload.action,action);
+      assert.equal(payload.allow_shared_read,true);
+      assert.equal(targets[0].account_id,who.account_id);
+      for (const changed of [null,0,1,2,'missing']) {
+        const login = ['person-A','team-A','a@fixture.invalid'];
+        if (typeof changed === 'number') login[changed]='other';
+        const result = previewEgress(async()=>({confirmation:'same-preview',checked_host:'test',
+          origins:['https://cli-chat-proxy.grok.com'],shared_login:changed==='missing' ? null : login,
+          targets:[{host:'chatgpt.com',ip:'192.0.2.1',country_code:'SG',observed_at:1,retry_after_seconds:0}]}),
+        targets,new AbortController().signal,payload);
+        await new Promise(resolve=>setImmediate(resolve));
+        const dialog = f.document.body.querySelector('dialog');
+        assert.match(dialog.textContent,/团队 team-A/);
+        if (changed === null) {
+          if (action==='auto') assert.match(dialog.textContent,/最短间隔一小时/);
+          await button(dialog,'确认'+label).emit('click'); assert.equal(await result,'same-preview');
+        } else {
+          assert.match(dialog.textContent,/共享登录信息已变化/);
+          assert.equal(button(dialog,'未能确认设备出口，请关闭后重试').disabled,true);
+          await button(dialog,'关闭').emit('click'); assert.equal(await result,null);
+        }
+      }
+    }
+    assert.equal(f.calls.some(call=>call.url.endsWith('/start')),false);
+  } finally {globalThis.document=previousDocument; f.dispose();}
+});
+
 test('one-session agy launch and terminal observation stay independent from account identity', async () => {
   const command = 'agent-monitor client agy native';
   const row = account('native', {identity:null, managed:false, name:'My label', launch:'agy', observe_launch:command,
@@ -455,6 +535,26 @@ test('a fresh reading preserves the open label draft but a new stored name super
     assert.equal(f.previews.length,0);
     f.dispose();
   }
+});
+
+test('a held managed account shows one notice and blocks operations until released', async () => {
+  const reason = '账号使用中，退出后按自动查询周期补查。';
+  const data = snapshot('kimi', [account('A', {automatic:true, quota_notice:reason,
+    unavailable:{login:reason, send:reason, quota:reason}}), account('B')]);
+  const f = fixture(data); await f.ui.load();
+  const a = () => card(f, 'A');
+  assert.equal(a().textContent.split(reason).length - 1, 1);
+  assert.ok(!button(a(), '关闭自动查询').disabled);
+  for (const action of ['登录','发测试消息','刷新额度']) {
+    assert.ok(button(a(), action).disabled);
+    assert.ok(!button(card(f, 'B'), action).disabled);
+  }
+  f.data.providers[0].accounts[0].unavailable = {};
+  delete f.data.providers[0].accounts[0].quota_notice;
+  await f.ui.load(true);
+  assert.ok(!a().textContent.includes(reason) && !button(a(), '刷新额度').disabled);
+  assert.equal(f.previews.length,0);
+  f.dispose();
 });
 
 test('fixed owner reading becomes stale on reload without replacing the open card', async () => {

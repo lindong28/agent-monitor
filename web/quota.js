@@ -3164,11 +3164,11 @@
     const updated = quotaPart("td",quota?.observed_at ? quotaObservationAge(quota.observed_at) : "—");
     if (!quota && identityAt) {
       updated.textContent = quotaObservationAge(identityAt);
-      updated.append(quotaPart("small",account.observed_identity ? "终端观察" : "核实身份","quota-history-note"));
+      updated.append(quotaPart("small",account.observed_identity?.source === "Grok 登录记录" ? "登录记录" : account.observed_identity ? "终端观察" : "核实身份","quota-history-note"));
       updated.title = formatDate(identityAt);
     }
     if (quota?.observed_at) {
-      const source = !client.managed ? "原机快照" : quota.source === "agy 原生查询" ? "原生查询" : quota.observed_email ? "终端上报" : "";
+      const source = !client.managed ? "原机快照" : ["agy 原生查询","Grok 原生查询"].includes(quota.source) ? "原生查询" : quota.observed_email ? "终端上报" : "";
       const note = [source, stale && "历史值"].filter(Boolean).join(" · ");
       if (note) updated.append(quotaPart("small", note, "quota-history-note"));
       updated.title = [formatDate(quota.observed_at),quota.source,

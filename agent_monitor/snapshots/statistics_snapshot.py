@@ -15,7 +15,7 @@ from agent_monitor import diagnostics
 from agent_monitor.contracts.usage import (
     LoadedEntries, UsageEntry, USAGE_QUALITIES, usage_quality_counts, validate_usage_metadata,
 )
-from agent_monitor.contracts.session import SessionIndex, validate as validate_session
+from agent_monitor.contracts.session import EMPTY_GROK_PROBES, SessionIndex, validate as validate_session
 from agent_monitor.contracts.source_errors import legacy_counts, source_error_counts, validated_counts
 from agent_monitor.storage import table_exists
 
@@ -102,6 +102,33 @@ def _read_source_error_counts(conn, meta):
     return detail if detail and legacy_counts(detail) == base else base
 
 
+def _visible_sessions(conn, meta, sessions):
+    """Apply optional, generation-local presentation evidence, never erase history."""
+    if not sessions or not table_exists(conn, "rollup_meta"):
+        return sessions
+    row = conn.execute("SELECT CAST(value AS BLOB) FROM rollup_meta WHERE key=? "
+                       "AND length(CAST(value AS BLOB)) <= 65536", (EMPTY_GROK_PROBES,)).fetchone()
+    if not row:
+        return sessions
+    try:
+        receipt = json.loads(row[0])
+    except (TypeError, ValueError, RecursionError):
+        return sessions
+    if not isinstance(receipt, dict) or receipt.get("observed_at") != meta["observed_at"]:
+        return sessions
+    ids = receipt.get("ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(s, str) for s in ids):
+        return sessions
+    from agent_monitor.accounts.grok_client import account_probe
+
+    hidden = set(ids)
+    hidden.difference_update(r.get("parent_session_id") for r in sessions if r["agent_id"] == "grok")
+    return [r for r in sessions if not (
+        r["agent_id"] == "grok" and r["session_id"] in hidden and account_probe(r.get("project"))
+        and r["relation"] == "root" and not r.get("account") and not r.get("title")
+    )]
+
+
 def _timestamp(value=None):
     value = datetime.now(timezone.utc) if value is None else value
     if isinstance(value, str):
@@ -129,6 +156,8 @@ def _write_snapshot_content(snapshot_path, loaded_entries, *, observed_at=None):
     entries = list(loaded_entries) + list(getattr(loaded_entries, "unattributed_entries", ()))
     meta["usage_quality_counts"] = usage_quality_counts(entries)
     sessions = [validate_session(row) for row in getattr(loaded_entries, "session_metadata", ())]
+    probes = [validate_session(row) for row in getattr(loaded_entries, "retained_grok_probes", ())]
+    sessions.extend(probes)
     for entry in entries:
         # Scalar fields are immutable; copying each datetime just before
         # formatting it dominates large exports. Only metadata needs a copy.
@@ -142,6 +171,7 @@ def _write_snapshot_content(snapshot_path, loaded_entries, *, observed_at=None):
         usage.append(json.dumps(row, allow_nan=False, sort_keys=True))
     _validate_meta(meta)
     _write_encoded_content(snapshot_path, meta, usage, sessions,
+                           hidden_probes={row["session_id"] for row in probes},
                            copy_positions=_copy_positions(getattr(loaded_entries, "session_usage_copies", {}),
                                                           (e.dedup_key for e in entries)),
                            source_counts=source_error_counts(getattr(loaded_entries, "source_errors", ())))
@@ -156,9 +186,14 @@ def _copy_positions(pairs, keys):
             if key in positions and original in positions]
 
 
-def _write_encoded_content(snapshot_path, meta, usage, sessions, *, source_counts=None, copy_positions=()):
+def _write_encoded_content(snapshot_path, meta, usage, sessions, *, source_counts=None, copy_positions=(),
+                           hidden_probes=()):
     with closing(sqlite3.connect(str(snapshot_path))) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS rollup_meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("DELETE FROM rollup_meta WHERE key=?", (EMPTY_GROK_PROBES,))
+        if hidden_probes:
+            receipt = json.dumps({"observed_at": meta["observed_at"], "ids": sorted(hidden_probes)})
+            conn.execute("INSERT INTO rollup_meta VALUES (?, ?)", (EMPTY_GROK_PROBES, receipt))
         counts = validated_counts(source_counts, meta["source_error_count"])
         conn.execute("DELETE FROM rollup_meta WHERE key IN ('source_error_counts_v1', 'native_source_counts_v1')")
         if counts is not None:
@@ -322,6 +357,8 @@ def read_snapshot(snapshot_path, *, validate_only=False, retained=False):
                         raise ValueError("invalid session copy endpoints")
             if validate_only:
                 return
+            if not retained:
+                sessions = _visible_sessions(conn, meta, sessions)
             meta["source_error_counts"] = _read_source_error_counts(conn, meta)
             return {**meta, "state": "available", "usage_entries": entries, "session_metadata": sessions}
     except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
@@ -441,6 +478,7 @@ def admitted_usage_rows(current, *, time_range=None, query=None, session_id=None
             yield None, [], iter(())
             return
         sessions = [json.loads(row[0]) for row in conn.execute("SELECT payload FROM statistics_sessions ORDER BY position")] if meta["version"] >= 4 else []
+        sessions = _visible_sessions(conn, meta, sessions)
         clauses, parameters = [], []
         if time_range is not None:
             start, end = time_range

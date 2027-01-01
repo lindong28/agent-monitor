@@ -24,11 +24,14 @@ _NATIVE_LABELS = "afa25f04ec582c68e5259639c43a1c568078ffbc648cb163d35e41e8e98215
 # Read-only native previews now compare steps before merging profile labels.
 # This exact change leaves the two established raw readers unaffected.
 _NATIVE_CONTINUITY = "c5ab5ebc29838ceea2be6314d21b7a8128d2cb032ac62e5ee8bc423433e22c44"
+# Empty account probes affect only the native session view and export.
+_NATIVE_PROBE_VIEW = "08a9179a602604a5a63586bf7e6729d6b6723bae92c3020e398541a01a75f61d"
 
 
 def compatible_fingerprint(fingerprint):
     if fingerprint in (_CACHE_ONLY_FINGERPRINT, _RESPONSE_COUNTER_FINGERPRINT, _PROJECTION_FINGERPRINT,
-                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT, _NATIVE_LABELS, _NATIVE_CONTINUITY):
+                       _IDENTITY_EVIDENCE_FINGERPRINT, _NATIVE_READER_SPLIT, _NATIVE_LABELS, _NATIVE_CONTINUITY,
+                       _NATIVE_PROBE_VIEW):
         return _PREVIOUS_FINGERPRINT
     return fingerprint
 

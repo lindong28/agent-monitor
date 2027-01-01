@@ -85,6 +85,8 @@ def write_snapshot(db_path, snapshot_path, max_age):
         overlays = {key: (attributed, overlay) for key, attributed, overlay in detail.execute(
             "SELECT dedup_key, attributed, json_extract(entry, '$.o') FROM prepared_usage")}
         raw = detail.execute("SELECT dedup_key, entry FROM usage_events").fetchall()
+        from agent_monitor.ingestion.usage_archive import excluded_probes
+        hidden = excluded_probes(detail)
         sessions = [row[0] for row in detail.execute("SELECT metadata FROM usage_sessions")]
         from agent_monitor.ingestion.fork_usage import saved_pairs
         copies = saved_pairs(detail)
@@ -111,6 +113,6 @@ def write_snapshot(db_path, snapshot_path, max_age):
     meta.update(version=statistics.VERSION, observed_at=statistics._timestamp(receipt["observed_at"]),
                 usage_quality_counts=counts)
     statistics._write_encoded_content(snapshot_path, meta, (item[3] for item in ordered),
-                                      (json.loads(item) for item in sessions),
+                                      map(json.loads, sessions), hidden_probes=hidden,
                                       source_counts=receipt.get("source_error_counts"),
                                       copy_positions=statistics._copy_positions(copies, (item[2] for item in ordered)))

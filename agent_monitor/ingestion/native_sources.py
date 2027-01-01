@@ -110,6 +110,21 @@ class NativeScan:
     direct: dict = field(default_factory=dict)
     incomplete: set = field(default_factory=set)
     changed_steps: dict = field(default_factory=dict)
+    new_work: dict = field(default_factory=dict)
+    work_receipts: dict = field(default_factory=dict)
+    empty_grok: set = field(default_factory=set)
+
+    def inactive_grok_probes(self, sessions, has_work):
+        """Only suppress a previously archived root with matching live evidence."""
+        if not self.empty_grok or "grok" in self.incomplete:
+            return set()
+        protected = {sid for sid in (row.get("parent_session_id") for row in sessions
+                                     if row["agent_id"] == "grok") if sid}
+        protected.update(row["session_id"] for row in self.sessions if row["agent_id"] == "grok")
+        return {row["session_id"] for row in sessions if row["agent_id"] == "grok"
+                and (row["session_id"], row["project"]) in self.empty_grok
+                and row["session_id"] not in protected and row["relation"] == "root"
+                and not row.get("title") and not row.get("account") and not has_work(row["project"])}
 
     def observe_step(self, previous, entry):
         """A missing project index can change the label without changing usage."""
@@ -142,6 +157,9 @@ class NativeScan:
             verified[scope] = since
         if not verified:
             return observed
+        from agent_monitor.accounts import kimi_work
+
+        known = {_key(row) for row in previous if row["agent_id"] == "kimi"}
         prior = {_key(row): row["account"] for row in previous if row["agent_id"] == "kimi" and row.get("account")}
 
         def resolve(row):
@@ -158,6 +176,19 @@ class NativeScan:
             old = prior.get(key)
             since = verified[scope]
             changed = self.changed_steps.get(key)
+            if (since and key in self.new_work and row["relation"] == "root"
+                    and "kimi" not in self.incomplete):
+                wire, project = self.new_work[key]
+                proof = kimi_work.receipt(source, key[1], wire, project)
+                if proof:
+                    self.work_receipts[key] = proof
+                    # A collector may have seen the same verified session
+                    # while the CLI still ran. A missing or disputed previous
+                    # owner can never inherit this proof.
+                    unseen = key not in known and key not in retained
+                    ongoing = retained.get(key) == scope and source.same_history(old)
+                    if changed and (unseen or ongoing):
+                        return row
             if changed and (not since or changed < since):
                 # One account is displayed per session. Mixed ownership cannot
                 # safely give the previous user credit for newly observed work.
@@ -279,6 +310,8 @@ class NativeScan:
 
 
 def _grok(source, scan, errors):
+    from agent_monitor.accounts.grok_client import account_probe
+
     paths = _walk(Path(source.home) / "sessions", {"summary.json", "usage.json"}, errors)
     folders = {}
     summaries = scan.grok_summaries
@@ -292,6 +325,15 @@ def _grok(source, scan, errors):
         session_id = native.text(info.get("id")) or folder.name
         parent = native.text(document.get("parent_session_id"))
         project = native.text(info.get("cwd")) or native.text(document.get("git_root_dir"))
+        # Early Grok account probes created empty sessions. Preserve work,
+        # including a fork or a turn with no meter file yet.
+        turns = document.get("turn_count", 0)
+        if ("usage.json" not in files and account_probe(project)
+                and document.get("parent_session_id") is None and document.get("forked_at") is None
+                and document.get("session_kind") != "subagent" and type(turns) is int and turns == 0
+                and not document.get("generated_title") and native.text(info.get("id")) == folder.name):
+            scan.empty_grok.add((session_id, project))
+            continue
         available = bool(native.text(info.get("id")))
         if document.get("parent_session_id") is not None and parent is None:
             native.error(errors, folder, "invalid Grok parent metadata", stage="session_metadata")
@@ -353,6 +395,8 @@ def _kimi(source, scan, errors):
                              parent=session_id if agent != "main" else None,
                              relation="root", account=_account(source)))
         scan.files[path] = NativeFile("kimi", child_id, project or "unknown")
+        if agent == "main" and project and getattr(source, "verified_owner", None):
+            scan.new_work["kimi", child_id] = (path, project)
     for folder, (session_id, project) in indexed.items():
         if folder not in covered:
             scan.sessions.append(native.metadata("kimi", session_id, project=project, relation="root", account=_account(source)))

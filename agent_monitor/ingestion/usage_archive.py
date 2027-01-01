@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from agent_monitor.contracts.usage import UsageEntry, complete_usage_observation
-from agent_monitor.contracts.session import merge_metadata
+from agent_monitor.contracts.session import EMPTY_GROK_PROBES, merge_metadata
 from .usage_gap_cache import has_pending_parent
 
 
@@ -91,6 +91,24 @@ def _decode(value):
     return UsageEntry(**dict(value, timestamp=datetime.fromisoformat(value["timestamp"])))
 
 
+def _set_excluded_probes(conn, hidden):
+    # Keep the original usage_sessions rows for recovery. The exclusion
+    # belongs to this committed collection only, just like its clock.
+    key = EMPTY_GROK_PROBES
+    previous = conn.execute("SELECT value FROM archive_meta WHERE key=?", (key,)).fetchone()
+    value = json.dumps(sorted(hidden)) if hidden else None
+    if value == (previous[0] if previous else None):
+        return
+    conn.execute("DELETE FROM archive_meta WHERE key IN (?, 'collected_projection_id_v1')", (key,))
+    if value:
+        conn.execute("INSERT INTO archive_meta VALUES (?, ?)", (key, value))
+
+
+def excluded_probes(conn):
+    saved = conn.execute("SELECT value FROM archive_meta WHERE key=?", (EMPTY_GROK_PROBES,)).fetchone()
+    return set(json.loads(saved[0])) if saved else set()
+
+
 def _bind_collected_projection(conn, result, observed_at):
     """Invalidate the join identity on writes, including writes by older collectors."""
     key = "collected_projection_id_v1"
@@ -113,9 +131,23 @@ class UsageArchive:
     def __init__(self, path):
         self.path = Path(path)
         self.session_metadata = []
+        self.retained_grok_probes = []
         self.session_profiles = {}
 
+    def filter_probes(self, hidden):
+        # Keep excluded rows available to full-detail exports and continuity checks.
+        self.retained_grok_probes = []
+        if hidden:
+            visible = []
+            for row in self.session_metadata:
+                if row["agent_id"] == "grok" and row["session_id"] in hidden:
+                    self.retained_grok_probes.append(row)
+                else:
+                    visible.append(row)
+            self.session_metadata = visible
+
     def read(self):
+        self.retained_grok_probes = []
         if not self.path.exists():
             return [], None
         with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
@@ -387,7 +419,16 @@ class UsageArchive:
                 conn.executemany("INSERT INTO usage_sessions VALUES (?, ?, ?) ON CONFLICT(agent_id, session_id) DO UPDATE SET metadata=excluded.metadata WHERE metadata != excluded.metadata",
                                  [(row["agent_id"], row["session_id"], json.dumps(row, sort_keys=True)) for row in self.session_metadata])
                 if native_scan is not None:
-                    self._retain_session_profiles(conn, list(native_scan.new_bindings(self.session_metadata)))
+                    bindings = list(native_scan.new_bindings(self.session_metadata))
+                    self._retain_session_profiles(conn, bindings)
+                hidden = set()
+                if native_scan is not None and native_scan.empty_grok:
+                    def has_work(project):
+                        return conn.execute("SELECT 1 FROM usage_project_counts WHERE project=json_quote(?) "
+                                            "AND event_count>0", (project,)).fetchone()
+                    hidden = native_scan.inactive_grok_probes(self.session_metadata, has_work)
+                self.filter_probes(hidden)
+                _set_excluded_probes(conn, hidden)
                 result = (prepare(conn), authority) if prepare is not None else self._read(conn)
                 if prepare is not None and hasattr(result[0], "scan_complete"):
                     if copy_context is not None:
@@ -396,4 +437,8 @@ class UsageArchive:
                     _bind_collected_projection(conn, result[0], current)
                     if copy_context is not None:
                         fork_usage.bind(conn, result[0])
+            if native_scan is not None and native_scan.work_receipts:
+                from agent_monitor.accounts import kimi_work
+                kimi_work.committed(native_scan.work_receipts[key] for agent, sid, _ in bindings
+                                    if (key := (agent, sid)) in native_scan.work_receipts)
             return result

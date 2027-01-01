@@ -147,6 +147,232 @@ class ManagedAccounts(unittest.TestCase):
         preview = self.do("egress-preview", **data)
         return self.do("start", confirmation=preview["confirmation"], **data)
 
+    def test_grok_login_team_allowance_enrollment_and_hub_are_one_scope(self):
+        from datetime import datetime, timedelta, timezone
+        from agent_monitor.accounts import grok_observe as native, grok_terminal, grok_metrics
+
+        binary = self.root.parent / "grok"
+        binary.touch()
+        home = self.root.parent / "home"
+        home.mkdir()
+        self.agent = "grok"
+        self.manager = accounts.Manager(self.root, spacing=0)
+        self.addCleanup(self.manager.close)
+        for ctx in (patch.object(client_registry.Client, "executable", return_value=binary),
+                    patch.object(client_registry.Client, "native_home", return_value=home),
+                    patch.object(grok_terminal, "supported", return_value=True),
+                    patch.object(native.client_process, "guard_available", return_value=True),
+                    patch.object(client_policy, "mapping", return_value={"service": "test"}),
+                    patch.object(native, "files", return_value="login-source")):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        store = Store(self.root, client_registry.CLIENTS["grok"], self.owner)
+        expected_login = ("user-A", "team-A", "first@example.org")
+        reads = []
+
+        def observation(team="team-A"):
+            return dict(account_id="user-A", workspace=team, email=expected_login[2], source=grok_metrics.LOGIN,
+                        observed_at=datetime.now(timezone.utc).isoformat())
+
+        def official(binary, home, route, cancel, dispatch, *, expected=None):
+            dispatch()
+            reads.append(expected)
+            seen = observation()
+            if not expected:
+                return dict(status="completed", observation=seen)
+            quota = dict(source=native.SOURCE, observed_identity=seen, observed_at=seen["observed_at"],
+                         windows=[dict(label="每周套餐额度", unit="percent", remaining=68,
+                                       reset_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat())])
+            return dict(status="completed", native_quota=quota)
+
+        def scheduled():
+            self.manager.scheduled(self.owner, 1, route_factory=lambda r, p: self.conn)
+
+        def due():
+            with store.edit() as state:
+                state["profiles"]["native"]["last"]["quota"]["updated_at"] = "2020-01-01T00:00:00+00:00"
+
+        with patch.object(native, "query", side_effect=official) as endpoint:
+            self.start("observe", ["native"])
+            first = self.wait()["accounts"][0]
+            self.assertIsNone(first["quota"])
+            self.assertIn("auto", first["unavailable"])
+            self.assertNotIn("quota", first["unavailable"])
+            with self.assertRaises(ActionError):
+                self.start("quota", ["native"])
+            data = dict(action="quota", profile_ids=["native"], allow_shared_read=True)
+            preview = self.do("egress-preview", **data)
+            self.assertEqual(preview["shared_login"], expected_login)
+            with patch.object(native, "files", return_value="other-login"), self.assertRaises(client_network.NetworkError):
+                self.do("start", confirmation=preview["confirmation"], **data)
+            self.start("quota", ["native"], allow_shared_read=True)
+            current = self.wait()["accounts"][0]
+            self.assertEqual(current["quota"]["windows"][0]["remaining"], 68)
+            self.assertFalse(current["automatic"] or current["bound"] or current["identity"])
+            self.assertNotIn("native_plan", current)
+            self.start("auto", ["native"], allow_shared_read=True)
+            self.assertTrue(self.view()["accounts"][0]["automatic"])
+            scheduled()
+            self.assertEqual(reads, [None, expected_login])
+            due()
+            endpoint.side_effect = lambda *a, **kw: dict(status="failed", scope="none")
+            scheduled()
+            failed = self.view()["accounts"][0]
+            self.assertTrue(failed["automatic"] and failed["quota_historical"])
+            self.assertEqual(failed["quota"], current["quota"])
+            endpoint.side_effect = official
+            due()
+            scheduled()
+            good = self.view()["accounts"][0]
+            self.assertEqual(reads, [None, expected_login, expected_login])
+            self.assertTrue(good["automatic"])
+            self.assertFalse(good["quota_historical"])
+            self.assertNotEqual(current["quota"]["observed_at"], good["quota"]["observed_at"])
+            self.assertTrue(good["last"]["quota"]["automatic"])
+            outgoing = client_quota.attach({}, self.root)
+            admission = NS(admitted=[NS(host=self.owner, meta={"rate_limits": outgoing})], config=NS())
+            passive = client_quota.observations(admission, "hub")[0]["accounts"][0]
+            self.assertEqual(passive["quota"], good["quota"])
+            self.assertTrue(passive["automatic"])
+            self.assertFalse(set(passive).intersection({"enrollment", "launch", "last", "native_epoch"}))
+            fact = outgoing[client_quota.BLOCK]["providers"]["grok"][0]
+            with patch.dict(fact, {"observed_identity": observation("wrong-team")}):
+                self.assertFalse(client_quota.observations(admission, "hub"))
+            # An old client sees no native allowance, even if an unrelated
+            # terminal observation gets stored during downgrade.
+            self.assertIsNone(store.read()["profiles"]["native"]["quota"])
+            self.do("automatic-off", profile_id="native")
+            due()
+            scheduled()
+            self.assertEqual(len(reads), 3)
+            self.start("quota", ["native"], allow_shared_read=True)
+            self.wait()
+            self.start("auto", ["native"], allow_shared_read=True)
+            due()
+            for team in ("team-B", "team-A"):
+                with store.acquire():
+                    self.assertTrue(grok_terminal.save_current(store, observation(team)))
+                old = self.view()["accounts"][0]
+                self.assertFalse(old["automatic"])
+                self.assertTrue(old["quota_historical"])
+                self.assertTrue(old["can_observe"])
+                self.assertEqual(old["observed_identity"]["workspace"], "team-A")
+                self.assertEqual(old["quota"]["observed_identity"]["workspace"], "team-A")
+            scheduled()
+            self.assertEqual(len(reads), 4)
+            self.assertFalse(store.read()["profiles"]["native"]["automatic"])
+            self.start("quota", ["native"], allow_shared_read=True)
+            self.wait()
+            self.start("auto", ["native"], allow_shared_read=True)
+            # Manual work can finish before the next scheduler pass. A
+            # renewed login or A/B/A must not make the previous opt-in live.
+            for change in ("unchanged", "returned", "renewed"):
+                with self.subTest(change=change), patch.object(
+                        native, "files", return_value="new-login" if change == "renewed" else "login-source"):
+                    if change == "returned":
+                        for team in ("team-B", "team-A"):
+                            with store.acquire():
+                                self.assertTrue(grok_terminal.save_current(store, observation(team)))
+                    if change != "unchanged":
+                        self.assertFalse(self.view()["accounts"][0]["automatic"])
+                        self.start("observe", ["native"])
+                        self.wait()
+                    self.start("quota", ["native"], allow_shared_read=True)
+                    fresh = self.wait()["accounts"][0]
+                    self.assertEqual(fresh["automatic"], change == "unchanged")
+                    self.assertEqual("enrollment" in store.read()["profiles"]["native"], fresh["automatic"])
+                    outgoing = client_quota.attach({}, self.root)
+                    self.assertEqual(outgoing[client_quota.BLOCK]["providers"]["grok"][0]["automatic"],
+                                     fresh["automatic"])
+                    before = len(reads)
+                    scheduled()
+                    self.assertEqual(len(reads), before)
+                    self.assertFalse(self.view()["accounts"][0]["quota_historical"])
+                    if not fresh["automatic"]:
+                        self.start("auto", ["native"], allow_shared_read=True)
+            self.start("quota", ["native"], allow_shared_read=True)
+            self.wait()
+            self.start("auto", ["native"], allow_shared_read=True)
+            due()
+
+            def wrong_team(*args, **kwargs):
+                out = official(*args, **kwargs)
+                out["native_quota"]["observed_identity"]["workspace"] = "team-B"
+                return out
+
+            endpoint.side_effect = wrong_team
+            scheduled()
+            stale = self.view()["accounts"][0]
+            self.assertFalse(stale["automatic"] or stale["bound"])
+            self.assertEqual(stale["observed_identity"]["workspace"], "team-A")
+            self.assertTrue(stale["quota_historical"])
+            self.assertIn("quota", stale["unavailable"])
+            self.assertNotIn("team-B", json.dumps(stale))
+            endpoint.side_effect = official
+            self.start("observe", ["native"])
+            self.assertNotIn("quota", self.wait()["accounts"][0]["unavailable"])
+            with patch.object(native, "files", return_value="same-account-new-file"):
+                row = self.view()["accounts"][0]
+                self.assertTrue(row["can_observe"] and row["quota_historical"])
+                self.start("observe", ["native"])
+                self.wait()
+                self.start("quota", ["native"], allow_shared_read=True)
+                row = self.wait()["accounts"][0]
+                self.assertFalse(row["automatic"] or row["quota_historical"])
+                self.assertEqual(row["quota"]["observed_identity"]["workspace"], "team-A")
+
+    def test_real_grok_runtime_observe_is_nonbinding_single_and_preview_scoped(self):
+        from agent_monitor.accounts import grok_observe, grok_terminal
+        binary = self.root.parent / "grok"
+        binary.touch()
+        self.agent = "grok"
+        self.manager = accounts.Manager(self.root, spacing=0)
+        self.addCleanup(self.manager.close)
+        for ctx in (patch.object(client_registry.Client, "executable", return_value=binary),
+                    patch.object(grok_terminal, "supported", return_value=True),
+                    patch.object(grok_observe.client_process, "guard_available", return_value=True),
+                    patch.object(grok_observe, "files", return_value="unchanged")):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        reading = dict(account_id="account-A", workspace="team-A", source="Grok 终端",
+                       observed_at="2027-01-01T09:05:22+00:00", email="first@example.org")
+        self.assertTrue(self.view()["accounts"][0]["can_observe"])
+        for other in ({"batch": True}, {"allow_shared_read": True}, {"recheck_identity": True}):
+            with self.assertRaises(ActionError):
+                self.start("observe", ["native"], **other)
+        data = dict(action="observe", profile_ids=["native"])
+        preview = self.do("egress-preview", **data)
+        self.assertEqual(tuple(preview["origins"]), grok_observe.ORIGINS)
+        with self.assertRaises(ActionError):
+            self.do("start", action="send", profile_ids=["native"], confirmation=preview["confirmation"])
+
+        def observe(binary, home, route, cancel, dispatch):
+            dispatch()
+            return dict(status="completed", observation=reading, identity={"account_id": "fake"},
+                        windows=[{"label": "bogus"}], session_id="not-for-receipt")
+
+        with patch.object(grok_observe, "query", side_effect=observe) as observe_call:
+            self.do("start", confirmation=preview["confirmation"], **data)
+            row = self.wait()["accounts"][0]
+            self.assertEqual(observe_call.call_count, 1)
+            self.assertEqual(row["observed_identity"], reading)
+            self.assertFalse(row["bound"] or row["identity"] or row["quota"] or row["automatic"])
+            self.assertEqual(row["last"]["observe"]["status"], "completed")
+            self.assertNotIn("session_id", row["last"]["observe"])
+            self.assertNotIn("account-A", json.dumps(row["last"]))
+            for action in ("send", "quota", "auto"):
+                with self.assertRaises(ActionError):
+                    self.start(action, ["native"])
+            self.start("observe", ["native"])
+            failed = self.wait()["accounts"][0]
+            self.assertEqual(failed["last"]["observe"]["status"], "failed")
+            self.assertEqual(failed["observed_identity"], reading)
+            self.assertEqual(observe_call.call_count, 2)
+        for agent in ("agy", "kimi"):
+            self.agent = agent
+            with self.assertRaises(ActionError):
+                self.start("observe", ["native"])
+
     def enroll(self, *names):
         result = []
         for name in names:
@@ -1118,6 +1344,110 @@ class ManagedAccounts(unittest.TestCase):
             self.do("set-name", profile_id="native", expected="My account", name="原生默认")
             self.assertNotIn("setup_only", self.view()["accounts"][0])
 
+    def test_held_member_does_not_block_resuming_other_unsent_members(self):
+        for action in ("send", "quota"):
+            with self.subTest(action=action):
+                self.root = self.root.parent / ("held-" + action)
+                self.manager = accounts.Manager(self.root, runtime=self.factory, spacing=0)
+                self.addCleanup(self.manager.close)
+                a, b = self.enroll("A", "B")
+                store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+                self.outcomes[action, "A"] = {"status": "not_sent", "reason": "not started", "scope": "shared"}
+                self.start(action, [a, b], batch=True)
+                first = self.wait()
+                self.do("release", pause_id=first["pause"]["id"])
+                del self.outcomes[action, "A"]
+                self.calls.clear()
+                batch_id = first["batches"][action]["id"]
+                data = dict(action=action, profile_ids=[b], batch=True, resume_id=batch_id)
+                with store.profile_lock(a):
+                    self.assertEqual(self.view()["batches"][action]["eligible"], [b])
+                    preview = self.do("egress-preview", **data)
+                # Releasing A changes the eligible set even without a state-file edit.
+                with self.assertRaises(ActionError):
+                    self.do("start", confirmation=preview["confirmation"], **data)
+                self.assertFalse(self.calls)
+                with store.profile_lock(a):
+                    self.start(action, [b], batch=True, resume_id=batch_id)
+                    saved = self.wait()["batches"][action]
+                    self.assertEqual((saved["remaining"], saved["eligible"]), ([a], []))
+                self.assertEqual(self.view()["batches"][action]["eligible"], [a])
+                self.start(action, [a], batch=True, resume_id=batch_id)
+                final = self.wait()["batches"][action]
+                self.assertEqual((final["id"], final["remaining"]), (batch_id, []))
+                self.assertEqual([name for kind, name in self.calls if kind == action], ["B", "A"])
+
+    def test_automatic_kimi_timeout_before_dispatch_waits_for_next_due_without_freezing_client(self):
+        a, = self.enroll("A")
+        self.start("quota", [a])
+        self.wait()
+        self.start("auto", [a], recheck_identity=True)
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        old = store.read()["profiles"][a]["quota"]
+        self.calls.clear()
+
+        def tick(interval=0):
+            self.manager.scheduled(self.owner, interval, route_factory=lambda *_: self.conn)
+
+        with patch.object(self.conn, "check_before_start", side_effect=TimeoutError("private-data")):
+            tick()
+        snapshot = self.view()
+        self.assertIsNone(snapshot["pause"])
+        row = next(row for row in snapshot["accounts"] if row["id"] == a)
+        self.assertEqual(row["last"]["quota"]["status"], "not_sent")
+        self.assertIn("超时", row["last"]["quota"]["reason"])
+        self.assertNotIn("private-data", json.dumps(row))
+        self.assertTrue(row["automatic"] and row["automatic_recheck"] and row["quota_historical"])
+        self.assertEqual(row["quota"], old)
+        with patch.object(client_quota.hub_config, "local_machine", return_value=self.owner):
+            exported = client_quota.attach({}, self.root)["client_accounts"]["providers"]["kimi"]
+        self.assertTrue(exported[0]["quota_historical"])
+        tick(3600)
+        self.assertFalse(self.calls)
+        # Confirm persistence independently of the reader. Then simulate an
+        # upgrade from the old writer which did not save the historical flag.
+        raw = client_registry.read_state(self.root, store.client, owner=self.owner)
+        self.assertTrue(raw["profiles"][a]["quota_historical"])
+        with store.edit() as state:
+            state["profiles"][a]["quota_historical"] = False
+        self.assertTrue(store.read()["profiles"][a]["quota_historical"])
+
+        def visible_while_retrying(phase):
+            active = next(r for r in self.view()["accounts"] if r["id"] == a)
+            with patch.object(client_quota.hub_config, "local_machine", return_value=self.owner):
+                observed = client_quota.attach({}, self.root)["client_accounts"]["providers"]["kimi"][0]
+            phases.append((active["last"]["quota"]["status"], phase, active.get("quota_historical"),
+                           observed.get("quota_historical"), observed["quota"]["observed_at"] == old["observed_at"]))
+
+        def reading(*args):
+            visible_while_retrying("running")
+            return synthetic_quota(32)
+
+        phases = []
+        self.outcomes["quota", "A"] = reading
+        with patch.object(self.conn, "check_before_start", side_effect=lambda: visible_while_retrying("pending")):
+            tick()
+        self.assertEqual(phases, [(phase, phase, True, True, True) for phase in ("pending", "running")])
+        after = store.read()["profiles"][a]
+        self.assertEqual(after["last"]["quota"]["status"], "completed")
+        self.assertFalse(after["quota_historical"])
+        self.assertEqual(self.calls, [("quota", "A")])
+        active = next(r for r in self.view()["accounts"] if r["id"] == a)
+        with patch.object(client_quota.hub_config, "local_machine", return_value=self.owner):
+            observed = client_quota.attach({}, self.root)["client_accounts"]["providers"]["kimi"][0]
+        for row in (active, observed):
+            self.assertFalse(row.get("quota_historical"))
+            self.assertEqual(row["quota"]["windows"][0]["remaining"], 32)
+
+        def interrupted(*args):
+            raise TimeoutError()
+        self.outcomes["quota", "A"] = interrupted
+        tick()
+        # Once the official service could have received the request, stay conservative.
+        state = store.read()
+        self.assertIsNotNone(state["pause"])
+        self.assertEqual(state["profiles"][a]["last"]["quota"]["status"], "unknown")
+
     def test_held_terminal_is_visible_and_other_due_accounts_can_proceed(self):
         a, b = self.enroll("A", "B")
         store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
@@ -1136,12 +1466,17 @@ class ManagedAccounts(unittest.TestCase):
         self.assertFalse(path.exists())
         with store.profile_lock(a):
             self.assertIn("使用中", rows()[a]["quota_notice"])
-            self.assertNotIn("quota_notice", rows()[b])
+            current = rows()
+            self.assertNotIn("quota_notice", current[b])
+            for action in ("quota", "login", "send"):
+                self.assertEqual(current[a]["unavailable"][action], current[a]["quota_notice"])
+                self.assertNotIn(action, current[b]["unavailable"])
             tick()
             tick()
             self.assertIn("使用中", rows()[a]["quota_notice"])
             self.assertEqual(self.calls[2:], [("quota", "B")])
         self.assertNotIn("quota_notice", rows()[a])
+        self.assertNotIn("quota", rows()[a]["unavailable"])
         tick()
         self.assertEqual(self.calls[2:], [("quota", "B"), ("quota", "A")])
 

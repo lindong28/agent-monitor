@@ -12,7 +12,7 @@ from agent_monitor.contracts.session import timestamp
 from agent_monitor.paths import configuration_path
 
 
-ACTIONS = ("login", "quota", "send", "launch", "auto")
+ACTIONS = ("login", "quota", "send", "launch", "auto", "observe")
 SUBJECT = ("account_id", "service", "organization", "workspace", "region")
 UNITS = ("percent", "credits", "count", "tokens", "usd")
 
@@ -137,9 +137,13 @@ def restrictions(state, p, runtime):
             problem = "请先在此账号完成登录和身份核实。"
         if problem:
             reasons[action] = problem
+    if state.get("agent_id") == "grok" and p["id"] == "native":
+        problem = runtime.unavailable("observe", p)
+        if problem:
+            reasons["observe"] = problem
     if "quota" in reasons:
         reasons["auto"] = reasons["quota"]
-    elif shared and (not p.get("quota") or p.get("quota_historical")
+    elif shared and (not (p.get("quota") or p.get("native_plan")) or p.get("quota_historical")
                      or p.get("last", {}).get("quota", {}).get("status") != "completed"
                      or not runtime.shared_read_current(p)):
         reasons["auto"] = "请先手动刷新，核对共享登录与额度。"
@@ -173,24 +177,34 @@ def finish(state, p, op, result, label):
     reason = reason if printable(reason, 512) else ""
     scope = result.get("scope")
     action = op["action"]
-    native = state["agent_id"] == "agy" and p["id"] == "native" and action == "quota"
+    native = (p["id"] == "native" and action == "quota" and (state["agent_id"] == "agy"
+              or (state["agent_id"] == "grok" and not p.get("bound") and not p.get("identity"))))
     if native:
-        from agent_monitor.accounts import agy_native
+        from agent_monitor.accounts import agy_native, grok_observe
+        reader = agy_native if state["agent_id"] == "agy" else grok_observe
         if result.get("revoke"):
-            agy_native.revoke(p, reason)
+            reader.revoke(p, reason)
         if result.get("reconnect"):
             # An independent query can discover a switch before the terminal.
             # Releasing the hold alone must not revalidate the old observation.
             p["native_reconnect_after"] = datetime.now(timezone.utc).isoformat()
-        if p.get("quota"):
+        if p.get("quota") or p.get("native_plan"):
             p["quota_historical"] = True
     if status == "completed":
         try:
             if native:
-                value = agy_native.reading(result.get("native_quota"))
-                if not value or not agy_native.slot(p) or result.get("identity") is not None:
+                value = reader.reading(result.get("native_quota"))
+                if (not value or not reader.slot(p) or result.get("identity") is not None
+                        or not result.get("native_epoch")):
                     raise ActionError("未取得本次原生登录的额度。")
-                p.update(quota=value, quota_historical=False, native_epoch=result["native_epoch"])
+                # A manual refresh can beat the scheduler to a login
+                # change. Never transfer an earlier opt-in to this epoch.
+                if p.get("automatic") and p.get("native_epoch") != result["native_epoch"]:
+                    reader.revoke(p, reader.MISMATCH)
+                # Older versions can display the native Grok observation but
+                # must never match a new allowance to another login on rollback.
+                p["native_plan" if reader is grok_observe else "quota"] = value
+                p.update(quota_historical=False, native_epoch=result["native_epoch"])
                 p.pop("native_reconnect_after", None)
                 p.pop("automatic_notice", None)
             elif action == "login" or result.get("identity") is not None:

@@ -55,7 +55,11 @@ def launch(store, pid, *, runner=subprocess.run):
             problem = runtime.unavailable("launch", profile)
             if problem:
                 raise ActionError(problem)
-        result = runner(command, env=env, pass_fds=(handle.fileno(),))
+        if runtime.client.id == "kimi" and runner is subprocess.run:
+            from agent_monitor.accounts import kimi_work
+            result = kimi_work.run(store, profile, home, command, env=env, pass_fds=(handle.fileno(),))
+        else:
+            result = runner(command, env=env, pass_fds=(handle.fileno(),))
         return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 

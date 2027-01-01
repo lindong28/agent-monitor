@@ -46,11 +46,13 @@ class CollectedExportTests(ArtifactTestCase):
         prices = {"model": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}}
         loaded, authority = self.archive.collect(
             [self.root / "fixture"], lambda path: self.events, lambda path: str(self.version),
-            errors, timezone.utc, now=self.at, session_metadata=[self.session],
+            errors, timezone.utc, now=self.at, session_metadata=[] if hasattr(self, "native_scan") else [self.session],
+            native_scan=getattr(self, "native_scan", None),
             prepare=lambda conn: usage_projection.prepare_usage(
                 conn, prices, context, errors, materialize=materialize))
         loaded.history_authoritative_from = authority
         loaded.session_metadata = self.archive.session_metadata
+        loaded.retained_grok_probes = getattr(self.archive, "retained_grok_probes", ())
         return loaded
 
     def export(self, name, **kwargs):
@@ -72,6 +74,54 @@ class CollectedExportTests(ArtifactTestCase):
         self.assertEqual((result["source_error_count"], result["blocked_source_count"]), (1, 1))
         self.assertEqual(self.scheduled_scan.call_count, 1)
         self.fresh_scan.assert_not_called()
+
+    def test_committed_snapshot_keeps_raw_archive_and_skips_only_proven_empty_checks(self):
+        from agent_monitor.ingestion.native_sources import NativeScan
+        project = "/private/tmp/am-grok-account-1234/.monitor-read-account"
+        self.session.update(agent_id="grok", project=project, title=None)
+        rollup.run(db_path=self.db, now=lambda: self.at)
+        self.assertEqual(self.export("before", collection_max_age=120)["session_metadata"], [self.session])
+        scan = NativeScan()
+        scan.empty_grok.add(("session", project))
+        self.native_scan = scan
+        rollup.run(db_path=self.db, now=lambda: self.at)
+        before = self.root / "before" / "snapshot.db"
+        filtered = self.root / "filtered" / "snapshot.db"
+        self.assertEqual(self.export("filtered", collection_max_age=120)["session_metadata"], [])
+        statistics_snapshot.ensure_retained(before, filtered)
+        self.assertEqual(statistics_snapshot.read_snapshot(filtered, retained=True)["session_metadata"], [self.session])
+        from agent_monitor.snapshots.generation import CurrentGeneration
+
+        def visible(path):
+            current = CurrentGeneration("fixture", path, path.parent, {"generation_id": "fixture"},
+                                        _lease=mock.Mock(closed=False))
+            return statistics_snapshot.read_admitted_usage(current).session_metadata
+        self.assertEqual(visible(before), [self.session])
+        self.assertEqual(visible(filtered), [])
+        self.assertFalse(self.archive.session_metadata)
+        # A manual full-detail export must not shrink history either.
+        fresh = self.collect(True)
+        manual = self.root / "manual.db"
+        statistics_snapshot.write_snapshot(manual, fresh, observed_at=self.at)
+        statistics_snapshot.ensure_retained(filtered, manual)
+        self.assertEqual(visible(manual), [])
+        # Unknown or stale hints must not hide even these rows.
+        with closing(sqlite3.connect(manual)) as conn, conn:
+            conn.execute("UPDATE rollup_meta SET value=? WHERE key=?",
+                         (json.dumps({"observed_at": "stale", "ids": ["session"]}), "empty_grok_probes_v1"))
+            conn.commit()
+            self.assertEqual(visible(manual), [self.session])
+            conn.execute("UPDATE rollup_meta SET value='not-json' WHERE key=?", ("empty_grok_probes_v1",))
+        self.assertEqual(visible(manual), [self.session])
+        fresh.retained_grok_probes = []
+        shrunk = self.root / "damaged.db"
+        statistics_snapshot.write_snapshot(shrunk, fresh, observed_at=self.at)
+        with self.assertRaisesRegex(statistics_snapshot.StatisticsSnapshotError, "session metadata shrank"):
+            statistics_snapshot.ensure_retained(manual, shrunk)
+        scan.empty_grok.clear()
+        rollup.run(db_path=self.db, now=lambda: self.at)
+        self.assertEqual(self.export("visible", collection_max_age=120)["session_metadata"], [self.session])
+        self.assertEqual(visible(self.root / "visible" / "snapshot.db"), [self.session])
 
     def test_existing_empty_rollup_initializes_on_first_export(self):
         self.db.touch()

@@ -20,6 +20,18 @@ import re
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 
+PROBE_PREFIX = "am-grok-account-"
+PROBE_DIRECTORY = ".monitor-read-account"
+
+
+def account_probe(project: str | None) -> bool:
+    if not project:
+        return False
+    wd = Path(project)
+    return (wd.name == PROBE_DIRECTORY and wd.parent.parent == Path("/private/tmp")
+            and wd.parent.name.startswith(PROBE_PREFIX) and len(wd.parent.name) > len(PROBE_PREFIX))
+
+
 VERSION_OUTPUT = "grok 1.0.116 (d45bc0d81417)"
 ORIGINS: dict[str, tuple[str, ...]] = {
     "login": ("https://auth.x.ai",),
@@ -29,7 +41,7 @@ ORIGINS: dict[str, tuple[str, ...]] = {
 }
 
 REGISTRATION_NOTICE = (
-    "可以登记账号名称。Monitor 尚不能核实 Grok 当前使用的账号和服务，"
+    "可在支持的原机读取 Grok 登录记录和个人套餐。另行登记的账号名称不代表登录，"
     "暂不启动受管登录、额度查询或试发。请在 Grok 交互终端输入 /session-info 核对登录方式和团队，输入 /usage 查看套餐用量。"
 )
 _SEND_LIMIT = (
@@ -96,7 +108,7 @@ def unavailable(action: str, home: Path, *, managed: bool) -> str | None:
     if action == "identity":
         return "Grok 尚无已核实的非秘密账号身份接口；登录后仍需核实实际账号与服务。"
     if action == "login" and not managed:
-        return "请从原生 Grok 终端登录。Monitor 目前无法核实当前登录身份。"
+        return "请在原机终端用 grok 登录，再读取当前账号。"
     if action == "login":
         return REGISTRATION_NOTICE
     if action == "launch":

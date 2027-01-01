@@ -14,20 +14,21 @@ from agent_monitor.contracts.session import timestamp
 
 MAX_BYTES = 1_048_576
 SOURCE = "Grok 终端"
+LOGIN = "Grok 登录记录"
 _RESOURCE = {"service.name": "grok-cli", "app.entrypoint": "tui", "grok_code.schema.version": "v1"}
 _FIELDS = {"session.id", "user.id", "team.id", "user.email", "deployment.id", "organization.id"}
 
 
 def display(value):
     """Re-project even owner-provided metadata. Never return a binding or session ID."""
-    if not isinstance(value, dict) or value.get("source") != SOURCE:
+    if not isinstance(value, dict) or value.get("source") not in (SOURCE, LOGIN):
         return None
     uid = grok_client._safe_id(value.get("account_id"))
     team = grok_client._safe_id(value.get("workspace"))
     email, at = value.get("email"), timestamp(value.get("observed_at"))
     if not uid or not team or not at:
         return None
-    result = {"account_id": uid, "workspace": team, "observed_at": at, "source": SOURCE}
+    result = {"account_id": uid, "workspace": team, "observed_at": at, "source": value["source"]}
     if email is not None:
         if (not client_policy.printable(email, 254) or any(c.isspace() or c in "<>" for c in email)
                 or email.count("@") != 1 or not all(email.split("@"))):

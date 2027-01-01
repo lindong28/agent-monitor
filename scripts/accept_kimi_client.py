@@ -123,8 +123,10 @@ def check(binary):
             print(f"Verified {case}: one synthetic request, zero tools, {len(entries)} usage records.")
 
 
-def run_terminal(args, env, pass_fds, *, on_ready=None, after_first=None):
+def run_terminal(args, env, pass_fds, *, store, profile, on_ready=None, after_first=None):
     """Drive a real Kimi TUI only inside this new disposable project."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from agent_monitor.accounts import kimi_work
     import fcntl
     import pty
     import re
@@ -138,9 +140,23 @@ def run_terminal(args, env, pass_fds, *, on_ready=None, after_first=None):
         cleanup.callback(os.close, master)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 34, 128, 0, 0))
         env.update(TERM="xterm-256color", COLORTERM="truecolor", NO_COLOR="1")
+        pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=1))
+        started = Future()
+
+        def terminal(command, **options):
+            try:
+                child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                                         start_new_session=True, **options)
+            except BaseException as error:
+                started.set_exception(error)
+                raise
+            started.set_result(child)
+            return child
+
         try:
-            process = subprocess.Popen(args, env=env, stdin=slave, stdout=slave, stderr=slave,
-                                       pass_fds=pass_fds, start_new_session=True)
+            completion = pool.submit(kimi_work.run, store, profile, Path(env["KIMI_CODE_HOME"]),
+                                     args, env=env, pass_fds=pass_fds, popen=terminal)
+            process = started.result(timeout=5)
         finally:
             os.close(slave)
         stage = 0
@@ -193,7 +209,7 @@ def run_terminal(args, env, pass_fds, *, on_ready=None, after_first=None):
                     stage = 3
             if process.poll() is None and time.monotonic() >= deadline:
                 raise TimeoutError(f"Offline Kimi terminal did not finish at stage {stage}")
-            process.wait(timeout=2)
+            assert completion.result(timeout=4).returncode == 0
             assert stage == 3 and process.returncode == 0, (stage, process.returncode)
             return process
         finally:
@@ -451,7 +467,8 @@ def check_managed(binary, *, quota_only=False):
                     native_turn = len(calls)
 
                 try:
-                    process = run_terminal(args, safe, pass_fds, on_ready=begin_turn,
+                    process = run_terminal(args, safe, pass_fds, on_ready=begin_turn, store=store,
+                                           profile=store.read()["profiles"][pids[selected]],
                                            after_first=switch_turn if after_first else None)
                     assert len(calls) == native_turn + 1 and not unexpected, (len(calls), unexpected)
                     return process
@@ -531,7 +548,12 @@ def check_managed(binary, *, quota_only=False):
             usage = [e for path in scan.files for e in scan.parse(path, []) if e.session_id in current]
             assert sorted(current.values()) == ["A", "B"] and len(usage) == 2
             assert all(e.project == str(project) and e.input_tokens + e.output_tokens == 51 for e in usage)
-        print("Native B/A in the same project, selected subjects and two usage reads verified. Default unchanged.")
+        from agent_monitor.accounts import kimi_work
+        for path, item in scan.files.items():
+            if item.session_id in current:
+                source = scan.profiles[scan.direct["kimi", item.session_id]]
+                assert kimi_work.receipt(source, item.session_id, path, str(project))
+        print("Native B/A in the same project, matching session evidence and two usage reads verified. Default unchanged.")
         subject = "B"
         for reject in ("identity", "quota"):
             before_users, before_reads = len(subjects), len(reads)

@@ -43,6 +43,7 @@ class UsageLoader:
                 source_errors = []
                 authority = None
                 session_metadata = []
+                retained_grok_probes = ()
                 self.source_headers = {}
                 self.source_archive_path = archive_path
                 prepared = False
@@ -76,6 +77,7 @@ class UsageLoader:
                         archive, source_errors, force_reload, read_only or diagnostic, prepare=prepare,
                     )
                     session_metadata = archive.session_metadata
+                    retained_grok_probes = archive.retained_grok_probes
                     if prepared:
                         # Archive.collect has committed all current observations.
                         # A recovered identity is consumed by the next normal
@@ -91,6 +93,7 @@ class UsageLoader:
                 )
                 loaded.history_authoritative_from = authority
                 loaded.session_metadata = session_metadata
+                loaded.retained_grok_probes = retained_grok_probes
                 return loaded
 
     def parser_fingerprint(self):
@@ -201,6 +204,10 @@ class UsageLoader:
             other_retained = [entry for entry in retained if entry.agent_id not in AGENTS]
             merged = self.deduped(native_retained + list(entries) + other_retained, source_errors)
             archive.session_metadata = mask_uncertain_accounts(archive.session_metadata, source_errors)
+            if native_scan.empty_grok:
+                projects = {entry.project for entry in merged}
+                hidden = native_scan.inactive_grok_probes(archive.session_metadata, projects.__contains__)
+                archive.filter_probes(hidden)
             return merged, authority
         from .fork_usage import source_context
         return archive.collect(paths, parse, signature_for, source_errors, USAGE_TIMEZONE,

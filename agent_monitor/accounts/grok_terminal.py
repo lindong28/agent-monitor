@@ -34,7 +34,7 @@ def _record(store):
     return target
 
 
-def _read(store):
+def _record_value(store):
     path = _record(store)
     if not path.exists():
         return None
@@ -45,7 +45,19 @@ def _read(store):
     if (not isinstance(value, dict) or value.get("version") != 1 or value.get("owner") != store.owner
             or not (result := grok_metrics.display(value.get("observation")))):
         raise ValueError
-    return result
+    value["observation"] = result
+    if "generation" in value and (not isinstance(value["generation"], str) or
+                                  uuid.UUID(value["generation"]).hex != value["generation"]):
+        raise ValueError
+    return value
+
+
+def _read(store):
+    return (_record_value(store) or {}).get("observation")
+
+
+def generation(store):
+    return (_record_value(store) or {}).get("generation", "initial")
 
 
 def observation(store):
@@ -63,10 +75,21 @@ def save(store, value, revision):
         state = store.read()
         if not eligible(state) or state["revision"] != revision:
             return False
-        previous = _read(store)
-        if previous and datetime.fromisoformat(observation["observed_at"]) <= datetime.fromisoformat(previous["observed_at"]):
-            return False
-        _commit(_record(store), {"version": 1, "owner": store.owner, "observation": observation})
+        return save_current(store, observation)
+
+
+def save_current(store, value):
+    """Caller holds the store lock and checked its operation/revision."""
+    observation = grok_metrics.display(value)
+    previous = _read(store)
+    if not observation or (previous and datetime.fromisoformat(observation["observed_at"])
+                            <= datetime.fromisoformat(previous["observed_at"])):
+        return False
+    key = lambda item: (item["account_id"], item["workspace"], (item.get("email") or "").casefold())
+    change = generation(store)
+    if not previous or key(previous) != key(observation) or change == "initial":
+        change = uuid.uuid4().hex
+    _commit(_record(store), {"version": 1, "owner": store.owner, "observation": observation, "generation": change})
     return True
 
 
@@ -91,7 +114,7 @@ def supported(binary):
         return False
 
 
-def _settings(home):
+def _settings(home, *, project=None):
     import tomllib
 
     if (home != Path.home() / ".grok" or home.resolve() != home or not home.is_dir()
@@ -104,7 +127,7 @@ def _settings(home):
                  Path("/etc/grok"), Path("/Library/Application Support/Grok"),
                  Path("/Library/Managed Preferences/ai.x.grok.plist"),
                  Path("/Library/Managed Preferences/com.xai.grok.plist")]
-    project = Path.cwd()
+    project = project or Path.cwd()
     for base in (project, *project.parents):
         if base == Path.home():
             break
@@ -119,6 +142,7 @@ def _settings(home):
             or not isinstance(settings.get("cli", {}), dict)
             or any(k in settings.get("cli", {}) for k in ("hooks", "endpoint", "telemetry"))):
         raise ValueError
+    return settings
 
 
 def environment(home, url):
@@ -177,6 +201,6 @@ def launch(store, runtime, runner):
         saved = result.returncode == 0 and save(store, observation.result(), revision)
     except (OSError, ValueError, ActionError):
         saved = False
-    print("已记录本次 Grok 终端观察。额度请在 Grok 用 /usage 查看。" if saved else
+    print("已记录本次 Grok 终端观察。请在原机账号行查看，或用 /usage 核对额度。" if saved else
           "本次未更新 Grok 账号。请在原生终端核对当前登录，额度用 /usage 查看。", file=sys.stderr)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode

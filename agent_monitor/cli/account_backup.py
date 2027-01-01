@@ -120,6 +120,9 @@ def offline(args):
 def retrieve(args):
     if args.action == "download":
         vault.timestamp(args.batch)
+        require(args.directory.is_dir(), "没有下载。请在 --directory 指定可访问的现有目录，再取回该批次。")
+        destination = args.directory / args.batch
+        require(not os.path.lexists(destination), "没有下载。目录内有同名文件，请先用 inspect 核实原件，或改用另一目录。")
     bucket = None
     path = args.secrets_file
     if not path:
@@ -136,7 +139,6 @@ def retrieve(args):
                 print(name)
             return
         data = store.read(args.batch)
-    destination = args.directory / args.batch
     with os.fdopen(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as target:
         target.write(data)
         target.flush()

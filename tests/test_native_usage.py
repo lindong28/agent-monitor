@@ -145,6 +145,46 @@ class NativeUsageTests(unittest.TestCase):
     def load(self, **options):
         return self.loader.load_all_entries(archive_path=self.root / "archive.sqlite3", **options)
 
+    def test_only_empty_account_checks_are_excluded_not_a_real_turn_or_unknown_project(self):
+        source = self.source("grok")
+        project = "/private/tmp/am-grok-account-abc_4hr5/.monitor-read-account"
+        for name, path in [("empty", project), ("work", project), ("outside", "/tmp/other/.monitor-read-account")]:
+            folder = source.home / "sessions" / name
+            self.dump(folder / "summary.json", dict(info={"id": name, "cwd": path}, created_at=AT))
+        for name, extra in (("known", {"turn_count": 1}), ("fork", {"forked_at": AT}), ("child", {"session_kind": "subagent"})):
+            self.dump(source.home / "sessions" / name / "summary.json",
+                      dict(info={"id": name, "cwd": project}, created_at=AT, **extra))
+        self.dump(source.home / "sessions/work/usage.json", {"sessionId": "work", "turns": [self.grok_turn()]})
+        errors = []
+        scan = native_sources.discover(errors)
+        self.assertEqual({r["session_id"] for r in scan.sessions}, {"work", "outside", "known", "fork", "child"})
+        self.assertEqual(len(scan.files), 1)
+        self.assertEqual(sum(r.get("stage") == "usage_coverage" for r in errors), 4)
+
+    def test_old_probe_archive_is_filtered_only_while_empty_and_confirmed(self):
+        source = self.source("grok")
+        project = "/private/tmp/am-grok-account-test1234/.monitor-read-account"
+        folder = source.home / "sessions/dated/probe"
+        summary = folder / "summary.json"
+        doc = dict(info={"id": "probe", "cwd": project}, created_at=AT)
+        self.dump(summary, doc)
+        # Reproduce the previous collector. The durable source must survive.
+        with mock.patch("agent_monitor.accounts.grok_client.account_probe", return_value=False):
+            self.assertEqual(len(self.load().session_metadata), 1)
+        for mode in (dict(read_only=True), {}, dict(force_reload=True)):
+            self.assertEqual(self.load(**mode).session_metadata, [])
+        with contextlib.closing(sqlite3.connect(self.root / "archive.sqlite3")) as conn, conn:
+            self.assertEqual(conn.execute("select count(*) from usage_sessions").fetchone()[0], 1)
+        self.dump(summary, dict(doc, turn_count=1))
+        self.assertEqual(len(self.load().session_metadata), 1)
+        self.dump(summary, doc)
+        self.dump(folder / "usage.json", {"sessionId": "probe", "turns": [self.grok_turn()]})
+        rows = self.load()
+        self.assertEqual((len(rows), len(rows.session_metadata)), (1, 1))
+        (folder / "usage.json").unlink()
+        self.assertEqual(len(self.load().session_metadata), 1)
+        self.assertEqual(len(self.load(read_only=True).session_metadata), 1)
+
     def test_grok_turn_models_cache_reasoning_and_recorded_cost(self):
         source = self.source("grok")
         first = self.grok_turn()
@@ -277,6 +317,95 @@ class NativeUsageTests(unittest.TestCase):
         for name in ("oauth", "credentials"):
             (home / name).mkdir(exist_ok=True)
         kimi_binding.confirm(profile, store.owner, kimi_binding.context(home), at)
+
+    @unittest.skipUnless(hasattr(os.stat_result, "st_birthtime"), "Kimi monitoring requires file creation times")
+    def test_kimi_owned_work_survives_later_renewal_without_backfilling_imports(self):
+        from agent_monitor import client_registry
+        from agent_monitor.accounts import client_accounts, client_policy, kimi_work
+        from agent_monitor.accounts.client_store import Store
+        from agent_monitor.ingestion.usage_archive import UsageArchive
+        import time
+
+        store = Store(self.root.resolve() / "profiles", client_registry.CLIENTS["kimi"], "origin")
+        manager = client_accounts.Manager(store.root)
+        self.addCleanup(manager.close)
+        pid = manager.action("add", dict(agent_id="kimi", name="A", region="global"), store.owner)["profile_id"]
+        who = {"account_id": "user-A", "region": "global", "service": "kimi-code"}
+        with store.edit() as state:
+            p = state["profiles"][pid]
+            client_policy.bind(p, who, state["profiles"])
+            self.verify_kimi(store, p)
+        home = client_registry.profile_home(store.root, store.client, pid)
+        source = client_registry.UsageSource("kimi", pid, home)
+        project = Path.cwd().resolve()
+        process = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+        started = time.time() - 1
+        index, wires = [], {}
+        for n, name in enumerate(("in-flight", "actual", "import", "append", "sent", "replaced")):
+            wires[name] = wire = self.kimi_session(source, name, rows=[self.kimi_step(name)])
+            folder = wire.parents[2]
+            index.append(dict(sessionId=name, sessionDir=str(folder), workDir=str(project)))
+            self.dump(home / "session_index.jsonl", index, lines=True)
+            if name == "sent":
+                kimi_work.sent(store, p, home, project, started, name)
+                continue
+            lock = self.dump(home / "locks/sessions" / (name + ".lock"), {})
+            target = process.pid + int(name == "import")
+            self.dump(folder / "presence" / (str(target) + "-test"),
+                      dict(version=1, pid=target, startedAt=int(time.time() * 1000)))
+            proof = kimi_work._appeared(home, project, process, started)
+            if name == "import":
+                self.assertIsNone(proof)
+            else:
+                self.assertEqual(proof[0], name)
+                self.assertIsNone(kimi_work._appeared(home, project, SimpleNamespace(pid=target, poll=lambda: 0), started))
+                if name == "in-flight":
+                    with mock.patch.object(client_registry.hub_config, "local_machine", return_value=store.owner):
+                        self.sources[:] = [s for s in client_registry.usage_sources(root=store.root) if s.profile_id == pid]
+                    first = self.load()
+                    self.assertEqual(first.session_metadata[0]["account"], {"account_id": "user-A", "name": "A"})
+                    with wire.open("a") as handle:
+                        handle.write(json.dumps(self.kimi_step("continued", at=MILLIS + 5000)) + "\n")
+                kimi_work._save(store, p, home, project, proof, started)
+            lock.unlink()
+        wires["append"].write_bytes(wires["append"].read_bytes() + b"\n")
+        wire = wires["replaced"]
+        other = wire.with_suffix(".replacement")
+        other.write_bytes(wire.read_bytes())
+        other.replace(wire)
+        folder = home.parent / kimi_work.PENDING
+        self.assertEqual(len(list(folder.iterdir())), 5)
+        self.assertTrue(all(len(k.read_bytes()) == 64 for k in folder.iterdir()))
+        (home / "oauth/new").touch()
+        with store.edit() as state:
+            self.verify_kimi(store, state["profiles"][pid], "2026-12-01T03:00:00+00:00")
+        with mock.patch.object(client_registry.hub_config, "local_machine", return_value=store.owner):
+            self.sources[:] = [s for s in client_registry.usage_sources(root=store.root) if s.profile_id == pid]
+        expected = {name: {"account_id": "user-A", "name": "A"} if name in ("actual", "sent", "in-flight") else None
+                    for name in wires}
+
+        def check(**mode):
+            rows = self.load(**mode)
+            self.assertEqual(len(rows), len(expected) + 1)
+            self.assertEqual({m["session_id"]: m["account"] for m in rows.session_metadata}, expected)
+
+        check(read_only=True)
+        with mock.patch.object(UsageArchive, "_retain_session_profiles", side_effect=RuntimeError), \
+                self.assertRaises(RuntimeError):
+            self.load()
+        self.assertEqual(len(list(folder.iterdir())), 5)
+        check()
+        self.assertEqual(len(list(folder.iterdir())), 2)
+        check(read_only=True)
+        check()
+        check(force_reload=True)
+        # A later, mixed append cannot inherit the old receipt.
+        tail = self.kimi_step("mixed")
+        with wires["actual"].open("a") as h:
+            h.write(json.dumps(tail) + "\n")
+        rows = self.load()
+        self.assertIsNone(next(m for m in rows.session_metadata if m["session_id"] == "actual")["account"])
+        self.assertEqual(len(rows), len(expected) + 2)
 
     def test_kimi_preserves_verified_events_without_reassigning_gap_or_mixed_work(self):
         from agent_monitor import client_registry

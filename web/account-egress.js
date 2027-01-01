@@ -20,8 +20,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const hasRenewals = payload.approval_action === "quota-settings" && targets?.some(account => account.renewal);
   const followUsed = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-used");
   const followRunning = payload.approval_action === "quota-settings" && payload.approval_scope?.includes("follow-running");
-  const actionLabel = ({"batch-start":"发送消息","batch-retry":"继续发送未发送账号","retry-send":"单号重试","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : followUsed || followRunning ? "保存自动查询设置" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
-  const operationPending = ({"quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
+  const actionLabel = ({observe:"读取当前账号","batch-start":"发送消息","batch-retry":"继续发送未发送账号","retry-send":"单号重试","refresh":"刷新配额","refresh-all":"刷新全部账号配额","refresh-selected":"查询所选账号配额","refresh-retry":"继续未完成的配额查询","login":"单独登录","quota-recovery":"检查并恢复配额","quota-auth-recovery":"刷新认证并检查配额","quota-login-recovery":"重新授权并复验配额","quota-browser-callback":"提交已完成的授权并复验原配额","quota-settings":targets?.some(account => account.replacement) ? "保存自动查询与凭据授权" : hasRenewals ? "授权自动查询和认证续期" : followUsed || followRunning ? "保存自动查询设置" : "启用所选账号的自动查询"})[payload.approval_action] || "发起上游操作";
+  const operationPending = ({observe:"尚未读取 Grok 账号","quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
   let receipt = null, deadline = null, expiryTimer, retryTimer;
   let retryAt = 0;
   const dialog = node("dialog", undefined, "account-egress-dialog");
@@ -55,18 +55,20 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   if (nativeClient) {
     dialog.append(node("p", `${payload.provider_label || payload.agent_id} · 账号管理与执行机器：${payload.management_machine || "未核实"}`, "account-egress-identities"));
     const identities = node("ul", undefined, "account-egress-identities");
-    for (const account of targets || []) identities.append(node("li", `${account.email}（${account.account_id}）${account.region ? ` · ${account.region}` : ""}`));
+    for (const account of targets || []) identities.append(node("li", `${account.email}（${account.account_id}）${account.observed_identity?.workspace ? ` · 团队 ${account.observed_identity.workspace}` : ""}${account.region ? ` · ${account.region}` : ""}`));
     dialog.append(identities);
-    const scope = payload.action === "auto"
+    const scope = payload.action === "observe"
+      ? "读取原机当前的 Grok 登录，可能联网续期。登录记录可能已过期或已换号。核对一致后，当前账号、团队和读取时间会随统计同步到已配置的 Hub。不新建会话，不发送消息，不查询额度。"
+      : payload.action === "auto"
       ? `将授权 ${payload.management_machine || "账号所属机器"} 按原查询间隔持续查询此账号的额度，直到在账号详情关闭。这是独立的自动查询授权，不会发送测试消息；已有暂停和账号限制仍然生效。`
       : payload.action === "login"
         ? "将开始所选账号的官方登录。请在官方页面核对最终账号、组织和地区；授权网页使用浏览器自己的网络。登录完成后不会自动发送测试消息。"
         : payload.action === "send"
           ? `${payload.resume_id ? "只继续原批次中明确未发送且当前允许操作的成员；已完成或结果未知的成员不会重发。" : "这是新一次测试，之前已发送的所选账号也会再次发送。"}每个账号发送 1 条简短测试消息，可能消耗上游额度。发送结果未知时保留原回执，不自动重发。`
-          : payload.allow_shared_read ? "本次只读取 agy 额度，不发送测试消息。" : "只查询所列账号的额度，不发送测试消息。";
+          : payload.allow_shared_read ? `本次只读取 ${payload.agent_id === "grok" ? "Grok" : "agy"} 额度，不发送测试消息。` : "只查询所列账号的额度，不发送测试消息。";
     dialog.append(node("p", scope, "quota-scope"));
     if (payload.allow_shared_read) dialog.append(node("p",
-      "agy 使用本机共享登录，查询可能续期。如果已经换号，官方程序可能先查询新账号。Monitor 发现不符会丢弃本次结果并关闭自动查询。" + (payload.action === "auto" ? "自动查询最短间隔一小时。" : ""), "quota-scope"));
+       (payload.agent_id === "grok" ? "Grok 使用原机登录，可能联网续期。只核对此账号与团队的套餐，随统计同步至已配置的 Hub。登录或设置有变时丢弃本次读数并停查。" : "agy 使用本机共享登录，查询可能续期。如果已经换号，官方程序可能先查询新账号。Monitor 发现不符会丢弃本次结果并关闭自动查询。") + (payload.action === "auto" ? "自动查询最短间隔一小时。" : ""), "quota-scope"));
     if (payload.recheck_identity) dialog.append(node("p", (payload.action === "auto" ? "已允许每次自动查询时补核一次身份，关闭自动查询即撤销。" : "已选择再次核实身份。") + "首次核实为原账号且只有认证目录发生更新时，将在原时限内重新启动官方客户端，再核实一次身份。若已经换号，可能读到新账号身份。身份不符或状态再变就停止，最多查询 1 次额度。", "quota-scope"));
     if (payload.action === "send" && payload.agent_id === "kimi") dialog.append(node("p", "Kimi Code 2.11.0 内部恢复时最多发起 3 次模型请求。2.12.0 限制为单步、单次尝试。服务端实际计费次数无法确认。发送前核实身份、模型及额度，发送后补查额度。", "quota-scope"));
   }
@@ -209,9 +211,13 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       receipt = data.confirmation || null;
       status.textContent = `出站设备：${data.checked_host} · 探测不会登录、发送消息或读取额度。`;
       if (nativeClient) {
-        if (payload.allow_shared_read && (targets.length !== 1 || !data.shared_login
-            || data.shared_login !== targets[0].account_id.toLowerCase())) {
-          throw new Error("共享登录信息已变化，请更新原机账号状态并重新确认。");
+        if (payload.allow_shared_read) {
+          const who = targets[0]?.observed_identity;
+          const matches = payload.agent_id === "grok"
+            ? who?.email && who.account_id && who.workspace && Array.isArray(data.shared_login)
+              && JSON.stringify(data.shared_login) === JSON.stringify([who.account_id, who.workspace, who.email.toLowerCase()])
+            : data.shared_login && data.shared_login === targets[0]?.account_id?.toLowerCase();
+          if (targets.length !== 1 || !matches) throw new Error("共享登录信息已变化，请更新原机账号状态并重新确认。");
         }
         if (Boolean(payload.recheck_identity) !== (data.recheck_identity === true)) {
           throw new Error("账号所属机器未确认本次核实范围。请更新账号状态，或取消勾选后按原方式刷新。");

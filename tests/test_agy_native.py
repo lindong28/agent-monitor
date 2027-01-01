@@ -177,6 +177,17 @@ class NativeTests(unittest.TestCase):
         self.start("auto")
         self.assertTrue(self.row()["automatic"])
 
+    def test_unmodified_native_grant_survives_manual_refresh(self):
+        self.start()
+        self.start("auto")
+        token = self.row()["enrollment"]
+        self.start()
+        self.assertEqual(self.row()["enrollment"], token)
+        self.assertTrue(self.row()["automatic"])
+        self.tick(0)
+        self.assertEqual(self.calls, [self.expected] * 3)
+        self.assertFalse(self.row()["quota_historical"])
+
     def test_terminal_change_and_return_between_ticks_revoke_immediately(self):
         self.start()
         self.start("auto")
@@ -332,6 +343,33 @@ class NativeTests(unittest.TestCase):
         self.assertIsNone(self.store.read()["pause"])
         self.tick(0)
         self.assertEqual(len(self.calls), 3)
+        self.assertFalse(self.row()["quota_historical"])
+
+    def test_auto_guard_is_not_always_a_network_change(self):
+        self.start()
+        self.start("auto")
+        for reason, guard, wording in [
+            ("unknown", None, "无法确认"),
+            ("route_changed", "automatic_admission_expired", "有效期已结束"),
+            ("route_changed", "automatic_route_changed", "网络配置变更通知"),
+            ("route_changed", "automatic_route_unobserved", "未能核实连接"),
+        ]:
+            with self.subTest(guard=guard):
+                def interrupted(*args):
+                    self.reply(*args)
+                    raise client_accounts.automatic_egress.Skipped(
+                        reason, [{"ip": "private-test", "host": "example.invalid"}], guard_reason=guard)
+                with patch.object(native, "query", side_effect=interrupted):
+                    self.tick(0)
+                op = self.row()["last"]["quota"]
+                self.assertIn(wording, op["reason"])
+                self.assertIn("未知", op["reason"])
+                self.assertNotIn("private-test", str(op))
+                self.assertNotIn("example.invalid", str(op))
+                self.assertTrue(self.row()["automatic"])
+                self.assertTrue(self.row()["quota_historical"])
+        self.tick(0)
+        self.assertEqual(self.row()["last"]["quota"]["status"], "completed")
         self.assertFalse(self.row()["quota_historical"])
 
     def test_later_empty_reading_and_mixed_missing_values_fail(self):

@@ -6,7 +6,7 @@ import threading
 import time
 
 from agent_monitor import client_registry as registry
-from agent_monitor.accounts import agy_native, client_policy as policy, client_process, kimi_binding
+from agent_monitor.accounts import agy_native, client_policy as policy, client_process, grok_observe, grok_terminal, kimi_binding
 from agent_monitor.accounts.codex_accounts import LOGIN_SECONDS, SEND_SECONDS, now
 from agent_monitor.network import automatic_egress, network_policy
 
@@ -63,10 +63,14 @@ class Runtime:
         self.shared_epoch = None
 
     def shared_quota(self, p):
-        return self.client.id == "agy" and agy_native.slot(p)
+        return ((self.client.id == "agy" and agy_native.slot(p))
+                or (self.client.id == "grok" and grok_observe.slot(p)))
 
     def shared_read_current(self, p):
-        return agy_native.current(self.store, p)
+        return self.reader().current(self.store, p)
+
+    def reader(self):
+        return {"grok": grok_observe, "agy": agy_native}[self.client.id]
 
     def home(self, p):
         return registry.profile_home(self.store.root, self.client, p["id"])
@@ -78,10 +82,12 @@ class Runtime:
         return {"region": profile["region"]} if self.client.id == "kimi" else {}
 
     def origins(self, action, p):
+        if action == "observe" and self.client.id == "grok" and p["id"] == "native":
+            return grok_observe.ORIGINS
         if action == "auto":
             action = "quota"
         if action == "quota" and self.shared_quota(p):
-            return agy_native.ORIGINS
+            return self.reader().ORIGINS
         if hasattr(self.adapter, "origins"):
             targets = self.adapter.origins(action, self.home(p), **self.options(p))
             if self.client.id == "kimi" and action == "send":
@@ -106,11 +112,15 @@ class Runtime:
 
     def selection(self, action, profiles):
         self._approved_binary = self._binary_identity()
+        if action == "observe" and self.client.id == "grok":
+            self.shared_epoch = grok_observe.epoch(self.store)
+            return policy.digest([grok_observe.SCOPE, self.store.owner, action, self.shared_epoch, self._approved_binary])
         if action in {"quota", "auto"} and any(self.shared_quota(p) for p in profiles):
-            self.shared_epoch = agy_native.epoch(self.store)
-            self.shared_login = agy_native.expected(self.store, profiles[0])
-            return policy.digest([agy_native.SCOPE, self.store.owner, action, self.shared_login, self.shared_epoch,
-                                  self._approved_binary, agy_native.BUILD, agy_native.ORIGINS, agy_native.MIN_INTERVAL,
+            reader = self.reader()
+            self.shared_epoch = reader.epoch(self.store)
+            self.shared_login = reader.expected(self.store, profiles[0])
+            return policy.digest([reader.SCOPE, self.store.owner, action, self.shared_login, self.shared_epoch,
+                                  self._approved_binary, reader.BUILD, reader.ORIGINS, reader.MIN_INTERVAL,
                                   self.representatives(profiles[0]) if action == "auto" else None])
         return policy.digest([self._approved_binary, action,
                               [(p["id"], p["identity"], self.origins(action, p),
@@ -118,6 +128,15 @@ class Runtime:
 
     def unavailable(self, action, p):
         home = self.home(p)
+        if action == "observe" or (action == "quota" and self.client.id == "grok" and not p["managed"]):
+            if (self.client.id != "grok" or p["id"] != "native" or p["managed"] or p.get("bound")
+                    or p.get("identity") or p.get("restored_email") or p.get("conflict")
+                    or not grok_terminal.supported(self.binary) or not client_process.guard_available()
+                    or grok_terminal.observation(self.store)[1] or not grok_observe.epoch(self.store)):
+                return grok_observe.UNAVAILABLE
+            if action == "quota" and not grok_observe.expected(self.store, p):
+                return grok_observe.VERIFY
+            return None
         if self.client.id == "kimi" and p["managed"] and action in ("login", "quota", "send"):
             # One passive view can need the same answer for multiple controls.
             # Execution checks it again with the selected profile exclusively held.
@@ -155,6 +174,21 @@ class Runtime:
         if (not self.binary or self.binary != self.client.executable()
                 or self._approved_binary != self._binary_identity()):
             return _blocked("请重新核实原机官方客户端及账号。")
+        if self.client.id == "grok" and action in ("observe", "quota") and not profile["managed"]:
+            if (not self.shared_epoch or self.shared_epoch != grok_observe.epoch(self.store)
+                    or self.unavailable(action, profile)):
+                return grok_observe.mismatch()
+            if action == "observe":
+                result = grok_observe.query(self.binary, home, route, cancelled, dispatched)
+            else:
+                if not self.shared_login or self.shared_login != grok_observe.expected(self.store, profile):
+                    return grok_observe.mismatch()
+                result = grok_observe.query(self.binary, home, route, cancelled, dispatched, expected=self.shared_login)
+            if self.shared_epoch != grok_observe.epoch(self.store):
+                return grok_observe.mismatch()
+            if action == "quota" and result.get("status") == "completed":
+                result["native_epoch"] = self.shared_epoch
+            return result
         if not profile["managed"]:
             if (action == "quota" and self.shared_quota(profile) and self.shared_login
                     and self.shared_epoch and self.shared_epoch == agy_native.epoch(self.store)
@@ -221,12 +255,16 @@ class Runtime:
             dispatched()
             if verified and verified != kimi_binding.context(home):
                 return _blocked(kimi_binding.VERIFY)
+            started = time.time()
             with client_process.child(self.binary, args, home, work, env, deadline, cancelled) as child:
                 output = child.read(self.adapter, challenge if action == "login" else None)
                 result = self.adapter.result(action, *output)
             if verified and verified != kimi_binding.context(home):
                 result.update(status="unknown", scope="shared",
                               reason="发送过程中登录或配置发生变化。请核实原回执，勿重复提交。")
+            if verified and action == "send" and result.get("status") == "completed" and result.get("session_id"):
+                from agent_monitor.accounts import kimi_work
+                kimi_work.sent(self.store, profile, home, work, started, result["session_id"])
             if action == "send" and result.get("status") != "completed":
                 result.update(status="unknown", scope="shared")
             if action == "login" and result.get("status") == "completed" and not result.get("identity"):

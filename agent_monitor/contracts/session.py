@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 import json
 
 
+# Metadata name shared by archive and snapshot readers. Its value is
+# local to each collection, not part of the immutable session identity.
+EMPTY_GROK_PROBES = "empty_grok_probes_v1"
 FIELDS = {"agent_id", "session_id", "parent_session_id", "relation", "title", "created_at", "project"}
 RELATIONS = {"root", "child", "unknown", "conflict"}
 

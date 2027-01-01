@@ -37,8 +37,20 @@ def pause(op, profile=None):
     return result
 
 
+def _preserve_failed_quota(profile):
+    # A retry overwrites last.quota before any new reading arrives.
+    # Keep staleness with the reading until a successful check replaces it.
+    last = profile.get("last", {}).get("quota") or {}
+    if (profile.get("managed") and profile.get("quota")
+            and last.get("status") in ("not_sent", "cancelled", "failed", "unknown")):
+        profile["quota_historical"] = True
+
+
 def record_item(state, pid, op):
-    state["profiles"][pid]["last"][op["action"]] = op
+    profile = state["profiles"][pid]
+    profile["last"][op["action"]] = op
+    if op["action"] == "quota":
+        _preserve_failed_quota(profile)
     if op["action"] == "quota" and op.get("follows"):
         client_receipts.link_followup(state, pid, op)
     if op.get("batch_id"):
@@ -68,7 +80,9 @@ def interrupt(state):
                                           followup=client_receipts.QUOTA_NOT_STARTED)
         if op["status"] not in {"pending", "running"}:
             continue
-        if op["status"] == "running":
+        if op["status"] == "running" and op["action"] == "observe":
+            op.update(status="unknown", reason="读取中断，请核对最近观察时间。未发送消息。")
+        elif op["status"] == "running":
             if op.get("phase") == "preflight" and op["action"] == "send":
                 op.update(status="not_sent", reason="检查中断，测试消息尚未派发。")
             else:
@@ -109,6 +123,10 @@ class Store:
             return {"version": 1, "agent_id": self.client.id, "owner": self.owner, "revision": "initial",
                     "profiles": {"native": dict(new_profile("native", "原生默认"), unregistered=True)},
                     "pause": None, "batches": {"send": None, "quota": None}, "active": None}
+        # Older writers retained the last failed receipt but not the flag.
+        # Normalize in memory only. Persist on the next regular write.
+        for profile in value["profiles"].values():
+            _preserve_failed_quota(profile)
         return value
 
     def save(self, state):

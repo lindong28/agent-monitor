@@ -215,7 +215,12 @@ class VaultTests(unittest.TestCase):
             self.assertNotIn("private@example.org", out.getvalue())
             get = ["download", name, "--directory", str(self.root), *args]
             self.assertEqual(cli.main(get), 0)
-            self.assertEqual(cli.main(get), 1)
+            with mock.patch.object(vault, "secrets", side_effect=AssertionError) as reading:
+                self.assertEqual(cli.main(get), 1)
+                self.assertIn("同名文件", err.getvalue())
+                self.assertEqual(cli.main(["download", name, "--directory", str(self.root / "absent"), *args]), 1)
+                self.assertIn("现有目录", err.getvalue())
+                reading.assert_not_called()
             target = self.root / name
             self.assertEqual(target.read_bytes(), self.remote.data[name])
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)

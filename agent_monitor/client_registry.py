@@ -68,6 +68,7 @@ class UsageSource:
     historical_account: dict | None = None
     verified_since: str | None = None
     verified_context: str | None = None
+    verified_owner: str | None = None
 
     def same_history(self, previous):
         target = self.historical_account
@@ -194,7 +195,7 @@ def usage_sources(source_errors=None, *, root=None):
                         observed = kimi_binding.context(home)
                         since = None if signing_in else kimi_binding.valid_since(profile, owner, observed)
                         yield UsageSource(client.id, pid, home, account if since else None, scope, labels,
-                                          account, since, observed if since else None)
+                                          account, since, observed if since else None, owner)
                     else:
                         yield UsageSource(client.id, pid, home, account, scope, labels)
                 else:
