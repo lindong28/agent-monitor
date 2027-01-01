@@ -65,7 +65,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
           ? `${payload.resume_id ? "只继续原批次中明确未发送且当前允许操作的成员；已完成或结果未知的成员不会重发。" : "这是新一次测试，之前已发送的所选账号也会再次发送。"}每个账号发送 1 条简短测试消息，可能消耗上游额度。发送结果未知时保留原回执，不自动重发。`
           : "只查询所列账号的额度，不发送测试消息。";
     dialog.append(node("p", scope, "quota-scope"));
-    if (payload.recheck_identity) dialog.append(node("p", "已选择再次核实身份。首次核实为原账号且只有认证目录发生更新时，将在原时限内重新启动官方客户端，再核实一次身份。若已经换号，可能读到新账号身份。身份不符或状态再变就停止，最多查询 1 次额度。", "quota-scope"));
+    if (payload.recheck_identity) dialog.append(node("p", (payload.action === "auto" ? "已允许每次自动查询时补核一次身份，关闭自动查询即撤销。" : "已选择再次核实身份。") + "首次核实为原账号且只有认证目录发生更新时，将在原时限内重新启动官方客户端，再核实一次身份。若已经换号，可能读到新账号身份。身份不符或状态再变就停止，最多查询 1 次额度。", "quota-scope"));
     if (payload.action === "send" && payload.agent_id === "kimi") dialog.append(node("p", "当前适配的 Kimi Code 2.11.0 可能在客户端内部作认证恢复和格式恢复，最多发起 3 次模型请求。发送前核实身份、官方模型及额度，发送后补查一次额度。", "quota-scope"));
   }
   if (!nativeClient && ["refresh", "refresh-all", "refresh-selected", "refresh-retry", "quota-settings"].includes(payload.approval_action)) {

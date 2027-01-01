@@ -54,6 +54,11 @@ def _model(value):
     raise ActionError("模型名称无效。")
 
 
+def _enrollment(runtime, profile, recheck):
+    selection = runtime.selection("auto", [profile])
+    return policy.digest([selection, "kimi-auto-identity-recheck"]) if recheck else selection
+
+
 class Manager:
     def __init__(self, root=None, *, runtime=Runtime, spacing=START_INTERVAL_SECONDS):
         self._root, self.runtime, self.spacing = root, runtime, spacing
@@ -210,6 +215,7 @@ class Manager:
                 if endpoint == "automatic-off" or p["disabled"]:
                     p.update(automatic=False)
                     p.pop("enrollment", None)
+                    p.pop("automatic_recheck", None)
             else:
                 raise ActionError("不支持该操作。", 404)
         return {}
@@ -238,9 +244,9 @@ class Manager:
         profiles = [_find(state, pid) for pid in ids]
         recheck = data.get("recheck_identity", False)
         if type(recheck) is not bool or (recheck and (
-                action != "quota" or batch or store.client.id != "kimi"
+                action not in ("quota", "auto") or batch or store.client.id != "kimi"
                 or not profiles[0]["managed"] or not profiles[0].get("bound"))):
-            raise ActionError("仅单独刷新已核实的受管 Kimi 账号时可选择再次核实身份。")
+            raise ActionError("仅单独刷新或启用已核实的受管 Kimi 账号自动查询时可选择再次核实身份。")
         runtime.recheck_identity = recheck
         origins = []
         for p in profiles:
@@ -282,7 +288,11 @@ class Manager:
             confirmed.check_before_start()
             if action == "auto":
                 p = profiles[0]
-                p.update(automatic=True, enrollment=runtime.selection("auto", profiles))
+                p.update(automatic=True, enrollment=_enrollment(runtime, p, runtime.recheck_identity))
+                if runtime.recheck_identity:
+                    p["automatic_recheck"] = True
+                else:
+                    p.pop("automatic_recheck", None)
                 store.save(state)
                 return {}
             for p in profiles:
@@ -450,7 +460,8 @@ class Manager:
                             continue
                         if policy.restrictions(state, p, runtime).get("auto"):
                             continue
-                        if runtime.selection("auto", [p]) != p.get("enrollment"):
+                        recheck = client.id == "kimi" and p.get("automatic_recheck") is True
+                        if _enrollment(runtime, p, recheck) != p.get("enrollment"):
                             p.update(automatic=False)
                             p["automatic_notice"] = "原授权的客户端、身份或出口关系已变化，请重新确认。"
                             store.save(state)
@@ -467,6 +478,7 @@ class Manager:
                         with handle:
                             if not runtime.home(p).is_dir():
                                 continue
+                            runtime.recheck_identity = client.id == "kimi" and p.get("automatic_recheck") is True
                             route = route_factory(runtime, p)
                             items = store.queue(state, "quota", [p], batch=False, resume=None,
                                                 automatic=True, connection=route.label)

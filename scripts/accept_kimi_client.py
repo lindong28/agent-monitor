@@ -186,7 +186,7 @@ def run_terminal(args, env, pass_fds, *, on_ready=None):
                 process.wait(timeout=3)
 
 
-def check_managed(binary):
+def check_managed(binary, *, quota_only=False):
     """Use Kimi's managed OAuth provider and two disposable subjects across restarts."""
     if not os.environ.get("AGENT_MONITOR_TEST_PROTECTED") or sys.flags.optimize:
         raise RuntimeError("Use the isolated test driver with assertions enabled.")
@@ -228,6 +228,8 @@ def check_managed(binary):
                 ttl = 303 if delayed_renewal and not renewing else 86400
                 return self.reply({"token_type": "Bearer", "access_token": "fixture-" + subject,
                                    "refresh_token": "discard", "expires_in": ttl})
+            if quota_only and self.path == "/coding/v1/client_configs/batch":
+                return self.reply({}, 404)
             if self.path in ("/coding/v1/client_configs", "/coding/v1/resource_configs", "/coding/v1/tools"):
                 return self.reply({}, 404)
             if self.path == "/coding/v1/chat/completions":
@@ -389,6 +391,24 @@ def check_managed(binary):
             finally:
                 os.chdir(prior)
             assert not list(normal.iterdir())
+
+        if quota_only:
+            # Seed only the disposable account via the loopback login fixture.
+            # Restore the production version policy before either quota read.
+            delayed_renewal = True
+            subject = "A"
+            data = {"agent_id": "kimi", "name": subject, "region": region}
+            pids[subject] = accounts.Manager(profiles).action("add", data, "local")["profile_id"]
+            with mock.patch.object(client, "VERSION_OUTPUT", "2.12.0"):
+                perform("login")
+            time.sleep(4.5)
+            perform("quota", recheck=True)
+            assert renewals == ["A"] and subjects == ["A"] * 3 and reads == ["A"]
+            perform("quota")
+            assert subjects == ["A"] * 4 and reads == ["A"] * 2
+            assert not calls and not unexpected
+            print("Quota verified with and without renewal. No model requests.")
+            return
 
         for subject in ("A", "B"):
             data = {"agent_id": "kimi", "name": subject, "region": region}
@@ -564,6 +584,7 @@ def check_managed(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True, help="Absolute path to the installed Kimi Code executable")
+    parser.add_argument("--quota-only", action="store_true", help="Test 2.12.0 quota reads and renewal only")
     args = parser.parse_args()
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error("An absolute path to the installed binary is required.")
@@ -573,7 +594,8 @@ def main():
         env = test_environment(Path(directory))
         env["AGENT_MONITOR_TEST_PROBE"] = str(Path(directory) / "guard.json")
         code = ("from scripts.accept_kimi_client import check, check_managed; from pathlib import Path; "
-                "import sys; binary=Path(sys.argv[1]); check(binary); check_managed(binary)")
+                "import sys; binary=Path(sys.argv[1]); "
+                + ("check_managed(binary, quota_only=True)" if args.quota_only else "check(binary); check_managed(binary)"))
         return subprocess.run([sys.executable, "-B", "-c", code, str(binary)], cwd=ROOT,
                               env=env, timeout=300).returncode
 

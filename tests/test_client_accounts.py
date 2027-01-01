@@ -1132,6 +1132,26 @@ class ManagedAccounts(unittest.TestCase):
         self.assertEqual(len(self.calls), 3)
         self.assertFalse(self.view()["accounts"][2]["automatic"])
 
+    def test_scheduled_recheck_requires_distinct_grant_and_revokes(self):
+        a, b = self.enroll("A", "B")
+        data = {"action": "auto", "profile_ids": [a]}
+        preview = self.do("egress-preview", **data)
+        with self.assertRaises(client_network.NetworkError):
+            self.do("start", **data, recheck_identity=True, confirmation=preview["confirmation"])
+        seen = []
+        def route(runtime, profile):
+            seen.append((profile["id"], runtime.recheck_identity))
+            return self.conn
+        self.start("auto", [a], recheck_identity=True)
+        self.manager.scheduled(self.owner, 0, route_factory=route)
+        self.do("automatic-off", profile_id=a)
+        self.start("auto", [b])
+        self.manager.scheduled(self.owner, 0, route_factory=route)
+        self.do("automatic-off", profile_id=b)
+        self.start("auto", [a])
+        self.manager.scheduled(self.owner, 0, route_factory=route)
+        self.assertEqual(seen, [(a, True), (b, False), (a, False)])
+
     def test_kimi_launch_checks_verified_directory_without_inspecting_credentials(self):
         a, b = self.enroll("A", "B")
         store = Store(self.root, client_registry.CLIENTS["kimi"], self.owner)
@@ -1192,7 +1212,7 @@ class ManagedAccounts(unittest.TestCase):
     def test_manual_identity_recheck_requires_the_exact_quota_preview(self):
         a, = self.enroll("A")
         payload = {"profile_ids": [a], "action": "quota"}
-        for changes in ({"batch": True}, {"action": "login"}, {"action": "send"}, {"action": "auto"}):
+        for changes in ({"batch": True}, {"action": "login"}, {"action": "send"}):
             with self.subTest(changes=changes), self.assertRaises(ActionError):
                 self.do("egress-preview", **{**payload, **changes}, recheck_identity=True)
         for enabled in ("true", 1, None):

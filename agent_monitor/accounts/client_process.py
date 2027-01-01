@@ -201,7 +201,7 @@ def child(binary, args, home, work, env, deadline, cancel, *, listen=False):
             session.stderr.clear()
 
 
-def verified_version(binary, adapter, work, deadline, cancelled):
+def verified_version(binary, adapter, work, deadline, cancelled, *, action=None):
     """Run only the vendor version command with no network, no profile and no user settings."""
     empty = private_dir(work / "version")
     env = {"HOME": str(empty), "TMPDIR": str(empty), "PATH": "/usr/bin:/bin",
@@ -209,4 +209,7 @@ def verified_version(binary, adapter, work, deadline, cancelled):
     with child(binary, ("--version",), empty / "unused", empty, env,
                min(deadline, time.monotonic() + 10), cancelled) as peer:
         rc, value, _ = peer.read(adapter)
-    return rc == 0 and value.strip() == adapter.VERSION_OUTPUT
+    versions = (adapter.VERSION_OUTPUT,)
+    if action == "quota":
+        versions = getattr(adapter, "QUOTA_VERSIONS", versions)
+    return rc == 0 and value.strip() in versions

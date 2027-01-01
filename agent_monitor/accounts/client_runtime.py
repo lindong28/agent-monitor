@@ -124,7 +124,7 @@ class Runtime:
         deadline = time.monotonic() + {"login": LOGIN_SECONDS, "quota": QUOTA_SECONDS, "send": SEND_SECONDS}[action]
         with tempfile.TemporaryDirectory(prefix="agent-monitor-client-") as directory:
             work = Path(directory).resolve()
-            if (not client_process.verified_version(self.binary, self.adapter, work, deadline, cancelled)
+            if (not client_process.verified_version(self.binary, self.adapter, work, deadline, cancelled, action=action)
                     or self._binary_identity() != self._approved_binary):
                 return _blocked("客户端版本与已核验版本不一致，未启动账号操作。请先核对版本。", scope="shared")
             if hasattr(self.adapter, "service_preflight"):
@@ -187,7 +187,7 @@ class Runtime:
         with tempfile.TemporaryDirectory(prefix="agent-monitor-client-") as directory:
             work = Path(directory).resolve()
             if (self.binary != self.client.executable() or self._binary_identity() != self._approved_binary
-                    or not client_process.verified_version(self.binary, self.adapter, work, deadline, cancel)
+                    or not client_process.verified_version(self.binary, self.adapter, work, deadline, cancel, action="quota")
                     or self._binary_identity() != self._approved_binary or self.adapter.service_preflight(home)):
                 return _changed("quota")
             env = client_process.environment(home, work, self.adapter.environment(

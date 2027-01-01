@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlsplit
 
 VERSION = "2.11.0"
 VERSION_OUTPUT = VERSION
+QUOTA_VERSIONS = (VERSION, '2.12.0')
 PROVIDER = "managed:kimi-code"
 REGIONS = ("mainland-cn", "global")
 _REGION_ORIGINS = {

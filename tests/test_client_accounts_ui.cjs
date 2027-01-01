@@ -133,8 +133,10 @@ test('Kimi recheck is scoped to the selected manual quota refresh', async () => 
   await f.ui.start('kimi', 'quota', ['B']);
   await f.ui.start('kimi', 'quota', ['A'], {batch:true, recheckIdentity:true});
   await f.ui.start('kimi', 'send', ['A'], {recheckIdentity:true});
+  await f.ui.start('kimi', 'auto', ['A'], {recheckIdentity:true});
+  await f.ui.start('kimi', 'auto', ['A']);
   const chosen = f.previews.map(p => p.payload.recheck_identity);
-  assert.deepEqual(chosen, [true, undefined, undefined, undefined]);
+  assert.deepEqual(chosen, [true, undefined, undefined, undefined, true, undefined]);
   assert.deepEqual(f.calls.filter(c => c.body?.confirmation).map(c => c.body.recheck_identity), chosen);
   f.dispose();
 });

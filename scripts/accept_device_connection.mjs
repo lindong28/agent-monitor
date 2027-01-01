@@ -1295,7 +1295,7 @@ try {
     assert.match(await read('document.activeElement.innerText'),/alpha@example.test/);
     await click('#collection-return',`document.querySelector('${sourceDetails}')?.open`);
     // Follow the visible disclosure into the two account outcomes, without a recovery action.
-    assert.match(await read("document.querySelector('#quota-accounts').innerText"),/12/);
+    assert.match(await read("document.querySelector('#today-cost').textContent"), /12/);
     await click('a[data-collection-link][href*="#quota-diagnostics"]',"!!document.querySelector('#quota-diagnostic-table')");
     await until('automatic skip disclosure',()=>read("document.querySelector('#quota-diagnostic-table')?.textContent.includes('检测到中国出口')"));
     await bt('snapshot','-i');

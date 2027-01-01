@@ -414,7 +414,7 @@ export function createAccountController({root, document, window, fetcher, curren
       }).filter(([, reason]) => reason);
       if (blocked.length) throw Error(blocked.map(([account, reason]) => `${account.name}：${reason}`).join("；"));
       const payload = {agent_id: agent, action, profile_ids: ids, connection, batch, ...(resumeId ? {resume_id: resumeId} : {})};
-      if (recheckIdentity && agent === "kimi" && action === "quota" && !batch && targets.length === 1
+      if (recheckIdentity && agent === "kimi" && (action === "quota" || action === "auto") && !batch && targets.length === 1
           && targets[0].managed && targets[0].identity?.account_id) payload.recheck_identity = true;
       const approvalAction = action === "send" ? (resumeId ? "batch-retry" : "batch-start")
         : action === "quota" ? (resumeId ? "refresh-retry" : "refresh-selected") : action === "auto" ? "quota-settings" : "login";
@@ -751,8 +751,21 @@ export function createAccountController({root, document, window, fetcher, curren
     updateQuotaSection(reading, quota, quota_notice);
     body.append(reading);
     const automation = node(document, "section", undefined, "account-detail-section"); automation.append(node(document, "h4", "自动查询"), node(document, "p", account.automatic ? `已启用；由 ${snapshot.management_machine || "账号所属机器"} 按独立授权和原查询间隔更新额度，不发送测试消息。` : "未启用。"));
+    let autoRecheck;
+    if (view.provider.id === "kimi" && account.managed && account.identity?.account_id) {
+      if (account.automatic && account.automatic_recheck) {
+        automation.append(node(document, "p", "已允许每次自动查询时补核一次身份。关闭自动查询同时撤销此授权。", "quota-scope"));
+      } else if (!account.automatic && !account.unavailable?.auto) {
+        const option = node(document, "label", undefined, "quota-scope");
+        autoRecheck = node(document, "input");
+        autoRecheck.type = "checkbox";
+        autoRecheck.dataset.clientAutoRecheck = account.id;
+        option.append(autoRecheck, node(document, "span", " 每次自动查询时，若登录状态更新，允许再核实一次身份"));
+        automation.append(option);
+      }
+    }
     const automatic = button(account.automatic ? "关闭自动查询" : "启用自动查询", () => account.automatic
-      ? local("automatic-off", {agent_id: view.provider.id, profile_id: account.id}) : start(view.provider.id, "auto", [account.id]));
+      ? local("automatic-off", {agent_id: view.provider.id, profile_id: account.id}) : start(view.provider.id, "auto", [account.id], {recheckIdentity: Boolean(autoRecheck?.checked)}));
     if (!account.automatic) { automatic.dataset.clientAction = "auto"; automatic.dataset.profile = account.id; }
     automation.append(automatic);
     if (account.unavailable?.auto) automation.append(node(document, "p", account.unavailable.auto, "quota-scope"));
