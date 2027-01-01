@@ -28,9 +28,14 @@ with qr._reader_lifetime(int(sys.argv[2]), deadline):
     if os.environ["LIFETIME_TEST_MODE"] == "stuck_cleanup":
         helper_code = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); " + helper_code
     helper = subprocess.Popen([sys.executable, "-c", helper_code], stdout=subprocess.PIPE)
-    helper.stdout.readline()
-    (root / "pids.json").write_text(json.dumps([os.getpid(), helper.pid]))
     try:
+        # Publication lets the test kill the parent immediately. Arm cleanup
+        # first and never expose a partly written PID pair.
+        if helper.stdout.readline() != b"ready\n":
+            raise RuntimeError("helper exited before readiness")
+        pending = root / "pids.pending"
+        pending.write_text(json.dumps([os.getpid(), helper.pid]))
+        pending.replace(root / "pids.json")
         if os.environ["LIFETIME_TEST_MODE"] == "normal":
             time.sleep(.3)
             print(json.dumps({"reading": {"five_hour_pct": 12, "five_hour_resets_at": None, "seven_day_pct": None, "seven_day_resets_at": None}}), flush=True)
