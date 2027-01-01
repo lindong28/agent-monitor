@@ -1131,6 +1131,34 @@ class ManagedAccounts(unittest.TestCase):
         self.manager.scheduled(self.owner, 0, route_factory=lambda *_: self.conn)
         self.assertEqual(len(self.calls), 3)
         self.assertFalse(self.view()["accounts"][2]["automatic"])
+        self.assertTrue(self.view()["accounts"][2]["quota_historical"])
+        self.start("auto", [b])
+        self.assertTrue(self.view()["accounts"][2]["quota_historical"])
+        self.start("quota", [b])
+        self.assertFalse(self.wait()["accounts"][2]["quota_historical"])
+
+    def test_changed_enrollment_stops_until_reconfirmed(self):
+        a, _ = self.enroll("A", "B")
+        self.start("auto", [a], recheck_identity=True)
+        self.start("quota", [a])
+        self.wait()
+        store = Store(self.root, client_registry.CLIENTS[self.agent], self.owner)
+        with store.edit() as state:
+            state["profiles"][a]["enrollment"] = "old"
+        self.manager.scheduled(self.owner, 0, route_factory=lambda *_: self.conn)
+        stopped = store.read()["profiles"][a]
+        self.assertFalse(stopped["automatic"])
+        self.assertIn("重新确认", stopped["automatic_notice"])
+        self.assertTrue(stopped["quota_historical"])
+        self.assertNotIn("automatic_recheck", stopped)
+        self.assertNotIn("enrollment", stopped)
+        self.start("auto", [a])
+        self.assertNotIn("automatic_notice", store.read()["profiles"][a])
+        self.assertTrue(store.read()["profiles"][a]["quota_historical"])
+        self.manager.scheduled(self.owner, 0, route_factory=lambda *_: self.conn)
+        self.assertFalse(store.read()["profiles"][a]["quota_historical"])
+        self.do("automatic-off", profile_id=a)
+        self.assertNotIn("automatic_notice", store.read()["profiles"][a])
 
     def test_scheduled_recheck_requires_distinct_grant_and_revokes(self):
         a, b = self.enroll("A", "B")

@@ -89,14 +89,12 @@ function installReleaseReads(origin, pages, fail) {
       if (!Array.isArray(group.accounts)) return false;
       const accounts = [];
       for (const account of group.accounts) {
-        if (account.unregistered && account.name === "原生默认" && !account.quota && !account.identity &&
-            !account.bound && !account.disabled && !account.hold && !account.conflict && group.pause?.profile_id !== account.id &&
-            !account.quota_notice && !account.expected_identity &&
-            !Object.keys(account.last || {}).length && !account.setup_only) return false;
-        if (account.setup_only !== true) accounts.push(account);
-        else if (account.id !== 'native' || account.identity || account.quota || account.bound ||
-            account.disabled || account.hold || account.conflict || group.pause?.profile_id === account.id ||
-            Object.keys(account.last || {}).length) return false;
+        const slot = account.id === "native" && account.unregistered === true && account.name === "原生默认"
+          && !account.quota && !account.identity && !account.bound && !account.disabled && !account.hold
+          && !account.conflict && group.pause?.profile_id !== account.id && !account.quota_notice
+          && !account.expected_identity && !Object.keys(account.last || {}).length;
+        if (slot !== (account.setup_only === true)) return false;
+        if (!slot) accounts.push(account);
       }
       if (!accounts.length) {
         const index = empty.findIndex(el => el.dataset.provider === id && el.dataset.machine === machine
@@ -105,9 +103,14 @@ function installReleaseReads(origin, pages, fail) {
         empty.splice(index, 1);
       }
       for (const account of accounts) {
+        if (!account.name) return false;
+        const peers = accounts.filter(other => other.name === account.name);
+        const workspace = account.identity?.workspace;
+        const distinct = workspace && peers.filter(other => other.identity?.workspace === workspace).length === 1;
+        const title = peers.length === 1 ? account.name : account.name + " · " + (distinct ? workspace : account.id.slice(-6));
         const index = rows.findIndex(row => row.dataset.provider === id && row.dataset.profile === account.id
           && row.cells[2]?.textContent === machine
-          && row.querySelector('.quota-account-label')?.textContent?.startsWith(account.name)
+          && row.querySelector('.quota-account-label')?.textContent === title
           && row.cells[0].textContent === row.querySelector('.quota-account-label').textContent
           && !!row.closest('#quota-past-accounts') === !!account.disabled);
         if (index < 0) return false;

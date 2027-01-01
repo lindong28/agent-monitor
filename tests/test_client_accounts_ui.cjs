@@ -126,6 +126,15 @@ test('passive reads keep a rejected action visible without ever submitting it ag
   }
 });
 
+test('revoked automatic grant and unbound readings require recovery', async () => {
+  const f = fixture(snapshot('kimi',[account('A',{automatic_notice:'原授权已变化，请重新确认。',bound:false,
+    quota:{windows:[{label:'weekly',remaining:20,unit:'percent'}]}})]));
+  await f.ui.load();
+  assert.match(card(f,'A').textContent,/原授权已变化，请重新确认/);
+  assert.match(card(f,'A').textContent,/历史值/);
+  f.dispose();
+});
+
 test('Kimi recheck is scoped to the selected manual quota refresh', async () => {
   const f = fixture(snapshot('kimi'));
   await f.ui.load();
@@ -664,7 +673,26 @@ test('passive partial owner failure preserves that owners prior records and upda
   await loadPassive(container,options); failLocal=true;hub.providers[0].accounts[0].name='hub-updated';hub.providers[0].accounts[0].identity.email='updated@fixture.invalid';
   await loadPassive(container,options);
   assert.match(container.textContent,/local-A@fixture/);assert.match(container.textContent,/updated@fixture/);
-  assert.match(container.textContent,/local-fixture.*仍显示该机器上次记录/);f.dispose();
+  assert.match(container.textContent,/local-fixture.*仍显示该机器上次记录/);
+  let groups;
+  options.onGroups = result => { groups = result; };
+  const historical = owner => groups.find(g=>g.account_owner===owner).accounts[0].interruptedReading;
+  await loadPassive(container,options);
+  assert.equal(historical('local'),true);
+  assert.equal(historical('hub'),false);
+  failLocal=false;
+  const item=local.providers[0].accounts[0];
+  for(const [bound,notice,expected] of [[true,null,false],[true,'原授权变化',true],[false,null,true],[true,null,false]]) {
+    Object.assign(item,{bound,automatic_notice:notice});
+    await loadPassive(container,options);
+    assert.equal(historical('local'),expected);
+  }
+  for (const [automatic,quota_historical] of [[false,true],[true,true],[true,false]]) {
+    Object.assign(item,{automatic,quota_historical});
+    await loadPassive(container,options);
+    assert.equal(historical('local'),quota_historical);
+  }
+  f.dispose();
 });
 
 test('a mismatched local machine is not relabeled as the local owner in passive records', async()=>{

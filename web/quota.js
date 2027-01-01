@@ -3109,7 +3109,7 @@
     const at = account.quota?.observed_at;
     const last = account.last?.quota;
     // A passive snapshot does not carry the owner's interruption or failure state.
-    return !client.managed || quotaIsStale(at) || !Number.isFinite(Date.parse(at))
+    return !client.managed || account.interruptedReading || quotaIsStale(at) || !Number.isFinite(Date.parse(at))
       || Date.parse(at) > Date.now() || client.pause || account.hold || account.conflict || account.disabled
       || (last && last.status !== "completed" && Date.parse(last.updated_at) >= Date.parse(at));
   }
@@ -3164,7 +3164,7 @@
       const note = [source, stale && "历史值"].filter(Boolean).join(" · ");
       if (note) updated.append(quotaPart("small", note, "quota-history-note"));
       updated.title = [formatDate(quota.observed_at),quota.source,
-        client.managed && (account.automatic ? "自动查询已启用" : "未启用自动查询")].filter(Boolean).join(" · ");
+        client.managed && (account.automatic ? "自动查询已启用" : account.automatic_notice || "未启用自动查询")].filter(Boolean).join(" · ");
     }
     return quotaRowCells(row,{identity,agent:quotaPart("td",client.name),machine:quotaPart("td",client.machine || "未知"),windows,updated,actions});
   }

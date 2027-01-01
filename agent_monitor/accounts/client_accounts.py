@@ -213,9 +213,12 @@ class Manager:
                         raise ActionError("请明确选择启用或停用。")
                     p["disabled"] = data["disabled"]
                 if endpoint == "automatic-off" or p["disabled"]:
+                    if p.get("quota") and (p["automatic"] or p["disabled"]):
+                        p["quota_historical"] = True
                     p.update(automatic=False)
                     p.pop("enrollment", None)
                     p.pop("automatic_recheck", None)
+                    p.pop("automatic_notice", None)
             else:
                 raise ActionError("不支持该操作。", 404)
         return {}
@@ -288,6 +291,9 @@ class Manager:
             confirmed.check_before_start()
             if action == "auto":
                 p = profiles[0]
+                if p.get("automatic_notice") and p.get("quota") and "quota_historical" not in p:
+                    p["quota_historical"] = True
+                p.pop("automatic_notice", None)
                 p.update(automatic=True, enrollment=_enrollment(runtime, p, runtime.recheck_identity))
                 if runtime.recheck_identity:
                     p["automatic_recheck"] = True
@@ -462,7 +468,11 @@ class Manager:
                             continue
                         recheck = client.id == "kimi" and p.get("automatic_recheck") is True
                         if _enrollment(runtime, p, recheck) != p.get("enrollment"):
+                            if p.get("quota"):
+                                p["quota_historical"] = True
                             p.update(automatic=False)
+                            p.pop("enrollment", None)
+                            p.pop("automatic_recheck", None)
                             p["automatic_notice"] = "原授权的客户端、身份或出口关系已变化，请重新确认。"
                             store.save(state)
                             continue

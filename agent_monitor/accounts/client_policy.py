@@ -49,6 +49,8 @@ def bind(profile, value, profiles):
            for p in profiles.values()):
         profile.update(conflict=True, automatic=False, bound=False)
         raise ActionError("同一身份已登记，请使用原账号，避免重复查询或发送。", 409)
+    if not profile.get("bound") and profile.get("quota"):
+        profile["quota_historical"] = True
     profile.update(identity=verified, bound=True, conflict=False)
 
 
@@ -178,6 +180,7 @@ def finish(state, p, op, result, label):
                 if not rows:
                     raise ActionError("未取得可验证的额度窗口，保留上次读数。")
                 p["quota"] = {"windows": rows, "observed_at": now(), "source": label}
+                p["quota_historical"] = False
             scope = "none"
         except ActionError as exc:
             status, reason, scope = ("unknown" if action in ("send", "login") else "failed"), str(exc), "account"

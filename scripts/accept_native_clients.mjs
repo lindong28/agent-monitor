@@ -367,12 +367,25 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     const localState = await stats();
     assert.equal(localState.forwarded['POST /api/client-accounts/start'],6);
     assert.deepEqual(hubState.batches.hub,localState.batches.hub);
+    // Start from the filtered overview, without a preselected owner or a prepared return URL.
+    await bt('open',url+'/#quota-explorer');
+    const entry = '#quota-accounts tr[data-provider="kimi"][data-profile="'+ids.local.kimi[0]+'"] a';
+    await until('local Kimi overview link',()=>read(visible(entry)));
+    await bt('fill','#quota-search','kimi');
+    await until('only Kimi remains',()=>read(visible(entry)+' && !'+exists('#quota-accounts tr[data-provider="agy"]')));
+    await click(entry,title('local'));
+    await probe();
     await enroll('local');
     await previousBatch('local');
     await rename('local');
     await verifyInterruptedQuota('local','before');
     await verifyInterruptedQuota('local','cancel');
-    await selectOwner('hub');
+    await bt('back');
+    await until('returned to original quota search',()=>read('document.querySelector("#quota-search")?.value==="kimi" && '+visible(entry)));
+    console.log('Verified local Kimi from filtered overview through login, interruption, receipts, continuation and return.');
+    await bt('open',url+'/accounts?agent=kimi');
+    await until('Hub selected after return',()=>read(title('hub')+' && '+visible(selector)));
+    await probe();
     await enroll('hub');
     await previousBatch('hub');
     await rename('hub');

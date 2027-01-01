@@ -220,7 +220,7 @@ global.document = {querySelector: () => null};
 (async function() {
   for (const pages of [new Set(["/"]), new Set(["/", "/collection", "/accounts"])]) {
     const sent = [], failures = [];
-    const group = {id: "client", accounts: [{id:"native",setup_only:true}]};
+    const group = {id: "client", accounts: [{id:"native",name:"原生默认",unregistered:true,setup_only:true}]};
     global.window = {fetch: async (url, options) => {
       assert.equal(options.redirect, "error");
       sent.push(url.pathname + url.search);
@@ -239,6 +239,15 @@ global.document = {querySelector: () => null};
     assert.equal(guard.ready(), false);
     empty.push({dataset:{provider:"client",machine:"host"},textContent: "Client · host 登记"});
     assert.ok(guard.ready());
+    const slot = group.accounts[0];
+    for (const change of [{unregistered:undefined},{unregistered:false},{name:"Ada"},
+                          {expected_identity:"restored"},{quota_notice:"missing"},{setup_only:false}]) {
+      group.accounts = [{...slot,...change}];
+      await observe();
+      assert.equal(guard.ready(),false);
+    }
+    group.accounts = [slot];
+    await observe();
     rows.push({dataset:{provider:"client",profile:"native"}});
     assert.equal(guard.ready(), false);
     rows.pop();
@@ -254,6 +263,9 @@ global.document = {querySelector: () => null};
     row.closest = () => ({});
     assert.ok(guard.ready());
     row.cells[0].textContent = "Ada internal id";
+    row.querySelector = () => row.cells[0];
+    assert.equal(guard.ready(), false);
+    row.querySelector = () => ({textContent:"Ada"});
     assert.equal(guard.ready(), false);
     row.cells[0].textContent = "Ada";
     row.cells[2].textContent = "other";

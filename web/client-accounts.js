@@ -60,6 +60,11 @@ export function quotaWindowText(window, now = Date.now()) {
     ? `${Date.parse(window.reset_at) <= now ? "上次预计重置时间已过" : "预计重置"}：${time(window.reset_at)}` : "重置时间未知",
     expired: Boolean(reset && Date.parse(window.reset_at) <= now)};
 }
+function interruptedReading(account) {
+  return (account.quota_historical ?? (!account.automatic && !!account.automatic_notice))
+    || (account.managed === true && account.bound === false);
+}
+
 export function appendQuota(document, parent, account) {
   const quota = account.quota;
   if (!quota?.windows?.length) { parent.append(node(document, "p", account.quota_notice || "尚无已核实的额度读数。", "quota-scope")); return; }
@@ -174,13 +179,16 @@ export async function loadPassive(container, options = {}) {
       ...(local ? [{key: "local", name: runtime.local_account_machine, base: "/api/local-client-accounts"}] : [])];
     const results = await Promise.allSettled(sources.map(source => readReceipts(fetcher, signal, source.base)));
     if (!current()) return null;
-    const saved = {...(passiveSources.get(container) || {})}, errors = [];
+    const saved = {...(passiveSources.get(container) || {})}, errors = [], fresh = new Set();
     if (!local) delete saved.local;
     results.forEach((result, index) => {
       const source = sources[index];
       if (result.status === "fulfilled" && source.key === "local" && result.value.management_machine !== runtime.local_account_machine) {
         errors.push(`${source.name}：返回的管理机器不匹配，未采用该记录。${saved.local ? " 仍显示该机器上次记录。" : ""}`);
-      } else if (result.status === "fulfilled") saved[source.key] = result.value;
+      } else if (result.status === "fulfilled") {
+        saved[source.key] = result.value;
+        fresh.add(source.key);
+      }
       else if (result.reason?.name !== "AbortError") errors.push(`${source.name}：${result.reason?.message || "记录读取失败"}${saved[source.key] ? " 仍显示该机器上次记录。" : ""}`);
     });
     passiveSources.set(container, saved);
@@ -194,7 +202,7 @@ export async function loadPassive(container, options = {}) {
           ...p, name:label(p), reading:quotaWindowText,
           register:p.managed ? "/accounts?" + new URLSearchParams({agent:p.id,return:renderOptions.returnTo,
             ...(p.account_owner === "local" ? {account_owner:"local"} : {})}) : null,
-          accounts:(p.accounts || []).map(a => ({...a, identityText:identityText(a),
+          accounts:(p.accounts || []).map(a => ({...a, identityText:identityText(a), interruptedReading:!fresh.has(p.account_owner) || interruptedReading(a),
             href:p.managed ? accountUrl(p.id,a.id,renderOptions.returnTo,p.account_owner) : null})),
         })));
       } else renderPassive(container, snapshot, renderOptions);
@@ -645,15 +653,19 @@ export function createAccountController({root, document, window, fetcher, curren
     }
     for (const details of view.receipts.querySelectorAll("details")) details.open = open.has(details.id);
   }
-  function updateQuotaSection(section, quota, quota_notice) {
+  function updateQuotaSection(section, account) {
+    const {quota, quota_notice} = account;
     // A new observation or the passage of time can change this section alone.
     // Keep the editor and its focus intact while the account is unchanged.
     const now = Date.now();
     const expired = quota?.windows?.map(item => quotaWindowText(item, now).expired);
-    const signature = JSON.stringify([quota, quota_notice, expired]);
+    const signature = JSON.stringify([quota, quota_notice, expired, interruptedReading(account)]);
     if (section.dataset.signature === signature) return;
     section.replaceChildren(node(document, "h4", "额度读数"));
-    appendQuota(document, section, {quota, quota_notice});
+    if (quota?.windows?.length && interruptedReading(account)) {
+      section.append(node(document, "p", account.bound === false ? "历史值。请重新登录后刷新额度。" : "历史值。刷新额度后查看新读数。", "quota-scope"));
+    }
+    appendQuota(document, section, account);
     section.dataset.signature = signature;
   }
   function renderAccount(view, account) {
@@ -664,7 +676,7 @@ export function createAccountController({root, document, window, fetcher, curren
       view.provider.batches?.send?.remaining?.includes(account.id), challenges.get(key)?.challenge]);
     const old = view.cards.get(account.id);
     if (old?.dataset.signature === signature) {
-      updateQuotaSection(old.querySelector("[data-client-quota]"), quota, quota_notice);
+      updateQuotaSection(old.querySelector("[data-client-quota]"), account);
       return;
     }
     const open = old?.querySelector("details")?.open || view.open?.has(account.id);
@@ -748,9 +760,9 @@ export function createAccountController({root, document, window, fetcher, curren
     } else if (ACTIVE.has(account.last?.login?.status)) body.append(node(document, "p", "登录仍在进行。授权指引只显示在最初发起的页面；请返回该页面完成授权，或取消原登录后再发起。", "quota-scope"));
     const reading = node(document, "section", undefined, "account-detail-section");
     reading.dataset.clientQuota = "true";
-    updateQuotaSection(reading, quota, quota_notice);
+    updateQuotaSection(reading, account);
     body.append(reading);
-    const automation = node(document, "section", undefined, "account-detail-section"); automation.append(node(document, "h4", "自动查询"), node(document, "p", account.automatic ? `已启用；由 ${snapshot.management_machine || "账号所属机器"} 按独立授权和原查询间隔更新额度，不发送测试消息。` : "未启用。"));
+    const automation = node(document, "section", undefined, "account-detail-section"); automation.append(node(document, "h4", "自动查询"), node(document, "p", account.automatic ? `已启用；由 ${snapshot.management_machine || "账号所属机器"} 按独立授权和原查询间隔更新额度，不发送测试消息。` : account.automatic_notice || "未启用。"));
     let autoRecheck;
     if (view.provider.id === "kimi" && account.managed && account.identity?.account_id) {
       if (account.automatic && account.automatic_recheck) {
