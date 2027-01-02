@@ -187,8 +187,12 @@ class EgressTests(unittest.TestCase):
                 self.assertEqual(error.exception.reason, "route_changed" if "generation" in after else "observation_unavailable")
                 self.assertEqual(error.exception.retry_after_seconds, 60)
 
-    def test_one_use_confirmation_waits_only_for_invalid_targets_and_never_replays(self):
+    @mock.patch.object(time, "monotonic")
+    def test_one_use_confirmation_waits_only_for_invalid_targets_and_never_replays(self, clock):
+        # Give the route and its probes one clock with exact whole-second offsets.
+        now = 1024.0
         for change_both in (False, True):
+            clock.return_value = now
             route = client_network.Route("isolated")
             self.addCleanup(route.close)
             routes = {origin: "DIRECT" for origin in client_network.PREVIEW_ORIGINS}
@@ -198,9 +202,7 @@ class EgressTests(unittest.TestCase):
             def probe(host, env):
                 return dict(egress.unknown(host, "example"), retry_after_seconds=90 if host == egress.TARGETS[1] else 0)
             route.observe = mock.Mock(side_effect=observe)
-            now = time.monotonic()
-            with mock.patch.object(egress, "_run_probe", side_effect=probe) as run, \
-                    mock.patch.object(time, "monotonic", return_value=now) as clock:
+            with mock.patch.object(egress, "_run_probe", side_effect=probe) as run:
                 scope = ["workstation", "workspace", "member@example.test"]
                 action = "quota-auth-recovery"
                 def issue():
