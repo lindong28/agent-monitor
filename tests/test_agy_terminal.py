@@ -148,6 +148,21 @@ class TerminalTests(unittest.TestCase):
         self.assertNotIn("quota_notice", self.view())
         self.assertEqual((self.folder / "preserved").read_text(), raw)
 
+    def test_work_hint_requires_supported_build_and_a_current_read(self):
+        from agent_monitor.accounts import agy_native
+
+        with patch.object(agy_native, "supported", return_value=True):
+            self.assertFalse(self.view()["work_ready"])
+            with self.store.edit() as state:
+                state["profiles"]["native"].update(
+                    quota=dict(self.reading(), source=agy_native.SOURCE),
+                    native_epoch=agy_native.epoch(self.store))
+            self.assertTrue(self.view()["work_ready"])
+        with patch.object(agy_native, "supported", return_value=False):
+            native = self.view()
+            self.assertEqual(native["observe_launch"], terminal.COMMAND)
+            self.assertFalse(native["work_ready"])
+
     def test_order_switch_and_unchanged_profile(self):
         with self.store.edit() as state:
             state["profiles"]["native"]["name"] = "Local"

@@ -3,9 +3,10 @@
 Evidence: bundled user-guide/02-authentication.md (device login),
 14-headless-mode.md (JSON result and model retries), 17-sessions.md (usage),
 26-config-reference.md (shared daemon), and ``grok usage/login --help``.
-No credential file is read. An exit status does not establish account identity.
+Monitor checks credential metadata only. Native login and ACP identity
+checks are in native_login and grok_observe. Exit status alone proves neither.
 The 1.0.122 guide bounds idle resubmission separately from max_retries.
-Neither setting verifies total hosted attempts, so test sends stay disabled.
+Neither setting verifies total hosted attempts. Only a confirmed native test can send.
 """
 
 from __future__ import annotations
@@ -41,8 +42,7 @@ ORIGINS: dict[str, tuple[str, ...]] = {
 }
 
 REGISTRATION_NOTICE = (
-    "可在支持的原机读取 Grok 登录记录和个人套餐。另行登记的账号名称不代表登录，"
-    "暂不启动受管登录、额度查询或试发。请在 Grok 交互终端输入 /session-info 核对登录方式和团队，输入 /usage 查看套餐用量。"
+    "请在原机使用已有的 Grok 账号。独立登记的名称不能用于登录或试发。"
 )
 _SEND_LIMIT = (
     "Grok 等待响应超时后可能重新提交请求。Monitor 尚不能核实服务端总尝试次数，"
@@ -149,7 +149,8 @@ def challenge(line: str) -> dict | None:
             continue
         try:
             url = urlsplit(raw)
-            if (url.scheme != "https" or url.hostname != "auth.x.ai"
+            if (url.scheme != "https" or not (url.hostname == "auth.x.ai"
+                    or (url.hostname == "accounts.x.ai" and url.path == "/oauth2/device"))
                     or url.username is not None or url.password is not None
                     or url.port not in (None, 443) or url.fragment):
                 continue
@@ -166,11 +167,34 @@ def challenge(line: str) -> dict | None:
         if any(part in {"callback", "authorize", "token"}
                for part in url.path.lower().split("/")):
             continue
-        value = {"url": urlunsplit(("https", "auth.x.ai", url.path, url.query, ""))}
+        value = {"url": urlunsplit(("https", url.hostname, url.path, url.query, ""))}
         if code:
             value["code"] = code[0]
         return value
     return None
+
+
+def device_challenge(output: str) -> dict | None:
+    """Only expose a complete device prompt. OAuth errors can also contain the issuer URL."""
+    # The signed CLI writes a separate user code on its own line in both flows.
+    lines = [line.strip() for line in output[-8192:].split("\n")[:-1] if line.strip()]
+    codes = {line for line in lines if line == line.upper() and _CODE_PATTERN.fullmatch(line)}
+    if len(codes) != 1:
+        return None
+    code = codes.pop()
+    prompts = []
+    for line in lines:
+        if not line.startswith("https://"):
+            continue
+        value = challenge(line)
+        if not value or value["url"] != line or value.get("code", code) != code:
+            return None
+        url = urlsplit(line)
+        if not ((url.hostname == "auth.x.ai" and url.path in ("/device", "/activate", "/device/activate"))
+                or (url.hostname == "accounts.x.ai" and url.path == "/oauth2/device" and value.get("code"))):
+            return None
+        prompts.append(dict(value, code=code))
+    return prompts[0] if len(prompts) == 1 else None
 
 
 def _safe_id(value: object) -> str | None:

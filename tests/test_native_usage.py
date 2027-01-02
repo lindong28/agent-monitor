@@ -145,6 +145,242 @@ class NativeUsageTests(unittest.TestCase):
     def load(self, **options):
         return self.loader.load_all_entries(archive_path=self.root / "archive.sqlite3", **options)
 
+    def native_root(self, agent, session="work", *, source=None):
+        source = source or self.source(agent)
+        project = str(self.root / "project")
+        self.stack.enter_context(mock.patch.object(self.loader.identity_store, "resolve", return_value="alias"))
+        if agent == "grok":
+            path = self.grok_session(source, session, [self.grok_turn()])
+            summary = path.with_name("summary.json")
+            document = json.loads(summary.read_text())
+            document["info"]["cwd"] = project
+            self.dump(summary, document)
+        else:
+            path = self.agy_session(source, session)
+            with contextlib.closing(sqlite3.connect(source.home / "conversation_summaries.db")) as conn, conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS conversation_summaries "
+                             "(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT)")
+                conn.execute("INSERT INTO conversation_summaries VALUES (?, ?, NULL)",
+                             (session, json.dumps([Path(project).as_uri()])))
+        return agent, session, path, project
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_receipts_can_arrive_after_collection_without_recounting(self, receipt):
+        from agent_monitor.ingestion import usage_archive
+
+        roots = [self.native_root(agent) for agent in ("grok", "agy")]
+        accounts = {root: {"name": root[0], "account_id": root[0] + "-user"} for root in roots}
+        receipt.return_value = None
+        before = self.load()
+        self.assertEqual(len(before), 2)
+        self.assertTrue(all(s["account"] is None for s in before.session_metadata))
+        receipt.side_effect = lambda *args: accounts.get(args)
+        for mode in ({"read_only": True}, {}, {}, {"force_reload": True}):
+            result = self.load(**mode)
+            self.assertEqual(list(result), list(before))
+            self.assertEqual({row["agent_id"]: row["account"] for row in result.session_metadata},
+                             {root[0]: account for root, account in accounts.items()})
+        with mock.patch.object(grok, "parse_file", wraps=grok.parse_file) as grok_parse, \
+                mock.patch.object(agy, "parse_file", wraps=agy.parse_file) as agy_parse, \
+                mock.patch.object(usage_archive, "_decode", wraps=usage_archive._decode) as decode:
+            result = self.load(for_rollup=True)
+            self.assertTrue(all(s["account"] for s in result.session_metadata))
+            grok_parse.assert_not_called()
+            agy_parse.assert_not_called()
+            decode.assert_not_called()
+        # A resumed session has only one display account. Do not lend it to
+        # either the earlier work or the new turn once the file changed.
+        accounts.clear()
+        self.dump(roots[0][2], {"sessionId": "work", "turns": [self.grok_turn(), self.grok_turn(2, LATER)]})
+        rows = self.agy_rows()
+        self.dump(roots[1][2], rows + [dict(rows[-1], step_index=2)], lines=True)
+        for mode in ({"read_only": True}, {}, {}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 4)
+            self.assertTrue(all(s["account"] is None for s in result.session_metadata))
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_needs_complete_history_even_after_file_cache_eviction(self, receipt):
+        _, _, path, _ = self.native_root("grok")
+        document = json.loads(path.read_text())
+        self.dump(path, dict(document, turns=[self.grok_turn(2, LATER)]))
+        receipt.return_value = None
+        self.assertEqual(len(self.load()), 1)
+        path.unlink()
+        self.assertEqual(len(self.load()), 1)
+        self.dump(path, document)
+        receipt.return_value = {"name": "native", "account_id": "verified"}
+        for mode in ({"read_only": True}, {}, {}, {"force_reload": True}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 2)
+            self.assertIsNone(result.session_metadata[0]["account"])
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_rejects_partial_and_conflicting_observations(self, receipt):
+        grok_path = self.native_root("grok")[2]
+        self.dump(grok_path, {"sessionId": "work", "turns": [self.grok_turn(), {}]})
+        agy_path = self.native_root("agy")[2]
+        rows = self.agy_rows()
+        self.dump(agy_path, rows + [dict(self.agy_rows(tokens=False)[-1], step_index=2)], lines=True)
+        receipt.return_value = {"name": "native", "account_id": "verified"}
+        for mode in ({"read_only": True}, {}, {}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 2)
+            self.assertTrue(result.source_errors)
+            self.assertTrue(all(s["account"] is None for s in result.session_metadata))
+        self.dump(grok_path, {"sessionId": "work", "turns": [self.grok_turn(input_=300)]})
+        self.dump(agy_path, self.agy_rows(cache=1), lines=True)
+        for mode in ({"read_only": True}, {}, {}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 2)
+            self.assertTrue(all(s["account"] is None for s in result.session_metadata))
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_rechecks_replacement_despite_matching_mtime_and_size(self, receipt):
+        path = self.native_root("grok")[2]
+        receipt.return_value = None
+        before = self.load()
+        original = path.stat()
+        replacement = self.dump(path.with_suffix(".new"), dict(json.loads(path.read_text()),
+                                turns=[self.grok_turn(input_=200)]))
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.replace(replacement, path)
+        self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns),
+                         (original.st_size, original.st_mtime_ns))
+        receipt.return_value = {"name": "new", "account_id": "new"}
+        result = self.load()
+        self.assertEqual(list(result), list(before))
+        self.assertIsNone(result.session_metadata[0]["account"])
+        self.assertTrue(any(e["stage"] == "usage_observation" for e in result.source_errors))
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_never_claims_uncovered_events_from_a_fork(self, receipt):
+        self.native_root("grok")
+        receipt.return_value = {"name": "native", "account_id": "verified"}
+        self.assertEqual(self.load().session_metadata[0]["account"], receipt.return_value)
+        self.grok_session(self.sources[0], "fork", [self.grok_turn(), self.grok_turn(2, LATER)],
+                          parent_session_id="work", forked_at=LATER)
+        for mode in ({"read_only": True}, {}, {}, {"force_reload": True}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 2)
+            self.assertEqual({e.session_id for e in result}, {"work"})
+            self.assertTrue(all(s["account"] is None for s in result.session_metadata))
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_checks_new_disputes_even_when_the_retained_fact_is_unchanged(self, receipt):
+        self.native_root("grok")
+        receipt.return_value = {"name": "native", "account_id": "verified"}
+        child = self.grok_session(self.sources[0], "fork", [self.grok_turn()],
+                                  parent_session_id="work", forked_at=LATER)
+        result = self.load()
+        self.assertEqual(next(s["account"] for s in result.session_metadata if s["session_id"] == "work"),
+                         receipt.return_value)
+        self.dump(child, {"sessionId": "fork", "turns": [self.grok_turn(), self.grok_turn(input_=200)]})
+        for mode in ({"read_only": True}, {}, {}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 1)
+            self.assertTrue(any(e["stage"] == "usage_observation" for e in result.source_errors))
+            self.assertTrue(all(s["account"] is None for s in result.session_metadata))
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_requires_complete_discovery_and_does_not_cross_clients(self, receipt):
+        self.native_root("grok")
+        self.native_root("agy")
+        receipt.return_value = {"name": "native", "account_id": "verified"}
+
+        def inventory(source_errors):
+            source_errors.append({"stage": "account_attribution", "agent_id": "grok", "error": "unavailable"})
+            return self.sources
+
+        with mock.patch.object(native_sources, "usage_sources", side_effect=inventory):
+            for mode in ({"read_only": True}, {}, {}):
+                result = self.load(**mode)
+                self.assertEqual({s["agent_id"]: s["account"] for s in result.session_metadata},
+                                 {"grok": None, "agy": receipt.return_value})
+        self.assertTrue(all(s["account"] for s in self.load().session_metadata))
+        receipt.side_effect = OSError("DO_NOT_REPORT")
+        failed = self.load()
+        self.assertEqual(len(failed), 2)
+        self.assertTrue(all(s["account"] is None for s in failed.session_metadata))
+        self.assertTrue(any(e["stage"] == "account_attribution" for e in failed.source_errors))
+        self.assertNotIn("DO_NOT_REPORT", str(failed.source_errors))
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_can_complete_an_unindexed_agy_capture(self, receipt):
+        source = self.source("agy")
+        self.agy_session(source, "work")
+        receipt.return_value = {"name": "native", "account_id": "verified"}
+        self.assertIsNone(self.load().session_metadata[0]["account"])
+        receipt.assert_not_called()
+        with contextlib.closing(sqlite3.connect(source.home / "conversation_summaries.db")) as conn, conn:
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES ('work', ?)", (json.dumps([self.root.as_uri()]),))
+        with mock.patch.object(self.loader.identity_store, "resolve", return_value="alias"):
+            for mode in ({"read_only": True}, {}, {}):
+                result = self.load(**mode)
+                self.assertEqual(len(result), 1)
+                self.assertEqual(result.session_metadata[0]["account"], receipt.return_value)
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_preserves_a_displaced_owner_without_using_it_as_proof(self, receipt):
+        from agent_monitor.accounting.session_usage import account_key, daily_rows
+
+        old = {"name": "first", "account_id": "old-user", "email": "old@example.invalid"}
+        legacy = self.source("grok", "earlier", old)
+        self.native_root("grok", source=legacy)
+        self.assertEqual(self.load().session_metadata[0]["account"], old)
+        self.sources.clear()
+        self.native_root("grok")
+        # A conflict clears the visible owner. A later collector must still
+        # distinguish it from an in-flight session not yet carrying any owner.
+        receipt.return_value = dict(old, account_id="other")
+        for mode in ({"read_only": True}, {}, {}, {"force_reload": True}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 1)
+            self.assertIsNone(result.session_metadata[0]["account"])
+        receipt.return_value = None
+        self.assertIsNone(self.load().session_metadata[0]["account"])
+        renamed = dict(old, name="renamed")
+        receipt.return_value = renamed
+        for mode in ({"read_only": True}, {}, {}):
+            result = self.load(**mode)
+            self.assertEqual(result.session_metadata[0]["account"], renamed)
+            row, = daily_rows(result, "fixture")
+            self.assertEqual((row["account"], row["project"]), (account_key("grok", renamed), "alias"))
+        receipt.return_value = old
+        self.assertEqual(self.load().session_metadata[0]["account"], old)
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_rejects_a_file_changed_during_receipt_validation(self, receipt):
+        self.native_root("grok")
+
+        def race(agent, session, path, project):
+            self.dump(path, {"sessionId": session, "turns": [self.grok_turn(), self.grok_turn(2, LATER)]})
+            return {"name": "native", "account_id": "verified"}
+
+        receipt.side_effect = race
+        self.assertIsNone(self.load().session_metadata[0]["account"])
+        receipt.side_effect = None
+        receipt.return_value = None
+        current = self.load()
+        self.assertEqual(len(current), 2)
+        self.assertIsNone(current.session_metadata[0]["account"])
+
+    @mock.patch("agent_monitor.accounts.native_work.receipt")
+    def test_native_work_is_not_lent_to_a_duplicate_or_managed_copy(self, receipt):
+        account = {"name": "native", "account_id": "verified"}
+        receipt.return_value = account
+        self.native_root("grok")
+        self.assertEqual(self.load().session_metadata[0]["account"], account)
+        copy = self.source("grok", "copy", account)
+        self.native_root("grok", source=copy)
+        for mode in ({"read_only": True}, {}, {}):
+            result = self.load(**mode)
+            self.assertEqual(len(result), 1)
+            self.assertIsNone(result.session_metadata[0]["account"])
+        self.sources.remove(copy)
+        self.assertEqual(self.load().session_metadata[0]["account"], account)
+
     def test_only_empty_account_checks_are_excluded_not_a_real_turn_or_unknown_project(self):
         source = self.source("grok")
         project = "/private/tmp/am-grok-account-abc_4hr5/.monitor-read-account"

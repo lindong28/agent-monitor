@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 from agent_monitor import client_registry as registry, hub_config
@@ -82,6 +83,8 @@ def _renderer(path):
 
 
 def launch(store, runtime, runner):
+    from agent_monitor.accounts import agy_native, native_work
+
     with store.acquire():
         state = store.read()
         if not _eligible(state):
@@ -92,10 +95,9 @@ def launch(store, runtime, runner):
         renderer = _renderer(store.client.native_home() / "settings.json")
         if renderer is None:
             raise ActionError("已有状态栏设置或无法核实设置。请直接运行 agy，保留原来的状态栏。")
-    script = ("import sys,time; started=time.time(); sys.path.insert(0,sys.argv[1]); "
-              "from agent_monitor.accounts.agy_terminal import receive; receive(started,sys.argv[2:])")
-    command = shlex.join([sys.executable, "-IB", "-c", script, str(PROJECT_ROOT), *renderer])
-    settings = {"statusLine": {"type": "command", "command": command, "stack_with_default": not bool(renderer)}}
+    work = native_work.begin(store, state)
+    if work and not agy_native.supported(runtime.binary):
+        work = None
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AGENT_MONITOR_")}
     # Remove only cli.sh's own path prefix. Native authentication and project
     # selection remain the user's. Do not pass Monitor's control lock to agy.
@@ -105,7 +107,14 @@ def launch(store, runtime, runner):
             env["PYTHONPATH"] = os.pathsep.join(paths[1:])
         else:
             env.pop("PYTHONPATH")
-    result = runner([str(runtime.binary), "--no-server", "--settings", json.dumps(settings)], env=env)
+    script = ("import sys,time; started=time.time(); sys.path.insert(0,sys.argv[1]); "
+              "from agent_monitor.accounts.agy_terminal import receive; receive(started,sys.argv[3:],sys.argv[2])")
+    with tempfile.TemporaryDirectory(prefix="am-agy-") as folder:
+        command = shlex.join([sys.executable, "-IB", "-c", script, str(PROJECT_ROOT),
+                              folder if work else "", *renderer])
+        settings = {"statusLine": {"type": "command", "command": command, "stack_with_default": not bool(renderer)}}
+        result = runner([str(runtime.binary), "--no-server", "--settings", json.dumps(settings)], env=env)
+        native_work.report(result.returncode == 0 and native_work.finish_agy(store, work, folder))
     return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 
@@ -344,12 +353,15 @@ def save(store, quota):
     return True
 
 
-def receive(started, renderer=()):
+def receive(started, renderer=(), folder=None):
     # Never include workspace data, stderr, or any callback fields in errors.
     try:
         at = datetime.fromtimestamp(started, timezone.utc)
         raw = sys.stdin.buffer.read(MAX_BYTES + 1)
         try:
+            if folder:
+                from agent_monitor.accounts import native_work
+                native_work.callback(folder, raw)
             store = Store(registry.root_path(), registry.CLIENTS["agy"], hub_config.local_machine() or "self")
             if report(store, raw, at):
                 return

@@ -456,6 +456,29 @@ test('Grok reads the current device without promising to find the last observer'
   }
 });
 
+test('one native login or test has a separate consent and cannot use a terminal-only observation', async () => {
+  for (const provider of ['grok','agy']) {
+    const email = 'first@example.org';
+    const who = provider === 'grok' ? {account_id:'person-A',workspace:'team-A',email} : {account_id:email,email};
+    const row = account('native',{identity:null,managed:false,login_target:who,
+      observed_identity:provider === 'grok' ? who : null,quota:provider === 'agy' ? {observed_email:email,windows:[]} : null,
+      native_query_at: '2026-10-01T09:00:00Z', last:{login:{status:'completed',identity:who}}});
+    const f = fixture(snapshot(provider,[row]), {approval:false}); await f.ui.load();
+    await f.ui.start(provider,'login',['native']);
+    const {targets,payload} = f.previews.at(-1);
+    assert.equal(payload.allow_shared_login,true);
+    assert.equal(payload.allow_shared_send,undefined);
+    assert.equal(targets[0].account_id,who.account_id);
+    await f.ui.start(provider,'send',['native']);
+    const send = f.previews.at(-1).payload;
+    assert.equal(send.allow_shared_send,true);
+    assert.equal(send.allow_shared_login,undefined);
+    assert.equal(send.batch,false);
+    assert.equal(f.calls.some(call=>call.url.endsWith('/start')),false);
+    f.dispose();
+  }
+});
+
 test('Grok refresh and enrollment preview bind the original account, team and email, never a send', async () => {
   const {previewEgress} = require('../web/account-egress.js');
   const who = {account_id:'person-A',workspace:'team-A',email:'A@fixture.invalid',source:'Grok 原生登录'};
@@ -506,8 +529,21 @@ test('one-session agy launch and terminal observation stay independent from acco
   const f = fixture(snapshot('agy',[row])); await f.ui.load();
   const main = card(f,'native');
   assert.deepEqual(main.querySelectorAll('code').map(item=>item.textContent),['agy',command]);
-  for (const text of ['复制启动命令','复制本次同步额度的命令']) await button(main,text).emit('click');
+  for (const text of ['复制原命令','复制仅同步读数的命令']) await button(main,text).emit('click');
+  assert.ok(!main.textContent.includes('复制按账号统计的命令'));
   assert.deepEqual(f.copied,['agy',command]); assert.equal(f.calls.length,1);
+  for (const provider of ['grok','agy']) {
+    const during = snapshot(provider,[account('native',{managed:false,launch:provider,identity:null})]);
+    during.providers[0].busy = true;
+    const busy = fixture(during); await busy.ui.load();
+    const entry = card(busy,'native');
+    assert.match(entry.textContent,/不按账号分配本次用量/);
+    assert.match(entry.textContent,/等当前操作结束/);
+    assert.ok(!entry.textContent.includes('复制启动命令'));
+    await button(entry,'复制原命令').emit('click');
+    assert.deepEqual(busy.copied,[provider]);
+    busy.dispose();
+  }
   const remote = f.document.createElement('section');
   renderPassive(remote, {observed:[{machine:'other',agent_id:'agy',accounts:[row]}]}, {document:f.document});
   for (const item of [main,remote]) {

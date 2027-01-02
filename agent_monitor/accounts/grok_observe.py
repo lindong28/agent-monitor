@@ -1,8 +1,9 @@
-"""Read the current native Grok login and allowance from a private ACP process.
+"""Use a private ACP child for the current native Grok login.
 
-No prompts, terminal input, leader socket, sessions or metrics. A login record
-may be expired. The official billing extension authenticates its own request.
+Reads never open a session. Only a separately confirmed send may open one
+fresh session and write one fixed prompt. No terminal input or shared leader.
 """
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -15,8 +16,10 @@ import tempfile
 import time
 
 from agent_monitor.accounts import client_policy, client_process, grok_client, grok_metrics, grok_terminal
+from agent_monitor.accounts.codex_accounts import ActionError, SEND_SECONDS
 from agent_monitor.contracts.session import timestamp
 from agent_monitor.network import network_policy
+from agent_monitor.network.client_network import NetworkError
 
 
 CHAT = "https://cli-chat-proxy.grok.com"
@@ -47,7 +50,7 @@ def _key(seen):
         return seen["account_id"], seen["workspace"], seen["email"].casefold()
 
 
-def files(home):
+def files(home, *, login=False):
     """Grok hot-reloads the login. Inspect metadata only, including on A/B/A."""
     try:
         if not home.is_dir() or home.resolve() != home:
@@ -58,7 +61,7 @@ def files(home):
             try:
                 info = path.lstat()
             except FileNotFoundError:
-                if name != "auth-xai-subscription-token.json":
+                if name != "auth-xai-subscription-token.json" and not (login and name == "auth.json"):
                     return None
                 stamps.append(None)
                 continue
@@ -67,7 +70,7 @@ def files(home):
                 return None
             stamps.append((info.st_dev, info.st_ino, getattr(info, "st_birthtime", None),
                            info.st_ctime_ns, info.st_mtime_ns, info.st_size))
-        return client_policy.digest(stamps)
+        return stamps if login else client_policy.digest(stamps)
     except (OSError, RuntimeError):
         return None
 
@@ -239,7 +242,7 @@ def _settings(home, wd):
     return {key: {"enabled": False} for key in servers}
 
 
-def _environment(work, home, servers, route):
+def _environment(work, home, servers, route, *, sending=False):
     env = dict(HOME=str(Path.home()), TMPDIR=str(work), PATH="/usr/bin:/bin:/usr/sbin:/sbin",
                LANG="en_US.UTF-8", SHELL="/bin/sh", BROWSER="/usr/bin/false", TERM="dumb",
                USER=os.environ.get("USER", ""), LOGNAME=os.environ.get("LOGNAME", ""),
@@ -247,31 +250,65 @@ def _environment(work, home, servers, route):
                AGENT_MSG_DISABLE="1", GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
     env.update(grok_client.environment(home, managed=True))
-    settings = {"mcp_servers": servers, "features": {"writeback": False},
+    settings = {"features": {"writeback": False},
                 "telemetry": {"otel_enabled": False, "otel_logs_exporter": "none", "otel_traces_exporter": "none"}}
+    if sending:
+        # The CLI aborts on an unreadable config.toml. Use a private empty
+        # configuration, while only the vendor process reads the pinned login.
+        isolated = work / "grok"
+        isolated.mkdir(mode=0o700)
+        (isolated / "config.toml").touch(mode=0o600, exist_ok=False)
+        env.update(HOME=str(work), GROK_HOME=str(isolated), GROK_AUTH_PATH=str(home / "auth.json"))
+        # Idle resubmission is separate from max_retries. Let our own
+        # deadline expire first. Neither setting counts hosted attempts.
+        settings["models"] = dict(max_retries=0, rate_limit_retry_threshold=1,
+                                  inference_idle_timeout_secs=SEND_SECONDS + 1)
+        env.update(GROK_MAX_RETRIES="0", GROK_MEMORY="0", GROK_PROMPT_SUGGESTIONS="0",
+                   GROK_CLAUDE_HOOKS_ENABLED="0", GROK_CURSOR_HOOKS_ENABLED="0",
+                   GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED="0", GROK_MCP_AUTO_RESTART="0")
+    else:
+        settings["mcp_servers"] = servers
     env.update(GROK_CONFIG=json.dumps(settings), GROK_DISABLE_API_KEY_AUTH="1",
                GROK_CLAUDE_MCPS_ENABLED="0", GROK_CURSOR_MCPS_ENABLED="0",
                GROK_MANAGED_MCPS_ENABLED="0", GROK_DISABLE_EXPERIMENTS="1")
-    if hasattr(route, "environment"):
+    if not sending and hasattr(route, "environment"):
         env = route.environment(env)
     else:
-        with network_policy.using_route(route.endpoint):
+        endpoint = getattr(route, "endpoint", None)
+        if not endpoint:
+            raise ValueError
+        with network_policy.using_route(endpoint):
             env = network_policy.child_environment(env, scope=os.urandom(16).hex())
     return env
 
 
-def _command(binary, work, home, wd, endpoint):
+def _command(binary, work, home, wd, endpoint, *, sending=False, login=False):
     q = client_process._quoted
     args = ("agent", "--no-leader", "stdio")
+    if login:
+        args = ("--no-leader", "login", "--device-auth")
+    elif sending:
+        # 22-permissions-and-safety: put --deny before agent so it applies
+        # to every session. Never enable auto-approval or trust the project.
+        args = ("--deny", "*", "--no-subagents", *args)
     cmd = list(client_process.guarded_command(binary, args, work, work, endpoint))
     # No listener, leader, project, browser or external tools.
     rules = cmd[2].splitlines()
     rules.remove("(deny process-fork)")
     dirs = {d for path in (home, wd) for d in (path, *path.parents)}
+    allowed = "(subpath " + q(home) + ")"
+    if sending or login:
+        # GROK_CONFIG cannot override MCP (bundled 05-configuration).
+        # Keep local launchers and HTTP MCP out of startup, including
+        # reloads. Only the official child may read and renew its login.
+        allowed = " ".join("(literal " + q(path) + ")" for path in
+                           (home, home / "auth.json", home / "auth-xai-subscription-token.json"))
+        rules.append("(deny file-read* file-write* (literal " + q(home / "config.toml") + "))")
+        rules.append('(deny mach-lookup (global-name "com.apple.securityd"))')
     rules.extend([
         "(allow file-read-metadata " + " ".join("(literal " + q(p) + ")" for p in dirs) + ")",
         "(allow file-read* (literal " + q(wd) + ") (literal " + q(Path.home()) + "))",
-        "(allow file-read* (subpath " + q(home) + "))",
+        "(allow file-read* " + allowed + ")",
         "(allow file-write* (literal " + q(home / "auth.json") + "))",
         "(allow network-bind network-inbound network-outbound (local unix-socket (subpath "
         + q(work) + ")) (remote unix-socket (subpath " + q(work) + ")))",
@@ -286,25 +323,36 @@ def _command(binary, work, home, wd, endpoint):
 class Protocol:
     """Use only the private, directly owned child's standard I/O."""
 
-    def __init__(self, child, cancel, unchanged):
+    def __init__(self, child, cancel, unchanged, *, deadline=None):
         self.child, self.cancel, self.unchanged = child, cancel, unchanged
-        self.deadline = time.monotonic() + 53
+        self.deadline = time.monotonic() + 53 if deadline is None else deadline
         self.remaining = client_process.OUTPUT_LIMIT
         self.buffer = b""
         self.index = 0
 
-    def _request(self, method):
+    def _check(self):
         if not self.unchanged():
             raise LoginChanged
         if self.cancel.is_set() or time.monotonic() >= self.deadline:
             raise InterruptedError
+
+    def _notification(self, method, msg):
+        # A login or billing read consumes only the correlated RPC result.
+        pass
+
+    def _request(self, method, params=None, *, before_write=None):
+        self._check()
         self.index += 1
         index = self.index
-        params = {"protocolVersion": 1, "clientCapabilities": {}} if method == "initialize" else {}
-        data = dict(jsonrpc="2.0", id=index, method=method, params=params)
-        self.child.stdin.write(json.dumps(data).encode() + b"\n")
+        data = dict(jsonrpc="2.0", id=index, method=method, params=params or {})
+        wire = json.dumps(data).encode() + b"\n"
+        if before_write:
+            before_write()
+        self.child.stdin.write(wire)
         self.child.stdin.flush()
-        deadline = min(self.deadline, time.monotonic() + (17 if method == "_x.ai/billing" else 10))
+        deadline = self.deadline
+        if method != "session/prompt":
+            deadline = min(deadline, time.monotonic() + (17 if method == "_x.ai/billing" else 10))
         while time.monotonic() < deadline and not self.cancel.is_set():
             if b"\n" not in self.buffer:
                 if not select.select([self.child.stdout], [], [], .2)[0]:
@@ -321,6 +369,7 @@ class Protocol:
             if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
                 raise ValueError
             if "id" not in msg and isinstance(msg.get("method"), str):
+                self._notification(method, msg)
                 continue
             if (type(msg.get("id")) is not int or msg["id"] != index or "error" in msg or "method" in msg
                     or not isinstance(msg.get("result"), dict)):
@@ -333,19 +382,23 @@ class Protocol:
         reading = grok_metrics.display(dict(source=grok_metrics.LOGIN, observed_at=datetime.now(timezone.utc).isoformat(),
                                             account_id=reply.get("principalId"), workspace=reply.get("teamId"),
                                             email=reply.get("email")))
-        if (not subject(reading) or not client_policy.printable(reply.get("methodId"))
+        if (not subject(reading) or reply.get("error") or not client_policy.printable(reply.get("methodId"))
                 or not client_policy.printable(reply.get("principalType")) or reply.get("organizationId")
                 or reply.get("userBlockedReason") or reply.get("teamBlockedReasons") != []):
             raise LoginChanged
         return reading, (reply["methodId"], reply["principalType"])
 
-    def read(self, expected):
-        version = self._request("initialize").get("protocolVersion")
+    def _start(self, expected):
+        version = self._request("initialize", {"protocolVersion": 1, "clientCapabilities": {}}).get("protocolVersion")
         if type(version) is not int or version != 1:
             raise ValueError
         first, mode = self._account()
         if expected is not None and subject(first) != expected:
             raise LoginChanged
+        return first, mode
+
+    def read(self, expected):
+        first, mode = self._start(expected)
         if expected is not None:
             data = self._request("_x.ai/billing")
         again, after = self._account()
@@ -361,6 +414,21 @@ class Protocol:
         return result
 
 
+@contextmanager
+def _child(cmd, wd, env):
+    with subprocess.Popen(cmd, cwd=wd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait(timeout=3)
+
+
 def _run(cmd, wd, env, cancel, dispatch, expected, unchanged):
     if not unchanged():
         raise LoginChanged
@@ -369,19 +437,10 @@ def _run(cmd, wd, env, cancel, dispatch, expected, unchanged):
     dispatch()
     if not unchanged():
         raise LoginChanged
-    with subprocess.Popen(cmd, cwd=wd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
-        try:
-            result = Protocol(child, cancel, unchanged).read(expected)
-            child.stdin.close()
-            return child.wait(timeout=4), result
-        finally:
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait(timeout=3)
+    with _child(cmd, wd, env) as child:
+        result = Protocol(child, cancel, unchanged).read(expected)
+        child.stdin.close()
+        return child.wait(timeout=4), result
 
 
 def mismatch():
@@ -428,3 +487,155 @@ def query(binary, home, route, cancel, dispatch, *, expected=None):
     if cancel.is_set():
         return dict(status="cancelled", scope="none", reason="已停止读取 Grok 账号。")
     return dict(status="failed", scope="none", reason=UNAVAILABLE if expected is None else MISSING)
+
+
+class _Trial(Protocol):
+    """One fresh ACP session, with no authority to answer tool requests."""
+
+    session_id = None
+    dispatched = False
+
+    def _notification(self, method, msg):
+        name = msg["method"]
+        if name in ("x.ai/session_notification", "_x.ai/session_notification",
+                    "x.ai/session/update", "_x.ai/session/update", "session/request_permission"):
+            # The Grok extensions can carry a retry or tool state. Never
+            # combine a discarded response with a subsequent answer.
+            raise ValueError
+        if name != "session/update":
+            return
+        params = msg.get("params")
+        if (not isinstance(params, dict) or not isinstance(params.get("update"), dict)
+                or "error" in msg or "result" in msg):
+            raise ValueError
+        session = grok_client._safe_id(params.get("sessionId"))
+        if method == "session/new" and not self.session_id:
+            self.session_id = session
+        if not session or self.session_id != session:
+            raise ValueError
+        update = params["update"]
+        kind = update.get("sessionUpdate")
+        if kind in ("available_commands_update", "config_option_update", "current_mode_update",
+                    "session_info_update", "usage_update"):
+            return
+        if method != "session/prompt" or not self.dispatched:
+            raise ValueError
+        if kind in ("agent_thought_chunk", "user_message_chunk"):
+            return
+        content = update.get("content")
+        if (kind != "agent_message_chunk" or not isinstance(content, dict)
+                or content.get("type") != "text" or not isinstance(content.get("text"), str)):
+            raise ValueError
+        self.reply.append(content["text"])
+
+    def send(self, wd, expected, route, dispatch, message):
+        _, mode = self._start(expected)
+        created = self._request("session/new", dict(cwd=str(wd), mcpServers=[]))
+        session = grok_client._safe_id(created.get("sessionId"))
+        if not session or created.get("error") or (self.session_id and self.session_id != session):
+            raise ValueError
+        self.session_id = session
+
+        def confirm():
+            current, current_mode = self._account()
+            if subject(current) != expected or current_mode != mode:
+                raise LoginChanged
+
+        def submit():
+            # Prepare the exact frame before the durable dispatch marker.
+            # No other request intervenes. Even a failed flush can be a send.
+            dispatch()
+            self._check()
+            self.dispatched = True
+
+        route.check_before_start()
+        confirm()
+        self.reply = []
+        params = dict(sessionId=self.session_id, prompt=[dict(type="text", text=message)])
+        result = self._request("session/prompt", params, before_write=submit)
+        confirm()
+        if (result.get("stopReason") != "end_turn" or result.get("error") or result.get("is_error")
+                or result.get("sessionId", self.session_id) != self.session_id
+                or "".join(self.reply).strip() != "OK"):
+            raise ValueError
+
+
+def send(binary, home, route, cancel, dispatch, *, expected, guard, message):
+    """Only a manually confirmed current login may send, never a quota grant."""
+    deadline = time.monotonic() + SEND_SECONDS
+    trial = None
+    original = files(home)
+
+    def unchanged():
+        try:
+            return (original and files(home) == original and grok_terminal.supported(binary)
+                    and guard() is True)
+        except (OSError, RuntimeError, ValueError, ActionError):
+            return False
+
+    changed = False
+    stage = "账号和隔离环境"
+    try:
+        if not grok_terminal.supported(binary):
+            return dict(status="not_sent", scope="none", reason=UNAVAILABLE)
+        if not expected or not unchanged():
+            raise LoginChanged
+        if cancel.is_set() or message != "Reply with OK.":
+            raise InterruptedError
+        with tempfile.TemporaryDirectory(prefix="am-grok-send-", dir="/tmp") as directory:
+            work = Path(directory).resolve()
+            wd = work / "test-message"
+            wd.mkdir(mode=0o700)
+            _settings(home, wd)
+            stage = "设备出口"
+            if not callable(getattr(route, "restricted", None)):
+                raise ValueError
+            route = route.restricted(ORIGINS)
+            if not callable(getattr(route, "failure_observations", None)):
+                raise ValueError
+            env = _environment(work, home, {}, route, sending=True)
+            endpoint = env[network_policy.INTERNAL]
+            stage = "隔离环境"
+            cmd = _command(binary, work, home, wd, endpoint, sending=True)
+            stage = "设备出口"
+            route.check_before_start()
+            if not unchanged():
+                raise LoginChanged
+            if cancel.is_set() or time.monotonic() >= deadline:
+                raise InterruptedError
+            stage = "会话和登录身份"
+            with _child(cmd, wd, env) as child:
+                trial = _Trial(child, cancel, unchanged, deadline=deadline)
+                trial.send(wd, expected, route, dispatch, message)
+                child.stdin.close()
+                if child.wait(timeout=4) != 0:
+                    raise ValueError
+            stage = "设备出口"
+            facts = route.failure_observations(endpoint, deadline=min(deadline, time.monotonic() + 2))
+            route.check_before_start()
+            events = facts.get("events") if isinstance(facts, dict) else None
+            if (not isinstance(events, list) or facts.get("automatic_rejection")
+                    or not all(isinstance(e, dict) and e.get("target") in ORIGINS for e in events)):
+                raise ValueError
+            chat = [e.get("result") for e in events if e.get("target") == CHAT]
+            if not chat or any(result != "connected" for result in chat):
+                raise ValueError
+        trial._check()
+        return dict(status="completed", scope="none", session_id=trial.session_id, reason="Grok 已回复 OK。")
+    except LoginChanged:
+        changed = True
+    except (ValueError, OSError, RuntimeError, ImportError, subprocess.TimeoutExpired, ActionError, NetworkError):
+        changed = not unchanged()
+
+    if trial and trial.dispatched:
+        reason = "未能核实 Grok 的回复和原账号。" if stage != "设备出口" else "未能核实 Grok 本次连接的出口。"
+        result = dict(status="unknown", scope="shared", session_id=trial.session_id,
+                      reason=reason + "请核对原操作，勿重复提交。")
+    else:
+        reason = "已取消试发。" if cancel.is_set() else f"未能核实 Grok 的{stage}。"
+        result = dict(status="not_sent", scope="none", reason=reason + "测试消息未发送。")
+    if changed:
+        outcome = "发送结果未知，请核对原操作，勿重复提交。" if trial and trial.dispatched else "测试消息未发送。"
+        result.update(revoke=True, reconnect=True,
+                      reason="无法核实 Grok 原账号和设置。客户端续期也会使确认失效。请在原机核对账号和团队。" + outcome)
+    return result

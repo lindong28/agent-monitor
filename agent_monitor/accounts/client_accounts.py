@@ -77,6 +77,17 @@ def _enrollment(runtime, profile, recheck):
     return policy.digest([selection, "kimi-auto-identity-recheck"]) if recheck else selection
 
 
+def _quota_age(profile, shared, now):
+    last = profile["last"]
+    times = [last.get("quota", {}).get("updated_at")]
+    login = last.get("login", {})
+    # The native reauthentication flow includes a fresh allowance check.
+    # It consumes the same minimum interval as a standalone read.
+    if shared and login.get("status") == "completed" and login.get("identity"):
+        times.append(login.get("updated_at"))
+    return min(((now - datetime.fromisoformat(t)).total_seconds() for t in times if t), default=float("inf"))
+
+
 class Manager:
     def __init__(self, root=None, *, runtime=Runtime, spacing=START_INTERVAL_SECONDS):
         self._root, self.runtime, self.spacing = root, runtime, spacing
@@ -153,6 +164,17 @@ class Manager:
                     if (row.get("launch") and grok_terminal.eligible(state)
                           and grok_terminal.supported(getattr(runtime, "binary", None))):
                         row["observe_launch"] = grok_terminal.COMMAND
+            if client.id in ("grok", "agy") and p["id"] == "native" and not p["managed"]:
+                from agent_monitor.accounts import native_login, native_work
+                if row.get("observe_launch"):
+                    row["work_ready"] = bool(
+                        (client.id != "agy" or agy_native.supported(getattr(runtime, "binary", None)))
+                        and not state.get("pause") and not p.get("hold") and not p.get("disabled")
+                        and native_work.begin(store, state))
+                expected = native_login.target(client.id, p)
+                if expected:
+                    row["login_target"] = (dict(account_id=expected[0], workspace=expected[1], email=expected[2])
+                                           if client.id == "grok" else dict(account_id=expected, email=expected))
             # Track the slot itself. Saving a sibling also changes the directory revision.
             # Names and missing credentials never identify a placeholder.
             if (row.get("unregistered") is True and row["id"] == "native" and row["name"] == "原生默认"
@@ -300,6 +322,13 @@ class Manager:
         shared = bool(reader and action in ("quota", "auto") and any(reader.slot(p) for p in profiles))
         if data.get("allow_shared_read", False) is not shared or (shared and len(ids) != 1):
             raise ActionError("请单独确认本次共享登录查询范围。")
+        reauth = bool(reader and action == "login" and reader.slot(profiles[0]))
+        if data.get("allow_shared_login", False) is not reauth:
+            raise ActionError("请在原账号行确认重新登录及核实额度。")
+        native_send = bool(reader and action == "send" and any(reader.slot(p) for p in profiles))
+        if (data.get("allow_shared_send", False) is not native_send
+                or (native_send and (batch or len(ids) != 1))):
+            raise ActionError("请在原账号行单独确认试发。")
         recheck = data.get("recheck_identity", False)
         if type(recheck) is not bool or (recheck and (
                 action not in ("quota", "auto") or batch or store.client.id != "kimi"
@@ -452,6 +481,10 @@ class Manager:
         def dispatched(phase="dispatch"):
             if cancelled.is_set():
                 raise InterruptedError()
+            if (op["action"] == "login" and p["id"] == "native"
+                    and store.client.id in ("agy", "grok") and runtime.shared_quota(p)):
+                runtime.reader().revoke(p, "已发起原机登录，需要时请核对账号并重新启用自动查询。")
+                p["native_reconnect_after"] = now()
             if phase == "identity_recheck":
                 op["identity_recheck"] = True
                 phase = "dispatch"
@@ -495,6 +528,12 @@ class Manager:
                                      "派发前未能完成身份、权限或网络核验，未提交本次操作。")}
         if store.client.id == "grok" and p["id"] == "native" and op["action"] in ("observe", "quota"):
             result = grok_observe.commit_check(store, p, runtime, op["action"], result)
+        if (op["action"] == "login" and p["id"] == "native" and store.client.id in ("grok", "agy")
+                and result.get("status") == "completed" and runtime.shared_quota(p)):
+            if (not result.get("native_epoch") or result["native_epoch"] != runtime.reader().epoch(store)
+                    or cancelled.is_set()):
+                result = dict(status="unknown", scope="account", revoke=True, reconnect=True,
+                              reason="登录期间原机状态变化，请先核对原账号。")
         if op["action"] == "observe":
             # The operation lease excludes competing updates. A reading may
             # replace the last observation only, never bind a login or a quota.
@@ -589,8 +628,7 @@ class Manager:
                             continue
                         if shared and policy.restrictions(state, p, runtime).get("quota"):
                             continue
-                        last = p["last"].get("quota", {}).get("updated_at")
-                        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() if last else float("inf")
+                        age = _quota_age(p, shared, datetime.now(timezone.utc))
                         if age >= (max(interval, reader.MIN_INTERVAL) if shared else interval):
                             due.append((-age, p["id"], p))
                     for _, pid, p in sorted(due):

@@ -30,7 +30,7 @@ _SHARED_AUTH = (
     "agy 使用本机共享钥匙串，独立 HOME 和 --no-server 不能隔离账号；"
     "暂不能操作受管账号。请继续使用原机原生账号，待官方隔离方式核实后接续。"
 )
-REGISTRATION_NOTICE = "可以登记账号名称。" + _SHARED_AUTH
+REGISTRATION_NOTICE = "请在原机使用已有的 agy 账号。独立登记的名称不能用于共享登录。"
 _USAGE_KEYS = ("input_tokens", "output_tokens", "thinking_tokens",
                "cache_read_tokens", "total_tokens")
 

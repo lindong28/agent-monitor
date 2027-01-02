@@ -2,6 +2,7 @@
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,6 @@ PARSERS = {"grok": grok, "kimi": kimi, "agy": agy}
 
 def reader_signatures(base, scan):
     """Invalidate only affected clients when one native parser changes."""
-    import hashlib
     clients = {source.agent_id for source in scan.files.values()}
     if not clients:
         return {}
@@ -85,6 +85,7 @@ class NativeFile:
     session_id: str
     project: str = "unknown"
     summaries: dict = field(default_factory=dict)
+    work_version: tuple | None = None
 
     def signature(self):
         ancestry, node, seen = [], self.session_id, set()
@@ -94,11 +95,17 @@ class NativeFile:
             ancestry.append((node, row.get("parent_session_id"), row.get("forked_at"),
                              row.get("available"), row.get("project")))
             node = row.get("parent_session_id")
-        return (self.agent_id, self.session_id, self.project, ancestry)
+        return (self.agent_id, self.session_id, self.project, ancestry, self.work_version)
 
 
 def _key(row):
     return row["agent_id"], row["session_id"]
+
+
+def _work_scope(key, account):
+    # A private veto only, never sufficient evidence to assign any account.
+    identity = ["native-work", *key, account["account_id"], account.get("email")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 @dataclass
@@ -112,6 +119,8 @@ class NativeScan:
     changed_steps: dict = field(default_factory=dict)
     new_work: dict = field(default_factory=dict)
     work_receipts: dict = field(default_factory=dict)
+    work_accounts: dict = field(default_factory=dict)
+    work_events: dict = field(default_factory=dict)
     empty_grok: set = field(default_factory=set)
 
     def inactive_grok_probes(self, sessions, has_work):
@@ -134,12 +143,107 @@ class NativeScan:
         self.changed_steps[key] = min(entry.timestamp, self.changed_steps.get(key, entry.timestamp))
 
     def preview_changes(self, retained, entries):
+        if self.work_accounts:
+            self.check_coverage(retained)
+            self.check_coverage(entries)
         if not any(source.historical_account for source in self.profiles.values()):
             return
         saved = {e.dedup_key: e for e in retained if e.agent_id == "kimi"}
         for entry in entries:
             if entry.agent_id == "kimi":
                 self.observe_step(saved.get(entry.dedup_key), entry)
+
+    def register_work(self, source, path, row):
+        if (getattr(source, "profile_id", None) != "native" or getattr(source, "account", None) is not None
+                or row["relation"] != "root" or not row["project"]):
+            return
+        # The ordinary mtime/size cache alone cannot vouch for an exact file
+        # after a same-sized replacement. Bind successful parses to this inode.
+        try:
+            self.files[path].work_version = _file_signature(path)
+        except OSError:
+            return  # The ordinary reader will report access failures per file.
+        self.new_work[_key(row)] = (path, row["project"])
+
+    def observe_work(self, path, errors, entries=None):
+        """A clean parse or its exact cache hit can support a later receipt."""
+        context = self.files.get(path)
+        if not context or not context.work_version or context.agent_id in self.incomplete:
+            return
+        key = context.agent_id, context.session_id
+        if key not in self.new_work:
+            return
+        from agent_monitor.accounts import native_work
+
+        try:
+            account = native_work.receipt(*key, path, context.project)
+            if not account:
+                return
+        except (OSError, ValueError) as exc:
+            native.error(errors, path, "cannot check work receipt: " + type(exc).__name__,
+                         stage="account_attribution", agent_id=context.agent_id)
+            return
+        self.work_accounts[key] = account
+        if entries is not None:
+            self.record_work_events(key, entries)
+
+    def record_work_events(self, key, entries):
+        events = {entry.dedup_key: entry for entry in entries}
+        if not events or any((e.agent_id, e.session_id) != key or e.usage_quality != "observed"
+                             or e.project != self.new_work[key][1] for e in events.values()):
+            self.work_accounts.pop(key, None)
+            return
+        self.work_events[key] = events
+
+    def check_coverage(self, entries):
+        """Never lend a session's one account to an extra or disputed event."""
+        for entry in entries:
+            key = entry.agent_id, entry.session_id
+            if key not in self.work_accounts:
+                continue
+            current = self.work_events[key].get(entry.dedup_key)
+            errors = []
+            # A terminal agy response can settle an earlier running observation.
+            if not current or native.merge_observation(entry, current, errors) != current or errors:
+                del self.work_accounts[key]
+
+    def _work_owners(self, previous, observed, retained, errors):
+        old = {_key(row): row for row in previous if _key(row) in self.work_accounts}
+        disputed = {e.get("path") for e in errors or ()}
+        approved = {}
+        for row in observed:
+            key = _key(row)
+            account = self.work_accounts.get(key)
+            if not account or not disputed.isdisjoint(self.work_events.get(key, {})):
+                continue
+            path, _ = self.new_work[key]
+            scope = _work_scope(key, account)
+            if str(path) in disputed or (key in retained and retained[key] != scope):
+                continue
+            prior = old.get(key)
+            if prior:
+                # An agy transcript can precede its database row. Never relax
+                # an explicit project, parent, creation time or account.
+                unindexed = key[0] == "agy" and prior["relation"] == "unknown" and prior["project"] is None
+                if ((prior.get("account") and _work_scope(key, prior["account"]) != scope)
+                        or not (prior["relation"] == "root" or unindexed)
+                        or prior["project"] not in (None, row["project"])
+                        or (prior["created_at"] and prior["created_at"] != row["created_at"])):
+                    continue
+            try:
+                if _file_signature(path) != self.files[path].work_version:
+                    continue
+            except OSError as exc:
+                native.error(errors, path, "cannot confirm work version: " + type(exc).__name__,
+                             stage="account_attribution", agent_id=key[0])
+                continue
+            approved[key] = account
+        # merge_metadata intentionally treats an existing unknown as sticky.
+        # Only the exact, fully covered work can fill that earlier blank.
+        def attach(rows):
+            return [dict(row, account=approved[_key(row)]) if _key(row) in approved else row for row in rows]
+
+        return attach(previous), attach(observed)
 
     def _kimi_continuity(self, previous, observed, retained, errors):
         """A later verification cannot backfill work from an unverified interval."""
@@ -214,12 +318,23 @@ class NativeScan:
             self.profiles[scope] = source
         for row in self.sessions[start:]:
             key = _key(row)
+            if key[0] in ("grok", "agy") and key in self.direct:
+                self.new_work.pop(key, None)
             # An ambiguous live observation also vetoes reuse of an old binding.
             unique = key not in self.direct and scope and row.get("account") == source.account
             self.direct[key] = scope if unique else None
 
-    def new_bindings(self, sessions):
-        """Persist only direct, unambiguous evidence left after conflict masking."""
+    def new_bindings(self, sessions, previous=()):
+        """Retain an earlier owner across masking, never mint one from a conflict."""
+        if not self.direct:
+            return
+        owners = {_key(row): row["account"] for row in previous if row.get("account")
+                  and row["agent_id"] in ("grok", "agy") and _key(row) in self.direct}
+        if owners:
+            for row in sessions:
+                key = _key(row)
+                if key in owners and not row.get("account"):
+                    yield (*key, _work_scope(key, owners[key]))
         if not self.profiles:
             return
         for row in sessions:
@@ -236,6 +351,8 @@ class NativeScan:
         """Keep an attributed conversation together, including archived children."""
         from agent_monitor.contracts.session import SessionIndex, merge_metadata
 
+        if self.work_accounts:
+            previous, observed = self._work_owners(previous, observed, retained, errors)
         if not self.profiles:
             return merge_metadata(previous, observed)
         observed = self._kimi_continuity(previous, observed, retained, errors)
@@ -306,7 +423,11 @@ class NativeScan:
         options = dict(session_id=context.session_id, project=context.project, source_errors=errors)
         if context.agent_id == "grok":
             options["summaries"] = context.summaries
-        return PARSERS[context.agent_id].parse_file(path, **options)
+        before = len(errors or ())
+        entries = PARSERS[context.agent_id].parse_file(path, **options)
+        if context.work_version and errors is not None and len(errors) == before:
+            self.observe_work(path, errors, entries)
+        return entries
 
 
 def _grok(source, scan, errors):
@@ -350,6 +471,8 @@ def _grok(source, scan, errors):
                              account=_account(source)))
         if "usage.json" in files:
             scan.files[files["usage.json"]] = NativeFile("grok", session_id, project or "unknown", summaries)
+            if document.get("forked_at") is None:
+                scan.register_work(source, files["usage.json"], scan.sessions[-1])
         else:
             native.error(errors, folder, "Grok session has no persisted usage", stage="usage_coverage")
 
@@ -474,6 +597,8 @@ def _agy(source, scan, errors, metadata_cache=None):
                     parent_id = next(iter(parents)) if len(parents) == 1 else None
                     row = native.metadata("agy", session_id, project=_workspace(workspace), title=title,
                                           parent=parent_id, relation=relation, account=_account(source))
+                    if session_id in indexed:
+                        native.error(errors, db, "duplicate agy conversation identity", stage="session_metadata")
                     indexed[session_id] = row
         except (sqlite3.Error, OSError, ValueError) as exc:
             native.error(errors, db, "cannot read agy conversation metadata: " + type(exc).__name__, stage="session_metadata")
@@ -498,6 +623,7 @@ def _agy(source, scan, errors, metadata_cache=None):
         scan.sessions.append(row)
         covered.add(session_id)
         scan.files[path] = NativeFile("agy", session_id, row["project"] or "unknown")
+        scan.register_work(source, path, row)
     for session_id, row in indexed.items():
         if session_id not in covered:
             scan.sessions.append(row)

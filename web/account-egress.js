@@ -83,6 +83,11 @@ export async function previewEgress(request, targets, signal, payload = {}, onFa
           ? `${payload.resume_id ? "只继续原批次中明确未发送且当前允许操作的成员；已完成或结果未知的成员不会重发。" : "这是新一次测试，之前已发送的所选账号也会再次发送。"}每个账号发送 1 条简短测试消息，可能消耗上游额度。发送结果未知时保留原回执，不自动重发。`
           : payload.allow_shared_read ? `本次只读取 ${payload.agent_id === "grok" ? "Grok" : "agy"} 额度，不发送测试消息。` : "只查询所列账号的额度，不发送测试消息。";
     dialog.append(node("p", scope, "quota-scope"));
+    if (payload.allow_shared_login) dialog.append(node("p",
+      (payload.agent_id === "agy" ? "请在账号所在的 Mac 上打开 Google 登录页，完成后浏览器将返回本机。" : "请在 Grok 官方页确认设备码和原团队。")
+      + "这会更新终端共用的登录。请先结束使用该登录的工作。开始后暂停自动查询，确认后核对一次账号和额度，需要时请重新启用自动查询。", "quota-scope"));
+    if (payload.allow_shared_send) dialog.append(node("p",
+      "使用原机当前登录，可能续期。核实原账号后提交一次“Reply with OK.”。官方客户端可能自行重试。", "quota-scope"));
     if (payload.allow_shared_read) dialog.append(node("p",
        (payload.agent_id === "grok" ? "Grok 使用原机登录，可能联网续期。只核对此账号与团队的套餐，随统计同步至已配置的 Hub。登录或设置有变时丢弃本次读数并停查。" : "agy 使用本机共享登录，查询可能续期。如果已经换号，官方程序可能先查询新账号。Monitor 发现不符会丢弃本次结果并关闭自动查询。") + (payload.action === "auto" ? "自动查询最短间隔一小时。" : ""), "quota-scope"));
     if (payload.recheck_identity) dialog.append(node("p", (payload.action === "auto" ? "已允许每次自动查询时补核一次身份，关闭自动查询即撤销。" : "已选择再次核实身份。") + "首次核实为原账号且只有认证目录发生更新时，将在原时限内重新启动官方客户端，再核实一次身份。若已经换号，可能读到新账号身份。身份不符或状态再变就停止，最多查询 1 次额度。", "quota-scope"));
@@ -234,7 +239,7 @@ export async function previewEgress(request, targets, signal, payload = {}, onFa
       receipt = data.confirmation || null;
       status.textContent = `出站设备：${data.checked_host} · 探测不会登录、发送消息或读取额度。`;
       if (nativeClient) {
-        if (payload.allow_shared_read) {
+        if (payload.allow_shared_read || payload.allow_shared_send || payload.allow_shared_login) {
           const who = targets[0]?.observed_identity;
           const matches = payload.agent_id === "grok"
             ? who?.email && who.account_id && who.workspace && Array.isArray(data.shared_login)

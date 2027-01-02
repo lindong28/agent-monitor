@@ -66,6 +66,7 @@ class Observation:
         self.started = time.time_ns()
         self.value = None
         self.invalid = False
+        self.work = False
 
     def receive(self, raw):
         if self.invalid:
@@ -80,11 +81,15 @@ class Observation:
                     if scope.scope.name != "ai.xai.grok_code":
                         raise ValueError
                     for metric in scope.metrics:
-                        if metric.name == "grok_code.session.count":
+                        if metric.name in ("grok_code.session.count", "grok_code.turn.count"):
                             if not metric.HasField("sum"):
                                 raise ValueError
                             for point in metric.sum.data_points:
-                                self._observe(point)
+                                identified = self._observe(point)
+                                if metric.name == "grok_code.turn.count":
+                                    if not identified:
+                                        raise ValueError
+                                    self.work = True
         except self.errors:
             self.invalid = True
             return False
@@ -109,6 +114,7 @@ class Observation:
             self.value = candidate
         elif dict(candidate, observed_at=self.value["observed_at"]) != self.value:
             raise ValueError  # another account or team in this invocation
+        return True
 
     def result(self):
         return None if self.invalid or not self.value else dict(self.value)

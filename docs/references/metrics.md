@@ -30,6 +30,8 @@ For nominal pricing, [pricing_fetcher.py](../../agent_monitor/accounting/pricing
 
 Retain the client and machine dimensions. Suppress disputed account attribution without inventing a new usage event. Missing prices, recorded monetary cost, token totals and remaining subscription quota are distinct. A test turn with a persisted usage record uses the ordinary parser. Its action receipt must never add a second charge.
 
+A connected native session can gain account attribution after its usage has already arrived. Match the owner, client, session, original project and unchanged source. Require full coverage of the same work before adding the account to the existing events. A later connection, a second copy with conflicting ownership or inherited turns cannot create a new charge. Keep the original usage if no proof is available. See [current accounts](../adr/20270102-d564-current-accounts.md).
+
 The [source coverage counts](../adr/20261229-4068-native-coverage-reasons.md) describe missing evidence by category on the collecting machine. Each diagnostic is one observation. Their sum cannot determine the number of missing tokens. Older readers group the extra categories under `other` in `source_error_counts_v1`. Use `native_source_counts_v1` only if the collection time, total and grouped counts agree. Missing detail on an older snapshot means the breakdown is unavailable.
 
 ## Account attribution and quota plans

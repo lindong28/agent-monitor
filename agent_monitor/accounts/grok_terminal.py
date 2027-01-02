@@ -178,6 +178,8 @@ def environment(home, url):
 
 
 def launch(store, runtime, runner):
+    from agent_monitor.accounts import grok_observe, native_work
+
     with store.acquire():
         state = store.read()
         if not eligible(state) or "launch" in client_policy.restrictions(state, state["profiles"]["native"], runtime):
@@ -192,6 +194,7 @@ def launch(store, runtime, runner):
         except (OSError, ValueError, RecursionError):
             raise ActionError(PROBLEM) from None
     session_id = str(uuid.uuid4())
+    work = native_work.begin(store, state)
     try:
         with tempfile.TemporaryDirectory(prefix="am-grok-", dir="/tmp") as directory:
             args = [str(runtime.binary), *grok_client.native_args(Path(directory).resolve()), "--session-id", session_id]
@@ -202,10 +205,18 @@ def launch(store, runtime, runner):
                 result = runner(args, env=env)
     except (OSError, ImportError):
         raise ActionError(PROBLEM) from None
+    saved = sealed = False
     try:
-        saved = result.returncode == 0 and save(store, observation.result(), revision)
+        value = observation.result()
+        if value and result.returncode == 0:
+            # Profile updates require the control lock. The independent
+            # session receipt must still survive a concurrent quota read.
+            if observation.work:
+                sealed = native_work.complete(store, work, session_id, grok_observe.subject(value))
+            saved = save(store, value, revision)
     except (OSError, ValueError, ActionError):
-        saved = False
+        pass
     print("已记录本次 Grok 终端观察。请在原机账号行查看，或用 /usage 核对额度。" if saved else
           "本次未更新 Grok 账号。请在原生终端核对当前登录，额度用 /usage 查看。", file=sys.stderr)
+    native_work.report(sealed)
     return result.returncode if result.returncode >= 0 else 128 - result.returncode

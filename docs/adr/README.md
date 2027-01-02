@@ -152,3 +152,4 @@ Status describes the decision at the time of writing. “Recorded” means this 
 | 2026-12-29 | [Complete an agy step from its terminal record](20261229-83a1-agy-step-completion.md) | Reviewed |
 | 2026-12-29 | [Recheck a Kimi identity during one manual quota refresh](20261229-2a0e-kimi-quota-verification.md) | Selected |
 | 2027-01-01 | [Match native account evidence to the operation](20270101-ac4f-native-account-evidence.md) | Accepted |
+| 2027-01-02 | [Attribute new work and recheck the original login](20270102-d564-current-accounts.md) | Recorded |

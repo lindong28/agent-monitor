@@ -26,7 +26,7 @@ def main():
     import requests
     from agent_monitor import http_server as server, client_registry
     from agent_monitor.accounts import agy_native, agy_terminal, client_accounts, client_policy, codex_accounts
-    from agent_monitor.accounts import grok_metrics, grok_terminal
+    from agent_monitor.accounts import grok_metrics, grok_observe, grok_terminal, native_login
     from agent_monitor.accounts.client_store import Store
     from agent_monitor.network import client_network, account_egress, network_policy
     from tests.test_client_accounts import Fake
@@ -63,17 +63,37 @@ def main():
     approvals = {key: threading.Event() for key in calls}
 
     interrupt_next = {}
+    reauth = {key: threading.Event() for key in calls}
+
+    def personal_plan(machine):
+        at = datetime.now(timezone.utc).isoformat()
+        return dict(source=grok_observe.SOURCE, observed_at=at,
+                    observed_identity=dict(account_id=machine + "-grok-subject", workspace="team-A",
+                                           email=machine+"@grok.invalid", source=grok_metrics.LOGIN, observed_at=at),
+                    windows=[dict(label="每周套餐额度", remaining=58, unit="percent", reset_at="2099-01-01T00:00:00Z")])
 
     class NativeFixture(Fake):
         binary = Path("/fixture/grok")
 
         def shared_quota(self, profile):
-            return self.store.client.id == "agy" and agy_native.slot(profile)
+            return (self.store.client.id == "agy" and agy_native.slot(profile)
+                    or self.store.client.id == "grok" and grok_observe.slot(profile))
+
+        def reader(self):
+            if self.store.client.id == "agy":
+                return agy_native
+            return grok_observe
+
+        def reread(self, p):
+            return not self.shared_quota(p)
 
         def shared_read_current(self, profile):
-            return agy_native.current(self.store, profile)
+            return self.reader().epoch(self.store) == profile.get("native_epoch")
 
         def selection(self, action, profiles):
+            if action in ("login", "send") and self.shared_quota(profiles[0]):
+                self.shared_login = native_login.target(self.store.client.id, profiles[0])
+                return client_policy.digest([self.store.owner, self.store.client.id, self.shared_login, action])
             if action in ("auto", "quota") and self.shared_quota(profiles[0]):
                 self.shared_epoch = agy_native.epoch(self.store)
                 self.shared_login = agy_native.expected(self.store, profiles[0])
@@ -81,6 +101,18 @@ def main():
             return super().selection(action, profiles)
 
         def run(self, action, p, op, route, cancel, challenge, dispatched):
+            if action in ("login", "send") and self.shared_quota(p):
+                dispatched()
+                self.calls.append((action, p["id"]))
+                if action == "send":
+                    return dict(status="completed", scope="none", session_id="fixture-" + op)
+                gate = reauth[self.store.owner]
+                gate.clear()
+                challenge(dict(url="https://provider.invalid/login", code="SYNTHETIC"))
+                if not gate.wait(25) or cancel.is_set():
+                    return dict(status="unknown", scope="account")
+                quota = personal_plan(self.store.owner) if self.store.client.id == "grok" else p["quota"]
+                return dict(status="completed", native_quota=quota, native_epoch=self.reader().epoch(self.store))
             if action == "quota" and self.shared_quota(p):
                 dispatched()
                 self.calls.append((action, p["id"]))
@@ -101,9 +133,12 @@ def main():
             return super().run(action, p, op, route, cancel, challenge, dispatched)
 
         def unavailable(self, action, profile):
+            if (self.shared_quota(profile) and action in ("login", "send")
+                    and native_login.target(self.store.client.id, profile) and profile.get("name") == "Verified fixture"):
+                return None
             if self.store.client.id == "grok" and profile["id"] == "native" and action == "launch":
                 return None
-            if self.shared_quota(profile) and action in ("launch", "quota"):
+            if self.store.client.id == "agy" and self.shared_quota(profile) and action in ("launch", "quota"):
                 return None
             return super().unavailable(action, profile)
 
@@ -122,6 +157,10 @@ def main():
     from agent_monitor.accounts.account_restore import Restore, selections
 
     grok_terminal.supported = lambda binary: binary == NativeFixture.binary
+    agy_native.supported = lambda binary: binary == NativeFixture.binary
+    # The owner and the display must see the same synthetic file generation.
+    # Never look for real credentials in a browser fixture.
+    grok_observe.files = lambda home: "fixture"
     for machine in calls:
         target = args.artifacts / machine
         manager = client_accounts.Manager(target / "state/client-accounts", runtime=fake, spacing=0)
@@ -210,7 +249,9 @@ def main():
                         for key, m in managers.items()}
                 agy = {key: Store(m.root, client_registry.CLIENTS["agy"], key).read()["profiles"]["native"]
                        for key, m in managers.items()}
-                return self._send_json({"batches": result, "calls": calls, "ids": profile_ids, "kimi": kimi,
+                grok = {key: Store(m.root, client_registry.CLIENTS["grok"], key).read()["profiles"]["native"]
+                        for key, m in managers.items()}
+                return self._send_json({"batches": result, "calls": calls, "ids": profile_ids, "kimi": kimi, "grok": grok,
                                         "agy": agy, "forwarded": dict(forwarded)})
             if path in ("/fixture/hub", "/fixture/local"):
                 route = routes[path.split("/")[-1]]
@@ -238,6 +279,19 @@ def main():
 
         def do_POST(self):
             self.note()
+            if self.path in ("/fixture/registered/local", "/fixture/registered/hub"):
+                machine = self.path.split("/")[-1]
+                for aid in ("grok", "agy"):
+                    store = Store(managers[machine].root, client_registry.CLIENTS[aid], machine)
+                    with store.edit() as state:
+                        p = state["profiles"]["native"]
+                        p.update(name="Verified fixture")
+                        if aid == "grok":
+                            p.update(native_plan=personal_plan(machine), native_epoch=grok_observe.epoch(store))
+                return self._send_json({"accepted": True})
+            if self.path in ("/fixture/reauth/local", "/fixture/reauth/hub"):
+                reauth[self.path.split("/")[-1]].set()
+                return self._send_json({"accepted": True})
             if self.path in ("/fixture/interrupt/local/before", "/fixture/interrupt/hub/during",
                              "/fixture/interrupt/local/cancel", "/fixture/interrupt/hub/cancel"):
                 _, _, _, machine, boundary = self.path.split("/")

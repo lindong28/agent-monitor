@@ -139,6 +139,51 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.deepEqual(stored.calls[owner].agy,[...before,['quota','native']]);
     console.log('Verified '+owner+' shared login preview, manual quota, separate enrollment and no send.');
   }
+  async function verifyExisting(owner) {
+    const before = await stats();
+    const post = async path => assert.equal((await fetch(url+'/fixture/'+path+'/'+owner,{method:'POST'})).ok,true);
+    await post("registered");
+    await bt("reload");
+    await until("registered owner "+owner,()=>read(title(owner)));
+    await probe();
+    for (const aid of ['agy','grok']) {
+      const card = '#client-accounts-'+aid+' article[data-id="native"]';
+      const action = name => card+' button[data-client-action="'+name+'"]';
+      if (!(await read(visible(card+' code')))) await click(card+' > details > summary',visible(card+' code'));
+      const launch = card+' .account-detail-section:last-child';
+      await read('window.fixtureCopy=null;Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async s=>{window.fixtureCopy=s;}}}); true');
+      const entries = await read('Array.from(document.querySelectorAll('+JSON.stringify(launch+' button')+'),b=>b.innerText)');
+      assert.deepEqual(entries,['复制原命令','复制按账号统计的命令']);
+      await click(launch+' button:first-of-type','window.fixtureCopy === '+JSON.stringify(aid));
+      await click(launch+' button:last-child','window.fixtureCopy === '+JSON.stringify('agent-monitor client '+aid+' native'));
+      for (const step of ['login','send']) {
+        await until(owner+' '+aid+' '+step+' ready',()=>read(exists(action(step)+':enabled')));
+        await click(action(step),visible(dialog));
+        const message=await read('document.querySelector("dialog[open]").innerText');
+        assert(message.includes(owner+'@') && message.includes(step==='send'?'Reply with OK.':'暂停自动查询'),message);
+        if (aid==='grok') assert(message.includes('team-A'),message);
+        await click(dialog,'!document.querySelector("dialog[open]")');
+        if (step==='login') {
+          await until('original page received challenge',()=>read('document.querySelector('+JSON.stringify(card)+').innerText.includes("SYNTHETIC")'));
+          await post("reauth");
+        }
+        await until(step+' at '+owner,async()=> (await stats())[aid][owner].last[step]?.status==='completed');
+        if (step==='login' && aid==='agy') {
+          const contents='document.querySelector('+JSON.stringify(card)+').innerText';
+          await until('current account reading',()=>read(contents+'.includes("查额时已核实") && !'+contents+'.includes("登录身份未核实")'));
+        }
+      }
+      const after=await stats(), p=after[aid][owner];
+      assert.equal(p.automatic,false);
+      assert.equal(p.bound,false);
+      assert.deepEqual(p.last.login.identity,p.last.send.identity);
+      assert.equal(JSON.stringify(p).includes('SYNTHETIC'),false);
+      assert.deepEqual(after.calls[owner][aid],[...before.calls[owner][aid],['login','native'],['send','native']]);
+    }
+    const route='POST /api/client-accounts/start';
+    assert.equal((await stats()).forwarded[route]-before.forwarded[route],owner==='hub'?4:0);
+    console.log('Verified '+owner+' reauthentication, original account, separate test and one receipt for both clients.');
+  }
   async function verify(agent, owner) {
     const section = '#client-accounts-'+agent;
     const [a,b,c] = ids[owner][agent];
@@ -468,6 +513,9 @@ export async function verifyNativeClients({url, stats, read, bt, click, until}) 
     assert.deepEqual(missingFollowup,[]);
     await verifyTerminal('hub',true);
     await verifySharedQuota('hub');
+    await verifyExisting('hub');
+    await selectOwner('local');
+    await verifyExisting('local');
     for (const width of [390,1366]) {
       await bt('set','viewport',String(width),'844');
       await until('account layout at '+width,()=>read('innerWidth === '+width));

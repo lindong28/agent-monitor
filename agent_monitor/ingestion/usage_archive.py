@@ -310,6 +310,39 @@ class UsageArchive:
             existing = entry
         return existing, errors
 
+    @staticmethod
+    def _check_work_coverage(conn, scan, previous, changed, errors):
+        """A source may have vanished while its immutable usage survived."""
+        # A fork can now dispute a parent event but keep the same first
+        # observation. Its dedup key need not appear in the changed set.
+        disputed = [e.get("path") for e in errors if e.get("stage") == "usage_observation"]
+        if disputed:
+            rows = conn.execute("SELECT json_extract(entry, '$.agent_id'), json_extract(entry, '$.session_id') "
+                                "FROM usage_events WHERE dedup_key IN (SELECT value FROM json_each(?))",
+                                (json.dumps(disputed),))
+            for key in rows:
+                scan.work_accounts.pop(key, None)
+        prior = {(row["agent_id"], row["session_id"]): row.get("account") for row in previous
+                 if (row["agent_id"], row["session_id"]) in scan.work_accounts}
+        pending = {}
+        for key, account in list(scan.work_accounts.items()):
+            if key not in scan.work_events:
+                if key not in changed and prior.get(key) == account:
+                    continue  # Exact cache hit and no event for this session changed.
+                path, _ = scan.new_work[key]
+                rows = conn.execute("SELECT o.entry FROM file_observations_v2 o "
+                                    "JOIN source_files_v2 s ON o.file_id=s.file_id WHERE s.path=?", (str(path),))
+                scan.record_work_events(key, (_decode(json.loads(row[0])) for row in rows))
+            if key in scan.work_accounts:
+                pending.setdefault(key[0], []).append(key[1])
+        # Batch first claims/rechecks by client, using the dedup_key prefix.
+        # A normal unchanged round does not materialize retained usage here.
+        for agent, sessions in pending.items():
+            rows = conn.execute("SELECT entry FROM usage_events WHERE dedup_key GLOB ? "
+                                "AND json_extract(entry, '$.session_id') IN (SELECT value FROM json_each(?))",
+                                (agent + ":*", json.dumps(sessions)))
+            scan.check_coverage(_decode(json.loads(row[0])) for row in rows)
+
     def collect(self, paths, parser, signature_for, source_errors, bucket_timezone,
                 force_reload=False, now=None, session_metadata=(), session_metadata_transform=None,
                 *, prepare=None, deferred_paths=(), copy_context=None, native_scan=None):
@@ -353,6 +386,8 @@ class UsageArchive:
                         if not force_reload and key not in legacy_paths and tagged is not None:
                             cached = cached_files.get(key)
                             if cached == tagged:
+                                if native_scan is not None and key in dictionary_paths:
+                                    native_scan.observe_work(path, source_errors)
                                 continue
                             errors = _cached_source_gaps(cached, signature, path)
                             if errors is not None:
@@ -380,6 +415,7 @@ class UsageArchive:
                     parse_errors.extend((key, -1, error) for error in source_errors[error_count:])
                     del source_errors[error_count:]
                 round_errors = []
+                changed_work = set()
                 for key in sorted(affected):
                     row = conn.execute("SELECT entry FROM usage_events WHERE dedup_key=?", (key,)).fetchone()
                     existing = _decode(json.loads(row[0])) if row else None
@@ -391,6 +427,10 @@ class UsageArchive:
                             if entry.agent_id == "kimi":
                                 native_scan.observe_step(existing, entry)
                     merged, errors = self._replay(existing, observations)
+                    if native_scan is not None and native_scan.work_accounts:
+                        for entry in (existing, merged):
+                            if entry and (entry.agent_id, entry.session_id) in native_scan.work_accounts:
+                                changed_work.add((entry.agent_id, entry.session_id))
                     round_errors.extend(errors)
                     if merged != existing:
                         conn.execute("INSERT INTO usage_events VALUES (?, ?) ON CONFLICT(dedup_key) DO UPDATE SET entry=excluded.entry", (key, json.dumps(_encode(merged))))
@@ -410,6 +450,8 @@ class UsageArchive:
                 if native_scan is None:
                     self.session_metadata = merge_metadata(previous, session_metadata)
                 else:
+                    if native_scan.work_accounts:
+                        self._check_work_coverage(conn, native_scan, previous, changed_work, source_errors)
                     self.session_metadata = native_scan.merge_sessions(
                         previous, session_metadata, self._read_session_profiles(conn), source_errors)
                 if session_metadata_transform is not None:
@@ -419,7 +461,7 @@ class UsageArchive:
                 conn.executemany("INSERT INTO usage_sessions VALUES (?, ?, ?) ON CONFLICT(agent_id, session_id) DO UPDATE SET metadata=excluded.metadata WHERE metadata != excluded.metadata",
                                  [(row["agent_id"], row["session_id"], json.dumps(row, sort_keys=True)) for row in self.session_metadata])
                 if native_scan is not None:
-                    bindings = list(native_scan.new_bindings(self.session_metadata))
+                    bindings = list(native_scan.new_bindings(self.session_metadata, previous))
                     self._retain_session_profiles(conn, bindings)
                 hidden = set()
                 if native_scan is not None and native_scan.empty_grok:

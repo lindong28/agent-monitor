@@ -229,7 +229,7 @@ def _check_batch(store, state, batch, error, *, archived=False):
 
 def observe_unknowns(store, state):
     """An unambiguous saved unknown is a result. An unsettled write is not."""
-    from agent_monitor.accounts.client_policy import printable, subject
+    from agent_monitor.accounts.client_policy import native_receipt_identity, printable, subject
 
     error = ActionError("客户端操作仍需核实，未更改已有回执。", 409)
     try:
@@ -252,10 +252,13 @@ def observe_unknowns(store, state):
                 if op.get("status") != "unknown":
                     continue
                 key = op.get("id")
-                if (not registry.valid_id(key) or key in seen or not registry.valid_id(pid)
+                native = pid == "native" and store.client.id in ("agy", "grok") and "batch_id" not in op
+                expected = native_receipt_identity(store.client.id, profile) if native else profile.get("identity")
+                if (not registry.valid_id(key) or key in seen or not (native or registry.valid_id(pid))
                         or op.get("profile_id") != pid or op.get("action") != "send"
                         or op.get("owner") != store.owner or op.get("agent_id", store.client.id) != store.client.id
-                        or not subject(op.get("identity")) or subject(profile.get("identity")) != subject(op["identity"])
+                        or not subject(op.get("identity")) or subject(expected) != subject(op["identity"])
+                        or (native and expected != op["identity"])
                         or op.get("phase") != "dispatch" or op.get("automatic") is not False
                         or not isinstance(op.get("model"), str) or not printable(op.get("connection"), 512)
                         or not timestamp(op.get("updated_at")) or not printable(op.get("reason"), 512)

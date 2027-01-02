@@ -114,7 +114,11 @@ class Child:
         while self.streams.get_map() or self.process.poll() is None:
             self.pump()
             if on_challenge:
-                text = (self.stdout[-8192:] + b"\n" + self.stderr[-8192:]).decode("utf-8", "replace")
+                # Only a newline actually emitted by the provider can finish
+                # a challenge. Joining two pipes must not terminate a partial
+                # URL or device code on stdout.
+                stdout = self.stdout[-8192:]
+                text = (stdout[:stdout.rfind(b"\n") + 1] + self.stderr[-8192:]).decode("utf-8", "replace")
                 challenge = adapter.challenge(text)
                 if challenge and challenge != previous:
                     on_challenge(challenge)
@@ -176,9 +180,14 @@ class Child:
             conn.close()
 
 
-@contextmanager
 def child(binary, args, home, work, env, deadline, cancel, *, listen=False):
     command = guarded_command(binary, args, home.parent, work, env.get(network_policy.INTERNAL), listen=listen)
+    return supervised(command, work, env, deadline, cancel)
+
+
+@contextmanager
+def supervised(command, work, env, deadline, cancel):
+    """Run an already sandboxed command with the shared output and lifetime limits."""
     if cancel.is_set() or time.monotonic() >= deadline:
         raise InterruptedError()
     with subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,

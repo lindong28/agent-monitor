@@ -144,6 +144,21 @@ class TerminalTests(unittest.TestCase):
         return SimpleNamespace(returncode=exit_code)
 
     @patch.object(terminal, "_settings", return_value=None)
+    def test_control_lock_cannot_suppress_the_work_receipt(self, _):
+        def runner(command, env):
+            sid = command[command.index("--session-id") + 1]
+            self.assertEqual(send(env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
+                                  packet((sid, *A[1:]), kind="grok_code.turn.count")), 200)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(terminal, "save", side_effect=ActionError("concurrent read", 409)) as save, \
+                patch("agent_monitor.accounts.native_work.complete", return_value=True) as complete:
+            self.assertEqual(launch(self.store, "native", runner=runner), 0)
+            save.assert_called_once()
+            complete.assert_called_once()
+            self.assertEqual(complete.call_args.args[-1], A[1:])
+
+    @patch.object(terminal, "_settings", return_value=None)
     def test_unregistered_to_observation_to_passive_hub_without_account_authority(self, _):
         self.assertTrue(self.view()["setup_only"])
         self.assertEqual(launch(self.store, "native", runner=self.runner), 0)

@@ -239,6 +239,22 @@ class ManagedAccounts(unittest.TestCase):
             self.assertEqual(current["quota"]["windows"][0]["remaining"], 68)
             self.assertFalse(current["automatic"] or current["bound"] or current["identity"])
             self.assertNotIn("native_plan", current)
+            with self.assertRaises(ActionError):
+                self.start("send", ["native"], allow_shared_read=True)
+
+            def trial(binary, home, route, cancel, dispatch, *, expected, guard, message):
+                if not guard() or expected != expected_login or message != "Reply with OK.":
+                    raise ValueError()
+                dispatch()
+                return dict(status="completed", session_id="test-grok-session")
+
+            with patch.object(native, "send", side_effect=trial) as adapter:
+                self.start("send", ["native"], allow_shared_send=True)
+                checked = self.wait()["accounts"][0]
+                adapter.assert_called_once()
+            self.assertIsNone(checked["identity"])
+            self.assertEqual(checked["last"]["send"]["status"], "completed")
+            self.assertEqual(checked["last"]["send"]["identity"]["workspace"], "team-A")
             self.start("auto", ["native"], allow_shared_read=True)
             self.assertTrue(self.view()["accounts"][0]["automatic"])
             scheduled()

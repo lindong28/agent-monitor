@@ -1,9 +1,10 @@
-"""An opt-in, read-only quota observation of the current macOS agy login.
+"""Separately authorized operations on the current macOS agy login.
 
-A fresh CLI on a private terminal has no project, prompt or user keystrokes.
-The callback and the connection observations are scoped to this process.
-Nothing here can select a different keychain, send or attribute past work.
+Each invocation gets a private terminal, callback channel and connection scope.
+Quota reads have no prompt. A test requires a new, isolated conversation and
+a matching status line before entering the single fixed message.
 """
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
@@ -13,12 +14,15 @@ from pathlib import Path
 import select
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from uuid import UUID
 
 from agent_monitor.accounts import agy_client, agy_terminal, client_process
+from agent_monitor.accounts.codex_accounts import SEND_SECONDS
 from agent_monitor.contracts.session import timestamp
 from agent_monitor.network import network_policy
 
@@ -69,6 +73,16 @@ def expected(store, p):
     if not slot(p):
         return None
     terminal, notice = agy_terminal.observation(store)
+    # Reauthentication runs a fresh CLI check on the owner machine. An
+    # older terminal observation may refer to the login we just replaced.
+    login = p.get("last", {}).get("login", {})
+    if (login.get("status") == "completed" and not notice and current(store, p)
+            and (saved := reading(p.get("quota"))) and (email := registered_email(p))
+            and saved["observed_email"].casefold() == email.casefold()
+            and (login.get("identity") or {}).get("email") == email.casefold()
+            and (not terminal or datetime.fromisoformat(terminal["observed_at"])
+                 <= datetime.fromisoformat(saved["observed_at"]))):
+        return email.casefold()
     if notice or not terminal:
         return None
     if "native_reconnect_after" in p:
@@ -113,6 +127,9 @@ def facts(store, p):
 
 def _select(p, observed, notice, saved):
     if saved:
+        if (observed and p.get("last", {}).get("login", {}).get("status") == "completed"
+                and datetime.fromisoformat(observed["observed_at"]) < datetime.fromisoformat(saved["observed_at"])):
+            return saved, notice
         if observed and observed["observed_email"].casefold() != saved["observed_email"].casefold():
             return saved, MISMATCH
         if observed and datetime.fromisoformat(observed["observed_at"]) > datetime.fromisoformat(saved["observed_at"]):
@@ -180,25 +197,41 @@ def proven(facts):
 
 
 # The status command has a fixed isolated interpreter and a private socket.
-# Do not transport prompts, paths, model contexts, usage or session history.
+# The send callback only reports the login and the new session's identifiers.
 _CALLBACK = """
-import sys,json,socket
+import sys,json,os,socket
 def unique(pairs):
     d=dict(pairs)
     if len(d)!=len(pairs): raise ValueError()
     return d
 raw=sys.stdin.buffer.read(1048577)
-if len(raw)>1048576: sys.exit(1)
-data=json.loads(raw,object_pairs_hook=unique)
-q=data.get("quota")
-if isinstance(q,dict):
-    q={name:{k:row[k] for k in ('disabled','remaining_fraction','remaining_amount','reset_time')
-             if k in row} if isinstance(row,dict) else None for name,row in q.items()}
+try:
+    if len(raw)>1048576: raise ValueError()
+    data=json.loads(raw,object_pairs_hook=unique)
+    if not isinstance(data,dict): raise ValueError()
+except (ValueError,RecursionError):
+    if len(sys.argv)<=2: sys.exit(1)
+    data=None
+if len(sys.argv)>2:
+    report={}
+    if data is not None:
+        report={key:data.get(key) for key in ('email','session_id','conversation_id','transcript_path')}
+        report['sid']=os.getsid(0)
 else:
-    q=None
+    q=data.get("quota")
+    if isinstance(q,dict):
+        q={name:{k:row[k] for k in ('disabled','remaining_fraction','remaining_amount','reset_time')
+                 if k in row} if isinstance(row,dict) else None for name,row in q.items()}
+    else:
+        q=None
+    report=dict(email=data.get('email'),quota=q)
 with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as channel:
     channel.settimeout(.3)
-    channel.sendto(json.dumps(dict(email=data.get('email'),quota=q)).encode(),sys.argv[1])
+    try:
+        channel.sendto(json.dumps(report).encode(),sys.argv[1])
+    except (OSError,ValueError,RecursionError):
+        if len(sys.argv)<=2: raise
+        channel.sendto(b'{}',sys.argv[1])
 """
 
 
@@ -208,12 +241,15 @@ def _metadata(path):
     ) + ")"
 
 
-def _command(binary, home, work, wd, endpoint, address, tty):
+def _command(binary, home, work, wd, endpoint, address, tty, *, sending=False):
     # The empty workspace is trusted for this one invocation only. Ignore all
     # project and ambient auth settings. Block hooks, tools and service reuse.
     exe, root = Path(sys.executable).resolve(), home.resolve(strict=True)
     q = client_process._quoted
-    if not root.is_relative_to(Path.home()) or not root.name == "antigravity-cli":
+    if sending:
+        if root != work / "user/.gemini/antigravity-cli":
+            raise ValueError()
+    elif not root.is_relative_to(Path.home()) or not root.name == "antigravity-cli":
         raise ValueError()
     settings = root / "settings.json"
     if settings.is_symlink():
@@ -224,9 +260,14 @@ def _command(binary, home, work, wd, endpoint, address, tty):
         if config is None or set(config) - {"permissions", "model", "statusLine", "toolPermission",
                                             "trustedWorkspaces", "allowNonWorkspaceAccess"}:
             raise ValueError()
-    callback = shlex.join([str(exe), "-ISB", "-c", _CALLBACK, address])
+    callback = shlex.join([str(exe), "-ISB", "-c", _CALLBACK, address] + (["send"] if sending else []))
     overrides = {"statusLine": {"type": "command", "enabled": True, "command": callback,
                                  "stack_with_default": True}, "trustedWorkspaces": [str(wd)]}
+    if sending:
+        overrides.update(toolPermission="request-review", allowNonWorkspaceAccess=False,
+                         permissions={"allow": [], "ask": [], "deny": [
+                             "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+                             "command(*)", "mcp(*)"]})
     args = ("--no-server", "--settings", json.dumps(overrides))
     cmd = list(client_process.guarded_command(binary, args, work, work, endpoint, listen=True))
     extra = [_metadata(home), _metadata(exe),
@@ -303,7 +344,7 @@ def _stop(child, terminal):
                     child.wait(timeout=5)
 
 
-def _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch):
+def _start(cmd, env, wd, slave, on_start=None):
     import fcntl
     import struct
     import termios
@@ -313,14 +354,25 @@ def _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch):
     # child after creating a fresh controlling terminal.
     helper = ("import os,sys,fcntl,termios;os.setsid();fcntl.ioctl(0,termios.TIOCSCTTY,0);"
               "os.execve(sys.argv[1],sys.argv[1:],os.environ)")
-    emails, quota, ready = set(), None, None
-    deadline = time.monotonic() + 22
-    dispatch()
-    child = subprocess.Popen([sys.executable, "-IBS", "-c", helper, *cmd],
-                             cwd=wd, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    if on_start:
+        on_start()
+    return subprocess.Popen([sys.executable, "-IBS", "-c", helper, *cmd],
+                            cwd=wd, env=env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+
+
+def _answer_queries(master, block):
     queries = ((b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[?u", b"\x1b[?0u"), (b"\x1b[c", b"\x1b[?1;2c"),
                (b"\x1b]11;?", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
                (b"\x1b]10;?", b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\"))
+    for query, response in queries:
+        if query in block:
+            os.write(master, response)
+
+
+def _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch):
+    emails, quota, ready = set(), None, None
+    deadline = time.monotonic() + 22
+    child = _start(cmd, env, wd, slave, dispatch)
     try:
         slave.close()
         master = terminal.fileno()
@@ -329,9 +381,7 @@ def _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch):
                 block = os.read(master, 65536)
                 if not block:
                     break
-                for query, response in queries:
-                    if query in block:
-                        os.write(master, response)
+                _answer_queries(master, block)
             quota = _receive(channel, emails, quota)
             if quota and ready is None:
                 ready = time.monotonic()
@@ -342,22 +392,29 @@ def _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch):
     return _receive(channel, emails, quota), emails, child.returncode
 
 
-def query(binary, home, expected_email, route, cancel, dispatch):
-    """One invocation, no retries. All provider connections go through the pinned bridge."""
-    if not expected_email or not supported(binary):
-        return dict(status="not_sent", scope="none", revoke=True, reason="请核对原机 agy 的版本与登录账号。")
+@contextmanager
+def _terminal(binary, home, route, cancel, *, sending=False):
     with tempfile.TemporaryDirectory(prefix="am-") as folder, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
         work = Path(folder).resolve()
         wd = work / "project"
         wd.mkdir(mode=0o700)
+        user = Path.home()
+        if sending:
+            # The OS keychain may still be shared. Do not expose a previous
+            # conversation or any project/user settings to a test turn.
+            if home != user / ".gemini/antigravity-cli":
+                raise ValueError()
+            user = work / "user"
+            home = user / ".gemini/antigravity-cli"
+            home.mkdir(mode=0o700, parents=True)
         address = str(work / "s")
         channel.bind(address)
         channel.setblocking(False)
-        base = dict(HOME=str(Path.home()), TMPDIR=str(work), XDG_CACHE_HOME=str(work / "cache"),
+        base = dict(HOME=str(user), TMPDIR=str(work), XDG_CACHE_HOME=str(work / "cache"),
                     PATH="/usr/bin:/bin:/usr/sbin:/sbin",
                     LANG="en_US.UTF-8", SHELL="/bin/sh", BROWSER="/usr/bin/false", TERM="xterm-256color",
                     USER=os.environ.get("USER", ""), LOGNAME=os.environ.get("LOGNAME", ""))
-        if hasattr(route, "environment"):
+        if not sending and hasattr(route, "environment"):
             env = route.environment(base)
         else:
             with network_policy.using_route(route.endpoint):
@@ -365,11 +422,20 @@ def query(binary, home, expected_email, route, cancel, dispatch):
         endpoint = env[network_policy.INTERNAL]
         first, second = os.openpty()
         with os.fdopen(first, "r+b", buffering=0) as terminal, os.fdopen(second, "rb", buffering=0) as slave:
-            cmd = _command(binary, home, work, wd, endpoint, address, os.ttyname(second))
+            cmd = _command(binary, home, work, wd, endpoint, address, os.ttyname(second), sending=sending)
             route.check_before_start()
             if cancel.is_set():
                 raise InterruptedError()
-            quota, emails, code = _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch)
+            yield cmd, env, wd, terminal, slave, channel
+
+
+def query(binary, home, expected_email, route, cancel, dispatch):
+    """One invocation, no retries. All provider connections go through the pinned bridge."""
+    if not expected_email or not supported(binary):
+        return dict(status="not_sent", scope="none", revoke=True, reason="请核对原机 agy 的版本与登录账号。")
+    with _terminal(binary, home, route, cancel) as (cmd, env, wd, terminal, slave, channel):
+        endpoint = env[network_policy.INTERNAL]
+        quota, emails, code = _run(cmd, env, wd, terminal, slave, channel, cancel, dispatch)
         # Losing the network or cancelling cannot erase evidence of a switch.
         provisional = result(expected_email, quota, emails, False)
         if provisional.get("revoke"):
@@ -380,3 +446,220 @@ def query(binary, home, expected_email, route, cancel, dispatch):
                  if hasattr(route, "failure_observations") else network_policy.observations(endpoint))
         route.check_before_start()
         return result(expected_email, quota, emails, code == 0 and proven(facts))
+
+
+_BRAIN = Path(".gemini/antigravity-cli/brain")
+
+
+def _transcript(session):
+    return _BRAIN / session / ".system_generated/logs/transcript.jsonl"
+
+
+def status_session(value, user):
+    """Accept the two official spellings only when all supplied keys agree."""
+    for key in ("session_id", "conversation_id", "transcript_path"):
+        if value.get(key) is not None and not isinstance(value[key], str):
+            raise ValueError()
+    session = value.get("session_id") or value.get("conversation_id")
+    if not session:
+        if value.get("transcript_path"):
+            raise ValueError()
+        return None
+    if (str(UUID(session)) != session
+            or any(value.get(k) and value[k] != session for k in ("session_id", "conversation_id"))
+            or (value.get("transcript_path") and value["transcript_path"] != str(user / _transcript(session)))):
+        raise ValueError()
+    return session
+
+
+@contextmanager
+def _private_dir(user, path):
+    """Keep a client-created symlink from leading the owner outside this disposable HOME."""
+    with ExitStack() as files:
+        parent = None
+        for part in (user, *path.parts):
+            parent = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+            files.callback(os.close, parent)
+        yield parent
+
+
+def _reply(user, session, message):
+    """Only the private CLI's new transcript can settle a turn. Never parse the screen."""
+    path = _transcript(session)
+    with _private_dir(user, path.parent) as parent:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or info.st_size > agy_terminal.MAX_BYTES):
+                raise ValueError()
+            raw = stream.read(agy_terminal.MAX_BYTES + 1)
+    rows = raw.splitlines()
+    if len(raw) > agy_terminal.MAX_BYTES or len(rows) > 2:
+        raise ValueError()
+    if len(rows) != 2:
+        return None
+    prompt, reply = (agy_client._json(row) for row in rows)
+    if not reply or reply.get("status") != "DONE":
+        return None
+    if (not prompt or any(row.get(key, session) != session for row in (prompt, reply)
+                          for key in ("session_id", "conversation_id"))
+            or prompt.get("type") != "USER_INPUT" or type(prompt.get("step_index")) is not int
+            or prompt["step_index"] != 0 or prompt.get("content") != message
+            or reply.get("type") != "PLANNER_RESPONSE" or type(reply.get("step_index")) is not int
+            or reply["step_index"] != 1 or reply.get("content") != "OK" or reply.get("tool_calls")):
+        raise ValueError()
+    usage = {key: reply[key] for key in ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens")
+             if type(reply.get(key)) is int and 0 <= reply[key] <= 2**53 - 1}
+    return dict(status="completed", scope="none", session_id=session, usage=usage)
+
+
+class _TestTurn:
+    """One fresh PTY. A saved dispatch is followed by at most one write."""
+
+    def __init__(self, expected, guard, cancel, message):
+        self.expected, self.guard, self.cancel, self.message = expected, guard, cancel, message
+        self.ready = self.changed = self.submitted = False
+        self.session = None
+        self.stage = "启动"
+        self.scope = "none"
+        self.deadline = time.monotonic() + SEND_SECONDS
+
+    def check(self):
+        if self.guard() is not True:
+            self.changed = True
+            raise ValueError()
+        if self.cancel.is_set() or time.monotonic() >= self.deadline:
+            raise InterruptedError()
+
+    def receive(self, channel, pid, user):
+        # Drain the queue again after any potentially slow route/journal work.
+        # An incomplete or conflicting repaint must not revive an earlier match.
+        for _ in range(64):
+            try:
+                raw = channel.recv(65535)
+            except BlockingIOError:
+                return
+            value = agy_client._json(raw)
+            if not value or type(value.get("sid")) is not int or value["sid"] != pid:
+                raise ValueError()
+            email = value.get("email")
+            if self.ready or email not in (None, ""):
+                if not agy_terminal._email(email) or email.casefold() != self.expected:
+                    self.changed = True
+                    raise ValueError()
+                self.ready = True
+            session = status_session(value, user)
+            if not session:
+                if self.session:
+                    raise ValueError()
+                continue
+            if not self.submitted or (self.session and self.session != session):
+                raise ValueError()
+            self.session = session
+        raise ValueError()
+
+    def route_check(self, route, endpoint):
+        self.stage = "出口核验"
+        self.scope = "shared"
+        facts = route.failure_observations(endpoint, deadline=min(self.deadline, time.monotonic() + 2))
+        route.check_before_start()
+        if not proven(facts):
+            raise ValueError()
+        self.scope = "none"
+
+    def before_write(self, child, binary, user, channel, terminal, startup):
+        import termios
+
+        self.check()
+        self.receive(channel, child.pid, user)
+        if (not supported(binary) or child.poll() is not None or time.monotonic() >= startup
+                or termios.tcgetattr(terminal)[3] & (termios.ICANON | termios.ECHO)):
+            raise ValueError()
+        try:
+            with _private_dir(user, _BRAIN) as directory, os.scandir(directory) as entries:
+                if next(entries, None) is not None:
+                    raise ValueError()
+        except FileNotFoundError:
+            pass  # The CLI can create the first conversation on submit.
+
+    def run(self, binary, route, dispatch, cmd, env, wd, terminal, slave, channel):
+        user, endpoint = Path(env["HOME"]), env[network_policy.INTERNAL]
+        self.check()
+        if not supported(binary):
+            raise ValueError()
+        child = _start(cmd, env, wd, slave)
+        try:
+            slave.close()
+            startup = time.monotonic() + 22
+            self.stage = "本次登录核验"
+            while child.poll() is None:
+                if self.cancel.is_set() or time.monotonic() >= (self.deadline if self.submitted else startup):
+                    break
+                if terminal in select.select([terminal, channel], [], [], .15)[0]:
+                    block = terminal.read(65536)
+                    if not block:
+                        break
+                    if not self.submitted:
+                        _answer_queries(terminal.fileno(), block)
+                self.receive(channel, child.pid, user)
+                if self.ready and not self.submitted:
+                    self.route_check(route, endpoint)
+                    self.stage = "派发前核验"
+                    self.before_write(child, binary, user, channel, terminal, startup)
+                    dispatch()
+                    self.before_write(child, binary, user, channel, terminal, startup)
+                    message = (self.message + "\r").encode("ascii")
+                    self.submitted = True
+                    self.stage = "消息写入"
+                    if terminal.write(message) != len(message):
+                        raise OSError()
+                    self.stage = "回复核验"
+                if self.session:
+                    try:
+                        if _reply(user, self.session, self.message):
+                            break
+                    except FileNotFoundError:
+                        pass  # The status line can precede creation of this transcript.
+        finally:
+            try:
+                _stop(child, terminal)
+            finally:
+                self.receive(channel, child.pid, user)
+                self.check()
+        if not self.submitted or not self.session or child.returncode != 0:
+            raise ValueError()
+        receipt = _reply(user, self.session, self.message)
+        if not receipt:
+            raise ValueError()
+        self.route_check(route, endpoint)
+        self.check()
+        return receipt
+
+    def failure(self):
+        result = dict(status="unknown" if self.submitted else "not_sent",
+                      scope="shared" if self.submitted else self.scope)
+        if self.changed:
+            result.update(scope="account", revoke=True, reconnect=True)
+            detail = "无法确认仍为原账号，请在原机重新接入终端。"
+        elif self.cancel.is_set():
+            detail = "本次操作已取消。"
+        else:
+            detail = f"agy {self.stage}未完成，请核对原机状态。"
+        result["reason"] = detail + ("发送结果未知，请勿重发。" if self.submitted else "未发送测试消息。")
+        return result
+
+
+def send(binary, home, route, cancel, dispatch, *, expected, guard, message):
+    """Do not assume that the shared OS account is the one in the preview."""
+    if (not agy_terminal._email(expected) or not supported(binary)
+            or not isinstance(message, str) or not message or not message.isascii() or not message.isprintable()):
+        return dict(status="not_sent", scope="none", reason="请核对原机 agy 版本与账号，未发送测试消息。")
+    turn = _TestTurn(expected.casefold(), guard, cancel, message)
+    try:
+        turn.check()
+        with _terminal(binary, home, route, cancel, sending=True) as terminal:
+            return turn.run(binary, route, dispatch, *terminal)
+    except Exception:
+        # Never include a callback, transcript, URL or private exception in the receipt.
+        return turn.failure()

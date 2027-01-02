@@ -125,6 +125,58 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(self.row()["quota_historical"])
         self.assertEqual(len(self.calls), 2)
 
+    def send_trial(self, return_status):
+        def official(binary, home, route, cancel, dispatch, *, expected, guard, message):
+            if expected != self.expected or not guard() or message != "Reply with OK.":
+                raise ValueError()
+            dispatch()
+            return dict(status=return_status, scope="none", session_id="session-one")
+
+        request = dict(action="send", allow_shared_send=True)
+        preview = self.call("egress-preview", **request)
+        self.assertEqual(preview["shared_login"], self.expected)
+        with patch.object(native, "send", side_effect=official) as trial:
+            self.call("start", confirmation=preview["confirmation"], **request)
+            with self.manager._guard:
+                jobs = list(self.manager._jobs.values())
+            for job in jobs:
+                job["thread"].join(timeout=2)
+            trial.assert_called_once()
+        return self.row()["last"]["send"]
+
+    def test_trial_needs_own_consent_query_and_exact_current_identity(self):
+        with self.assertRaises(ActionError):
+            self.call("egress-preview", "send", allow_shared_send=True)
+        self.start()
+        for extra in ({}, {"allow_shared_read": True}, {"allow_shared_send": True, "batch": True}):
+            with self.assertRaises(ActionError):
+                self.call("egress-preview", "send", **extra)
+        saved = self.send_trial("completed")
+        self.assertEqual(saved["status"], "completed")
+        self.assertEqual(saved["identity"]["email"], self.expected)
+        self.assertIsNone(self.row()["identity"])
+        self.assertEqual(self.calls, [self.expected])
+        # A loss of the last index update must not cause another send.
+        with self.store.edit() as state:
+            op = state["profiles"]["native"]["last"]["send"]
+            op.update(status="unknown")
+            op.pop("session_id")
+        with self.store.acquire():
+            result = self.store.recover()["profiles"]["native"]["last"]["send"]
+        self.assertTrue(result["recovered"])
+        self.assertEqual(result["session_id"], "session-one")
+        self.terminal("other@example.org", 9)
+        with self.assertRaises(ActionError):
+            self.call("egress-preview", "send", allow_shared_send=True)
+
+    def test_trial_unknown_visible_without_permitting_retry(self):
+        self.start()
+        op = self.send_trial("unknown")
+        self.assertEqual(op["status"], "unknown")
+        self.assertEqual(self.store.snapshot(observed=True)["profiles"]["native"]["last"]["send"], op)
+        with self.assertRaises(ActionError):
+            self.call("egress-preview", "send", allow_shared_send=True)
+
     def test_switch_before_commit_never_starts(self):
         receipt = self.call("egress-preview", allow_shared_read=True)["confirmation"]
         self.terminal("b@other.test", 9)

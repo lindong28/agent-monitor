@@ -279,6 +279,11 @@ class Store:
             op["owner"] = self.owner
             op["profile_id"] = profile["id"]
             op["identity"] = copy.deepcopy(profile.get("identity"))
+            if action == "send" and profile["id"] == "native" and self.client.id in ("grok", "agy"):
+                from agent_monitor.accounts.client_policy import native_receipt_identity
+                op["identity"] = native_receipt_identity(self.client.id, profile)
+                if not op["identity"] or batch or automatic:
+                    raise ActionError("请先核实原账号，再单独试发。", 409)
             op["model"] = profile["model"]
             op["automatic"] = automatic
             op["connection"] = connection

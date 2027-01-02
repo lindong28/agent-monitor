@@ -19,6 +19,11 @@ function identityText(account) {
   const identity = account.identity;
   const seen = account.observed_identity;
   if (seen) return [...new Set([account.name, seen.email, seen.account_id, seen.workspace].filter(Boolean))].join(" · ");
+  const email = account.quota?.observed_email;
+  if (email && account.native_query_at && !account.quota_historical && !account.quota_notice
+      && account.login_target?.email?.toLowerCase() === email.toLowerCase()) {
+    return [...new Set([account.name, email, "查额时已核实"].filter(Boolean))].join(" · ");
+  }
   return identity?.account_id ? [...new Set([account.name, identity.email, identity.account_id].filter(Boolean))].join(" · ")
     : [account.name || account.id, account.expected_identity, "登录身份未核实"].filter(Boolean).join(" · ");
 }
@@ -28,7 +33,7 @@ export function accountBinding(machine, agent, account) {
     identity?.email || null, identity?.organization || null, identity?.workspace || null, identity?.service || null,
     account.region || identity?.region || null, account.model || null, account.quota?.observed_email || null,
     account.observed_identity?.account_id || null, account.observed_identity?.workspace || null,
-    account.observed_identity?.email || null]);
+    account.observed_identity?.email || null, account.login_target || null]);
 }
 export function actionBlocked(provider, account, action, queuedOperation = null, resuming = false) {
   if (!provider.installed) return "此机器尚未安装客户端，请安装后更新账号状态。";
@@ -37,13 +42,16 @@ export function actionBlocked(provider, account, action, queuedOperation = null,
       && !(kind === action && op.status === "pending" && op.id === queuedOperation))) return "此客户端有操作进行中，请等待回执。";
   if (provider.pause || account.hold) return (account.hold || provider.pause).reason || "操作已暂停，请先查看原因。";
   if (account.unavailable?.[action]) return account.unavailable[action];
-  const sharedRead = account.id === "native" && (action === "quota" || action === "auto") &&
+  const sharedOperation = account.id === "native" && (action === "quota" || action === "auto"
+    || (action === "send" && account.native_query_at && !account.quota_historical
+        && (account.last?.quota?.status === "completed"
+          || (account.last?.login?.status === "completed" && account.last.login.identity)))) &&
     ((provider.id === "agy" && account.quota?.observed_email)
       || (provider.id === "grok" && account.observed_identity?.email && account.observed_identity.account_id
           && account.observed_identity.workspace));
   if (action === "observe") return provider.id === "grok" && account.id === "native" && account.can_observe
     ? "" : "请先在原机核实 Grok 账号。";
-  if (action !== "login" && !account.identity?.account_id && !sharedRead) return "登录身份未核实，请先完成官方登录。";
+  if (action !== "login" && !account.identity?.account_id && !sharedOperation) return "登录身份未核实，请先完成官方登录。";
   if (action === "send" && account.last?.send?.status === "unknown") return "上次发送结果未知，可能已消耗额度；请核实原回执，不要重发。";
   if (!resuming && action === "send" && provider.batches?.send?.remaining?.includes(account.id)) {
     return "此账号在原批次中尚未发送。请先从原批次继续，或结束余下操作。";
@@ -457,6 +465,15 @@ export function createAccountController({root, document, window, fetcher, curren
       if (["agy", "grok"].includes(agent) && (action === "quota" || action === "auto") && ids.includes("native")) {
         payload.allow_shared_read = true;
       }
+      if (["agy", "grok"].includes(agent) && action === "send" && ids.includes("native")) {
+        if (ids.length !== 1 || resumeId) throw Error("请在原账号行单独确认试发。");
+        payload.batch = false;
+        payload.allow_shared_send = true;
+      }
+      if (["agy", "grok"].includes(agent) && action === "login" && ids.includes("native")) {
+        if (ids.length !== 1 || !targets[0].login_target?.email) throw Error("请先在原机核实当前账号。");
+        payload.allow_shared_login = true;
+      }
       if (recheckIdentity && agent === "kimi" && (action === "quota" || action === "auto") && !batch && targets.length === 1
           && targets[0].managed && targets[0].identity?.account_id) payload.recheck_identity = true;
       const approvalAction = action === "send" ? (resumeId ? "batch-retry" : "batch-start")
@@ -466,9 +483,10 @@ export function createAccountController({root, document, window, fetcher, curren
       // with the email and team saved by an earlier observation.
       const confirmation = await previewEgress(previewRequest, targets.map(account => action === "observe"
         ? {email: label(provider), account_id: "当前原生登录"}
+        : payload.allow_shared_login ? {...account.login_target, observed_identity: account.login_target}
         : ({...account,
         email: account.identity?.email || account.observed_identity?.email || account.name,
-        account_id: account.identity?.account_id || (payload.allow_shared_read && (account.observed_identity?.account_id || account.quota?.observed_email)) || "身份待核实"})), controller.signal,
+        account_id: account.identity?.account_id || ((payload.allow_shared_read || payload.allow_shared_send) && (account.observed_identity?.account_id || account.quota?.observed_email)) || "身份待核实"})), controller.signal,
       {...payload, approval_action: approvalAction, provider_label: label(provider), management_machine: snapshot.management_machine});
       if (!confirmation || !alive()) { notify("已取消，本次操作未提交。"); return; }
       let data;
@@ -609,7 +627,8 @@ export function createAccountController({root, document, window, fetcher, curren
     const ruleBody = node(document, "div", undefined, "disclosure-body supplementary-body");
     ruleBody.append(node(document, "p", "每个所选账号发送 1 条简短测试消息，可能消耗上游额度。结果未知时不自动重发；继续原批次只处理服务端允许的未派发成员。"));
     if (provider.id === "kimi") ruleBody.append(node(document, "p", "Kimi Code 试发可能消耗额度。2.11.0 内部恢复时最多发起 3 次模型请求，2.12.0 限制为单步、单次尝试。以服务端实际计费为准。"));
-    ruleBody.append(node(document, "p", "登录完成后只核实身份。自动查询使用账号所属机器的独立授权和原查询间隔，不发送消息。")); rules.append(ruleBody);
+    const afterLogin = provider.id === "kimi" ? "登录完成后只核实身份。" : "原账号重新登录后会核实身份并查询一次额度。";
+    ruleBody.append(node(document, "p", afterLogin + "自动查询使用账号所属机器的独立授权和原查询间隔，不发送消息。")); rules.append(ruleBody);
     section.append(head, unavailable, pause, receipts, toolbar, review, blocked, columns, list, empty, registration, rules);
     const view = {section, heading, count, pause, receipts, search, filter, actions, review, selection, blocked, all, list, empty, add, unavailable, registrationNote,
       selected: new Map(), cards: new Map(), provider};
@@ -850,11 +869,24 @@ export function createAccountController({root, document, window, fetcher, curren
           catch (_) { notify("复制失败，可手动选择上方启动命令。"); }
         }));
       };
-      addCommand(account.launch, "复制启动命令", `在 ${snapshot.management_machine || "账号所属机器"} 的终端执行：`);
-      if (account.observe_launch && view.provider.id === "grok") addCommand(account.observe_launch, "复制本次接入命令",
-        "新开一次独立 Grok 会话，仅使用原生登录，不回退到 API 密钥。正常退出后保留匹配的账号、团队和观察时间，随统计同步到已配置的 Hub。不读取对话，不改变原命令或全局设置。");
-      else if (account.observe_launch) addCommand(account.observe_launch, "复制本次同步额度的命令",
-        "仅本次同步额度。Monitor 会保留终端上报的最近一次邮箱和额度。配置 Hub 后，读数会随统计快照共享。原命令和全局设置保持不变。");
+      const machine = snapshot.management_machine || "账号所属机器";
+      if (account.id === "native" && ["agy", "grok"].includes(view.provider.id)) {
+        addCommand(account.launch, "复制原命令", `在 ${machine} 照常使用，不按账号分配本次用量。`);
+        const observation = view.provider.id === "grok"
+          ? "只用原生登录，同步账号和团队。" : "本次还会同步终端上报的邮箱和额度。";
+        if (!account.observe_launch || view.provider.busy) {
+          launch.append(node(document, "p", view.provider.busy
+            ? "需要按账号统计时，请等当前操作结束后再复制接入命令。"
+            : "按账号统计暂不可用，请核对客户端版本和原账号状态。", "quota-scope"));
+        } else {
+          const ready = account.work_ready === true;
+          const how = ready
+            ? "在项目中开启新会话，正常退出后到 Monitor 按账号查看用量。"
+            : "当前仅同步终端读数。按账号统计前请核对客户端版本、原账号并刷新额度。";
+          addCommand(account.observe_launch, ready ? "复制按账号统计的命令" : "复制仅同步读数的命令",
+            how + observation + "配置 Hub 后，读数随统计同步。");
+        }
+      } else addCommand(account.launch, "复制启动命令", `在 ${machine} 的项目目录执行：`);
     } else launch.append(node(document, "p", account.unavailable?.launch || "尚无已核实的账号启动方式。", "quota-scope"));
     body.append(launch);
     details.append(heading, body); card.append(details);
