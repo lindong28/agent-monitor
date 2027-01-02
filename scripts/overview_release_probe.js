@@ -44,7 +44,7 @@ function installReleaseOverview(expectedOrigin, installReads) {
       if (document.querySelector('#overview-load-error')) return failure('dashboard reported a load error');
       if (record?.status !== undefined && record.status !== 200) return failure('overview HTTP ' + record.status);
       if (record?.invalid) return failure('overview returned invalid JSON');
-      if (!record?.trend || !ready) return null;
+      if (!record?.trend || !ready || document.querySelector('#daily-cost-data')?.hidden) return null;
       const table = document.querySelector('#daily-cost-data table');
       const days = Number.parseInt(range, 10);
       if (document.querySelector('#range')?.value !== range ||

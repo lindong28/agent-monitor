@@ -70,6 +70,13 @@ function installReleaseReads(origin, pages, fail) {
       if (client) pending--;
     }
   }
+  // A native observation supplies a visible label, never a new registration.
+  function clientLabel(account) {
+    const observed = account.observed_identity;
+    if (observed?.email) return observed.email;
+    if (observed && account.name === "原生默认") return "Grok 原生账号";
+    return account.name;
+  }
   // Derive the expected directory from the observed responses, independently
   // of the page's projection. A receipt from the owner supersedes a snapshot.
   function renderedClients() {
@@ -90,7 +97,7 @@ function installReleaseReads(origin, pages, fail) {
       const accounts = [];
       for (const account of group.accounts) {
         const slot = account.id === "native" && account.unregistered === true && account.name === "原生默认"
-          && !account.quota && !account.identity && !account.bound && !account.disabled && !account.hold
+          && !account.quota && !account.identity && !account.observed_identity && !account.bound && !account.disabled && !account.hold
           && !account.conflict && group.pause?.profile_id !== account.id && !account.quota_notice
           && !account.expected_identity && !Object.keys(account.last || {}).length;
         if (slot !== (account.setup_only === true)) return false;
@@ -104,10 +111,11 @@ function installReleaseReads(origin, pages, fail) {
       }
       for (const account of accounts) {
         if (!account.name) return false;
-        const peers = accounts.filter(other => other.name === account.name);
+        const label = clientLabel(account);
+        const peers = accounts.filter(other => clientLabel(other) === label);
         const workspace = account.identity?.workspace;
         const distinct = workspace && peers.filter(other => other.identity?.workspace === workspace).length === 1;
-        const title = peers.length === 1 ? account.name : account.name + " · " + (distinct ? workspace : account.id.slice(-6));
+        const title = peers.length === 1 ? label : label + " · " + (distinct ? workspace : account.id.slice(-6));
         const index = rows.findIndex(row => row.dataset.provider === id && row.dataset.profile === account.id
           && row.cells[2]?.textContent === machine
           && row.querySelector('.quota-account-label')?.textContent === title
@@ -119,6 +127,10 @@ function installReleaseReads(origin, pages, fail) {
     }
     return !rows.length && !empty.length;
   }
+  // Polling can see partial rows during a redraw. Only diagnose a mismatch
+  // at the reader's deadline, after the observed requests have settled.
+  window.releaseClientRowsMismatch = () => Boolean(document.querySelector('#client-quota-accounts')
+    && !pending && sources.size && !renderedClients());
   function ready() {
     if (document.querySelector('[data-client-read-error]')) fail('observed endpoint unavailable');
     const overview = document.querySelector('#client-quota-accounts');

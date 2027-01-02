@@ -36,7 +36,10 @@ async function update() {
   const range = selector.value;
   history.replaceState(null, '', '/?range=' + range);
   document.querySelector('#range-label').textContent = '近 ' + parseInt(range) + ' 天成本';
+  const disclosure = document.querySelector('#daily-cost-data');
+  disclosure.hidden = true;
   const data = await (await fetch('/api/overview?range=' + range)).json();
+  disclosure.hidden = false;
   if (range === '30d' && data.tryRefresh) await fetch('/api/refresh', {method:'POST'});
   if (range === '30d' && data.keepOldRows) return;
   document.querySelector('tbody').innerHTML = data.tokens_over_time.rows.map(row =>
@@ -202,6 +205,8 @@ const next = () => new Promise(resolve => setImmediate(resolve));
     display(1);
     for (let i = 0; i < 10 && !result(); i++) await next();
     assert.deepEqual(result().dates, dates);
+    nodes['#daily-cost-data'].hidden = true;
+    assert.equal(window.releaseOverview.result(range), null, 'a hidden table is not ready to open');
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
@@ -296,6 +301,71 @@ global.document = {querySelector: () => null};
     await assert.rejects(read("/api/client-accounts", "POST"));
     assert.equal(sent.length, 7);
     assert.equal(failures.length, 6);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(["node", "-e", reader + test], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_readers_follow_native_identity_without_accepting_stale_labels(self):
+        reader = (verifier.PROJECT / "scripts/release_reads.js").read_text()
+        test = r'''
+const assert = require("node:assert/strict");
+const origin = "http://127.0.0.1:39001";
+global.location = new URL(origin);
+function row(id, label) {
+  return {dataset: {provider: "grok", profile: id}, cells: [{textContent: label}, {}, {textContent: "desk"}],
+    querySelector() { return this.cells[0]; }, closest: () => null};
+}
+(async function() {
+  for (const pages of [new Set(["/"]), new Set(["/", "/collection", "/accounts"])]) {
+    const seen = {source: "Grok 终端", account_id: "one", workspace: "team", observed_at: "2027-01-01T00:01:00Z"};
+    const native = {id: "native", name: "原生默认", unregistered: true, observed_identity: seen};
+    const group = {id: "grok", accounts: [native]};
+    const rows = [row("native", "Grok 原生账号")];
+    global.document = {querySelector: key => key === "#client-quota-accounts" ? {} : null,
+      querySelectorAll: key => key.startsWith("#quota-accounts ") ? rows : []};
+    global.window = {fetch: async () => Response.json({management_machine: "desk", providers: [group]})};
+    const guard = installReleaseReads(origin, pages, assert.fail);
+    const observe = () => guard.fetch(new Request(new URL("/api/client-accounts/receipts", origin)));
+    await observe();
+    assert.ok(guard.ready(), "an observed native account without quota is not an empty setup slot");
+    native.setup_only = true;
+    await observe();
+    assert.equal(guard.ready(), false);
+    delete native.setup_only;
+    seen.email = "first@example.test";
+    seen.source = "Grok 登录记录";
+    native.quota = {observed_identity: seen, source: "Grok 原生查询", observed_at: seen.observed_at,
+      windows: [{label: "每周套餐额度", unit: "percent", remaining: 64, reset_at: "2027-01-08T00:01:00Z"}]};
+    await observe();
+    assert.equal(guard.ready(), false, "a stale generic label cannot cover the email");
+    rows[0] = row("native", seen.email);
+    assert.ok(guard.ready());
+    seen.email = "next@example.test";
+    await observe();
+    assert.equal(guard.ready(), false, "the previous observation no longer matches");
+    assert.equal(window.releaseClientRowsMismatch(), true);
+    rows[0] = row("native", native.name);
+    assert.equal(guard.ready(), false, "the registration is not the observed identity");
+    rows[0] = row("native", seen.email);
+    assert.ok(guard.ready());
+    assert.equal(window.releaseClientRowsMismatch(), false);
+    // An independent registration can have the same visible name.
+    const other = {id: "fc65048f82de44c1bbc830bce5456789", name: seen.email};
+    group.accounts.unshift(other);
+    await observe();
+    rows.push(row(other.id, "next@example.test · 456789"));
+    assert.equal(guard.ready(), false);
+    rows[0] = row("native", "next@example.test · native");
+    assert.ok(guard.ready());
+    rows.reverse();
+    assert.ok(guard.ready());
+    rows[0].dataset.profile = "native";
+    assert.equal(guard.ready(), false);
+    rows[0].dataset.profile = other.id;
+    rows[0].cells[2].textContent = "other";
+    assert.equal(guard.ready(), false);
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
@@ -538,6 +608,8 @@ class BrowserTests(unittest.TestCase):
                         body = body.replace(b"'/?range='", b"'/other?range='")
                 elif url.path == "/api/overview/observed":
                     window = int(parse_qs(url.query)["range"][0][:-1])
+                    if window == 30 and mode == "slowTrend":
+                        time.sleep(1.2)
                     end = datetime.now(verifier.BUCKET_ZONE).date()
                     start = end - timedelta(days=window - 1)
                     days = [(end - timedelta(days=n)).isoformat() for n in (29, 14, 1, 0)]
@@ -551,6 +623,9 @@ class BrowserTests(unittest.TestCase):
                 else:
                     self.send_error(404)
                     return
+                if kind == "text/html" and mode == "client-rows" and url.path == "/":
+                    # The receipt has a client but the rendered directory omits its setup entry.
+                    body += b'<div id="client-quota-accounts"></div>'
                 if kind == "text/html":
                     body += CLIENTS.replace("MODE", json.dumps(mode)).encode()
                 self.send_response(200)
@@ -604,9 +679,21 @@ class BrowserTests(unittest.TestCase):
             pages = ("/", "/collection", "/accounts") if quota else ("/",)
             self.assertEqual(set(clients), {(f"/api/{prefix}client-accounts/observed", "action", page)
                                             for page in pages for prefix in ("", "local-")})
-        if not quota and mode not in ("redirect", "client-old", "client-invalid", "client-query"):
+        if not quota and mode not in ("redirect", "client-old", "client-invalid", "client-query", "client-rows"):
             self.assertTrue(any("range=30d" in path for _, path in requests), result.stderr)
         return result
+
+    def test_both_readers_identify_incomplete_client_rows(self):
+        for quota in (False, True):
+            with self.subTest(quota=quota):
+                result = self.run_dashboard("client-rows", quota=quota)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(result.stdout)
+                error = json.loads(result.stderr)
+                self.assertEqual(error["status"], "failed")
+                self.assertIn("client account rows", error["reason"])
+                self.assertNotIn("fixture", result.stderr)
+                self.assertNotIn("claude", result.stderr)
 
     def test_both_readers_refuse_missing_invalid_and_unexpected_client_reads(self):
         for quota in (False, True):
@@ -685,10 +772,12 @@ class BrowserTests(unittest.TestCase):
                 self.assertNotIn("fixture@", result.stderr)
 
     def test_sparse_success(self):
-        result = self.run_dashboard("normal")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        ranges = json.loads(result.stdout)["ranges"]
-        self.assertEqual([ranges[name]["rows"] for name in ("30d", "7d")], [4, 2])
+        for mode in ("normal", "slowTrend"):
+            with self.subTest(mode=mode):
+                result = self.run_dashboard(mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                ranges = json.loads(result.stdout)["ranges"]
+                self.assertEqual([ranges[name]["rows"] for name in ("30d", "7d")], [4, 2])
 
     def test_stale_rows_under_new_heading_fail(self):
         result = self.run_dashboard("keepOldRows")

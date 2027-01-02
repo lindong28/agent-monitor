@@ -86,6 +86,12 @@ def quota_renderer():
     return hashlib.sha256(source[start:end + 1].encode()).hexdigest()
 
 
+def report_client_mismatch(read):
+    if read("window.releaseClientRowsMismatch?.()") is True:
+        raise CheckError("Overview client account rows did not match the observed directory. "
+                         "Check the machine, profile, displayed name and setup entries.")
+
+
 def quota_check(command, read, deadline, renderer):
     """Select inside the page. Only aggregate results cross the browser boundary."""
     def step(name, provider=""):
@@ -98,6 +104,8 @@ def quota_check(command, read, deadline, renderer):
             return 0
         if type(count) is not int or count < (0 if name == "diagnostics" else 1):
             reason = result.get("error") if isinstance(result, dict) else None
+            if reason == "required content did not appear":
+                report_client_mismatch(read)
             # Never echo page data or addresses, even from a redirected page.
             if reason not in {"no visible member with machine detail", "observed endpoint unavailable",
                               "overview member and detail link disagree", "wrong machine detail",
@@ -193,6 +201,8 @@ def run_check(url, agent_browser, chrome, root, sockets, *, quota=False):
                 raise CheckError(f"{range_name}: did not render the requested API trend") from exc
             result = read(predicate)
             if not isinstance(result, dict) or "dates" not in result:
+                if result is None:
+                    report_client_mismatch(read)
                 reason = (result or {}).get("failure", "did not render the requested API trend")
                 raise CheckError(f"{range_name}: {reason}")
             return result
@@ -228,6 +238,8 @@ def run_check(url, agent_browser, chrome, root, sockets, *, quota=False):
             first_day = datetime.now(BUCKET_ZONE).date()
             command("select", "#range", selected)
             if not read("document.querySelector('#daily-cost-data').open"):
+                # A range change hides the old table until the new statistics arrive.
+                observe(selected)
                 command("scrollintoview", "#daily-cost-data summary")
                 command("click", "#daily-cost-data summary")
             observed = observe(selected, visible=True)
