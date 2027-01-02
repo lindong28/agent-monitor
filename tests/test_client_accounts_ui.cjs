@@ -390,6 +390,48 @@ test('launch commands render as literal text, copy only, and cannot become marku
   assert.equal(f.calls.length,1); f.dispose();
 });
 
+test('A held Kimi query points to the original event and release before rechecking', async () => {
+  const reason='登录或配置可能已变化。请在 Monitor 原账号行刷新额度核实身份，未登录时请先登录。';
+  const quota = {...operation('q1', 'failed'), action:'quota', reason};
+  const unavailable = Object.fromEntries(['login','quota','send','launch','auto'].map(action=>[action,reason]));
+  const f = fixture(snapshot('kimi', [account('A',{last:{quota},
+    unavailable, hold:{id:'paused',operation_id:quota.id,action:'quota',reason}})]));
+  await f.ui.load();
+  const a=card(f,'A');
+  assert.match(a.textContent,/核对原账号和暂停事件.*解除此账号暂停.*刷新额度/);
+  assert.doesNotMatch(a.textContent,/本次刷新额度时/);
+  assert.equal(a.textContent.split(reason).length-1,1);
+  assert.ok(a.textContent.includes('当时提示「'+reason+'」'));
+  for (const [diagnostics,remote] of [[true,false],[false,false],[true,true],[false,true]]) {
+    const panel=f.document.createElement('section');
+    const data = remote ? {observed:[{agent_id:'kimi',machine:'peer',accounts:f.data.providers[0].accounts}]} : f.data;
+    renderPassive(panel,data,{document:f.document,diagnostics});
+    assert.equal(panel.textContent.split(reason).length-1,diagnostics ? 1 : 0);
+    if (diagnostics) assert.ok(panel.textContent.includes('当时提示「'+reason+'」'));
+    assert.equal(panel.textContent.includes('请返回原机'),remote);
+    assert.match(panel.textContent,/在账号管理中核对原账号和暂停事件/);
+    assert.equal(buttons(panel).length,0);
+  }
+  // The service recalculates restrictions on the snapshot after release.
+  f.data.providers[0].accounts[0].unavailable = {};
+  await button(a,'解除此账号暂停').emit('click');
+  assert.match(card(f,'A').textContent,/本次刷新额度时/);
+  assert.equal(f.calls.some(call=>call.url.endsWith('/start')),false);
+  f.dispose();
+});
+
+test('Kimi first trust guidance stays with the managed launch command', async () => {
+  for (const agent of ['grok', 'kimi']) {
+    const f = fixture(snapshot(agent, [account('A',{managed:true,launch:'native-launch'})]));
+    await f.ui.load();
+    const a = card(f, 'A');
+    assert.equal(a.textContent.includes('首次信任项目'), agent === 'kimi');
+    await button(a,'复制启动命令').emit('click');
+    assert.deepEqual(f.copied,['native-launch']);
+    f.dispose();
+  }
+});
+
 test('passive account details retain a historical quota warning exactly once', () => {
   const f = fixture();
   const container = f.document.createElement('div');

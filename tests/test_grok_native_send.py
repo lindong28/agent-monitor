@@ -66,6 +66,13 @@ for line in sys.stdin:
         assert checks == 1
         assert params == dict(cwd=os.getcwd(), mcpServers=[])
         update("available_commands_update", "", "other-session" if case == "cross-new" else session)
+        if case.startswith("model-"):
+            notice = dict(sessionId=session, update=dict(sessionUpdate="model_changed",
+                          model_id="example", reasoning_effort="high"))
+            if case == "model-cross": notice["sessionId"] = "foreign"
+            if case == "model-retry": notice["update"]["retry"] = {}
+            if case == "model-bad": notice["update"]["model_id"] = {}
+            if case != "model-late": emit(method="_x.ai/session_notification", params=notice)
         result = dict(sessionId="invalid/id" if case == "bad-session" else session)
     elif method == "session/prompt":
         assert checks == 2
@@ -81,6 +88,8 @@ for line in sys.stdin:
             update("tool_call", "never run")
         if case == "retry":
             emit(method="_x.ai/session_notification", params=dict(sessionId=session, retry={}))
+        if case == "model-late":
+            emit(method="_x.ai/session_notification", params=notice)
         update("agent_thought_chunk", "never expose thoughts")
         update("user_message_chunk", "OK")
         if case != "no-text":
@@ -255,6 +264,14 @@ class GrokTrialTests(unittest.TestCase):
         self.cancel.set()
         self.assertEqual(self.invoke()["status"], "not_sent")
         self.launch.assert_not_called()
+
+    def test_initial_model_notice_must_match_session_and_precede_the_turn(self):
+        for case in ("model-cross", "model-retry", "model-bad"):
+            with self.subTest(case=case):
+                self.assertEqual(self.invoke(case)["status"], "not_sent")
+                self.dispatch.assert_not_called()
+        self.assertEqual(self.invoke("model-late")["status"], "unknown")
+        self.assertEqual(self.invoke("model-start")["status"], "completed")
 
     def test_change_before_commit_never_dispatches(self):
         for case in ("new-user", "new-team", "changed-method", "bad-session", "early", "cross-new", "mixed-error"):

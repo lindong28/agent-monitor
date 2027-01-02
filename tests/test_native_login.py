@@ -170,6 +170,26 @@ class LoginTests(unittest.TestCase):
     def test_grok_same_team_after_missing_auth(self):
         self.run_login("grok")
 
+    def test_agy_login_and_followup_use_the_same_native_root(self):
+        self.prepare("agy")
+        rt = Mock(binary=self.binary)
+        rt.client.id = "agy"
+        home = self.store.client.native_home()
+        route = Mock(endpoint="http://agent-monitor:fixture@127.0.0.1:12345")
+        with patch.object(client_process, "guard_available", return_value=True), patch.object(
+                client_process, "supervised") as start:
+            start.return_value.__enter__.return_value.read.return_value = (1, None)
+            self.assertFalse(native_login._authorize(rt, home, route, Mock(is_set=lambda: False),
+                                                    Mock(), Mock(), lambda: True))
+            cmd, cwd, env = start.call_args.args[:3]
+            self.assertEqual(Path(env["HOME"]), self.home)
+            self.assertNotEqual(cwd, self.home)
+            self.assertEqual(cmd[-1], "login")
+            self.assertNotIn(str(home / "brain"), cmd[2])
+            self.assertNotIn(str(home / "conversations"), cmd[2])
+            self.assertIn(str(home / "installation_id"), cmd[2])
+            self.assertIn("com.apple.SecurityAgent", cmd[2])
+
     def test_agy_original_after_missing_terminal(self):
         self.run_login("agy")
 

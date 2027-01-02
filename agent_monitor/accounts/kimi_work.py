@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import time
 
 from agent_monitor import client_registry
@@ -137,7 +138,11 @@ def run(store, profile, home, command, *, env, pass_fds, popen=subprocess.Popen)
         except BaseException:
             process.kill()
             raise
-    if code == 0 and proof:
+    if not kimi_binding.valid_since(profile, store.owner, kimi_binding.context(home)):
+        # A first project trust can update config.toml. Don't invite the user
+        # to repeat the work or claim a login change on metadata alone.
+        print(f"本次会话的账号归属待核实。{kimi_binding.VERIFY}无需重发。", file=sys.stderr)
+    elif code == 0 and proof:
         try:
             _save(store, profile, home, project, proof, start)
         except ERRORS:

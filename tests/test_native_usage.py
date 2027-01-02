@@ -554,6 +554,33 @@ class NativeUsageTests(unittest.TestCase):
             (home / name).mkdir(exist_ok=True)
         kimi_binding.confirm(profile, store.owner, kimi_binding.context(home), at)
 
+    def test_kimi_exit_distinguishes_project_trust_from_unchanged_binding(self):
+        import io
+        from agent_monitor.accounts import kimi_binding, kimi_work
+
+        profile = dict(id="local", identity={"account_id": "one"}, bound=True, region="global")
+        store = SimpleNamespace(owner="machine")
+        home = self.root
+        (home / "config.toml").touch()
+        for name in ("oauth", "credentials"):
+            (home / name).mkdir()
+        for changed in (False, True):
+            process = mock.MagicMock()
+            process.__enter__.return_value.poll.return_value = 0
+            process.__enter__.return_value.wait.return_value = 0
+
+            def start(*args, **kwargs):
+                if changed:
+                    (home / "config.toml").write_bytes(b"first trust")
+                return process
+
+            kimi_binding.confirm(profile, store.owner, kimi_binding.context(home), AT)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = kimi_work.run(store, profile, home, ["kimi"], env={}, pass_fds=(), popen=start)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual("原账号行刷新额度" in err.getvalue(), changed)
+
     @unittest.skipUnless(hasattr(os.stat_result, "st_birthtime"), "Kimi monitoring requires file creation times")
     def test_kimi_owned_work_survives_later_renewal_without_backfilling_imports(self):
         from agent_monitor import client_registry

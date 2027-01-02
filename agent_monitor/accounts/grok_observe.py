@@ -497,6 +497,24 @@ class _Trial(Protocol):
 
     def _notification(self, method, msg):
         name = msg["method"]
+        if name == "_x.ai/session_notification" and method == "session/new" and not self.dispatched:
+            # 1.0.122 announces the initial model before returning session/new.
+            # This is not a response. Require the exact passive notification and
+            # correlate it with both the other updates and the eventual RPC result.
+            params = msg.get("params")
+            if (not isinstance(params, dict) or set(params) != {"sessionId", "update"}
+                    or "error" in msg or "result" in msg):
+                raise ValueError
+            session, update = grok_client._safe_id(params["sessionId"]), params["update"]
+            if (not session or (self.session_id and session != self.session_id)
+                    or not isinstance(update, dict)
+                    or set(update) != {"sessionUpdate", "model_id", "reasoning_effort"}
+                    or update["sessionUpdate"] != "model_changed"
+                    or not client_policy.printable(update["model_id"])
+                    or not client_policy.printable(update["reasoning_effort"])):
+                raise ValueError
+            self.session_id = session
+            return
         if name in ("x.ai/session_notification", "_x.ai/session_notification",
                     "x.ai/session/update", "_x.ai/session/update", "session/request_permission"):
             # The Grok extensions can carry a retry or tool state. Never

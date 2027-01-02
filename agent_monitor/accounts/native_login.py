@@ -97,17 +97,13 @@ def google_challenge(text):
     return {"url": raw}
 
 
-def _agy_command(binary, work, endpoint):
-    # Use the OS login, with no previous session, project, settings or browser.
+def _agy_command(binary, home, work, endpoint):
+    # Use the same native installation as the post-login check. The empty
+    # project has no grants to open a browser, tool or existing conversation.
     args = ("--no-server", "--settings", '{"toolPermission":"request-review","allowNonWorkspaceAccess":false}', "login")
     cmd = list(client_process.guarded_command(binary, args, work, work, endpoint, listen=True))
-    q = client_process._quoted
-    extra = ['(allow process-exec (literal "/usr/bin/security"))',
-             '(deny mach-lookup (global-name "com.apple.SecurityAgent"))']
-    for path in (Path.home() / "Library/Preferences", Path.home() / "Library/Keychains"):
-        if path.resolve() != path:
-            raise ValueError
-        extra.extend((agy_native._metadata(path), "(allow file-read* (subpath " + q(path) + "))"))
+    _, extra = agy_native._native_rules(home)
+    extra.append('(allow process-exec (literal "/usr/bin/security"))')
     cmd[2] = cmd[2].replace("(deny process-fork)", "") + "\n" + "\n".join(extra)
     return cmd
 
@@ -126,14 +122,14 @@ def _authorize(runtime, home, route, cancel, challenge, dispatch, guard):
             cmd = grok_observe._command(runtime.binary, work, home, wd, endpoint, login=True)
             adapter = type("Device", (), {"challenge": staticmethod(grok_client.device_challenge)})
         else:
-            base = dict(HOME=str(work), TMPDIR=str(work), XDG_CACHE_HOME=str(work / "cache"),
+            base = dict(HOME=str(Path.home()), TMPDIR=str(work), XDG_CACHE_HOME=str(work / "cache"),
                         PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8",
                         USER=os.environ.get("USER", ""), LOGNAME=os.environ.get("LOGNAME", ""),
                         BROWSER="/usr/bin/false", SHELL="/usr/bin/false", TERM="dumb", NO_COLOR="1")
             with network_policy.using_route(route.endpoint):
                 env = network_policy.child_environment(base, scope=os.urandom(16).hex())
             endpoint = env[network_policy.INTERNAL]
-            cmd = _agy_command(runtime.binary, work, endpoint)
+            cmd = _agy_command(runtime.binary, home, work, endpoint)
             adapter = type("Google", (), {"challenge": staticmethod(google_challenge)})
         presented = None
 

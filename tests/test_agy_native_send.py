@@ -1,4 +1,4 @@
-"""Private PTY and actual status callback; no agy, keychain, network or desktop."""
+"""Private PTY and actual status callback with a synthetic native directory."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -49,7 +49,7 @@ assert set(perms['deny']) == {x+'(*)' for x in ('read_file','write_file','comman
 assert os.environ['BROWSER'] == '/usr/bin/false' and 'SYNTHETIC_PRIVATE' not in os.environ
 assert os.environ['HTTPS_PROXY'] == os.environ['AGENT_MONITOR_PROXY_INTERNAL']
 home = pathlib.Path.home() / '.gemini/antigravity-cli'
-assert not list(home.iterdir())
+assert (home / 'settings.json').exists()
 transcript = home / 'brain' / sid / '.system_generated/logs/transcript.jsonl'
 def report(who, **values):
     data = json.dumps(dict(email=who, **values)).encode()
@@ -66,6 +66,10 @@ if mode == 'hidden_session':
 if mode == 'missing':
     report(None)
     sys.exit(0)
+if mode.startswith('vendor'):
+    path = str(home / 'brain/.system_generated/logs/transcript.jsonl')
+    report('', session_id='', conversation_id='', transcript_path=path)
+    report(email, session_id='', conversation_id='', transcript_path=path)
 report('other@example.test' if mode == 'mismatch' else email.upper(),
        session_id=sid if mode == 'resumed' else '')
 if not read_input():
@@ -82,6 +86,16 @@ prompt = dict(step_index=0, type='USER_INPUT', content='Reply with OK.')
 reply = dict(step_index=1, type='PLANNER_RESPONSE', status='DONE', content='OK',
              thinking='private reasoning', input_tokens=10, output_tokens=2)
 rows = [prompt, reply]
+if mode.startswith('vendor'):
+    wrapped = '<USER_REQUEST>\nReply with OK.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nmode\n</USER_SETTINGS_CHANGE>'
+    prompt.update(content=wrapped, source='USER_EXPLICIT', status='DONE')
+    system = dict(step_index=1, type='SYSTEM_MESSAGE', source='SYSTEM_SDK', status='DONE', content='setup')
+    reply.update(source='MODEL', step_index=2)
+    rows = [prompt, system, reply]
+    if mode == 'vendor-second': prompt['content'] += '\n<USER_REQUEST>\nOther\n</USER_REQUEST>'
+    if mode == 'vendor-tool': system['type'] = 'TOOL_CALL'
+    if mode == 'vendor-system-tool': system['tool_calls'] = [{'name': 'untrusted'}]
+    if mode == 'vendor-user': system['source'] = 'USER_EXPLICIT'
 if mode == 'wrong': reply['content'] = 'Not OK'
 if mode == 'prompt': prompt['content'] = 'other'
 if mode == 'tools': reply['tool_calls'] = [{'x': 'untrusted'}]
@@ -89,6 +103,8 @@ if mode == 'extra': rows.append(reply)
 if mode == 'incomplete': reply['status'] = 'RUNNING'
 if mode == 'bad_index': reply['step_index'] = True
 if mode == 'unrelated': reply['conversation_id'] = 'other'
+if mode == 'parallel':
+    (home / 'brain/5e2856e0-dbfe-47a4-84b6-634a22997bf9').mkdir()
 transcript.parent.mkdir(parents=True)
 body = ''.join(json.dumps(row)+'\n' for row in rows)
 if mode == 'link':
@@ -132,6 +148,8 @@ class Route:
         self.observed.append(endpoint)
         connected = native.REQUIRED
         if (self.mode, len(self.observed)) in {("early_loss", 1), ("late_loss", 2)}:
+            return {"events": [{"target": native.USERINFO, "result": "failed"}]}
+        if self.mode == "delayed" and len(self.observed) == 1:
             connected = {native.USERINFO}
         return {"events": [{"target": origin, "result": "connected"} for origin in connected]}
 
@@ -144,7 +162,10 @@ class SendTests(unittest.TestCase):
         self.folder = Path(temp.name).resolve()
         self.home = self.folder / ".gemini/antigravity-cli"
         self.home.mkdir(parents=True)
-        (self.home / "settings.json").write_text('{"hooks":"do not run"}')
+        (self.home / "settings.json").write_text('{}')
+        self.old = self.home / "brain" / "f9847663-7dd2-47dd-b03b-998265c30e8f"
+        self.old.mkdir(parents=True)
+        (self.old / "earlier").write_bytes(b"keep")
         self.binary = self.folder / "agy"
         self.binary.write_bytes(b"fake")
         for ctx in (patch.dict(os.environ, HOME=str(self.folder), SYNTHETIC_PRIVATE="test"),
@@ -153,6 +174,9 @@ class SendTests(unittest.TestCase):
             self.addCleanup(ctx.stop)
 
     def run_turn(self, mode, **kwargs):
+        # Give each simulated turn a different identity in the same native root.
+        import uuid
+        self.sid = str(uuid.uuid4())
         self.log = self.folder / mode
         self.log.write_text("")
         self.route = Route(mode)
@@ -164,7 +188,7 @@ class SendTests(unittest.TestCase):
         def start(cmd, env, wd, slave):
             self.policy = cmd[2]
             self.private_home = Path(env["HOME"])
-            peer = [sys.executable, "-ISB", "-c", PEER, mode, str(self.log), SESSION, EMAIL, *cmd[4:]]
+            peer = [sys.executable, "-ISB", "-c", PEER, mode, str(self.log), self.sid, EMAIL, *cmd[4:]]
             return real_start(peer, env, wd, slave)
 
         def dispatch():
@@ -212,18 +236,46 @@ class SendTests(unittest.TestCase):
     def test_reply_belongs_to_one_new_session(self):
         result = self.run_turn("ok")
         self.assertEqual(self.lines, ["started", "status", "dispatch", "message Reply with OK.", "after", "stopped"])
-        self.assertEqual(result, {"status": "completed", "scope": "none", "session_id": SESSION,
+        self.assertEqual(result, {"status": "completed", "scope": "none", "session_id": self.sid,
                                   "usage": {"input_tokens": 10, "output_tokens": 2}})
         self.assertEqual(self.route.checks, 3)
         self.assertEqual(len(self.route.observed), 2)
         self.assertEqual(*self.route.observed)
         self.assertNotEqual(self.route.endpoint, self.route.observed[0])
-        self.assertNotIn(str(self.home), self.policy)
+        self.assertIn(str(self.old), self.policy)
         self.assertIn('(deny network*)', self.policy)
         self.assertIn('(deny process-exec)', self.policy)
         self.assertIn('com.apple.SecurityAgent', self.policy)
-        self.assertFalse(self.private_home.exists())
-        self.assertEqual([f.name for f in self.home.iterdir()], ["settings.json"])
+        self.assertEqual(self.private_home, self.folder)
+        self.assertEqual((self.old / "earlier").read_bytes(), b"keep")
+        self.assertTrue((self.home / "brain" / self.sid).is_dir())
+
+    def test_concurrent_new_session_does_not_hide_the_observed_reply(self):
+        result = self.run_turn("parallel")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["session_id"], self.sid)
+        self.assertEqual(self.messages, ["message Reply with OK."])
+        self.assertEqual(self.lines.count("dispatch"), 1)
+
+    def test_unsafe_native_setup_blocks_start(self):
+        settings = self.home / "settings.json"
+        settings.write_text('{"hooks":"do not run"}')
+        self.assertEqual(self.run_turn("hooks")["status"], "not_sent")
+        self.assertEqual(self.lines, [])
+        settings.write_text('{}')
+        (self.home / "conversations").symlink_to(self.old)
+        self.assertEqual(self.run_turn("aliased")["status"], "not_sent")
+        self.assertEqual(self.lines, [])
+
+    def test_existing_id_never_settles_a_fresh_reply(self):
+        with self.original(self.binary, self.home, Route("send"), threading.Event(), sending=True) as staged:
+            with self.assertRaises(ValueError):
+                native._reply(staged[-1], self.old.name, client_runtime.MESSAGE)
+
+    def test_status_can_show_identity_before_route_evidence_arrives(self):
+        self.assertEqual(self.run_turn("delayed")["status"], "completed")
+        self.assertEqual(len(self.route.observed), 3)
+        self.assertEqual(self.messages, ["message Reply with OK."])
 
     def test_no_child_without_local_admission(self):
         for mode, kwargs in [("unsupported", {}), ("cancelled", {}), ("initial_guard", {}),
@@ -248,6 +300,12 @@ class SendTests(unittest.TestCase):
             subprocess.run(shlex.split(settings["statusLine"]["command"]), env=env, check=True,
                            input=json.dumps(payload).encode(), timeout=3)
             self.assertEqual(json.loads(channel.recv(65535)), {"email": EMAIL, "quota": payload["quota"]})
+
+    def test_official_empty_startup_and_one_wrapped_reply(self):
+        for mode in ('vendor-second', 'vendor-tool', 'vendor-system-tool', 'vendor-user'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_turn(mode)['status'], 'unknown')
+        self.assertEqual(self.run_turn('vendor')['status'], 'completed')
 
     def test_identity_check_is_not_dispatch(self):
         for mode in ("missing", "mismatch", "foreign", "resumed", "prior", "hidden_session",
@@ -288,6 +346,11 @@ class SendTests(unittest.TestCase):
                 self.assertEqual(self.lines.count("dispatch"), 1)
                 self.assertEqual(self.messages, ["message Reply with OK."])
                 self.assertIn("after", self.lines)
+                if mode in ("late_route", "late_loss"):
+                    self.assertEqual(result.get("session_id"), self.sid)
+                    self.assertNotIn("usage", result)
+                else:
+                    self.assertNotIn("session_id", result)
                 if mode in ("late_guard", "switch", "late_switch"):
                     self.assertTrue(result["revoke"] and result["reconnect"])
                     self.assertEqual(result["scope"], "account")

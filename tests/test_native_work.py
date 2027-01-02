@@ -122,6 +122,25 @@ class WorkTests(unittest.TestCase):
             native_work.callback(folder, json.dumps(msg).encode())
             self.assertTrue(native_work.finish_agy(store, launch, folder))
 
+    def test_agy_initial_empty_status_precedes_the_real_conversation(self):
+        store, work, path = self.prepare("agy")
+        empty = dict(email="", session_id="", conversation_id="",
+                     transcript_path=str(self.home / agy_native._transcript("")))
+        full = dict(email=self.mail, session_id=self.sid, conversation_id=self.sid,
+                    transcript_path=str(path))
+        for before in ({**empty, "transcript_path": str(path)}, {**empty, "session_id": self.sid},
+                       {**empty, "email": "different@example.test"}, {**empty, "email": False}):
+            with tempfile.TemporaryDirectory() as folder:
+                for data in (before, full):
+                    native_work.callback(folder, json.dumps(data).encode())
+                self.assertFalse(native_work.finish_agy(store, work, folder))
+        with tempfile.TemporaryDirectory() as folder:
+            for data in (empty, {**empty, "email": self.mail}):
+                native_work.callback(folder, json.dumps(data).encode())
+            self.assertFalse(native_work.finish_agy(store, work, folder))
+            native_work.callback(folder, json.dumps(full).encode())
+            self.assertTrue(native_work.finish_agy(store, work, folder))
+
     def test_agy_same_session_and_person_only(self):
         store, work, path = self.prepare("agy")
         def emit(email, sid):

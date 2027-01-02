@@ -241,18 +241,66 @@ def _metadata(path):
     ) + ")"
 
 
-def _command(binary, home, work, wd, endpoint, address, tty, *, sending=False):
-    # The empty workspace is trusted for this one invocation only. Ignore all
-    # project and ambient auth settings. Block hooks, tools and service reuse.
-    exe, root = Path(sys.executable).resolve(), home.resolve(strict=True)
-    q = client_process._quoted
-    if sending:
-        if root != work / "user/.gemini/antigravity-cli":
+class _FreshConversation:
+    """Deny existing sessions to the client. Never use them as reply evidence."""
+
+    def __init__(self, home):
+        self.home = home
+        self.root = home.resolve(strict=True)
+        if (home != Path.home() / ".gemini/antigravity-cli" or home.is_symlink()
+                or not self.root.is_relative_to(Path.home()) or self.root.stat().st_uid != os.getuid()):
             raise ValueError()
-    elif not root.is_relative_to(Path.home()) or not root.name == "antigravity-cli":
+        self.directories = tuple(self.root / n for n in ("brain", "conversations", "annotations"))
+        self.original = self._existing()
+        self.started = time.time()
+
+    def _existing(self):
+        if self.home.resolve(strict=True) != self.root:
+            raise ValueError()
+        prior = set()
+        for directory in self.directories:
+            if directory.is_symlink():
+                raise ValueError()
+            if not directory.exists():
+                continue
+            for path in directory.iterdir():
+                if path.is_symlink() or not path.name.isprintable():
+                    raise ValueError()
+                prior.add(path)
+        return prior
+
+    def check(self, session=None):
+        if session is None:
+            if self._existing() != self.original:
+                raise ValueError()
+            return
+        # After dispatch another terminal may create its own session. Only
+        # the SID reported by this process can contribute reply evidence.
+        if (self.home.resolve(strict=True) != self.root or str(UUID(session)) != session
+                or any(p.name.split(".")[0] == session for p in self.original)):
+            raise ValueError()
+
+    def rules(self):
+        # Never grant the client access to old transcripts, annotations or
+        # databases. An oversized policy must fail at launch, never fall back.
+        def paths(kind, items):
+            return " ".join("(" + kind + " " + json.dumps(str(p), ensure_ascii=False) + ")" for p in items)
+
+        yield "(allow file-read* file-write* " + paths("subpath", self.directories) + ")"
+        yield "(deny file-write-unlink " + paths("literal", self.directories) + ")"
+        if self.original:
+            yield "(deny file-read* file-write* " + paths("subpath", sorted(self.original)) + ")"
+
+
+def _native_rules(home):
+    """Scope login, query and test to the same native installation."""
+    root = home.resolve(strict=True)
+    q = client_process._quoted
+    if (home != Path.home() / ".gemini/antigravity-cli" or home.is_symlink()
+            or not root.is_relative_to(Path.home()) or root.name != "antigravity-cli"):
         raise ValueError()
     settings = root / "settings.json"
-    if settings.is_symlink():
+    if settings.is_symlink() or (settings.exists() and (not settings.is_file() or settings.stat().st_nlink != 1)):
         raise ValueError()
     if settings.exists():
         with settings.open("rb") as stream:
@@ -260,32 +308,15 @@ def _command(binary, home, work, wd, endpoint, address, tty, *, sending=False):
         if config is None or set(config) - {"permissions", "model", "statusLine", "toolPermission",
                                             "trustedWorkspaces", "allowNonWorkspaceAccess"}:
             raise ValueError()
-    callback = shlex.join([str(exe), "-ISB", "-c", _CALLBACK, address] + (["send"] if sending else []))
-    overrides = {"statusLine": {"type": "command", "enabled": True, "command": callback,
-                                 "stack_with_default": True}, "trustedWorkspaces": [str(wd)]}
-    if sending:
-        overrides.update(toolPermission="request-review", allowNonWorkspaceAccess=False,
-                         permissions={"allow": [], "ask": [], "deny": [
-                             "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
-                             "command(*)", "mcp(*)"]})
-    args = ("--no-server", "--settings", json.dumps(overrides))
-    cmd = list(client_process.guarded_command(binary, args, work, work, endpoint, listen=True))
-    extra = [_metadata(home), _metadata(exe),
-             '(allow process-exec (literal "/usr/bin/security") (literal "/bin/sh") (literal "/bin/bash") '
-             '(literal ' + q(exe) + '))',
-             '(allow file-read* file-write* (literal "/dev/tty") (literal ' + q(tty) + '))',
-             '(allow file-read* (subpath ' + q(sys.base_prefix) + '))',
+    extra = [_metadata(home),
              '(allow file-read* (literal ' + q(Path.home()) + ') (literal ' + q(root.parent) + '))',
-             '(allow network-outbound (remote unix-socket (literal ' + json.dumps(address) + ')))',
+             '(allow file-read* (literal ' + q(root) + '))',
+             '(allow file-write-create (literal ' + q(root) + ') (literal ' + q(root.parent) + '))',
              '(deny mach-lookup (global-name "com.apple.SecurityAgent"))']
     for path in (Path.home() / "Library/Preferences", Path.home() / "Library/Keychains"):
         if path.resolve() != path:
             raise ValueError()
         extra.extend((_metadata(path), "(allow file-read* (subpath " + q(path) + "))"))
-    # Do not follow user-controlled symlinks outside the native root.
-    extra += ["(allow file-read* (literal " + q(root) + "))",
-              "(allow file-write-create (literal " + q(root) + ") (literal " + q(root.parent) + "))"]
-    # Do not import prior account or quota state from desktop or CLI caches.
     for name in ("settings.json", "installation_id", "last_check.timestamp"):
         path = root / name
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
@@ -296,6 +327,35 @@ def _command(binary, home, work, wd, endpoint, address, tty, *, sending=False):
         if path.is_symlink() or (path.exists() and not path.is_dir()):
             raise ValueError()
         extra.append("(allow file-read-metadata file-write* (subpath " + q(path) + "))")
+    return root, extra
+
+
+def _command(binary, home, work, wd, endpoint, address, tty, *, history=None):
+    # The empty workspace is trusted for this invocation only. Block hooks,
+    # tools and service reuse. Only the native HOME can see the OS login.
+    sending = history is not None
+    exe, q = Path(sys.executable).resolve(), client_process._quoted
+    root, extra = _native_rules(home)
+    callback = shlex.join([str(exe), "-ISB", "-c", _CALLBACK, address] + (["send"] if sending else []))
+    overrides = {"statusLine": {"type": "command", "enabled": True, "command": callback,
+                                 "stack_with_default": True}, "trustedWorkspaces": [str(wd)]}
+    if sending:
+        overrides.update(toolPermission="request-review", allowNonWorkspaceAccess=False,
+                         permissions={"allow": [], "ask": [], "deny": [
+                             "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+                             "command(*)", "mcp(*)"]})
+    args = ("--no-server", "--settings", json.dumps(overrides))
+    cmd = list(client_process.guarded_command(binary, args, work, work, endpoint, listen=True))
+    extra += [_metadata(exe),
+             '(allow process-exec (literal "/usr/bin/security") (literal "/bin/sh") (literal "/bin/bash") '
+             '(literal ' + q(exe) + '))',
+             '(allow file-read* file-write* (literal "/dev/tty") (literal ' + q(tty) + '))',
+             '(allow file-read* (subpath ' + q(sys.base_prefix) + '))',
+             '(allow network-outbound (remote unix-socket (literal ' + json.dumps(address) + ')))']
+    if sending:
+        if history.root != root:
+            raise ValueError()
+        extra.extend(history.rules())
     cmd[2] = cmd[2].replace("(deny process-fork)", "") + "\n" + "\n".join(extra)
     return cmd
 
@@ -399,14 +459,7 @@ def _terminal(binary, home, route, cancel, *, sending=False):
         wd = work / "project"
         wd.mkdir(mode=0o700)
         user = Path.home()
-        if sending:
-            # The OS keychain may still be shared. Do not expose a previous
-            # conversation or any project/user settings to a test turn.
-            if home != user / ".gemini/antigravity-cli":
-                raise ValueError()
-            user = work / "user"
-            home = user / ".gemini/antigravity-cli"
-            home.mkdir(mode=0o700, parents=True)
+        history = _FreshConversation(home) if sending else None
         address = str(work / "s")
         channel.bind(address)
         channel.setblocking(False)
@@ -422,11 +475,12 @@ def _terminal(binary, home, route, cancel, *, sending=False):
         endpoint = env[network_policy.INTERNAL]
         first, second = os.openpty()
         with os.fdopen(first, "r+b", buffering=0) as terminal, os.fdopen(second, "rb", buffering=0) as slave:
-            cmd = _command(binary, home, work, wd, endpoint, address, os.ttyname(second), sending=sending)
+            cmd = _command(binary, home, work, wd, endpoint, address, os.ttyname(second), history=history)
             route.check_before_start()
             if cancel.is_set():
                 raise InterruptedError()
-            yield cmd, env, wd, terminal, slave, channel
+            staged = cmd, env, wd, terminal, slave, channel
+            yield (*staged, history) if sending else staged
 
 
 def query(binary, home, expected_email, route, cancel, dispatch):
@@ -462,7 +516,11 @@ def status_session(value, user):
             raise ValueError()
     session = value.get("session_id") or value.get("conversation_id")
     if not session:
-        if value.get("transcript_path"):
+        # At startup 1.6.7 emits the path template with an empty component.
+        # It is not the path of an existing conversation.
+        if value.get("transcript_path") and not (
+                value.get("session_id") == value.get("conversation_id") == ""
+                and value["transcript_path"] == str(user / _transcript(""))):
             raise ValueError()
         return None
     if (str(UUID(session)) != session
@@ -474,7 +532,7 @@ def status_session(value, user):
 
 @contextmanager
 def _private_dir(user, path):
-    """Keep a client-created symlink from leading the owner outside this disposable HOME."""
+    """Open the pinned native directory and each new component without following links."""
     with ExitStack() as files:
         parent = None
         for part in (user, *path.parts):
@@ -483,31 +541,64 @@ def _private_dir(user, path):
         yield parent
 
 
-def _reply(user, session, message):
-    """Only the private CLI's new transcript can settle a turn. Never parse the screen."""
-    path = _transcript(session)
-    with _private_dir(user, path.parent) as parent:
+def _prompt_matches(content, message):
+    """The CLI may wrap one user turn with its own workspace metadata."""
+    if content == message:
+        return True
+    request = f"<USER_REQUEST>\n{message}\n</USER_REQUEST>"
+    if not isinstance(content, str) or not content.startswith(request):
+        return False
+    rest = content[len(request):]
+    if "<USER_REQUEST>" in rest or "</USER_REQUEST>" in rest:
+        return False
+    for tag in ("ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"):
+        start, end = f"\n<{tag}>\n", f"\n</{tag}>"
+        if rest.startswith(start):
+            _, close, rest = rest[len(start):].partition(end)
+            if not close:
+                return False
+    return not rest
+
+
+def _reply(history, session, message):
+    """Only this CLI's new transcript can settle a turn. Never parse the screen."""
+    history.check(session)
+    path = _transcript(session).relative_to(_BRAIN.parent)
+    with _private_dir(history.root, path.parent) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or getattr(info, "st_birthtime", info.st_ctime) < history.started
                     or info.st_size > agy_terminal.MAX_BYTES):
                 raise ValueError()
             raw = stream.read(agy_terminal.MAX_BYTES + 1)
     rows = raw.splitlines()
-    if len(raw) > agy_terminal.MAX_BYTES or len(rows) > 2:
+    if len(raw) > agy_terminal.MAX_BYTES:
         raise ValueError()
-    if len(rows) != 2:
+    if len(rows) < 2:
         return None
-    prompt, reply = (agy_client._json(row) for row in rows)
-    if not reply or reply.get("status") != "DONE":
+    entries = [agy_client._json(row) for row in rows]
+    if entries[-1] is None and not raw.endswith(b"\n"):
+        return None  # A final row may still be in flight.
+    for index, row in enumerate(entries):
+        if (not row or type(row.get("step_index")) is not int or row["step_index"] != index
+                or row.get("tool_calls")
+                or any(row.get(key, session) != session for key in ("session_id", "conversation_id"))):
+            raise ValueError()
+    prompt, *middle, reply = entries
+    if (prompt.get("type") != "USER_INPUT" or prompt.get("source", "USER_EXPLICIT") != "USER_EXPLICIT"
+            or prompt.get("status", "DONE") != "DONE" or not _prompt_matches(prompt.get("content"), message)):
+        raise ValueError()
+    # Fresh agy sessions record SDK setup steps before the first model turn.
+    # A second user turn, a tool step or a second response is never a receipt.
+    if any(row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM_SDK"
+           or row.get("status") != "DONE" for row in middle):
+        raise ValueError()
+    if reply.get("type") == "SYSTEM_MESSAGE" or reply.get("status") != "DONE":
         return None
-    if (not prompt or any(row.get(key, session) != session for row in (prompt, reply)
-                          for key in ("session_id", "conversation_id"))
-            or prompt.get("type") != "USER_INPUT" or type(prompt.get("step_index")) is not int
-            or prompt["step_index"] != 0 or prompt.get("content") != message
-            or reply.get("type") != "PLANNER_RESPONSE" or type(reply.get("step_index")) is not int
-            or reply["step_index"] != 1 or reply.get("content") != "OK" or reply.get("tool_calls")):
+    if (reply.get("type") != "PLANNER_RESPONSE" or reply.get("source", "MODEL") != "MODEL"
+            or reply.get("content") != "OK"):
         raise ValueError()
     usage = {key: reply[key] for key in ("input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens")
              if type(reply.get(key)) is int and 0 <= reply[key] <= 2**53 - 1}
@@ -521,6 +612,7 @@ class _TestTurn:
         self.expected, self.guard, self.cancel, self.message = expected, guard, cancel, message
         self.ready = self.changed = self.submitted = False
         self.session = None
+        self.reply_session = None
         self.stage = "启动"
         self.scope = "none"
         self.deadline = time.monotonic() + SEND_SECONDS
@@ -559,14 +651,20 @@ class _TestTurn:
             self.session = session
         raise ValueError()
 
-    def route_check(self, route, endpoint):
+    def route_check(self, route, endpoint, *, starting=False):
         self.stage = "出口核验"
         self.scope = "shared"
         facts = route.failure_observations(endpoint, deadline=min(self.deadline, time.monotonic() + 2))
-        route.check_before_start()
         if not proven(facts):
+            # The first signed-in paint can precede the client's remaining
+            # connections. Wait for evidence on THIS process, never retry it.
+            if starting and not any(row.get("target") in REQUIRED and row.get("result") != "connected"
+                                    for row in facts.get("events", [])):
+                return False
             raise ValueError()
+        route.check_before_start()
         self.scope = "none"
+        return True
 
     def before_write(self, child, binary, user, channel, terminal, startup):
         import termios
@@ -576,22 +674,20 @@ class _TestTurn:
         if (not supported(binary) or child.poll() is not None or time.monotonic() >= startup
                 or termios.tcgetattr(terminal)[3] & (termios.ICANON | termios.ECHO)):
             raise ValueError()
-        try:
-            with _private_dir(user, _BRAIN) as directory, os.scandir(directory) as entries:
-                if next(entries, None) is not None:
-                    raise ValueError()
-        except FileNotFoundError:
-            pass  # The CLI can create the first conversation on submit.
+        self.history.check()
 
-    def run(self, binary, route, dispatch, cmd, env, wd, terminal, slave, channel):
+    def run(self, binary, route, dispatch, cmd, env, wd, terminal, slave, channel, history):
+        self.history = history
         user, endpoint = Path(env["HOME"]), env[network_policy.INTERNAL]
         self.check()
+        self.history.check()
         if not supported(binary):
             raise ValueError()
         child = _start(cmd, env, wd, slave)
         try:
             slave.close()
             startup = time.monotonic() + 22
+            next_check = 0
             self.stage = "本次登录核验"
             while child.poll() is None:
                 if self.cancel.is_set() or time.monotonic() >= (self.deadline if self.submitted else startup):
@@ -604,7 +700,11 @@ class _TestTurn:
                         _answer_queries(terminal.fileno(), block)
                 self.receive(channel, child.pid, user)
                 if self.ready and not self.submitted:
-                    self.route_check(route, endpoint)
+                    if time.monotonic() < next_check:
+                        continue
+                    if not self.route_check(route, endpoint, starting=True):
+                        next_check = time.monotonic() + .5
+                        continue
                     self.stage = "派发前核验"
                     self.before_write(child, binary, user, channel, terminal, startup)
                     dispatch()
@@ -617,7 +717,7 @@ class _TestTurn:
                     self.stage = "回复核验"
                 if self.session:
                     try:
-                        if _reply(user, self.session, self.message):
+                        if _reply(self.history, self.session, self.message):
                             break
                     except FileNotFoundError:
                         pass  # The status line can precede creation of this transcript.
@@ -629,9 +729,10 @@ class _TestTurn:
                 self.check()
         if not self.submitted or not self.session or child.returncode != 0:
             raise ValueError()
-        receipt = _reply(user, self.session, self.message)
+        receipt = _reply(self.history, self.session, self.message)
         if not receipt:
             raise ValueError()
+        self.reply_session = receipt["session_id"]
         self.route_check(route, endpoint)
         self.check()
         return receipt
@@ -639,6 +740,10 @@ class _TestTurn:
     def failure(self):
         result = dict(status="unknown" if self.submitted else "not_sent",
                       scope="shared" if self.submitted else self.scope)
+        if self.reply_session and not self.changed:
+            # Keep a way to find a validated turn even when egress cannot
+            # be confirmed. Never settle or replay it on this basis.
+            result["session_id"] = self.reply_session
         if self.changed:
             result.update(scope="account", revoke=True, reconnect=True)
             detail = "无法确认仍为原账号，请在原机重新接入终端。"

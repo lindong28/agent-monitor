@@ -12,6 +12,12 @@ The original account's login, manual read, automatic checks and test each have a
 
 A test uses a new conversation, the selected destination and one fixed prompt. Keep the preflight and possible submission phases distinct on disk. Check the account in that same process. After a possible submission, keep uncertainty until the original receipt can establish the result. A missing reply may require manual verification. A successful recovery must never require another send.
 
+### What the client must prove
+
+With agy 1.6.7 on macOS, the CLI returned no signed-in identity from a disposable home. The native directory produced a matching email with the same route and an empty workspace. Use the native installation for login, the subsequent check and a separate test. Only the test can create conversation files. Exclude existing sessions from its sandbox, require an unchanged inventory before submission and correlate the new transcript with the session reported by the same process. An empty startup path template establishes no session. Ignore only the CLI's own setup records between the single matching request and final reply.
+
+Grok 1.0.122 can announce its initial model before returning the new session. Require matching session IDs and retain the rejection of retries, tool requests and changed accounts. A Kimi project trust decision can change settings. Keep the original verification boundary and give the user the [steps before starting work](../public-usage.md#use-a-registered-native-account).
+
 ## When to change this decision
 
 A separate subscription is unnecessary for exercising one registered account. Retain the existing multi-profile structures and isolated conflict cases. Revisit separate credentials and live overlapping work when there is a real second identity and a reason to support it. A vendor change that breaks the identity, route or reply evidence requires revalidation for that client. A stable account field recorded for every ordinary terminal turn could remove the need for an opt-in command.

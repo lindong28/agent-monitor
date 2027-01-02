@@ -35,11 +35,20 @@ export function accountBinding(machine, agent, account) {
     account.observed_identity?.account_id || null, account.observed_identity?.workspace || null,
     account.observed_identity?.email || null, account.login_target || null]);
 }
+function heldKimiQuery(provider, account) {
+  return !provider.pause && provider.id === "kimi" && account.managed && account.identity?.account_id
+    && account.hold?.action === "quota" && account.hold.operation_id
+    && account.hold.operation_id === account.last?.quota?.id;
+}
+
 export function actionBlocked(provider, account, action, queuedOperation = null, resuming = false) {
   if (!provider.installed) return "此机器尚未安装客户端，请安装后更新账号状态。";
   if (account.disabled) return "账号已停用，请先启用。";
   if (provider.busy || Object.entries(account.last || {}).some(([kind, op]) => ACTIVE.has(op?.status)
       && !(kind === action && op.status === "pending" && op.id === queuedOperation))) return "此客户端有操作进行中，请等待回执。";
+  if (heldKimiQuery(provider, account)) {
+    return "请先核对原账号和暂停事件。确认可继续后，点「解除此账号暂停」，再刷新额度。需要时可勾选再核实一次身份。";
+  }
   if (provider.pause || account.hold) return (account.hold || provider.pause).reason || "操作已暂停，请先查看原因。";
   if (account.unavailable?.[action]) return account.unavailable[action];
   const sharedOperation = account.id === "native" && (action === "quota" || action === "auto"
@@ -107,7 +116,7 @@ export function appendQuota(document, parent, account) {
   }
   if (account.quota_notice) parent.append(node(document, "p", account.quota_notice, "quota-scope"));
   if (quota.observed_email) {
-    const who = quota.source === "agy 原生查询" ? `查询时的共享登录为 ${quota.observed_email}。此读数不能用于切换账号或发送消息。`
+    const who = quota.source === "agy 原生查询" ? `查询时的共享登录为 ${quota.observed_email}。试发前会重新核实账号。`
       : `终端上次上报的账号为 ${quota.observed_email}。读数仅供参考，不核实当前登录身份。`;
     parent.append(node(document, "p", who, "quota-scope"));
   }
@@ -187,11 +196,15 @@ export function renderPassive(container, snapshot, {document = globalThis.docume
       row.id = `client-record-${encodeURIComponent(provider.machine || "")}-${encodeURIComponent(provider.id)}-${encodeURIComponent(account.id)}`;
       row.append(node(document, "h4", identityText(account)));
       if (account.disabled) row.append(node(document, "span", "已停用", "status-pill bad"));
-      if (account.hold) row.append(node(document, "p", `账号暂停：${account.hold.reason}`, "quota-scope"));
+      const heldQuery = heldKimiQuery(provider, account);
+      if (heldQuery) {
+        const where = provider.managed ? "" : "返回原机，";
+        row.append(node(document, "p", `查询已暂停。请${where}在账号管理中核对原账号和暂停事件。`, "quota-scope"));
+      } else if (account.hold) row.append(node(document, "p", `账号暂停：${account.hold.reason}`, "quota-scope"));
       appendQuota(document, row, account);
       if (diagnostics) {
         row.append(node(document, "p", `自动查询：${account.automatic ? "已启用" : "未启用"}`, "quota-scope"));
-        for (const [action, operation] of Object.entries(account.last || {})) appendOperation(document, row, action, operation, row.id, account.restriction_receipts);
+        for (const [action, operation] of Object.entries(account.last || {})) appendOperation(document, row, action, operation, row.id, account.restriction_receipts, heldQuery);
       }
       if (provider.managed) {
         const link = node(document, "a", diagnostics ? "管理账号、自动查询与恢复" : "管理账号与刷新额度");
@@ -267,11 +280,12 @@ function operationStatus(action, status) {
   return STATUSES[status];
 }
 
-function appendOperation(document, parent, action, operation, scope, receipts) {
+function appendOperation(document, parent, action, operation, scope, receipts, heldQuery = false) {
   if (!operation) return;
   const detail = node(document, "section", undefined, "account-detail-section");
   detail.append(node(document, "h4", `${ACTIONS[action] || action} · ${operationStatus(action, operation.status) || "状态未知"}`));
-  if (operation.reason) detail.append(node(document, "p", operation.reason));
+  if (operation.reason) detail.append(node(document, "p", heldQuery && action === "quota"
+    ? `当时提示「${operation.reason}」` : operation.reason));
   if (action === "quota" && operation.identity_recheck) {
     detail.append(node(document, "p", operation.status === "completed"
       ? "已再次核实为原账号，本次查询了 1 次额度。" : "本次已进入再次核实身份的步骤。", "quota-scope"));
@@ -846,10 +860,11 @@ export function createAccountController({root, document, window, fetcher, curren
       ? local("automatic-off", {agent_id: view.provider.id, profile_id: account.id}) : start(view.provider.id, "auto", [account.id], {recheckIdentity: Boolean(autoRecheck?.checked)}));
     if (!account.automatic) { automatic.dataset.clientAction = "auto"; automatic.dataset.profile = account.id; }
     automation.append(automatic);
-    if (account.unavailable?.auto && account.unavailable.auto !== account.quota_notice) automation.append(node(document, "p", account.unavailable.auto, "quota-scope"));
+    const heldQuery = heldKimiQuery(view.provider, account);
+    if (!heldQuery && account.unavailable?.auto && account.unavailable.auto !== account.quota_notice) automation.append(node(document, "p", account.unavailable.auto, "quota-scope"));
     body.append(automation);
     for (const [action, operation] of Object.entries(account.last || {})) {
-      appendOperation(document, body, action, operation, details.id, account.restriction_receipts);
+      appendOperation(document, body, action, operation, details.id, account.restriction_receipts, heldQuery);
       if (ACTIVE.has(operation?.status)) {
         const batch = operation.batch_id || (operation.follows && operation.follows === account.last.send?.id && account.last.send.batch_id);
         const question = batch ? "停止本批次尚未完成的操作？其余成员将不再派发。" : "取消尚未完成的操作？";
@@ -886,8 +901,12 @@ export function createAccountController({root, document, window, fetcher, curren
           addCommand(account.observe_launch, ready ? "复制按账号统计的命令" : "复制仅同步读数的命令",
             how + observation + "配置 Hub 后，读数随统计同步。");
         }
-      } else addCommand(account.launch, "复制启动命令", `在 ${machine} 的项目目录执行：`);
-    } else launch.append(node(document, "p", account.unavailable?.launch || "尚无已核实的账号启动方式。", "quota-scope"));
+      } else {
+        const trust = view.provider.id === "kimi" && account.managed
+          ? "首次信任项目后，先退出 Kimi，在此刷新额度核实账号，再用原命令开始工作。" : "";
+        addCommand(account.launch, "复制启动命令", `在 ${machine} 的项目目录执行。${trust}`);
+      }
+    } else launch.append(node(document, "p", heldQuery ? "已暂停启动。" : (account.unavailable?.launch || "尚无已核实的账号启动方式。"), "quota-scope"));
     body.append(launch);
     details.append(heading, body); card.append(details);
     for (const nested of body.querySelectorAll("details")) nested.open = nestedOpen.has(nested.id);

@@ -174,6 +174,13 @@ def callback(folder, raw):
         data = agy_client._json(raw) if len(raw) <= agy_terminal.MAX_BYTES else None
         sid = data and agy_native.status_session(data, Path.home())
         email = data and data.get("email")
+        if (data and not sid and email in (None, "")
+                and data.get("session_id") == data.get("conversation_id") == ""
+                and data.get("transcript_path") == str(Path.home() / agy_native._transcript(""))
+                and not any(Path(folder).iterdir())):
+            # The first paint can precede sign-in. It proves nothing. Once
+            # any identity was seen, a blank paint must not erase a change.
+            return
         if not agy_terminal._email(email):
             raise ValueError
         marker = _digest(email.casefold())
