@@ -100,7 +100,7 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   const calls = [], approvals = [];
   let saved = 0;
   let events = 0;
-  let immediateRefusal, loseReply = false;
+  let immediateRefusal, loseReply = false, previewFailure;
   const profile = 'monitor-00000000-0000-4000-8000-000000000001';
   let value = {machine: 'self', observed_at: '2026-11-07T00:00:00Z', active: null,
     pause_scope: 'account', pause: {id: 'pause-a', failure: {
@@ -110,18 +110,21 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   const ui = require('../web/quota.js')({platform: {
     document: {createElement: element, dispatchEvent() {events++;}},
     window: {AgentMonitor: {onPageCleanup() {}, previewUpstream: async (targets, options) => {
+      if (previewFailure) throw previewFailure;
       approvals.push({targets, options}); return 'fixture-confirmation';
     }}},
     fetch: async (url, options = {}) => {
       calls.push({url, options});
       if (options.method === 'POST' && loseReply) throw new Error('reply lost');
       if (options.method === 'POST' && immediateRefusal) {
-        return {ok: false, status: 409, json: async () => ({ok: false, error: immediateRefusal})};
+        return {ok: false, status: 409, json: async () => ({ok: false, started:false, reason:"route_changed",
+          retry_after_seconds:19, error: immediateRefusal})};
       }
       return {ok: true, status: 200, json: async () => options.method === 'POST' ? {ok: true} : value};
     },
   }, formatDate: String});
-  const panel = ui.createRecoveryPanel('self', {profile, pauseScope: 'account', getConnection: async () => ({id:'fixture',capability:'fixture'}), onSaved: () => {saved++;}});
+  const panel = ui.createRecoveryPanel('self', {profile, pauseScope: 'account', appendLoginControls() {},
+    getConnection: async () => ({id:'fixture',capability:'fixture'}), onSaved: () => {saved++;}});
   await tick();
   const query = new URL(calls[0].url, 'http://fixture').searchParams;
   assert.equal(query.get('profile'), profile);
@@ -169,7 +172,57 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   await action(panel, 'probe').click();
   assert.match(panel.textContent, /Monitor HTTP 409/);
   assert(panel.textContent.includes(immediateRefusal));
+  const submittedCount = calls.filter(call => call.options.method === 'POST').length;
+  await panel.refresh();
+  assert(panel.textContent.includes(immediateRefusal));
+  assert.match(panel.textContent, /19 秒/);
+  assert(action(panel, 'probe').disabled);
+  await action(panel, 'probe').click();
+  assert.equal(calls.filter(call => call.options.method === 'POST').length, submittedCount);
+  value.network_context = {operation_id:'updated'};
+  await panel.refresh();
+  assert(!panel.textContent.includes(immediateRefusal));
+  assert.match(panel.textContent, /原检查未启动.*任务已变化/);
+  await panel.refresh();
+  assert.match(panel.textContent, /原检查未启动.*任务已变化/);
+  assert(!action(panel, 'probe').disabled);
+  previewFailure = new Error("暂未取得当前网络观测", {cause:{reason:'observation_unavailable'}});
+  await action(panel, 'probe').click();
+  await panel.refresh();
+  assert.match(panel.textContent, /暂未取得当前网络观测/);
+  assert.doesNotMatch(panel.textContent, /已取消检查/);
+  assert.equal(calls.filter(call => call.options.method === 'POST').length, submittedCount);
+  previewFailure = null;
   immediateRefusal = undefined;
+  const original = {machine:'self', account_id:'workspace-a', account_label:'A@example.test',
+    profile, operation_id:'updated', pause_id:'pause-a', pause_scope:'account', mode:'renew_auth'};
+  value.last_recovery = {ok:false, observed_at:'2026-01-01T10:00:00Z', request:original};
+  await panel.refresh();
+  loseReply = true;
+  await action(panel, 'probe').click();
+  loseReply = false;
+  assert.match(panel.textContent, /本次检查结果尚未确认/);
+  for (const other of [{machine:'peer'}, {account_id:'workspace-b'}, {account_label:'other@example.test'},
+                       {operation_id:'other'}, {pause_id:'other'}, {profile:'another'}, {mode:'probe'}]) {
+    value.last_recovery = {ok:true, observed_at:'2026-01-01T10:01:00Z', request:{...original, ...other}};
+    await panel.refresh();
+    assert.match(panel.textContent, /本次检查结果尚未确认/);
+    assert.doesNotMatch(panel.textContent, /当次成功/);
+    assert(action(panel, 'probe').disabled);
+  }
+  const originalPause = value.pause;
+  value.pause = null;
+  const after = {observed_at:'2026-01-01T10:01:00Z', seven_day_used_pct:8};
+  value.last_recovery = {ok:true, observed_at:after.observed_at, request:{...original, operation_id:'other'}};
+  await panel.refresh();
+  panel.setRecoveryAccount({id:profile.slice(8), last_quota:after,
+    operation:{id:'other', stage:'succeeded', quota_status:'observed', after}});
+  assert.match(panel.textContent, /未取得该次结果记录/);
+  assert.doesNotMatch(panel.textContent, /已复验并保存此账号/);
+  value.pause = originalPause;
+  value.last_recovery.request = original;
+  await panel.refresh();
+  assert.doesNotMatch(panel.textContent, /本次检查结果尚未确认/);
   value = {...managedState, last_recovery_refusal: {observed_at: "2026-01-01T10:00:00Z",
     detail: "设备出口确认已失效，请重新预览并确认。"}};
   await panel.refresh();
@@ -267,6 +320,87 @@ assert.match(resetUi.resetText(3, 2000), /预计/);
   await pinned.refresh();
   assert.match(pinned.textContent, /原暂停已结束/);
   pinned.dispose();
+  // The local save never asks for a new upstream confirmation. A lost
+  // response still needs its own login child, parent, event and identity.
+  const callsAtSave = calls.length, approvalsAtSave = approvals.length, savesBefore = saved;
+  const retained = {...managedState, source_host_identity:'host-a', account:{...managedState.account,
+    local_commit:{...managedState.account.local_commit, quota_operation_id:'parent-a',
+      reading_observed_at:after.observed_at, mode:'verify_login'}}};
+  value = retained;
+  const localPanel = ui.createRecoveryPanel('self', {profile, pauseScope:'account',
+    appendLoginControls() {}, onSaved:()=>{saved++;}});
+  await tick();
+  const correct = {ok:true, observed_at:'2026-11-07T00:02:00Z', reading_observed_at:after.observed_at,
+    reauthorization_operation_id:'operation-a',
+    request:{machine:'self', account_id:'workspace-a', account_label:'a@example.test', profile,
+      operation_id:'parent-a', pause_id:'pause-a', pause_scope:'account', mode:'verify_login'}};
+  const released = {...retained, pause:null, account:{...retained.account,local_commit:null}};
+  loseReply = true;
+  value = {...released, last_recovery:{...correct, reauthorization_operation_id:'login-b'}};
+  await action(localPanel, 'commit').click();
+  loseReply = false;
+  localPanel.setRecoveryAccount({id:profile.slice(8), last_quota:after,
+    operation:{id:'parent-a', stage:'succeeded', quota_status:'observed', after}});
+  for (const diff of [{reauthorization_operation_id:'login-b'}, {request:{pause_id:'pause-b'}},
+                      {request:{mode:'reauthorize'}}, {reading_observed_at:'2026-01-01T10:05:00Z'},
+                      {request:{machine:'peer'}}, {request:{profile:'monitor-other'}},
+                      {request:{account_id:'other'}}, {request:{account_label:'b@example.test'}},
+                      {request:{operation_id:'parent-b'}}, {request:{pause_scope:'native'}}]) {
+    value = {...released, last_recovery:{...correct, ...diff, request:{...correct.request, ...diff.request}}};
+    await localPanel.refresh();
+    assert.doesNotMatch(localPanel.textContent, /已复验并保存此账号/);
+    assert.match(localPanel.textContent, /本地保存.*未核实/);
+    assert.equal(saved, savesBefore);
+  }
+  value = {...released, source_host_identity:'host-b', last_recovery:correct};
+  await localPanel.refresh();
+  assert.equal(saved,savesBefore);
+  assert.doesNotMatch(localPanel.textContent, /已复验并保存此账号/);
+  value = {...released, last_recovery:correct};
+  await localPanel.refresh();
+  await localPanel.refresh();
+  assert.match(localPanel.textContent, /已复验并保存此账号/);
+  assert.doesNotMatch(localPanel.textContent, /回执未取得|本地保存.*未核实/);
+  assert.equal(saved,savesBefore+1);
+  assert.equal(approvals.length,approvalsAtSave);
+  assert.equal(calls.slice(callsAtSave).filter(c=>c.options.method==='POST').length,1);
+  localPanel.dispose();
+  value = retained;
+  const reconciled = ui.createRecoveryPanel('self',{profile,pauseScope:'account',
+    appendLoginControls(){},onSaved:()=>{
+      saved++;
+      reconciled.setRecoveryAccount({id:profile.slice(8), last_quota:after,
+        operation:{id:'parent-a', stage:'succeeded', quota_status:'observed', after}});
+    }});
+  await tick();
+  loseReply = true;
+  value = {...released,last_recovery:correct};
+  await action(reconciled,'commit').click();
+  loseReply = false;
+  assert.equal(saved,savesBefore+2);
+  assert.match(reconciled.textContent,/已复验并保存此账号/);
+  assert.doesNotMatch(reconciled.textContent,/回执未取得|本地保存.*未核实/);
+  const different = {...after,observed_at:'2026-01-01T10:05:00Z'};
+  reconciled.setRecoveryAccount({id:profile.slice(8),last_quota:different,
+    operation:{id:'parent-a',stage:'succeeded',quota_status:'observed',after:different}});
+  assert.doesNotMatch(reconciled.textContent,/已复验并保存此账号/);
+  assert.equal(approvals.length,approvalsAtSave);
+  assert.equal(calls.slice(callsAtSave).filter(c=>c.options.method==='POST').length,2);
+  reconciled.dispose();
+  const queued = {...managedState, pause:{id:'pause-a', source:{action:'login'}}, account:{...managedState.account,
+    local_commit:null, login_recovery:{operation_id:'parent-a', pause_id:'pause-a'}},
+    last_recovery_refusal:{request_id:'new', detail:'排队时网络变化', reason:'route_changed', retry_after_seconds:20,
+      pause_id:'pause-a', operation_id:'parent-a', observed_at:'2026-11-07T00:00:00Z'}};
+  value = {...queued, observed_at:'2026-11-07T00:00:09Z'};
+  const queuedPanel = ui.createRecoveryPanel('self',{profile,pauseScope:'account',appendLoginControls(){}});
+  await tick();
+  assert.match(queuedPanel.textContent, /还需等待 11 秒/);
+  assert.equal(action(queuedPanel,'reauthorize').disabled,true);
+  value = {...queued, observed_at:'2026-11-07T00:00:21Z'};
+  await queuedPanel.refresh();
+  assert.equal(action(queuedPanel,'reauthorize').disabled,false);
+  assert.match(queuedPanel.textContent, /重新预览出口/);
+  queuedPanel.dispose();
   panel.dispose(); legacy.dispose();
 
   global.document = {createElement:element};

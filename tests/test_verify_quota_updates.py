@@ -548,13 +548,17 @@ class QuotaResultsTests(unittest.TestCase):
         member = verify.key(row)
         event = "a" * 32
         other = "b" * 32
-        for selection, profile in ((None, ""), ("native", ""), ("profile", "native")):
+        for selection, profile in ((None, ""), ("native", ""), ("profile", "native"),
+                                   ("account", "monitor-22222222-2222-4222-8222-222222222222")):
             with self.subTest(scope=selection):
                 target = dict(account_id=row["account_id"], account_label=row["account_label"])
                 source = dict(machine="laptop", source_host_identity="host-id",
                               account=dict(target, quota_profile=profile), active=None, observed_at=stamp(240))
                 if selection:
                     source.update(pause_scope="account", native_source=selection == "native")
+                if selection == "account":
+                    source["account"]["source_kind"] = "account"
+                    report["incident"] = {"management_machine": "laptop"}
                 pause = dict(id=event, failure=dict(account_fingerprint=member), source={"operation_id": "original"})
                 before = dict(source, pause=pause, saved_active_observed_at=stamp(600))
                 snapshot = lambda status: verify.source_incident(status, "laptop", selection, profile)
@@ -586,7 +590,7 @@ class QuotaResultsTests(unittest.TestCase):
                               dict(saved_active_observed_at=None)):
                     self.assertTrue(reasons(dict(after, **wrong)), wrong)
                 for change in (dict(pause_id=other), dict(operation_id="new"), dict(machine="peer"),
-                               dict(account_label="other@example.test"), dict(pause_scope="account"),
+                               dict(account_label="other@example.test"), dict(pause_scope="profile" if selection == "account" else "account"),
                                dict(profile="other"), dict(account_id="different")):
                     self.assertIn("original_source_recovery_unverified",
                         reasons(dict(after, last_recovery=dict(receipt, request=dict(request, **change)))))
@@ -599,6 +603,81 @@ class QuotaResultsTests(unittest.TestCase):
                 if selection:
                     with self.assertRaises(ValueError):
                         snapshot(dict(after, pause_scope=None))
+
+    def test_account_hold_cli_reads_the_owner_operation_independently_of_sends_and_other_logins(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout, redirect_stderr
+        from pathlib import Path
+
+        owner = "workstation"
+        hub = dict(pause=None, origin=None, action=None, operation=None, management_machine=owner,
+                   active=False, batch=None, items=[])
+        for index in (1, 2):
+            uid = str(index) * 8 + "-5432-4567-8222-123456789012"
+            operation = f"bf4221a{index}-1425-4074-a4b1-114465730751"
+            profile = "monitor-" + uid
+            row = account(f"different+{index}@example.test", 300)
+            target = dict(account_id=row["account_id"], account_label=row["account_label"])
+            row.update(reading_from=owner, account_profile=profile)
+            rows = [account("different@example.test", 40), row]
+            overview = dict(sync=dict(machines=[dict(this_machine=True, name=owner)], quota_refresh={}),
+                            rate_limits=dict(codex=dict(accounts=rows)))
+            pause = dict(id="a"*32, failure=dict(account_fingerprint=verify.key(row)), source=dict(operation_id=operation))
+            source = dict(machine=owner, source_host_identity="original-device", observed_at=stamp(240),
+                          pause_scope="account", account=dict(target, quota_profile=profile, source_kind="account"),
+                          active=False, pause=pause, saved_active_observed_at=stamp(300))
+            def read(port, path):
+                return {"overview/observed?sync=0": overview, "codex-accounts/receipts": hub,
+                        f"quota-recovery/incident?machine={owner}&pause_scope=account&profile={profile}": source}[path]
+            def run(identifier, *extra):
+                out = io.StringIO()
+                args = ["verify", "--incident", "--source-machine", owner, "--account-hold", identifier, "--json", *extra]
+                with patch.object(verify, "read", side_effect=read), patch("sys.argv", args), \
+                        redirect_stdout(out), redirect_stderr(io.StringIO()):
+                    self.assertIn(verify.main(), (0, 1))
+                for sensitive in (uid, operation, row["account_label"], "original-device"):
+                    self.assertNotIn(sensitive, out.getvalue())
+                return json.loads(out.getvalue())
+            with tempfile.TemporaryDirectory() as directory:
+                original = run(uid)
+                self.assertEqual(original["incident_progress"]["recovery"], "pause_recorded")
+                path = Path(directory) / "before"
+                path.write_text(json.dumps(original))
+                request = dict(target, machine=owner, pause_scope="account", profile=profile, operation_id=operation, pause_id=pause["id"])
+                receipt = dict(request=request, ok=True, original_pause=pause, reading_observed_at=stamp(90), observed_at=stamp(89))
+                source.update(observed_at=stamp(25), pause=None, last_recovery=receipt, saved_active_observed_at=receipt["reading_observed_at"])
+                row["quota_observation"]["observed_at"] = receipt["reading_observed_at"]
+                rows.reverse()
+                def progress():
+                    return run(profile, "--baseline", str(path))["incident_progress"]
+                self.assertEqual(progress()["recovery"], "confirmed")
+                self.assertEqual(progress()["hub_recovery"], "confirmed")
+                self.assertEqual(progress()["next_cycle"], "not_applicable")
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    verify.print_progress(progress(), owner, overview)
+                self.assertIn("manual", out.getvalue())
+                self.assertNotIn("enrollment", out.getvalue())
+                for change in (dict(account_profile="sibling"), dict(reading_from="laptop")):
+                    with patch.dict(row, change):
+                        self.assertEqual(progress()["hub_recovery"], "unverified")
+                        unverified = run(profile, "--baseline", str(path))
+                        self.assertIn({"member":verify.key(row), "reason":"managed_reading_unverified_at_hub"},
+                                      unverified["incident_findings"])
+                for change in (dict(operation_id=uid), dict(pause_id="b"*32), dict(pause_scope="profile"),
+                               dict(profile="monitor-" + operation), dict(account_label="peer@example.test"),
+                               dict(machine="laptop"), dict(account_id="another-workspace")):
+                    with patch.dict(request, change):
+                        self.assertEqual(progress()["recovery"], "unverified")
+                with patch.dict(hub, management_machine="another"):
+                    self.assertEqual(progress()["recovery"], "unverified")
+                original["source_incident"]["operation"] = None
+                path.write_text(json.dumps(original))
+                del request["operation_id"]
+                self.assertEqual(progress()["recovery"], "unverified")
+                with self.assertRaises(SystemExit):
+                    run("other-profile")
 
     def test_legacy_monitor_baseline_requires_its_original_operation(self):
         from types import SimpleNamespace

@@ -397,13 +397,28 @@ class RecoveryApprovalTests(unittest.TestCase):
                 refused_code, refused = post(wrong)
                 self.assertEqual(refused_code, 409)
                 self.assertIs(refused.get('ok'), False, 'admission refused before a job began')
+                self.assertIs(refused.get('started'), False)
+                self.assertEqual(refused['reason'], 'confirmation_invalid')
                 self.assertTrue(refused['error'])
                 manager.start_reauthorization.assert_not_called()
                 if mode == 'verify_login':
                     previous = route.issue(scope, expected, 'quota-login-recovery')
                     self.assertEqual(post(previous)[0], 409)
-                with mock.patch.object(manager, 'bind_recovery_network', side_effect=ca.ActionError('source changed', 409)):
-                    self.assertEqual(post(route.issue(scope, expected, action)), (409, {'ok': False, 'error': 'source changed'}))
+                with mock.patch.object(manager, 'bind_recovery_network', side_effect=ca.ActionError('source changed', 409)), \
+                        self.assertLogs(server.logger, level="WARNING") as logs:
+                    code, refused = post(route.issue(scope, expected, action))
+                    self.assertEqual(code, 409)
+                    self.assertEqual(refused['error'], 'source changed')
+                    self.assertIs(refused['ok'], False)
+                    self.assertIs(refused['started'], False)
+                self.assertIn("not_started", logs.output[0])
+                for private in (request['account_label'], request['account_id'], request['pause_id'],
+                                request['operation_id'], route.browser, "source changed"):
+                    self.assertNotIn(private, str(logs.output))
+                quota_manager.recovery_scope.return_value.__enter__.return_value=False
+                code, busy = post(route.issue(scope, expected, action))
+                self.assertEqual((code, busy['started'], busy['reason']), (409, False, 'operation_busy'))
+                quota_manager.recovery_scope.return_value.__enter__.return_value=True
                 with mock.patch.object(quota_manager, 'recovery_status', return_value={'account': {}}):
                     code, unavailable = post(route.issue(scope, expected, action))
                 self.assertEqual(code, 409)
@@ -415,6 +430,7 @@ class RecoveryApprovalTests(unittest.TestCase):
                         code, refused = post(route.issue(scope, expected, action))
                     self.assertEqual(code, 409)
                     self.assertEqual('ok' in refused, known)
+                    self.assertEqual('started' in refused, known)
                 valid=route.issue(scope,expected,action)
                 status,receipt=post(valid)
                 self.assertEqual(status,202);self.assertTrue(receipt['login_pending'])
@@ -1118,6 +1134,112 @@ class ReauthorizationTests(unittest.TestCase):
         self.manager.controls._save('codex',state)
         return account, quota.reauthorization_context(record,state)
 
+    def test_managed_renewal_cannot_replace_an_already_updated_login(self):
+        from agent_monitor.accounts import account_holds, codex_accounts as ca
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        self.manager = ca.Manager(self.root / "state/codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, binding = self.seed()
+        pid = account["id"]
+        directory = self.manager.directory(pid)
+        path = directory / "codex/auth.json"
+        local = account_holds.controls(self.manager.root.parent, account["account_id"], account["email"])
+        state = self.manager.controls.read("codex")
+        self.manager.controls.resume("codex", state["pause"]["id"])
+        last = state.pop("last_recovery")
+        state["pause"]["failure"].update(last["authentication_recovery"]["initial_failure"])
+        state["pause"]["source"] = {"profile_id": pid, "operation_id": binding["operation_id"], "action": "quota"}
+        state["rejected_credentials"] = {quota.credential_digest(path): 1}
+        local.root.mkdir(parents=True)
+        local._save("codex", state)
+        request = dict(last["request"], pause_scope="account", operation_id=binding["operation_id"],
+                       pause_id=state["pause"]["id"])
+        with (mock.patch.object(exporter, 'ROOT', self.root),
+              mock.patch('agent_monitor.hub_config.is_hub', return_value=True),
+              mock.patch.object(ca, 'manager', self.manager)):
+            def status():
+                return quota_recovery.local_status(profile='monitor-'+pid, pause_scope='account')
+            current = status()
+            self.assertTrue(current["account"]["auth_recovery_available"])
+            context = current["network_context"]
+            quota_recovery.managed_network_context(request, context)
+            updated = json.loads(path.read_text())
+            updated["tokens"]["access_token"] = "different-synthetic-generation"
+            ca.write_record(path, updated)
+            changed = status()["account"]
+            self.assertTrue(changed["replacement_credential_available"])
+            self.assertFalse(changed["auth_recovery_available"])
+            with self.assertRaises(ca.ActionError):
+                quota_recovery.managed_network_context(request, context)
+            request.pop("mode")
+            quota_recovery.managed_network_context(request, context)
+            self.assertFalse(self.spawned)
+            # The same login may change after a failed renewal replaces the
+            # hold. The old format did not copy the original source forward.
+            last["request"].update(request, mode="renew_auth")
+            last["pause_id"] = "b"*32
+            state.update(last_recovery=last, last_pause=state["pause"],
+                         pause={"id": last["pause_id"], "failure": {
+                             **state["pause"]["failure"], "kind":"invalid_result", "stage":"credentials"}})
+            self.assertTrue(quota.managed_quota_replacement(self.manager.read(directory), state, path))
+            state["last_pause"] = {}
+            self.assertFalse(quota.managed_quota_replacement(self.manager.read(directory), state, path))
+
+    def test_replacement_hold_checks_the_original_event_before_reauthorization(self):
+        from agent_monitor.accounts import account_holds, codex_accounts as ca
+        from agent_monitor.snapshots import exporter
+        self.manager.close()
+        self.manager = ca.Manager(self.root / "state/codex-accounts")
+        self.addCleanup(self.manager.close)
+        account, original = self.seed()
+        pid = account["id"]
+        directory = self.manager.directory(pid)
+        record = self.manager.read(directory)
+        local = account_holds.controls(self.manager.root.parent, account["account_id"], account["email"])
+        local.root.mkdir(parents=True)
+        state = self.manager.controls.read("codex")
+        self.manager.controls.resume("codex", state["pause"]["id"])
+        last = state["last_recovery"]
+        parent = original["operation_id"]
+        other = "cb556276-af86-4d44-9242-df7175678271"
+        last["request"]["pause_scope"] = "account"
+        request = dict(last["request"], mode="reauthorize", operation_id=parent, pause_id=state["pause"]["id"])
+        source = {"action":"quota", "operation_id":parent, "profile_id":pid}
+        with (mock.patch.object(exporter, "ROOT", self.root),
+              mock.patch("agent_monitor.hub_config.is_hub", return_value=True),
+              mock.patch.object(ca, "manager", self.manager)):
+            for linked, first, requested, allowed in (
+                    (True, source, parent, True), (True, source, other, False),
+                    (True, {**source, "operation_id":other}, parent, False),
+                    (True, {**source, "operation_id":other}, None, False),
+                    (True, {**source, "profile_id":other}, parent, False),
+                    (True, {**source, "action":"send"}, parent, False),
+                    (False, {**source, "operation_id":other}, parent, True)):
+                with self.subTest(linked=linked, first=first, requested=requested):
+                    last["request"].pop("operation_id", None)
+                    if requested:
+                        last["request"]["operation_id"] = requested
+                    state["last_pause"] = {"id": last["request"]["pause_id"] if linked else "other",
+                                           "source":first, "probe_attempt":{"id":"spent"}}
+                    local._save("codex", state)
+                    options = {"profile":"monitor-" + pid, "pause_scope":"account"}
+                    actual = quota_recovery.local_status(**options)
+                    observed = quota_recovery.local_status(incident=True, **options)
+                    self.assertEqual(observed["pause"]["quota_operation_id"], parent if allowed else None)
+                    self.assertEqual(bool(actual["account"]["login_recovery"]), allowed)
+                    self.assertEqual(bool(self.manager.reauthorization_binding(record, state,
+                        pause_scope="account")), allowed)
+                    for mode in (None, "renew_auth", "reauthorize"):
+                        self.assertEqual(self.manager.matches_recovery_task(record, state, parent, mode=mode,
+                            pause_scope="account"), allowed)
+                    if allowed:
+                        quota_recovery.managed_network_context(request, actual["network_context"])
+                    else:
+                        with self.assertRaises(ca.ActionError):
+                            quota_recovery.managed_network_context(request, actual["network_context"])
+        self.assertEqual(self.spawned, [])
+
     def test_failed_device_poll_retains_hub_and_confirmed_child_observations(self):
         from urllib.parse import urlsplit
         from agent_monitor.accounts import codex_accounts as ca
@@ -1211,6 +1333,7 @@ class ReauthorizationTests(unittest.TestCase):
         device.server.server_port = 9
         routes = {origin:'DIRECT' for origin in client_network.PREVIEW_ORIGINS}
         old = client_network.ConfirmedRoute(device, {'generation':3, 'routes':routes})
+        device.egress_cache = {"chatgpt.com": (client_network.time.monotonic()+47, {}, 3, "DIRECT")}
         for observation in ({'generation':4, 'routes':routes}, {}):
             with self.subTest(observation=observation):
                 with mock.patch.object(self.manager, 'launch') as launch:
@@ -1226,6 +1349,12 @@ class ReauthorizationTests(unittest.TestCase):
                 self.assertEqual(refusal["operation_id"], original["operation"]["id"])
                 self.assertEqual(refusal["pause_id"], binding["pause_id"])
                 self.assertIn("确认已失效" if observation else "无法核实", refusal["detail"])
+                self.assertEqual(refusal["reason"], "route_changed" if observation else "observation_unavailable")
+                if observation:
+                    self.assertGreater(refusal["retry_after_seconds"], 0)
+                    self.assertLessEqual(refusal["retry_after_seconds"], 47)
+                else:
+                    self.assertEqual(refusal["retry_after_seconds"], 0)
                 self.assertEqual(self.manager.controls.read('codex'), state)
                 self.assertEqual(self.spawned, [])
                 self.assertEqual(self.manager.reauthorization_binding(self.manager.read(directory),
@@ -1325,6 +1454,21 @@ class ReauthorizationTests(unittest.TestCase):
         state['rejected_credentials'] = {quota.credential_digest(path): 1}
         local._save('codex', state)
 
+        def incident():
+            from scripts import verify_quota_updates as verify
+            with mock.patch.object(exporter, 'ROOT', self.root), mock.patch('agent_monitor.hub_config.is_hub', return_value=True):
+                observed = quota_recovery.local_status(profile='monitor-'+pid, pause_scope='account', incident=True)
+            return verify.source_incident(dict(observed, machine=request["machine"]), request["machine"], "account", "monitor-"+pid)
+
+        # The old failed renewal emitted a replacement pause without a source.
+        # Identify it by its retained receipt, never just the latest operation.
+        renewal = incident()
+        self.assertIsNotNone(renewal["operation"])
+        with mock.patch.dict(request, operation_id="unrelated"):
+            local._save('codex', state)
+            self.assertIsNone(incident()["operation"])
+        local._save('codex', state)
+
         initial['pause_scope'] = 'account'
         self.scenario = 'login_unknown_failure'
         self.start(account, initial)
@@ -1360,10 +1504,14 @@ class ReauthorizationTests(unittest.TestCase):
             def held_account():
                 return quota_recovery.local_status(profile='monitor-'+pid, pause_scope='account')['account']
             before = held_account()
+            interrupted = incident()
+            self.assertEqual(interrupted["operation"], renewal["operation"])
+            self.assertNotEqual(interrupted["pause"], renewal["pause"])
             self.assertEqual(before.get('login_transport_evidence'), expected_evidence)
             self.assertIsNone(before['login_recovery'])
             self.manager.save(path.parent.parent, {**record, 'operation': {**op, 'id': 'unrelated'}})
             self.assertNotIn('login_transport_evidence', held_account())
+            self.assertIsNone(incident()["operation"])
             self.manager.save(path.parent.parent, record)
         self.manager.controls.resume('codex', shared['id'])
         current = binding()
@@ -1627,6 +1775,10 @@ class ReauthorizationTests(unittest.TestCase):
                     self.assertIsNone(success['operation'].get('candidate_quota'))
                     return
                 before_commit = self.calls(account)
+                retained = incident()
+                self.assertNotEqual(retained["pause"], interrupted["pause"])
+                self.assertEqual(retained["operation"], interrupted["operation"])
+                self.assertIsNotNone(retained.get("pending_reading_at"))
                 self.manager.commit_saved_recovery(pid, success['operation']['id'], local.read('codex')['pause']['id'],
                     publication=self.publication, pause_scope='account')
                 success = self.manager.view(path.parent.parent)
@@ -1639,6 +1791,25 @@ class ReauthorizationTests(unittest.TestCase):
         self.assertEqual(local.read('codex')['last_recovery']['network_context']['preview']['generation'], route.approval_context['generation'])
         self.assertIsNone(local.read('codex').get('pause'))
         self.assertEqual(local.read('codex')['last_recovery']['request']['mode'], mode)
+        from scripts import verify_quota_updates as verify
+        current = incident()
+        report = {"accounts": {current["member"]: {"active": True}},
+                  "incident": {"management_machine": request["machine"]}}
+        def reasons(baseline):
+            return {item["reason"] for item in verify.source_findings(current, report,
+                    dict(report, source_incident=baseline))}
+        if verification_outcome == 'save_failure':
+            self.assertIn("original_source_recovery_unverified", reasons(interrupted))
+            self.assertEqual(reasons(retained), set())
+            self.assertIn("source_reading_unverified", reasons(dict(retained, pending_reading_at=None)))
+            self.assertIn("source_reading_unverified", reasons(dict(retained, pending_login_operation="other")))
+            self.assertIn("source_reading_unverified", reasons(dict(retained,
+                pending_reading_at=retained["pending_reading_at"] - 1)))
+            self.assertIn("original_source_recovery_unverified", reasons(dict(retained, operation="other")))
+        else:
+            self.assertEqual(reasons(interrupted), set())
+        self.assertIn("original_source_recovery_unverified", reasons(renewal))
+        self.assertIn("original_source_recovery_unverified", reasons(dict(interrupted, operation="other")))
         methods = [c.get('method') for c in self.calls(account)]
         self.assertEqual(methods.count('account/login/start'), 1 if verify_saved else 5)
         if not verify_saved:
@@ -1991,6 +2162,9 @@ class ReauthorizationTests(unittest.TestCase):
         with mock.patch.object(exporter, "ROOT", service_root), mock.patch("agent_monitor.hub_config.is_hub", return_value=True):
             binding = quota_recovery.local_status()["account"]["local_commit"]
             self.assertEqual(binding["operation_id"], failed["operation"]["id"])
+            self.assertEqual(binding["quota_operation_id"], self.original_id)
+            self.assertEqual(binding["reading_observed_at"], failed["operation"]["candidate_quota"]["observed_at"])
+            self.assertEqual(binding["mode"], "reauthorize")
         row = next(a for a in self.manager.list()["accounts"] if a["id"] == pid)
         self.assertEqual(row["operation"]["stage"], "interrupted")
         self.assertEqual(row["operation"]["candidate_quota"], failed["operation"]["candidate_quota"])

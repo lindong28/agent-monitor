@@ -14,7 +14,7 @@ import threading
 import time
 
 from agent_monitor.network import network_policy
-from agent_monitor.network.client_network import NetworkError, confirmation, validated_origins
+from agent_monitor.network.client_network import NetworkError, observe_preview, preview_wait, validated_origins
 from agent_monitor.runtime.python_entrypoint import module_command
 
 # ChatGPT-authenticated Codex defaults, verified against rust-v0.162.1.
@@ -129,14 +129,14 @@ def _device_preview(route, origins=None):
     options = {} if origins is None else {"origins": tuple(dict.fromkeys((*origins, *("https://" + host for host in TARGETS))))}
     with route.egress_lock:
         route.preview_context = None
-        before = confirmation(route.observe(**options))
+        before, _ = observe_preview(route, **options)
         cache = route.egress_cache
         now = time.monotonic()
         due = [host for host in TARGETS if host not in cache or cache[host][0] <= now]
-        for host in TARGETS:
-            if host not in due and (len(cache[host]) != 4 or cache[host][2:] != (
-                    before["generation"], before["routes"]["https://" + host])):
-                raise NetworkError("设备网络已变化或上次路由未能确认；请等待当前探测冷却结束后重新查看出口。")
+        wait = preview_wait(cache, before, now)
+        if wait:
+            raise NetworkError("设备网络已变化或上次路由未能确认；请等待当前探测冷却结束后重新查看出口。",
+                               reason="probe_cooldown", retry_after_seconds=wait)
         scope = secrets.token_hex(16)
         if due:
             with network_policy.using_route(route.endpoint):
@@ -150,25 +150,25 @@ def _device_preview(route, origins=None):
                 if not isinstance(delay, (int, float)) or isinstance(delay, bool) or not math.isfinite(delay):
                     delay = 0
                 cache[host] = (time.monotonic() + max(60, delay), result, None, None)
-        observed = route.observe(scope=scope, **options)
-        after = confirmation(observed)
-        if before["generation"] != after["generation"]:
-            raise NetworkError("探测期间设备网络配置已变化，请等待探测冷却结束后重新查看出口。")
-        if origins is not None and before["routes"] != after["routes"]:
-            raise NetworkError("探测期间服务目标路由已变化，请重新查看出口。")
-        updates = {}
-        for host in TARGETS:
+        after, observed = observe_preview(route, scope=scope, **options)
+        changed = before["generation"] != after["generation"]
+        # Retain independently verified probes even if another target
+        # failed. Never issue a confirmation for the partial result.
+        for host in due:
             origin = "https://" + host
-            if host in due:
-                events = [event for event in observed.get("events", []) if isinstance(event, dict)
-                          and event.get("target") == origin and event.get("result") == "connected"
-                          and event.get("generation") == after["generation"]]
-                if not events or events[-1].get("route") != after["routes"][origin]:
-                    raise NetworkError("未能确认探测实际使用的设备路由；请等待探测冷却结束后重新查看出口。")
-                updates[host] = (*cache[host][:2], after["generation"], events[-1]["route"])
-            elif cache[host][2:] != (after["generation"], after["routes"][origin]):
-                raise NetworkError("设备网络已变化，缓存出口不再适用；请等待探测冷却结束后重新查看出口。")
-        cache.update(updates)
+            events = [event for event in observed.get("events", []) if isinstance(event, dict)
+                      and event.get("target") == origin and event.get("result") == "connected"
+                      and event.get("generation") == after["generation"]]
+            if (not changed and events
+                    and events[-1].get("route") == after["routes"][origin] == before["routes"][origin]):
+                cache[host] = (*cache[host][:2], after["generation"], events[-1]["route"])
+        wait = preview_wait(cache, after, time.monotonic())
+        if changed or before["routes"] != after["routes"]:
+            raise NetworkError("探测期间设备网络配置或目标路由已变化，请重新查看出口。",
+                               reason="route_changed", retry_after_seconds=wait)
+        if any(cache[host][2] is None for host in due):
+            raise NetworkError("未能确认探测实际使用的设备路由；请等待探测冷却结束后重新查看出口。",
+                               reason="observation_unavailable", retry_after_seconds=wait)
         route.require()
         result = {"checked_host": route.label, **after, "observed_at": time.time(), "targets": [
             dict(cache[host][1], cached=host not in due,

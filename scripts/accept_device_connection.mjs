@@ -14,9 +14,11 @@ const {values:args} = parseArgs({options:{
   'account-scopes-only':{type:'boolean'}, 'automatic-egress-only':{type:'boolean'},
   'native-clients-only':{type:'boolean'},
   'quota-actions-only':{type:'boolean'}, 'profile-recovery-only':{type:'boolean'},
+  'recovery-network-only':{type:'boolean'},
   'failed-send-only':{type:'string'}, 'send-recovery-only':{type:'boolean'}, 'post-send-only':{type:'boolean'}, 'peer-coverage-only':{type:'boolean'},
 }});
 if (args.help) {
+  console.log('--recovery-network-only exercises one managed recovery through a local facade and owner, including a real probe cooldown with synthetic targets.');
   console.log('--native-clients-only exercises synthetic Grok, Kimi Code and agy batches on the full dashboard through a real local facade and owner.');
   console.log('--failed-send-only disconnect --facade checks A complete, B uncertain and C unsent on the Codex owner, then continues C.');
   console.log('--failed-send-only legacy|stream|preflight|again|plain|plain-alt checks single retry, quota recovery or a second failure without replacing the batch.');
@@ -140,6 +142,27 @@ async function openEvidence(selector) {
   }
   await click(selector+' > summary',`document.querySelector('${selector}').open`);
 }
+// Scrolling past the list can reveal the sticky selection shortcut and
+// move the controls below it. Check the native click target after layout.
+async function revealAccountControl(selector) {
+  const button = `document.querySelector(${JSON.stringify(selector)})`;
+  let previous;
+  await until('account control reachable: '+selector,async()=>{
+    const point=await read(`(() => {
+      const target=${button};
+      if (!target?.checkVisibility() || target.disabled) return null;
+      // Scrolling can add a sticky shortcut and move the target outside
+      // the viewport. Reposition before measuring, never repeat the click.
+      target.scrollIntoView({block:'center',behavior:'instant'});
+      const rect=target.getBoundingClientRect();
+      const x=rect.x+rect.width/2, y=rect.y+rect.height/2;
+      return target.contains(document.elementFromPoint(x,y)) ? JSON.stringify([x,y]) : null;
+    })()`);
+    const steady = point && previous === point;
+    previous = point;
+    return steady;
+  });
+}
 async function click(selector, expect) {
   // Reconcile the native session with a read before dispatching the next write.
   // A verified popup effect does not imply that its CLI daemon is already idle.
@@ -147,7 +170,9 @@ async function click(selector, expect) {
   assert.equal(await read(`(() => {const e=document.querySelector(${JSON.stringify(selector)});return !!e && !e.disabled && !e.hidden})()`),true,'control ready: '+selector);
   console.log('Native readiness read: '+selector+' ('+(Date.now()-started)+' ms).');
   assert.notEqual(await read(expect),true,'click result must not already hold: '+selector);
-  await bt('scrollintoview',selector);
+  if (selector.startsWith('#codex-recovery-body ') || selector.startsWith('#quota-accounts ')
+      || selector === '#codex-device-cancel') await revealAccountControl(selector);
+  else await bt('scrollintoview',selector);
   let receiptError;
   try {await bt('click',selector);} catch(error) {receiptError=error;}
   // A popup can close before the CLI acknowledges the click. Never resend it:
@@ -493,6 +518,7 @@ async function stats() { return (await fetch(url+'/fixture/stats',{signal:AbortS
 async function configure(value) { const r=await fetch(url+'/fixture/config',{method:'POST',body:JSON.stringify(value),signal:AbortSignal.timeout(3000)}); assert.equal(r.status,200); }
 async function startFixture() {
   const command = args['native-clients-only'] ? [path.join(repo,'tests/fixtures/client_accounts_ui.py'),'--artifacts',root,'--vendor',args.vendor || path.join(repo,'web/vendor')] :
+    args['recovery-network-only'] ? [path.join(repo,'tests/fixtures/recovery_network_ui.py'),path.join(root,'recovery'),args.vendor || path.join(repo,'web/vendor')] :
     args['failed-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--failed-send',args['failed-send-only'],...(args.facade?['--facade']:[])] :
     args['send-recovery-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--send-recovery',...(args.facade?['--facade']:[])] :
     args['post-send-only'] ? [path.join(repo,'tests/fixtures/codex_accounts_ui.py'),'--post-send'] :
@@ -537,6 +563,7 @@ const timer=setTimeout(()=>{
 let failure;
 try {
   if (args['native-clients-only']) console.log('Checking native client accounts with synthetic provider responses on an isolated owner and a local dashboard.');
+  else if (args['recovery-network-only']) console.log('Checking the owner receipt, route change and cooldown through the local dashboard.');
   else if (args['quota-comparison-only']) console.log('Comparing nine accounts on the dashboard at three viewport widths.');
   else if (args['peer-coverage-only']) console.log('Checking current and expired peer coverage on the overview and settings pages.');
   else if (args['failed-send-only']) console.log('Checking failed turn recovery on isolated synthetic profiles.');
@@ -556,6 +583,9 @@ try {
   if (args['native-clients-only']) {
     const {verifyNativeClients} = await import('./accept_native_clients.mjs');
     await verifyNativeClients({url, stats, read, bt, click, until});
+  } else if (args['recovery-network-only']) {
+    const {verifyRecoveryNetwork} = await import('./accept_recovery_network.mjs');
+    await verifyRecoveryNetwork({url, ownerOrigin, stats, configure, read, bt, click, until, openAccount});
   } else if (args['failed-send-only']) {
     await verifyFailedSend();
   } else if (args['send-recovery-only']) {
@@ -1946,7 +1976,7 @@ try {
   console.log('PASS: local status stays readable with stale/incomplete/ambiguous snapshots; used probe stays disabled; no provider request.');
   // Recovery uses the shared egress confirmation, naming the execution machine.
   async function confirmControl(selector, accept=true) {
-    await bt('scrollintoview',selector);
+    await revealAccountControl(selector);
     await bt('click',selector);
     await until('recovery egress preview',()=>read(`document.querySelector('${dialog}')?.innerText.includes('fixture-hub') && !document.querySelector('${dialog} .btn-primary').disabled`));
     await click(dialog+(accept?' .btn-primary':' button:not(.btn-primary)'),`!document.querySelector('${dialog}')`);
@@ -1991,7 +2021,7 @@ try {
       await until('unpaused page reload keeps five',()=>read(selectedReady(5)));
       await click('article[data-id="0"] input[type="checkbox"]', ready);
       await click('#codex-recovery-history > summary',focused);
-      await bt('click',panel+' .recovery-technical > summary');
+      await click(panel+' .recovery-technical > summary',`document.querySelector('${panel} .recovery-technical').open`);
       assert.match(await read(`document.querySelector('${panel}').innerText`),/本次配额读取成功/);
       assert.equal(await read(`(() => {const outer=document.querySelector('${panel} .recovery-technical-body');const inner=outer.querySelector('.recovery-diagnostic .disclosure-body');const r=inner.getBoundingClientRect(),o=outer.getBoundingClientRect();return inner.checkVisibility() && r.left>o.left && r.bottom<o.bottom})()`),true,'nested diagnostic has a visible inset and an end before parent actions');
       await click(panel+' .recovery-diagnostic > summary',`!document.querySelector('${panel} .recovery-diagnostic').open`);
@@ -2029,11 +2059,14 @@ try {
   await bt('open',url);
   await viewPause();
   await until('visible account recovery before external update',()=>read(focused));
-  await until('quota diagnostics entry',()=>read("!!document.querySelector('#quota-accounts [data-codex-pause-id]')"));
-  await bt('click','#quota-accounts .note-disclosure > summary');
-  const quotaPanel='#quota-accounts [data-codex-pause-id]:nth-child(3) .quota-recovery-panel';
+  const pauseSelector=`[data-codex-pause-id=${JSON.stringify((await stats()).pause_id)}]`;
+  const quotaEntry='#quota-accounts '+pauseSelector;
+  const quotaGroup=`#quota-accounts .quota-failure-details:has(${pauseSelector})`;
+  await until('quota diagnostics entry',()=>read(`document.querySelectorAll('${quotaEntry}').length===1`));
+  await click(quotaGroup+' > summary',`document.querySelector('${quotaGroup}').open && document.querySelector('${quotaEntry}').checkVisibility()`);
+  const quotaPanel=quotaEntry+' .quota-recovery-panel';
   const beforeQuota=(await stats()).recoveries.length;
-  const sourceRecord='#quota-accounts [data-codex-pause-id]:nth-child(3) .recovery-source';
+  const sourceRecord=quotaEntry+' .recovery-source';
   assert.equal(await read(`document.querySelector('${sourceRecord}').open`),false,'raw collection error is collapsed');
   await click(sourceRecord+' > summary',`document.querySelector('${sourceRecord}').open`);
   assert(await read(`document.querySelector('${sourceRecord} p').innerText.length>0`),'raw collection record remains readable');
@@ -2042,7 +2075,7 @@ try {
     const card=${expression};
     return !!card && [...card.querySelectorAll('[hidden]')].every(e => getComputedStyle(e).display==='none' && e.getClientRects().length===0);
   })()`);
-  await click('#quota-accounts [data-codex-pause-id]:nth-child(3) > button',`document.querySelector('${quotaPanel}')?.innerText.includes('确认出口并检查配额')`);
+  await click(quotaEntry+' > button',`document.querySelector('${quotaPanel}')?.innerText.includes('确认出口并检查配额')`);
   assert.match(await read(`document.querySelector('${quotaPanel}').innerText`),/配额读取失败，需要一次受控检查[\s\S]*不会发送消息/);
   assert.equal((await stats()).recoveries.length,beforeQuota,'quota consumer reads without probing');
   assert.equal(await hiddenRecoveryControlsHaveNoLayout(`document.querySelector('${quotaPanel}')`),true,'paused quota card hides unavailable actions in actual layout');

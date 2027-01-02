@@ -10,6 +10,26 @@ class RecoveryContextTests(unittest.TestCase):
     setUp = test_codex_accounts.AccountActionsTests.setUp
     account = test_codex_accounts.AccountActionsTests.account
 
+    def test_fresh_context_cannot_transfer_a_pause_to_a_different_task(self):
+        row = self.account()
+        original = "e446e546-7680-42e7-b399-206f48fc192a"
+        newer = "a5ab6505-f324-4574-841c-a00eb2e80b32"
+        source = {"profile_id": row["id"], "action": "quota", "operation_id": original}
+        operation = {"id": original, "stage": "failed", "refresh_only": True,
+                     "login_only": False, "message_status": "not_sent", "quota_status": "not_read"}
+        for actual, requested, changed, expected in (
+                (original, original, {}, True), (newer, original, {}, False), (newer, newer, {}, False),
+                (original, original, {"operation_id": newer}, False),
+                (original, original, {"profile_id": "different"}, False),
+                (original, original, {"action": "send"}, False)):
+            record = {**row, "operation": {**operation, "id": actual}}
+            state = {"pause": {"id": "e" * 32, "source": {**source, **changed}}}
+            for mode in (None, "renew_auth", "reauthorize"):
+                with self.subTest(actual=actual, requested=requested, changed=changed, mode=mode):
+                    self.assertEqual(self.manager.matches_recovery_task(record, state, requested,
+                        mode=mode, pause_scope="account"), expected)
+        self.assertEqual(self.spawned, [])
+
     def test_batch_retains_each_operations_network_when_later_batch_replaces_it(self):
         row = self.account()
         route = mock.Mock(id="a" * 32, label="device A", approval_context={

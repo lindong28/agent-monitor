@@ -1510,7 +1510,8 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
     from agent_monitor.accounts import account_holds
     selected_controls = (account_holds.controls(root / "state", account.account_id, account.label)
                          if pause_scope == "account" else Controls(root / "state/upstream_controls"))
-    pause = selected_controls.read("codex").get("pause") or {}
+    original_state = selected_controls.read("codex")
+    pause = original_state.get("pause") or {}
     failure = pause.get("failure") or {}
     fingerprint = quota_refresh.account_fingerprint("codex", account)
     legacy_source = bool(failure.get("account_fingerprint") and not failure.get("account_profile") and pause_scope != "account")
@@ -1563,22 +1564,35 @@ def recover_codex_quota(expected_label, pause_id, *, expected_id=None, root=None
             raise quota_refresh.LocalUnavailable("原发送任务已变化，未开始配额检查。")
         options["post_send_operation_id"] = confirmed_operation_id
         recovery_operation = confirmed_operation_id
+    managed = not discovered and profile and profile.startswith("monitor-") and not temporary_503
+    if managed and not recovery_operation and (renew_auth or confirmed_operation_id or source.get("action") == "quota"):
+        from agent_monitor.accounts.codex_accounts import Manager
+        manager = Manager(root / "state/codex-accounts")
+        directory = manager.directory(profile.removeprefix("monitor-"))
+
+        def check_operation(state):
+            # At admission the profile lock and selected controls lock are both held.
+            record = manager.read(directory)
+            current = (record.get("operation") or {}).get("id")
+            if (record.get("account_id") != account.account_id
+                    or record.get("email", "").casefold() != account.label.casefold()
+                    or (state.get("pause") or {}).get("id") != pause_id
+                    or (recovery_operation and current != recovery_operation)
+                    or (renew_auth and pause_scope == "account" and codex_quota.managed_quota_replacement(
+                        record, state, auth_path))
+                    or not codex_quota.matches_quota_operation(record, state)):
+                raise quota_refresh.AdmissionRefused("原配额任务或暂停已变化，请更新状态后重新确认。", "task_changed")
+            return current
+
+        recovery_operation = confirmed_operation_id or source.get("operation_id")
+        recovery_operation = check_operation(original_state)
+        options["check_operation"] = check_operation
     if renew_auth:
         from agent_monitor.quota import codex_quota
         if not codex_quota.authentication_quota_failure(failure):
             raise quota_refresh.LocalUnavailable("当前暂停不支持此认证修复；未发出上游请求。")
         options["renew_auth"] = True
-        if not discovered and profile and profile.startswith("monitor-"):
-            from agent_monitor.accounts.codex_accounts import Manager
-            manager = Manager(root / "state/codex-accounts")
-            record = manager.read(manager.directory(profile.removeprefix("monitor-")))
-            operation = record.get("operation") or {}
-            if (record.get("account_id") != account.account_id or record.get("email", "").casefold() != account.label.casefold()
-                    or not operation.get("refresh_only") or operation.get("login_only")
-                    or operation.get("message_status") != "not_sent" or operation.get("stage") not in {"failed", "interrupted"}):
-                raise quota_refresh.LocalUnavailable("此账号没有可接续的配额操作，未开始认证修复。")
-            recovery_operation = operation.get("id")
-        else:
+        if not managed:
             auth = home / "auth.json" if home else accounts.CODEX_AUTH
             if not source_digest or source_digest != codex_quota.recovery_source_digest(auth):
                 raise quota_refresh.LocalUnavailable("认证来源已变化，请更新状态；未发出请求。")

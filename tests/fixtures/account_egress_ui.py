@@ -147,16 +147,14 @@ def main():
     html = ('<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
             '<link rel="stylesheet" href="/web/styles.css"><body><main>' + panel + '''
             <section><h2>配额记录</h2><table id="quota-accounts"></table></section></main><script>
+            document.querySelector("#managed-index")?.remove();
             window.AgentMonitor={pageScope:()=>()=>true,ensureTimezone:async()=>{},
               formatDate:x=>new Date(x).toLocaleString(),onPageCleanup:()=>{},pageInterval:()=>{},
               latestCodexQuotaReading:()=>null};
             </script><script src="/web/quota.js"></script><script type="module">
             import {init} from '/web/codex-accounts.js';
-            import {previewEgress} from '/web/account-egress.js';
-            window.AgentMonitor.previewUpstream=(targets,payload,signal)=>previewEgress(async(action,body)=>{
-              const r=await fetch('/api/codex-accounts/'+action,{method:'POST',headers:{'Content-Type':'application/json','X-Agent-Monitor':'codex-accounts'},body:JSON.stringify(body),signal});
-              const value=await r.json(); if(!r.ok) throw new Error(value.error); return value;
-            },targets,signal,payload);
+            import {previewUpstream} from '/web/account-egress.js';
+            window.AgentMonitor.previewUpstream=previewUpstream;
             const quota=window.AgentMonitorModules.quota({platform:{window,document,fetch:(...args)=>fetch(...args)},
               qs:s=>document.querySelector(s),fmtAbs:String,formatDate:String,updateSyncOverviewLink:()=>{}});
             Object.assign(window.AgentMonitor,quota);

@@ -247,22 +247,28 @@ class Manager:
             with generation.generation_admission_snapshot() as admission:
                 current = next((item for item in admission.admitted if item.host == machine.name), None)
                 if current is None:
-                    return {"ok": False, "error": "目标机器尚未通过来源确认。"}, 409
+                    return {"ok": False, "started": False, "reason": "source_unavailable", "error": "目标机器尚未通过来源确认。"}, 409
                 meta = dict(current.meta)
                 limits = self.merge(current, machine)
             status = self.recovery_status(machine, **({"profile": value.get("profile"), "pause_scope": value.get("pause_scope")}
                 if value.get("pause_scope") else {}))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return {"ok": False, "error": "本次检查未启动，未能核实目标机器的账号和暂停状态。请先更新状态。"}, 503
+            return {"ok": False, "started": False, "reason": "source_unavailable",
+                    "error": "本次检查未启动，未能核实目标机器的账号和暂停状态。请先更新状态。"}, 503
         before = status.get("account") or {}
         if (value.get("profile", "") != before.get("quota_profile", "") or
                 (before.get("account_id"), before.get("account_label")) != (value["account_id"], value["account_label"])):
-            return {"ok": False, "error": "页面账号已变化，请重新核对。"}, 409
-        if (before.get("blocked_reason") or status.get("active") or (status.get("pause") or {}).get("probe_attempt")
-                or (status.get("pause") or {}).get("id") != value["pause_id"]):
-            return {"ok": False, "error": before.get("blocked_reason") or "暂停状态已变化或仍有操作，请重新读取状态。"}, 409
+            return {"ok": False, "started": False, "reason": "task_changed", "error": "页面账号已变化，请重新核对。"}, 409
+        if status.get("active") or (status.get("pause") or {}).get("probe_attempt"):
+            return {"ok": False, "started": False, "reason": "operation_busy", "error": "已有操作占用，请更新状态核对。"}, 409
+        if before.get("blocked_reason") or (status.get("pause") or {}).get("id") != value["pause_id"]:
+            return {"ok": False, "started": False, "reason": "task_changed",
+                    "error": before.get("blocked_reason") or "暂停状态已变化，请重新读取状态。"}, 409
         receipt = quota_recovery.run(machine, value, **({"network_route": network_route} if network_route else {}),
                                      **({"device_confirmation": device_confirmation} if device_confirmation else {}))
+        # Only this owner's admission checks above can certify non-dispatch.
+        # A worker (including a remote executable) cannot reopen the action.
+        receipt = {k: v for k, v in receipt.items() if k not in ("started", "reason", "retry_after_seconds")}
         if receipt.get("ok"):
             block = receipt.get("block") or {}
             if (receipt.get("source_host_identity") != meta["source_host_identity"]

@@ -335,6 +335,58 @@ def safe_auth_recovery(value):
     return result
 
 
+def matches_quota_operation(record, state):
+    """An explicit hold or renewal binding takes precedence over a fresh page."""
+    op = record.get("operation") or {}
+    if (not op.get("id") or not op.get("refresh_only") or op.get("login_only")
+            or op.get("stage") not in {"failed", "interrupted"} or op.get("message_status") != "not_sent"):
+        return False
+    pause = state.get("pause") or {}
+    previous = state.get("last_recovery") or {}
+    request = previous.get("request") or {}
+    events = [pause]
+    if pause.get("id") and previous.get("pause_id") == pause["id"]:
+        # A legacy renewal may omit the new source, or even the operation ID.
+        # Only the event explicitly named by this receipt can constrain it.
+        earlier = state.get("last_pause") or {}
+        if request.get("pause_id") and request["pause_id"] == earlier.get("id"):
+            events.append(earlier)
+        if request.get("operation_id") and (
+                request["operation_id"] != op["id"] or request.get("profile") != "monitor-" + record["id"]
+                or request.get("account_id") != record.get("account_id")
+                or str(request.get("account_label", "")).casefold() != record["email"].casefold()):
+            return False
+    for event in events:
+        source = event.get("source")
+        if source is not None and (not isinstance(source, dict) or source.get("action") != "quota"
+                or source.get("profile_id") != record.get("id") or source.get("operation_id") != op["id"]):
+            return False
+    return True
+
+
+def managed_quota_replacement(record, state, auth_path):
+    """A distinct same-identity login permits a quota-only check, never an implicit renewal."""
+    rejected = state.get("rejected_credentials") or {}
+    pause = state.get("pause") or {}
+    last = state.get("last_recovery") or {}
+    if not rejected or not pause.get("id") or not matches_quota_operation(record, state):
+        return False
+    # A historical rejection alone cannot prove this login changed. Follow a
+    # failed renewal to its original quota pause, including pre-upgrade holds.
+    if not authentication_quota_failure(pause.get("failure")):
+        pause = state.get("last_pause") or {}
+        if (not reauthorization_context(record, state) or pause.get("id") != (last.get("request") or {}).get("pause_id")
+                or not authentication_quota_failure(pause.get("failure"))
+                or not matches_quota_operation(record, {"pause": pause})):
+            return False
+    if (pause.get("source") or {}).get("action") != "quota":
+        return False
+    try:
+        return identity_credential_digest(auth_path, record["account_id"], record["email"]) not in rejected
+    except (OSError, ValueError):
+        return False
+
+
 def reauthorization_context(record, state):
     """A known failed, unsent quota task whose explicit refresh made no progress."""
     pause, last = state.get("pause") or {}, state.get("last_recovery") or {}
@@ -352,8 +404,8 @@ def reauthorization_context(record, state):
             or request.get("profile") != "monitor-" + record.get("id", "")
             or request.get("account_id") != record.get("account_id")
             or str(request.get("account_label", "")).casefold() != record.get("email", "").casefold()
-            or op.get("stage") not in {"failed", "interrupted"} or not op.get("refresh_only")
-            or op.get("login_only") or op.get("message_status") != "not_sent"):
+            or request.get("operation_id") and request["operation_id"] != op.get("id")
+            or not matches_quota_operation(record, state)):
         return None
     return {"pause_id": pause["id"], "operation_id": op["id"],
             "account_id": record["account_id"], "account_label": record["email"].casefold()}
@@ -449,6 +501,15 @@ def interrupted_login_context(record, state, shared, *, saved=False):
         if not browser_saved and (op.get("failure") != {"stage": "login", "category": "unknown"}
                                   or not device_poll_transport_evidence(op)):
             return None
+    return interrupted_login_parent(record, state)
+
+
+def interrupted_login_parent(record, state):
+    """Resolve the quota parent for reporting without granting permission to retry."""
+    op, pause = record.get("operation") or {}, state.get("pause") or {}
+    if (not op.get("id") or not op.get("login_only") or not pause.get("id")
+            or pause.get("source") != {"profile_id": record.get("id"), "operation_id": op["id"], "action": "login"}):
+        return None
     rec = op.get("recovery") or {}
     original, previous = rec.get("original_operation") or {}, rec.get("previous_recovery") or {}
     last_pause = state.get("last_pause") or {}

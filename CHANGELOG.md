@@ -1,5 +1,10 @@
 # Changelog
 
+## 2027-01-02
+
+- Codex recovery keeps the refusal reason on the original card and shows when you can preview the exit again. A new confirmation is required. Updating status never repeats a quota request.
+- The incident reader can verify the original Hub account's pause, operation and saved reading with `--account-hold`.
+
 ## 2027-01-01
 
 - Native agy can report its quota from an optional terminal session or check the shared login independently on a supported Mac. Automatic checks require separate consent.

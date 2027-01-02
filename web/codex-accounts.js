@@ -440,7 +440,7 @@ export function init({ autoLoad = true } = {}) {
       signal: controller.signal,
     });
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "账号操作请求失败。");
+    if (!response.ok) throw new Error(data.error || "账号操作请求失败。", {cause:data});
     return data;
   }
 

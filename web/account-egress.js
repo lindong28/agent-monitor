@@ -12,7 +12,19 @@ export function countryName(code) {
   catch { return code; }
 }
 
-export async function previewEgress(request, targets, signal, payload = {}) {
+export async function previewUpstream(targets, payload, signal) {
+  return previewEgress(async (action, body) => {
+    const response = await fetch(new URL("/api/codex-accounts/" + action, window.location.origin), {
+      method: "POST", headers: {"X-Agent-Monitor": "codex-accounts", "Content-Type": "application/json"},
+      body: JSON.stringify(body), signal,
+    });
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(value.error || `出口预览失败（HTTP ${response.status}）`, {cause:value});
+    return value;
+  }, targets, signal, payload, failure => { throw failure; });
+}
+
+export async function previewEgress(request, targets, signal, payload = {}, onFailure) {
   if (signal.aborted) return null;
   const nativeClient = Boolean(payload.agent_id);
   const sending = Array.isArray(targets) && ["batch-start", "batch-retry", "retry-send"].includes(payload.approval_action);
@@ -24,6 +36,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const operationPending = ({observe:"尚未读取 Grok 账号","quota-settings":"自动查询设置尚未改变","quota-recovery":"尚未发送配额检查请求","quota-auth-recovery":"尚未刷新认证或查询配额","quota-login-recovery":"尚未开始授权或查询配额","quota-browser-callback":"配对设备正在等待回调连接许可，尚未交换凭据或查询配额", refresh:"尚未发送配额刷新请求", "refresh-all":"尚未发送配额刷新请求", "refresh-selected":"尚未发送配额刷新请求", "refresh-retry":"尚未发送配额刷新请求", login:"尚未发送登录请求"})[payload.approval_action] || "尚未发送账号消息";
   let receipt = null, deadline = null, expiryTimer, retryTimer;
   let retryAt = 0;
+  let previewFailure = null;
+  const recovering = ["quota-recovery", "quota-auth-recovery", "quota-login-recovery"].includes(payload.approval_action);
   const dialog = node("dialog", undefined, "account-egress-dialog");
   dialog.setAttribute("aria-labelledby", "account-egress-title");
   const title = node("h2", needsApproval ? `${actionLabel}前确认出口` : "查看账号请求出口");
@@ -31,6 +45,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   const status = node("p", `正在探测出口，${operationPending}…`, "quota-scope");
   status.setAttribute("role", "status");
   const results = node("div", undefined, "account-egress-results");
+  const retryStatus = node("p", "", "quota-scope");
+  retryStatus.hidden = true;
   const controls = node("div", undefined, "codex-account-controls");
   const refreshTarget = payload.approval_action === "refresh" && targets?.length === 1 ? targets[0] : null;
   const cancel = node("button", sending || refreshTarget ? "取消" : "关闭", "btn");
@@ -48,7 +64,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
   if (refreshTarget) {
     dialog.append(node("p", `本次刷新：${refreshTarget.email}（${refreshTarget.account_id}）`, "account-egress-identities"));
   }
-  dialog.append(status, results,
+  dialog.append(status, results, retryStatus,
     node("p", nativeClient
       ? "以下为路由桥对所列探测域名的匿名观测，不携带账号凭据；这些 IP 与地区不能证明其他客户端业务域名使用同一出口。实际业务目标另列，后续连接或代理切换仍可能改变出口。"
       : "分别探测 ChatGPT 业务与认证域名，不携带账号凭据。以下是探测时的出口；后续连接、其他目标或代理切换仍可能改变出口。", "quota-scope"));
@@ -176,8 +192,12 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     clearTimeout(retryTimer);
     const remaining = retryAt - performance.now();
     repreview.disabled = remaining > 0;
+    retryStatus.hidden = !previewFailure;
+    retryStatus.textContent = !previewFailure ? "" : remaining > 0
+      ? `还需等待 ${Math.ceil(remaining / 1000)} 秒才能重新预览出口。不会自动提交。`
+      : "可以重新预览出口。核对后再次确认才会继续。";
     if (remaining > 0) {
-      retryTimer = setTimeout(updateRepreview, Math.min(remaining, 2147483647));
+      retryTimer = setTimeout(updateRepreview, Math.min(remaining, previewFailure ? 1000 : 2147483647));
     }
   }
   // Do not await the probe before returning the close promise: Cancel/Escape
@@ -201,6 +221,8 @@ export async function previewEgress(request, targets, signal, payload = {}) {
     confirm.disabled = true;
     confirm.hidden = false;
     repreview.hidden = true;
+    retryStatus.hidden = true;
+    retryStatus.textContent = "";
     results.replaceChildren();
     status.textContent = `正在探测出口，${operationPending}…`;
     const started = Date.now();
@@ -208,6 +230,7 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       if (!dialog.open) return;
       if (!Array.isArray(data.targets) || !data.targets.length) throw new Error("未取得出口信息");
       if (needsApproval && !data.confirmation) throw new Error("服务未返回本轮出口确认，请重新预览");
+      previewFailure = null;
       receipt = data.confirmation || null;
       status.textContent = `出站设备：${data.checked_host} · 探测不会登录、发送消息或读取额度。`;
       if (nativeClient) {
@@ -254,7 +277,10 @@ export async function previewEgress(request, targets, signal, payload = {}) {
       }
       const incomplete = data.targets.some(target => !target.ip || !target.country_code);
       if (incomplete) {
-        const cooldown = Math.max(0, ...data.targets.map(target => Number(target.retry_after_seconds) || 0));
+        // A remote one-shot preview cannot reuse other targets. The paired
+        // device service retains valid targets across calls.
+        const cooldown = Math.max(0, ...data.targets.filter(target => !payload.connection || !target.ip || !target.country_code)
+          .map(target => Number(target.retry_after_seconds) || 0));
         retryAt = performance.now() + cooldown * 1000;
         repreview.hidden = false;
         updateRepreview();
@@ -277,13 +303,26 @@ export async function previewEgress(request, targets, signal, payload = {}) {
         : ["quota-recovery", "quota-auth-recovery", "quota-login-recovery", "quota-settings"].includes(payload.approval_action)
           ? "目标机器的 Agent Monitor 路由桥出口预览未完成" : "出口 IP 和地区未知";
       status.textContent = `${prefix}：${detail}；${operationPending}。`;
+      receipt = null;
       confirm.textContent = "未能确认设备出口，请关闭后重试";
       confirm.disabled = true;
+      const refusal = error?.cause;
+      previewFailure = new Error(status.textContent, {cause:refusal});
+      if (refusal?.started === false && ["probe_cooldown", "observation_unavailable", "route_changed", "confirmation_invalid"].includes(refusal.reason)) {
+        const wait = Number.isSafeInteger(refusal.retry_after_seconds) ? Math.max(0, refusal.retry_after_seconds) : 0;
+        previewFailure.retryAt = retryAt = performance.now() + wait * 1000;
+        confirm.hidden = true;
+        repreview.hidden = false;
+        updateRepreview();
+      }
     });
   }
   repreview.addEventListener("click", () => {
     if (dialog.open && !repreview.hidden && performance.now() >= retryAt) loadPreview();
   });
   loadPreview();
-  return closed;
+  const answer = await closed;
+  // Dismissing a failed preview is not evidence of voluntary cancellation.
+  if (!answer && recovering && previewFailure && !signal.aborted) onFailure?.(previewFailure);
+  return answer;
 }

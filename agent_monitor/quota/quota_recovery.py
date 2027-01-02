@@ -119,13 +119,14 @@ def managed_network_context(value, supplied):
     if value.get("mode") == "verify_login":
         binding = manager.reauthorization_binding(record, state, pause_scope=value.get("pause_scope"), verify_saved=True)
         if not binding or any(binding.get(key) != value.get(key) for key in ("source_digest", "credential_digest")):
-            raise codex_accounts.ActionError("已保存凭据的来源或代次已变化，请更新状态后重新确认。", 409)
+            raise codex_accounts.ActionError("已保存凭据的来源或代次已变化，请更新状态后重新确认。", 409, "task_changed")
+    if state.get("active") or (state.get("pause") or {}).get("probe_attempt"):
+        raise codex_accounts.ActionError("已有操作占用，请更新状态核对。", 409, "operation_busy")
     if (record.get("account_id") != value["account_id"] or record.get("email", "").casefold() != value["account_label"].casefold()
             or supplied != context or not manager.matches_recovery_task(record, state, value.get("operation_id"),
                 mode=value.get("mode"), pause_scope=value.get("pause_scope"))
-            or state.get("active") or (state.get("pause") or {}).get("id") != value["pause_id"]
-            or (state.get("pause") or {}).get("probe_attempt")):
-        raise codex_accounts.ActionError("原配额任务、暂停或网络上下文已变化，请更新状态后重新确认。", 409)
+            or (state.get("pause") or {}).get("id") != value["pause_id"]):
+        raise codex_accounts.ActionError("原配额任务、暂停或网络上下文已变化，请更新状态后重新确认。", 409, "task_changed")
     return context
 
 
@@ -258,6 +259,45 @@ def _incident_source_conflict(request, original, released):
     return False
 
 
+def _incident_quota_binding(record, state):
+    """Identify the original quota operation, including an interrupted login child."""
+    from agent_monitor.accounts import codex_accounts
+    from agent_monitor.quota import codex_quota
+    pause = state.get("pause") or {}
+    source = pause.get("source") or {}
+    last = state.get("last_recovery") or {}
+    op = record.get("operation") or {}
+    if op.get("candidate_quota") and op.get("login_only"):
+        recovery = op.get("recovery") or {}
+        original = recovery.get("original_operation") or {}
+        request = last.get("request") or {}
+        # The provider read already finished. Only a matching local save may
+        # complete this event, possibly a replacement local-commit hold.
+        if (codex_quota.local_commit_context(record, codex_accounts.local_commit_state(record, state))
+                and recovery.get("pause_scope") == "account" and recovery.get("previous_recovery") == last
+                and request.get("operation_id") == original.get("id")
+                and request.get("profile") == "monitor-" + record["id"]
+                and request.get("account_id") == record.get("account_id")
+                and str(request.get("account_label", "")).casefold() == record["email"].casefold()
+                and codex_quota.matches_quota_operation({**record, "operation": original}, {})):
+            return {"quota_operation_id": original["id"], "pending_login_operation_id": op["id"],
+                    "pending_reading_at": op["candidate_quota"].get("observed_at")}
+        return {"quota_operation_id": None}
+    if source.get("action") == "login":
+        parent = codex_quota.interrupted_login_parent(record, state) or {}
+        return {"quota_operation_id": parent.get("operation_id")}
+    if not codex_quota.matches_quota_operation(record, state):
+        return {"quota_operation_id": None}
+    if source.get("action") == "quota":
+        return {"quota_operation_id": source["operation_id"]}
+    # Older failed renewals emitted a replacement hold with no source.
+    # The previous request must explicitly identify this quota operation.
+    if (last.get("request") or {}).get("operation_id") and last.get("pause_id") == pause.get("id"):
+        parent = codex_quota.reauthorization_context(record, state) or {}
+        return {"quota_operation_id": parent.get("operation_id")}
+    return {"quota_operation_id": None}
+
+
 def _incident_status(root, shared, state, account, auth, profile, selection, pause_scope, resolution_reason):
     """Observe saved controls directly. The interactive card may reconcile pending work."""
     from agent_monitor.accounts import account_holds
@@ -274,7 +314,8 @@ def _incident_status(root, shared, state, account, auth, profile, selection, pau
     failure = original.get("failure") or {}
     # Return only evidence used by the incident reader. Keep private paths, network
     # details, login bindings and pending account operations off this route.
-    receipt = {key: last[key] for key in ("ok", "automatic", "observed_at", "reading_observed_at") if key in last}
+    receipt = {key: last[key] for key in ("ok", "automatic", "observed_at", "reading_observed_at",
+                                        "reauthorization_operation_id") if key in last}
     if _incident_source_conflict(request, original, state.get("last_pause") or {}):
         receipt["source_conflict"] = True
     receipt["request"] = {key: request[key] for key in ("machine", "profile", "account_id", "account_label",
@@ -305,6 +346,7 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
     controls = Controls(exporter.ROOT / "state/upstream_controls")
     shared = controls.read("codex") if incident else controls.current("codex")
     state = shared
+    record = None
     from agent_monitor.quota import quota_service, quota_refresh
     from agent_monitor.accounts import account_holds
     if pause_scope is not None:
@@ -350,15 +392,17 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
     source = "default" if home == Path.home() / ".codex" else "configured"
     if (home.parent / "profile.json").is_file() and home.name == "codex":
         source = "managed"
-    record = None
     managed_monitor = (source == "managed" and is_monitor_recovery(profile, pause_scope)
                        and home.parent == exporter.ROOT / "state/codex-accounts" / profile[8:])
     selection = "account" if managed_monitor else "profile" if profile else "native"
     if incident:
         if pause_scope and selection != pause_scope:
             raise ValueError("原账号来源无法核实。")
-        return _incident_status(exporter.ROOT, shared, state, account, auth, profile, selection,
-                                pause_scope, resolution_reason)
+        observed = _incident_status(exporter.ROOT, shared, state, account, auth, profile, selection,
+                                    pause_scope, resolution_reason)
+        if pause_scope == "account" and observed["pause"]:
+            observed["pause"].update(_incident_quota_binding(record, state))
+        return observed
     if managed_monitor:
         from agent_monitor.accounts import codex_accounts
         reader = codex_accounts.manager if codex_accounts.manager.root == home.parent.parent else codex_accounts.Manager(home.parent.parent)
@@ -405,8 +449,13 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
     login_transport_evidence = None
     last_refusal = None
     finished_request = None
-    if local_commit and pause_scope == "account":
-        local_commit["pause_scope"] = "account"
+    if local_commit:
+        op = record["operation"]
+        local_commit["quota_operation_id"] = op["recovery"]["operation_id"]
+        local_commit["reading_observed_at"] = op["candidate_quota"]["observed_at"]
+        local_commit["mode"] = "verify_login" if op["recovery"].get("mode") == "verify_login" else "reauthorize"
+        if pause_scope == "account":
+            local_commit["pause_scope"] = "account"
     from agent_monitor.quota import codex_quota
     if record:
         from agent_monitor.quota.codex_quota import authentication_quota_failure
@@ -414,6 +463,9 @@ def local_status(*, profile=None, pause_scope=None, incident=False):
             from agent_monitor import hub_config
             if account and not blocked_reason and hub_config.is_hub():
                 login_recovery = codex_quota.reauthorization_context(record, state)
+                if pause_scope == "account" and codex_quota.managed_quota_replacement(record, state, auth):
+                    replacement_available = True
+                    login_recovery = None
                 if not login_recovery and pause_scope == "account" and (record.get("operation") or {}).get("login_only"):
                     login_recovery = (dict(permit["binding"]) if permit else
                         codex_quota.interrupted_login_binding(record, state, shared, auth))
@@ -606,7 +658,12 @@ def local_recovery(value, *, network_route=None, pinned_endpoint=None):
         if pinned_endpoint:
             route = pinned_endpoint
         elif network_route:
-            network_route.require()
+            from agent_monitor.network import client_network
+            try:
+                network_route.require()
+            except client_network.NetworkError as exc:
+                raise quota_refresh.AdmissionRefused(str(exc), exc.reason or "device_disconnected",
+                    status=exc.status, retry_after_seconds=exc.retry_after_seconds) from exc
             with network_policy.using_route(network_route.endpoint):
                 route = network_policy.child_environment(os.environ, scope=uuid.uuid4().hex)[network_policy.INTERNAL]
         else:
@@ -615,13 +672,15 @@ def local_recovery(value, *, network_route=None, pinned_endpoint=None):
             options = {"renew_auth": True} if value.get("mode") == "renew_auth" else {}
             if network_route:
                 options["network_route"] = network_route
-            if network_route and value.get("operation_id") and not value.get("mode"):
+            if network_route and value.get("operation_id"):
                 options["confirmed_operation_id"] = value["operation_id"]
             if "source_digest" in value:
                 options["source_digest"] = value["source_digest"]
             if value.get("pause_scope"):
                 options["pause_scope"] = value["pause_scope"]
             block = quota_service.recover_codex_quota(value["account_label"], value["pause_id"], expected_id=value["account_id"], root=exporter.ROOT, admitted_probe=admitted_probe, profile=value.get("profile"), **options)
+    except quota_refresh.AdmissionRefused:
+        raise  # Preserve the in-process owner's refusal. Worker JSON cannot create one.
     except (quota_refresh.RefreshError, OSError, RuntimeError) as exc:
         pause = selected_controls.read("codex").get("pause")
         receipt = {"ok": False, "error": "恢复未完成，暂停保留；请查看诊断后再决定下一步。",

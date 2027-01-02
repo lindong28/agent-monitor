@@ -343,8 +343,8 @@ export function createAccountController({root, document, window, fetcher, curren
     });
     if (!response.ok) {
       let detail;
-      try { detail = (await response.json()).error; } catch (_) { /* Old services may return HTML 404s. */ }
-      throw new Error(detail || (response.status === 404 ? "此服务尚未提供新增客户端账号管理；现有账号功能仍可使用。" : "账号操作请求失败。"));
+      try { detail = await response.json(); } catch (_) { /* Old services may return HTML 404s. */ }
+      throw new Error(detail?.error || (response.status === 404 ? "此服务尚未提供新增客户端账号管理；现有账号功能仍可使用。" : "账号操作请求失败。"), {cause:detail});
     }
     return response.json();
   }

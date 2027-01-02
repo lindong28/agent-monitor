@@ -38,6 +38,19 @@ QUOTA_TESTS = (
     "test_hub_actions.HubActionsTests.test_observed_client_accounts_preserve_owner_and_permissions",
     "test_overview_release.ReaderTests",
     "test_verify_quota_updates",
+    "test_account_egress",
+    "test_account_egress_copy",
+    "test_web_modules",
+    "test_recovery_guidance_web",
+    "test_recovery_network_context",
+    "test_quota_auth_recovery.RecoveryApprovalTests",
+    "test_quota_auth_recovery.ReauthorizationTests.test_managed_renewal_cannot_replace_an_already_updated_login",
+    "test_quota_auth_recovery.ReauthorizationTests.test_replacement_hold_checks_the_original_event_before_reauthorization",
+    "test_quota_auth_recovery.ReauthorizationTests.test_interrupted_device_poll_reauthorizes_only_after_matching_shared_ack",
+    "test_quota_auth_recovery.ReauthorizationTests.test_saved_same_identity_credential_restores_interrupted_task_without_device_code",
+    "test_quota_auth_recovery.ReauthorizationTests.test_first_reauthorization_rejected_before_start_retains_original_task",
+    "test_quota_auth_recovery.ReauthorizationTests.test_saved_login_local_commit_resumes_without_repeating_provider_work",
+    "test_quota_recovery_flow.RecoveryHttpTests",
     "test_quota_rpc_evidence.RpcEvidenceTests",
     "test_quota_503.RecheckTests",
     "test_quota_503.TransportRecheckTests",
@@ -53,6 +66,7 @@ QUOTA_BROWSER = (
     ("--automatic-egress-only", "normal waits, early rechecks, mixed sources and diagnostic handoff"),
     ("--peer-coverage-only", "current and expired peer coverage"),
     ("--quota-actions-only", "access restrictions on the overview and account page"),
+    ("--recovery-network-only", "managed recovery after a changed route through the client and Hub"),
 )
 
 

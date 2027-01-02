@@ -164,6 +164,57 @@ for (const payload of [{approval_action:'quota-recovery'}, {}]) {
   Date.now = realNow;
   delete performance.now;
 }
+for (const paired of [false, true]) {
+  const control = new AbortController();
+  let elapsed = 0, previews = 0;
+  Object.defineProperty(performance, 'now', {configurable:true, value:() => elapsed});
+  const payload = {approval_action:'quota-recovery', ...(paired ? {connection:{id:'original'}} : {})};
+  const pending = previewEgress(async () => ({confirmation:'test-' + ++previews,
+    targets:[{host:'chatgpt.com',ip:null,country_code:null,retry_after_seconds:60},
+      {host:'auth.openai.com',ip:'1.1.1.1',country_code:'SG',retry_after_seconds:90}]}), [], control.signal, payload);
+  await tick();
+  const retry = body.children.at(-1).children.at(-1).children[2];
+  elapsed = 61000;
+  retry.listeners.click();
+  await tick();
+  assert.equal(previews, paired ? 2 : 1);
+  control.abort();
+  assert.equal(await pending, null);
+  delete performance.now;
+}
+for (const closeFailed of [false, true]) {
+  const control = new AbortController(), sent = [];
+  let elapsed = 0;
+  Object.defineProperty(performance, 'now', {configurable: true, value: () => elapsed});
+  const payload = {approval_action:'quota-auth-recovery', recovery_request:{operation_id:'prepared'}};
+  const pending = previewEgress(async (_, request) => {
+    assert.equal(request,payload);
+    sent.push(request);
+    if (sent.length === 1) throw new Error("原设备路由改变", {cause:{
+      started:false, reason:"probe_cooldown", retry_after_seconds:23}});
+    return {confirmation:"new", targets:[{ip:'1.1.1.1',country_code:"SG",host:"chatgpt.com"}]};
+  }, [], control.signal, payload, failure => { throw failure; });
+  await tick();
+  const item = body.children.at(-1), [close,approve,retry] = item.children.at(-1).children;
+  assert.match(item.text,/原设备路由改变/);
+  assert.match(item.text,/23 秒/);
+  assert(!retry.hidden && retry.disabled && approve.disabled);
+  retry.listeners.click();
+  assert.equal(sent.length,1);
+  if(closeFailed) {
+    close.listeners.click();
+    await assert.rejects(pending, e => e.cause.reason === "probe_cooldown" && e.retryAt === 23000);
+  } else {
+    elapsed=23000;
+    retry.listeners.click();
+    await tick();
+    assert.equal(sent.length,2);
+    assert(!approve.disabled && retry.hidden);
+    approve.listeners.click();
+    assert.equal(await pending,"new");
+  }
+  delete performance.now;
+}
 const aborted=new AbortController();aborted.abort();
 assert.equal(await previewEgress(()=>assert.fail('aborted previews must not start'),[],aborted.signal,{}),null);
 

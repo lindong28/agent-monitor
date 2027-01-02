@@ -8,16 +8,19 @@ import contextlib
 import json
 import os
 from pathlib import Path
-import re
+from dataclasses import asdict
 import socket
+import subprocess
 import sys
 import threading
 import time
+import requests
 from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(1, str(ROOT / "tests"))
 # Reuse the provider-root guard (including its positive control).
 from account_egress_ui import source_guard
 
@@ -27,25 +30,14 @@ def loopback_only(event, args):
         raise RuntimeError("fixture forbids non-loopback connections")
 
 
-def account_page():
-    source = (ROOT / "web/accounts.html").read_text()
-    # Literal HTML tag boundary; avoid depending on page-shell services.
-    panel = re.search(r"<main\b[^>]*>(.*?)</main>", source, re.S).group(1)
-    return """<!doctype html><html lang=zh><meta charset=utf-8><link rel=stylesheet href=/web/styles.css>
-<body><main>""" + panel + """</main><script>
-window.AgentMonitor={pageScope:()=>()=>true,ensureTimezone:async()=>{},formatDate:x=>new Date(x).toLocaleString(),
-onPageCleanup:()=>{},pageInterval:()=>{},latestCodexQuotaReading:a=>a.operation?.after||a.last_quota};
-window.open=()=>{const frame=document.createElement("iframe");frame.hidden=true;document.body.append(frame);
+PAIRING = """<script>
+window.fixtureErrors=[];
+window.addEventListener("error",event=>window.fixtureErrors.push(event.message));
+window.addEventListener("unhandledrejection",event=>window.fixtureErrors.push(event.reason?.message));
+window.open=url=>{const frame=document.createElement("iframe");frame.hidden=true;document.body.append(frame);
 const popup=frame.contentWindow;fetch("/fixture/connection").then(r=>r.json()).then(connection=>window.dispatchEvent(new MessageEvent("message",{
-origin:"http://127.0.0.1:39002",source:popup,data:{type:"agent-monitor-network",nonce:window.fixtureNonce,connection}})));return popup;};
-const oldRandom=crypto.getRandomValues.bind(crypto);crypto.getRandomValues=a=>{oldRandom(a);if(a.length===16)window.fixtureNonce=[...a].map(n=>n.toString(16).padStart(2,"0")).join("");return a;};
-</script><script src=/web/quota.js></script><script type=module>
-import {init} from "/web/codex-accounts.js";import {previewEgress} from "/web/account-egress.js";
-window.AgentMonitor.previewUpstream=(targets,payload,signal)=>previewEgress(async(action,body)=>{
-const r=await fetch("/api/codex-accounts/"+action,{method:"POST",headers:{"Content-Type":"application/json","X-Agent-Monitor":"codex-accounts"},body:JSON.stringify(body),signal});
-const value=await r.json();if(!r.ok)throw Error(value.error);return value;},targets,signal,payload);
-Object.assign(window.AgentMonitor,window.AgentMonitorModules.quota({platform:{window,document,fetch:(...a)=>fetch(...a)},qs:s=>document.querySelector(s),fmtAbs:String,formatDate:String,updateSyncOverviewLink:()=>{}}));init();
-</script></html>"""
+origin:"http://127.0.0.1:39002",source:popup,data:{type:"agent-monitor-network",nonce:new URL(url).searchParams.get("nonce"),connection}})));return popup;};
+</script>"""
 
 
 def main():
@@ -56,12 +48,10 @@ def main():
     from agent_monitor import http_server as server
     from agent_monitor.accounts import codex_accounts as ca, account_holds
     from agent_monitor.network import client_network, account_egress, network_policy
-    from agent_monitor.quota import quota_refresh, quota_recovery, quota_sync, quota_service
-    from agent_monitor.snapshots import exporter, generation
+    from agent_monitor.quota import codex_quota, quota_refresh, quota_sync
+    from agent_monitor.contracts.usage import RateLimits
     from parsers.accounts import Account
     from parsers.codex_profiles import SessionLinks
-    from parsers import accounts
-    from agent_monitor.contracts.usage import RateLimits
     import test_codex_accounts
 
     sys.addaudithook(loopback_only)
@@ -70,12 +60,18 @@ def main():
     machine = SimpleNamespace(name="credential-host", ssh_host="self", is_self=True)
     route = client_network.hub.register("original-device")
     replacement = client_network.hub.register("selected-device")
-    counts = {"provider_reads": 0, "previews": 0, "route_checks": 0}
+    counts = {"provider_reads": 0, "route_checks": 0, "probes": [], "forwarded": []}
     facts = {"generation": 0, "routes": {"https://chatgpt.com": "DIRECT", "https://auth.openai.com": "DIRECT"},
         "events": [{"target": "https://" + host, "route": "DIRECT", "result": "connected", "generation": 0}
                    for host in account_egress.TARGETS]}
-    route.observe = lambda scope=None: dict(facts)
-    replacement.observe = lambda scope=None: dict(facts)
+    def observe(**options):
+        if "deadline" in options and state.get("late_change"):
+            state["late_change"] = False
+            change("changed")
+        if state.get("unavailable"):
+            raise client_network.NetworkError("未能取得设备当前出口，请检查连接端后重新预览。")
+        return dict(facts)
+    route.observe = replacement.observe = observe
     row = manager.add("recover@example.test", "workspace-recover")
     test_codex_accounts.seed_auth(manager, row)
     record = manager.read(manager.directory(row["id"]))
@@ -98,48 +94,122 @@ def main():
     connection = {"id": route.id, "capability": route.browser, "label": route.label}
     replacement_connection = {"id": replacement.id, "capability": replacement.browser, "label": replacement.label}
     state = {"connection": connection}
-    html = account_page()
-    def preview(selected):
-        counts["previews"] += 1
-        return {"checked_host": selected.label, "generation": 0, "routes": facts["routes"],
-            "targets": [{"host": host, "ip": "1.1.1.1", "country_code": "US", "observed_at": time.time(),
-                "cached": False, "retry_after_seconds": 0} for host in account_egress.TARGETS]}
+    pause_id = controls.read("codex")["pause"]["id"]
+    html = (ROOT / "web/accounts.html").read_text().replace("</head>", PAIRING + "</head>")
+    def probe(host, env):
+        counts["probes"].append(host)
+        return {"host": host, "ip": "1.1.1.1", "country_code": "US", "observed_at": time.time(),
+                "retry_after_seconds": 90 if host == "auth.openai.com" else 60}
 
-    def read_provider(provider, selected_account, **kwargs):
-        # Exercise the real recovery save/lease sequence with a synthetic boundary response.
+    def change(condition):
+        if condition == "fresh_pause":
+            assert not controls.read("codex").get("pause")
+            directory = manager.directory(row["id"])
+            current = manager.read(directory)
+            next_id = "00000000-0000-4111-8111-999999999999"
+            current["operation"] = {**record["operation"], "id": next_id}
+            manager.save(directory, current)
+            lease = controls.acquire("codex")
+            lease.state["rejected_credentials"] = {codex_quota.credential_digest(directory / "codex/auth.json"): ca.now()}
+            lease.pause("quotaAuthenticationFailed", failure=failure,
+                        source={"action": "quota", "operation_id": next_id, "profile_id": row["id"]})
+            lease.close()
+        elif condition == "replaced":
+            path = manager.directory(row["id"]) / "codex/auth.json"
+            changed = json.loads(path.read_text())
+            changed["tokens"]["access_token"] = "second-synthetic-generation"
+            ca.write_record(path, changed)
+            state["new_login"] = True
+        elif condition == "before_start":
+            state["late_change"] = True
+        elif condition == "unavailable":
+            state["unavailable"] = True
+        elif condition == "changed":
+            key = "https://chatgpt.com"
+            facts["routes"] = {**facts["routes"], key: "different route"}
+            facts["events"] = [dict(event, route=facts["routes"][event["target"]]) for event in facts["events"]]
+        elif condition in ("operation", "pause", "original"):
+            state["unavailable"] = False
+            directory = manager.directory(row["id"])
+            current = manager.read(directory)
+            current["operation"]["id"] = "33333333-3333-4333-8333-333333333333" if condition == "operation" else operation_id
+            manager.save(directory, current)
+            control = controls.read("codex")
+            control["pause"]["id"] = "a" * 32 if condition == "pause" else pause_id
+            controls._save("codex", control)
+        else:
+            raise ValueError("unexpected fixture condition")
+
+    def reader_process(command, *, env, **kwargs):
+        # Keep both real route checks, the profile lock, lease and final save.
+        # Substitute only the subprocess that would contact the provider.
         counts["provider_reads"] += 1
-        address = network_policy.endpoint()
+        address = env[network_policy.INTERNAL]
         if not any(address.split("@")[-1] == item.endpoint.split("@")[-1] for item in (route, replacement)):
             raise AssertionError("recovery did not inherit the selected device bridge")
         counts["route_checks"] += 1
-        lease = controls.acquire("codex", probe_pause_id=kwargs["probe_pause_id"])
-        kwargs["admitted_probe"]["id"] = lease.state["pause"]["probe_attempt"]["id"]
-        kwargs["admitted_probe"]["authentication_recovery"] = {"outcome": "quota_confirmed"}
-        lease.close()
-        return RateLimits(17, int(time.time()) + 18000, 29, int(time.time()) + 604800, updated_at=ca.now())
+        def communicate(payload, timeout):
+            target = json.loads(payload)
+            assert target["recovery_probe"]
+            if state.get("new_login"):
+                assert not target.get("renew_auth") and not target.get("managed_auth")
+            else:
+                assert target["renew_auth"] and target["managed_auth"]
+            assert target["account_id"] == account.account_id and target["label"] == account.label
+            assert controls.read("codex")["pause"]["probe_attempt"]["id"]
+            reading = RateLimits(17, int(time.time()) + 18000, 29, int(time.time()) + 604800, updated_at=ca.now())
+            result = {"reading": asdict(reading)}
+            if target.get("renew_auth"):
+                result["authentication_recovery"] = {"outcome": "quota_confirmed", "initial_failure": failure}
+            return json.dumps(result), ""
+        return SimpleNamespace(returncode=0, communicate=communicate)
 
     class Handler(server.Handler):
         def log_message(self, *_args): pass
+        def _send_json(self, payload, status=200, **kwargs):
+            if self.command == "POST" and self.headers.get(server.hub_actions.HOP_HEADER) == "1":
+                counts["forwarded"].append({"path": self.path, "status": status, "reason": payload.get("reason"),
+                                             "started": payload.get("started")})
+            return super()._send_json(payload, status=status, **kwargs)
         def _handle_request(self, send_body=True):
             # Synthetic pairing represents a connected device; local page reads
             # refresh its lease instead of running a real operator connector.
             route.last_seen = replacement.last_seen = time.monotonic()
-            if self.path.split("?")[0] in ("/", "/accounts"):
+            path = self.path.split("?")[0]
+            if path in ("/", "/accounts"):
                 body = html.encode(); self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body))); self.end_headers()
                 if send_body: self.wfile.write(body)
                 return
+            if path == "/web/vendor/chart.umd.min.js":
+                body = (Path(sys.argv[2]) / "chart.umd.min.js").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if send_body: self.wfile.write(body)
+                return
+            if path == "/api/timezone": return self._send_json({"timezone": "UTC"})
+            if path == "/api/health": return self._send_json({"stale": False, "instance_id": "recovery-fixture"})
+            if path in ("/api/collection", "/api/overview"):
+                return self._send_json({"accounts": [], "rate_limits": {"codex": {"accounts": []}}})
+            if path in ("/api/client-accounts", "/api/local-client-accounts"):
+                return self._send_json({"management_machine": machine.name, "providers": []})
             if self.path == "/fixture/connection": return self._send_json(state["connection"])
             if self.path == "/fixture/stats": return self._send_json({**counts, "batch": manager.quota_batch_view(),
+                "profile": row["id"], "operation": operation_id, "pause": pause_id,
                 "paused": bool(controls.read("codex").get("pause")), "published": bool(quota.records),
                 "last_recovery": controls.read("codex").get("last_recovery")})
             return super()._handle_request(send_body=send_body)
         def do_POST(self):
+            if self.path == "/fixture/config":
+                change(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["condition"])
+                return self._send_json({"ok": True})
             if self.path == "/fixture/select-new-device":
                 state["connection"] = replacement_connection
                 return self._send_json({"ok": True})
             if self.path == "/fixture/stop":
-                self._send_json({"ok": True}); threading.Thread(target=self.server.shutdown, daemon=True).start(); return
+                self._send_json({"ok": True}); threading.Thread(target=http.shutdown, daemon=True).start(); return
             return super().do_POST()
 
     with contextlib.ExitStack() as stack:
@@ -159,17 +229,42 @@ def main():
         patch("agent_monitor.runtime.hub.is_hub", return_value=True)
         patch("agent_monitor.hub_config.is_hub", return_value=True)
         patch("agent_monitor.http_server.QUOTA_VIEW.action_catalog", side_effect=lambda: [{"account_state": "known", "account_id": row["account_id"], "account_label": row["email"]}])
-        patch("agent_monitor.network.account_egress.preview", side_effect=preview)
+        patch("agent_monitor.network.account_egress._run_probe", side_effect=probe)
         patch("agent_monitor.network.network_policy.observations", return_value={"policy": "chromium-system", "coverage": "recent_connections_only", "generation": 0, "events": facts["events"]})
-        patch("agent_monitor.quota.quota_refresh.load_rate_limits", side_effect=read_provider)
+        patch("agent_monitor.quota.quota_refresh.subprocess",
+              SimpleNamespace(**{**vars(subprocess), "Popen": reader_process}))
         patch("parsers.codex_profiles.discover", return_value=[])
         patch("parsers.codex_profiles.session_links", return_value=SessionLinks())
-        http = server.ThreadingHTTPServer(("0.0.0.0", 0), Handler)
-        http.views = server.create_views(); http.routes = server.create_routes(http.views)
+        http = server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        owner = f"http://127.0.0.1:{http.server_port}"
+        role = threading.local()
+        def session():
+            local = requests.Session()
+            local.trust_env = False
+            return local
+        patch("agent_monitor.network.network_policy.session", side_effect=session)
+        patch("agent_monitor.views.hub_reads.origin", side_effect=lambda: owner if getattr(role, "client", False) else None)
+        patch("agent_monitor.hub_config.local_machine", side_effect=lambda: "page-host" if getattr(role, "client", False) else machine.name)
+        class Facade(Handler):
+            def handle(self):
+                role.client = True
+                return super().handle()
+        facade = server.ThreadingHTTPServer(("127.0.0.1", 0), Facade)
+        for service in (http, facade):
+            service.views = server.create_views()
+            service.routes = server.create_routes(service.views)
+        threading.Thread(target=facade.serve_forever, daemon=True).start()
         timer = threading.Timer(600, http.shutdown); timer.daemon = True; timer.start()
-        print(json.dumps({"url": f"http://127.0.0.1:{http.server_port}", "profile_id": row["id"], "scope": "synthetic only"}), flush=True)
+        print(json.dumps({"url": f"http://127.0.0.1:{facade.server_port}", "hub_origin": owner, "scope": "synthetic only"}), flush=True)
         try: http.serve_forever()
-        finally: timer.cancel(); http.server_close(); manager.close(); route.close(); replacement.close()
+        finally:
+            timer.cancel()
+            facade.shutdown()
+            facade.server_close()
+            http.server_close()
+            manager.close()
+            route.close()
+            replacement.close()
 
 
 if __name__ == "__main__":

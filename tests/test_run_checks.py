@@ -122,8 +122,12 @@ assert not missed, missed
             self.assertEqual(run_checks.run(args, {"PYTHONPATH": "."}), 1)
         self.assertIn("test_independent_quota", commands[0])
         self.assertIn("test_quota_explorer", commands[0])
+        self.assertIn("test_account_egress", commands[0])
+        self.assertIn("test_quota_recovery_flow.RecoveryHttpTests", commands[0])
+        self.assertIn("test_verify_quota_updates", commands[0])
+        self.assertIn("test_web_modules", commands[0])
         self.assertCountEqual([[a for a in command if a.endswith("-only")] for command in commands[1:]],
                               [["--quota-comparison-only"], ["--automatic-egress-only"],
-                               ["--peer-coverage-only"], ["--quota-actions-only"]])
+                               ["--peer-coverage-only"], ["--quota-actions-only"], ["--recovery-network-only"]])
         self.assertIn("Failed checks", output.getvalue())
         self.assertNotIn("Passed quota checks", output.getvalue())

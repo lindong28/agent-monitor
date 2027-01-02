@@ -76,6 +76,16 @@ class LocalUnavailable(RefreshError):
     """A local prerequisite is missing; no upstream attempt was made."""
 
 
+class AdmissionRefused(LocalUnavailable):
+    """Known local refusal before claiming a probe. Never decoded from a worker response."""
+
+    def __init__(self, message, reason, *, retry_after_seconds=0, status=409):
+        super().__init__(message)
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
+        self.status = status
+
+
 class RecheckSuperseded(LocalUnavailable):
     """A later decision removed the need or authority before dispatch."""
 
@@ -175,7 +185,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                      codex_home=None, root=None, account_profile=None, renew_auth=False, pause_scope=None, automatic_batch=None, source_digest=None,
                      post_send_operation_id=None, pre_send_quota=False, scheduled_records=None, replacement=None, network_route=None, temporary_503=None,
                      check_native=None, recheck_current=None, query_schedule=None, before_claim=None, coverage=None,
-                     ordinary_recovery=None):
+                     ordinary_recovery=None, check_operation=None):
     root = Path(root) if root is not None else ROOT
     if account is None:
         raise NotSignedIn("这台机器没有登录任何账号。")
@@ -214,7 +224,7 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                         or source_digest != codex_quota.recovery_source_digest(auth_path)):
                     raise LocalUnavailable("账号恢复来源已变化，未发出请求。")
             lease = account_holds.acquire(root / "state", account.account_id, account.label, pause_id=probe_pause_id,
-                                          replacement=bool(replacement), before_start=before_start)
+                                          replacement=bool(replacement), before_start=before_start, before_probe=check_operation)
         else:
             if temporary_503:
                 from agent_monitor.quota import quota_unavailable
@@ -231,6 +241,8 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                             before_claim()
 
                 options["before_probe"] = check_event
+            elif check_operation:
+                options["before_probe"] = check_operation
             elif provider == "codex" and automatic_batch and not probe_pause_id:
                 from agent_monitor.quota import quota_unavailable
                 def check_due(state):
@@ -245,6 +257,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
             if temporary_503:
                 admitted_probe["rpc_started"] = False
     except (upstream_controls.Paused, upstream_controls.Busy, NetworkError) as exc:
+        if isinstance(exc, NetworkError) and before_start and probe_pause_id is not None:
+            raise AdmissionRefused(str(exc), exc.reason or "observation_unavailable",
+                status=exc.status, retry_after_seconds=exc.retry_after_seconds) from exc
         failure = None
         if isinstance(exc, upstream_controls.Paused):
             state = upstream_controls.Controls(root / "state/upstream_controls").read(provider)
@@ -630,7 +645,9 @@ def _load_rate_limits(provider, account, *, probe_pause_id=None, recovery_accoun
                     pause("sendPreflightQuotaFailed" if pre_send_quota else "quotaRefreshFailed", failure=facts, source=lease.state["pause"]["source"])
                 else:
                     try:
-                        pause("quotaRefreshFailed", failure=facts)
+                        # An unsuccessful managed check replaces the pause, not the original quota task.
+                        source = (lease.state.get("pause") or {}).get("source") if check_operation else None
+                        pause("quotaRefreshFailed", failure=facts, source=source)
                     except OSError:
                         if not (scheduled_file and (account_rejection or isolated_window)):
                             raise

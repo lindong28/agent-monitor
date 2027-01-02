@@ -182,5 +182,63 @@ class EgressTests(unittest.TestCase):
                 for origin in routes]}
             route.observe = mock.Mock(side_effect=[observation, dict(observation, **after)])
             with mock.patch.object(egress, '_run_probe', side_effect=lambda host, env: egress.unknown(host, 'unknown')):
-                with self.assertRaises(client_network.NetworkError):
+                with self.assertRaises(client_network.NetworkError) as error:
                     egress.preview(route)
+                self.assertEqual(error.exception.reason, "route_changed" if "generation" in after else "observation_unavailable")
+                self.assertEqual(error.exception.retry_after_seconds, 60)
+
+    def test_one_use_confirmation_waits_only_for_invalid_targets_and_never_replays(self):
+        for change_both in (False, True):
+            route = client_network.Route("isolated")
+            self.addCleanup(route.close)
+            routes = {origin: "DIRECT" for origin in client_network.PREVIEW_ORIGINS}
+            def observe(**options):
+                return dict(generation=1, routes=routes.copy(), events=[
+                    dict(target=k, route=v, generation=1, result="connected") for k, v in routes.items()])
+            def probe(host, env):
+                return dict(egress.unknown(host, "example"), retry_after_seconds=90 if host == egress.TARGETS[1] else 0)
+            route.observe = mock.Mock(side_effect=observe)
+            now = time.monotonic()
+            with mock.patch.object(egress, "_run_probe", side_effect=probe) as run, \
+                    mock.patch.object(time, "monotonic", return_value=now) as clock:
+                scope = ["workstation", "workspace", "member@example.test"]
+                action = "quota-auth-recovery"
+                def issue():
+                    return route.issue(scope, "pause", action, preview=egress.preview(route))
+                def consume(ticket):
+                    return route.consume(ticket, scope, "pause", action)
+                consume(issue())
+                token = issue()
+                origins = client_network.PREVIEW_ORIGINS
+                routes[origins[0]] = "new proxy"
+                delay = 90 if change_both else 60
+                if change_both:
+                    routes[origins[1]] = "other proxy"
+                clock.return_value = now + 6.1
+                with self.assertRaises(client_network.NetworkError) as failure:
+                    consume(token)
+                self.assertEqual(failure.exception.reason, "route_changed")
+                self.assertEqual(failure.exception.retry_after_seconds, delay - 6)
+                with self.assertRaises(client_network.NetworkError) as replay:
+                    consume(token)
+                self.assertEqual(replay.exception.reason, "confirmation_invalid")
+                for offset in (16, 27):
+                    clock.return_value = now + offset
+                    with self.assertRaises(client_network.NetworkError) as blocked:
+                        issue()
+                    self.assertEqual((blocked.exception.reason, blocked.exception.retry_after_seconds),
+                                     ("probe_cooldown", delay - offset))
+                self.assertEqual(run.call_count, 2)
+                clock.return_value = now + delay
+                token = issue()
+                self.assertEqual(run.call_count, 4 if change_both else 3)
+                consume(token)
+                token = issue()
+                route.observe.side_effect = client_network.NetworkError("could not observe")
+                with self.assertRaises(client_network.NetworkError) as observation:
+                    consume(token)
+                self.assertEqual(observation.exception.reason, "observation_unavailable")
+                self.assertEqual(observation.exception.retry_after_seconds, 0)
+                route.observe.side_effect = observe
+                consume(issue())
+                self.assertEqual(run.call_count, 4 if change_both else 3)

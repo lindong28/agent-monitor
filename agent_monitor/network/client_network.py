@@ -11,6 +11,8 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
+import math
 import queue
 import re
 import secrets
@@ -39,13 +41,36 @@ PREVIEW_ORIGINS = ("https://chatgpt.com", "https://auth.openai.com")
 
 
 class NetworkError(Exception):
-    def __init__(self, message, status=409):
+    def __init__(self, message, status=409, *, reason=None, retry_after_seconds=0):
         super().__init__(message)
         self.status = status
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ConfirmationChanged(NetworkError):
     """The owning connector positively rejected an unused route confirmation."""
+
+
+def admission_refusal(step, request, error, *, reason=None):
+    """Use only before dispatch. Preview probes never start an account action."""
+    reason = reason or getattr(error, "reason", None) or getattr(error, "category", None)
+    if reason not in {"route_changed", "observation_unavailable", "device_disconnected", "probe_cooldown",
+                      "confirmation_invalid", "task_changed", "operation_busy", "source_unavailable",
+                      "request_invalid", "worker_not_started"}:
+        reason = "admission_refused"
+    wait = getattr(error, "retry_after_seconds", 0)
+    if type(wait) is not int or wait < 0:
+        wait = 0
+    # Use the same event and operation digests as verify_quota_updates.
+    # Never log raw requests, capabilities, account identifiers or exceptions.
+    def ref(field):
+        value = request.get(field) if isinstance(request, dict) else None
+        return hashlib.sha256(json.dumps(value).encode()).hexdigest()[:12] if isinstance(value, str) and value else "-"
+    logging.getLogger("agent-monitor").warning(
+        "Account admission step=%s not_started reason=%s retry_after_seconds=%s machine=%s pause=%s operation=%s",
+        step, reason, wait, ref("machine"), ref("pause_id"), ref("operation_id"))
+    return {"ok": False, "started": False, "reason": reason, "retry_after_seconds": wait, "error": str(error)}
 
 
 def validated_origins(values):
@@ -109,6 +134,37 @@ def confirmation_current(expected, observed):
             and current.get("strict_origins") == expected.get("strict_origins"))
 
 
+def preview_wait(cache, observed, now):
+    """Only invalid evidence still in cooldown blocks another preview.
+
+    When the connector cannot be observed, an earlier valid route is
+    unknown, not disproved. Unbound probe results still have to wait.
+    """
+    if not isinstance(cache, dict):
+        return 0  # Some confirmed child routes have no dashboard probe cache.
+    blocked_until = now
+    for origin in PREVIEW_ORIGINS:
+        entry = cache.get(origin.removeprefix("https://"))
+        if not entry or entry[0] <= now:
+            continue
+        if (len(entry) != 4 or entry[2] is None
+                or observed and (entry[2] != observed["generation"]
+                    or origin in observed["routes"] and entry[3] != observed["routes"][origin])):
+            blocked_until = max(blocked_until, entry[0])
+    return math.ceil(blocked_until - now)
+
+
+def observe_preview(route, **options):
+    try:
+        observed = route.observe(**options)
+        return confirmation(observed), observed
+    except NetworkError as exc:
+        if exc.reason:
+            raise
+        raise NetworkError(str(exc), exc.status, reason="observation_unavailable",
+                           retry_after_seconds=preview_wait(getattr(route, "egress_cache", None), None, time.monotonic())) from exc
+
+
 class ConfirmedRoute:
     """An operation's immutable route confirmation, independent of child scopes."""
 
@@ -149,9 +205,11 @@ class ConfirmedRoute:
     def check_before_start(self):
         """Local admission only; callers run this before creating any RPC peer."""
         options = {"origins": tuple(self._confirmation["routes"])} if self._confirmation.get("strict_origins") else {}
-        observed = confirmation(self._route.observe(deadline=time.monotonic() + 2, **options))
+        observed, _ = observe_preview(self._route, deadline=time.monotonic() + 2, **options)
         if not confirmation_current(self._confirmation, observed):
-            raise ConfirmationChanged("设备出口确认已失效；本次未启动上游请求，请重新预览并确认。")
+            raise ConfirmationChanged("设备网络已变化，出口确认已失效。本次未启动上游请求，请重新预览并确认。",
+                                      reason="route_changed", retry_after_seconds=preview_wait(
+                                          getattr(self._route, "egress_cache", None), observed, time.monotonic()))
 
     def _child_scope(self, child_route):
         address = urlsplit(child_route)
@@ -220,7 +278,7 @@ class ApprovalStore:
         with self._lock:
             receipt = self._receipts.pop(token, None) if isinstance(token, str) else None
             if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, _approval_selection(action, scope), expected):
-                raise NetworkError("出口确认已失效或与本次操作不符，请重新查看出口并确认。")
+                raise NetworkError("出口确认已失效或与本次操作不符，请重新查看出口并确认。", reason="confirmation_invalid")
             return receipt[4]
 
 
@@ -391,7 +449,8 @@ class Route:
 
     def require(self):
         if self.stopped.is_set() or time.monotonic() - self.last_seen > LEASE_SECONDS:
-            raise NetworkError("浏览器所在设备的连接已断开。请在该设备运行连接命令并重新配对；不会改用服务器出口。")
+            raise NetworkError("浏览器所在设备的连接已断开。请在该设备运行连接命令并重新配对；不会改用服务器出口。",
+                               reason="device_disconnected")
 
     def authenticate(self, password):
         if secrets.compare_digest(password, self.secret):
@@ -611,14 +670,16 @@ class Route:
             if receipt and len(receipt) == 3:
                 receipt = (receipt[0], "batch-start", receipt[1], receipt[2])
             if not receipt or receipt[0] <= time.monotonic() or receipt[1:4] != (action, _approval_selection(action, selected), expected):
-                raise NetworkError("出口确认已失效或与本轮账号不符，请重新查看出口并确认。")
+                raise NetworkError("出口确认已失效或与本轮账号不符，请重新查看出口并确认。", reason="confirmation_invalid")
             preview = receipt[4] if len(receipt) > 4 else None
         if preview is None:
             return self
         confirmed = ConfirmedRoute(self, preview, action=action)
         options = {"origins": tuple(confirmed._confirmation["routes"])} if confirmed._confirmation.get("strict_origins") else {}
-        if not confirmation_current(confirmed._confirmation, self.observe(**options)):
-            raise NetworkError("设备网络已变化，出口确认失效；请重新查看出口并确认。")
+        observed, _ = observe_preview(self, **options)
+        if not confirmation_current(confirmed._confirmation, observed):
+            raise NetworkError("设备网络已变化，出口确认失效；请重新查看出口并确认。", reason="route_changed",
+                               retry_after_seconds=preview_wait(self.egress_cache, observed, time.monotonic()))
         return confirmed
 
     def close(self):

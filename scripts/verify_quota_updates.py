@@ -557,7 +557,11 @@ def source_incident(status, machine, scope=None, profile=""):
                 member=member(account), active=bool(status["active"]), pause=digest(pause.get("id")),
                 blocked=bool(status.get("shared_pause") or account.get("blocked_reason")
                              or account.get("resolution_reason") or (not scope and account.get("account_quota_pause"))),
-                trigger=fingerprint(failure, member(account)), operation=digest(source.get("operation_id")),
+                trigger=fingerprint(failure, member(account)),
+                operation=digest(pause.get("quota_operation_id", source.get("operation_id"))
+                                 if scope == "account" else source.get("operation_id")),
+                pending_login_operation=digest(pause.get("pending_login_operation_id")),
+                pending_reading_at=evidence.timestamp(pause.get("pending_reading_at")),
                 location_binding=digest(pause.get("location_binding")),
                 saved_at=evidence.timestamp(status.get("saved_active_observed_at")),
                 scheduled_at=evidence.timestamp(status.get("scheduled_observed_at")),
@@ -572,9 +576,10 @@ def source_incident(status, machine, scope=None, profile=""):
                               trigger=fingerprint(previous_failure, member(request)),
                               source_conflict=bool(last.get("source_conflict")),
                               location_binding=digest(upstream_controls.incident_location(original)),
-                              scope=request.get("pause_scope") if request.get("pause_scope") in ("native", "profile") else (
+                              scope=request.get("pause_scope") if request.get("pause_scope") in ("native", "profile", "account") else (
                                   "machine" if not request.get("pause_scope") else None),
                               operation=digest(request.get("operation_id")),
+                              login_operation=digest(last.get("reauthorization_operation_id")),
                               observed_at=evidence.timestamp(last.get("reading_observed_at")),
                               completed_at=evidence.timestamp(last.get("observed_at"))))
 
@@ -592,16 +597,22 @@ def source_findings(current, report, baseline):
         flag("source_unverified")
     if current.get("active") or current.get("blocked"):
         flag("source_not_available")
+    if (current.get("scope") == "account"
+            and current.get("machine") != (report.get("incident") or {}).get("management_machine")):
+        flag("original_source_unverified")
     if current.get("pause"):
         flag("source_paused")
-        if current.get("trigger") != current.get("member"):
+        if (current.get("trigger") != current.get("member")
+                or current.get("scope") == "account" and not current.get("operation")):
             flag("source_trigger_unverified")
     if not baseline:
         if not current.get("pause") and not current.get("unavailable"):
             flag("source_pause_not_found")
         return findings
     if (not previous.get("pause") or not previous.get("checked_at")
-            or not previous.get("member") or previous.get("trigger") != member):
+            or not previous.get("member") or previous.get("trigger") != member
+            or previous.get("scope") == "account" and (not previous.get("operation")
+                or previous.get("machine") != (baseline.get("incident") or {}).get("management_machine"))):
         flag("source_baseline_unverified")
         return findings
     if (not previous.get("host") or not previous.get("machine") or not previous.get("scope")
@@ -618,23 +629,31 @@ def source_findings(current, report, baseline):
         flag("original_source_recovery_unverified")
     reading, saved = receipt["observed_at"], current["saved_at"]
     completed, checked = receipt["completed_at"], current["checked_at"]
-    if (not all((reading, saved, completed, checked))
-            or not max(previous["checked_at"], previous.get("saved_at") or 0) < reading <= completed <= checked
-            or not reading <= saved <= checked):
+    pending = previous.get("pending_login_operation")
+    if pending or previous.get("pending_reading_at"):
+        fresh = (previous.get("scope") == "account" and pending and pending == receipt.get("login_operation")
+                 and reading and reading == previous.get("pending_reading_at")
+                 and (previous.get("saved_at") or 0) <= reading <= previous["checked_at"])
+    else:
+        fresh = reading and max(previous["checked_at"], previous.get("saved_at") or 0) < reading
+    if (not all((fresh, saved, completed, checked)) or not previous["checked_at"] < completed <= checked
+            or not reading <= completed or not reading <= saved <= checked):
         flag("source_reading_unverified")
     return findings
 
 
 def read_source(args, baseline=None):
-    scope = "native" if args.native_hold else "profile" if args.profile_hold else None
+    account = getattr(args, "account_hold", None)
+    scope = "account" if account else "native" if args.native_hold else "profile" if args.profile_hold else None
+    selection_profile = account or args.profile_hold or ""
     params = {"machine": args.source_machine}
     if scope:
         params["pause_scope"] = scope
-    if args.profile_hold:
-        params["profile"] = args.profile_hold
+    if selection_profile:
+        params["profile"] = selection_profile
     try:
         status = read(args.port, "quota-recovery/incident?" + urlencode(params))
-        current = source_incident(status, args.source_machine, scope, args.profile_hold or "")
+        current = source_incident(status, args.source_machine, scope, selection_profile)
         original = (baseline or {}).get("source_incident") or {}
         receipt = current["recovery"]
         if (scope or current["pause"] or current["active"] or not original.get("profile")
@@ -676,7 +695,7 @@ def read_source(args, baseline=None):
                     blocked=bool(selected["active"] or selected["pause"] or selected["blocked"]))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException):
         return {"machine": args.source_machine, "scope": scope or "machine",
-                "profile": evidence.scheduled_source_id(args.profile_hold) if args.profile_hold else None,
+                "profile": evidence.scheduled_source_id(selection_profile) if selection_profile else None,
                 "unavailable": True}
 
 
@@ -691,6 +710,15 @@ def hub_source_update(overview, source, management_machine):
     for member in members:
         if key(member) != source.get("member"):
             continue
+        if source.get("scope") == "account":
+            # A managed check is not a scheduled login. Only the original
+            # owner's active observation for that registration can attest it.
+            observation = member.get("quota_observation") or {}
+            if (member.get("reading_from") == management_machine == source.get("machine")
+                    and observation.get("source") == "active_query" and member.get("account_profile")
+                    and evidence.scheduled_source_id(member["account_profile"]) == source.get("profile")):
+                return observation
+            return None
         matches = [row for row in member.get("quota_updates", [])
                  if row.get("machine") == source.get("machine")
                  and (evidence.scheduled_source_id(row["profile"]) if row.get("profile") else None) == source.get("profile")]
@@ -700,7 +728,10 @@ def hub_source_update(overview, source, management_machine):
 
 
 def source_selection(source):
-    return {k: source.get(k) for k in ("machine", "host", "scope", "profile", "member", "pause")}
+    selection = {k: source.get(k) for k in ("machine", "host", "scope", "profile", "member", "pause")}
+    if source.get("scope") == "account":
+        selection["operation"] = source.get("operation")
+    return selection
 
 
 def _schedule_clock(source):
@@ -723,6 +754,8 @@ def incident_progress(report, baseline, checkpoints=()):
                   missing_original=sorted(k for k in report["missing"] if original.get(k, {}).get("active")),
                   next_cycle="unverified", due_at=None, due_bound=None, scheduled_at=None,
                   hub_recovery="unverified", hub="unverified")
+    if origin.get("scope") == "account":
+        result.update(next_cycle="not_applicable", hub="not_applicable")
     if not previous.get("pause"):
         result["recovery"] = "pause_recorded" if not baseline and source.get("pause") else "no_source_baseline"
         return result
@@ -739,7 +772,7 @@ def incident_progress(report, baseline, checkpoints=()):
     if source.get("unavailable"):
         mismatched = (source.get("machine") != previous.get("machine") or
                       (source.get("scope") and source["scope"] != previous.get("scope")) or
-                      (source.get("scope") == "profile" and source.get("profile") != previous.get("profile")))
+                      (source.get("scope") in ("profile", "account") and source.get("profile") != previous.get("profile")))
     else:
         mismatched = any(source.get(k) != previous.get(k) for k in ("machine", "host", "scope", "profile", "member"))
     if not points or mismatched:
@@ -752,6 +785,10 @@ def incident_progress(report, baseline, checkpoints=()):
                  if point.get("hub_source_selection") == original_selection
                  and (point.get("incident") or {}).get("management_machine")
                  == (baseline.get("incident") or {}).get("management_machine")}
+    if points[-1][1]["recovery"]["observed_at"] in hub_times:
+        result["hub_recovery"] = "confirmed"
+    if result["next_cycle"] == "not_applicable":
+        return result
     # A checkpoint can attest a reading indefinitely. A deadline also needs the
     # scheduler configuration and enrollment on this owner at the current check.
     interval = source.get("current_interval_seconds") if points[-1][0] is report else None
@@ -788,8 +825,6 @@ def incident_progress(report, baseline, checkpoints=()):
         if scheduled and recovered < scheduled == observed["saved_at"] <= observed["checked_at"]:
             if result["scheduled_at"] is None or scheduled < result["scheduled_at"]:
                 result["scheduled_at"] = scheduled
-    if points[-1][1]["recovery"]["observed_at"] in hub_times:
-        result["hub_recovery"] = "confirmed"
     if result["scheduled_at"] is not None:
         result["next_cycle"] = "confirmed"
         # The owner and Hub may be sampled on different runs as propagation catches up.
@@ -833,7 +868,9 @@ def print_progress(progress, machine, overview):
     def utc(stamp):
         return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
     cycle = progress["next_cycle"]
-    if cycle == "confirmed":
+    if cycle == "not_applicable":
+        print("This managed account check is manual. It has no separate collection interval.")
+    elif cycle == "confirmed":
         print(f"Next automatic reading confirmed on {machine} at {utc(progress['scheduled_at'])}.")
     elif cycle == "not_due":
         print(f"The original source's next interval cannot expire before {utc(progress['due_at'])}. Wait for normal collection.")
@@ -841,7 +878,8 @@ def print_progress(progress, machine, overview):
         print(f"The original source's interval expired by {utc(progress['due_at'])}. No later scheduled reading verified. Check Collection.")
     else:
         print("Next automatic reading unverified. Check the original source baseline, enrollment and interval in Collection.")
-    print(f"Hub receipt of the recovery reading: {progress['hub_recovery']}; scheduled reading: {progress['hub']}. "
+    scheduled = f"; scheduled reading: {progress['hub']}" if cycle != "not_applicable" else ""
+    print(f"Hub receipt of the recovery reading: {progress['hub_recovery']}{scheduled}. "
           "In Overview open the original member's "
           f"reading time and compare the {machine} source and timestamp. Verify the visible row in the browser.")
     if sys.stdout.isatty():
@@ -866,14 +904,22 @@ def main():
     hold = parser.add_mutually_exclusive_group()
     hold.add_argument("--native-hold", action="store_true", help="Select the native account hold on --source-machine")
     hold.add_argument("--profile-hold", metavar="PROFILE", help="Select this discovered account hold on --source-machine")
+    hold.add_argument("--account-hold", metavar="ID", help="Select a managed account by its Accounts page ID on the management machine")
     parser.add_argument("--json", action="store_true", help="Emit pseudonymous evidence for a later comparison")
     args = parser.parse_args()
-    if (args.native_hold or args.profile_hold is not None) and not args.source_machine:
+    if (args.native_hold or args.profile_hold is not None or args.account_hold is not None) and not args.source_machine:
         parser.error("An account hold needs --source-machine NAME")
     if args.source_machine is not None and (not args.source_machine.strip() or not args.incident):
         parser.error("Use --incident --source-machine NAME to compare a source with the Hub")
     if args.profile_hold is not None and not args.profile_hold.strip():
         parser.error("--profile-hold needs a profile name")
+    if args.account_hold is not None:
+        from agent_monitor.quota import quota_recovery
+        args.account_hold = "monitor-" + args.account_hold.removeprefix("monitor-")
+        try:
+            quota_recovery.validate_selection(args.account_hold, "account")
+        except ValueError:
+            parser.error("--account-hold needs a managed account ID from Accounts")
     try:
         previous = json.loads(args.baseline.read_text()) if args.baseline else None
         if previous and "source_incident" in previous and not args.source_machine:
@@ -887,6 +933,7 @@ def main():
         if args.incident or previous and "incident" in previous:
             incident = read(args.port, "codex-accounts/receipts")
             findings = incident_findings(incident, report, (previous or {}).get("incident"))
+            report["incident"] = incident
             if args.source_machine:
                 report["source_incident"] = read_source(args, previous)
                 original_source = (previous or {}).get("source_incident") or report["source_incident"]
@@ -896,9 +943,13 @@ def main():
                 report["hub_source_interval_seconds"] = admitted.get("interval_seconds")
                 source_problems = source_findings(report["source_incident"], report, previous)
                 findings.extend(source_problems)
-            report.update(incident=incident, incident_findings=findings)
+            report["incident_findings"] = findings
             if args.source_machine:
-                report["incident_progress"] = incident_progress(report, previous, checkpoints)
+                progress = incident_progress(report, previous, checkpoints)
+                report["incident_progress"] = progress
+                if (progress["scope"] == "account" and progress["recovery"] in ("confirmed", "confirmed_at_checkpoint")
+                        and progress["hub_recovery"] != "confirmed"):
+                    findings.append({"member": progress["member"], "reason": "managed_reading_unverified_at_hub"})
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError, OSError, HTTPException):
         print("Cannot verify quota. Check the local dashboard, device selection, baseline and any intermediate snapshots.", file=sys.stderr)
         return 2
@@ -912,7 +963,7 @@ def main():
         if args.source_machine:
             progress = report["incident_progress"]
             print_progress(progress, args.source_machine, overview)
-            if progress["recovery"] in ("pause_recorded", "confirmed"):
+            if progress["scope"] != "account" and progress["recovery"] in ("pause_recorded", "confirmed"):
                 source = report["source_incident"]
                 current = source.get("current_interval_seconds")
                 saved = source.get("interval_seconds")

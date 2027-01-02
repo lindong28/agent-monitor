@@ -193,7 +193,7 @@ class BatchTests(unittest.TestCase):
         operation = target(view)["operation"]
         self.assertEqual(operation["message_status"], "not_sent")
         self.assertEqual(self.calls(pid), 1)
-        self.assertTrue(ca.recoverable_quota_operation(target(view), pause, allow_post_send=True))
+        self.assertTrue(ca.recoverable_quota_operation(target(view), {"pause": pause}, allow_post_send=True))
         for field in ("member", "operation_id", "batch_id"):
             altered = copy.deepcopy(target(view))
             altered["operation"]["retry_of"][field] = "changed"

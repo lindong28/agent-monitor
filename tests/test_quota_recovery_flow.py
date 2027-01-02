@@ -281,11 +281,19 @@ class RecoveryHttpTests(unittest.TestCase):
                         receipt, code = manager.recover(machine, request)
                     self.assertEqual(code, expected_code)
                     self.assertIs(receipt.get("ok"), False)
+                    self.assertIs(receipt.get("started"), False)
+                    self.assertEqual(receipt["reason"], "source_unavailable" if code == 503 else "task_changed")
                 submit.assert_not_called()
                 with mock.patch.object(manager, "recovery_status", return_value=allowed):
                     with self.assertRaises(TimeoutError):
                         manager.recover(machine, request)
                 submit.assert_called_once()
+                submit.side_effect = None
+                submit.return_value = {"ok": False, "started": False, "reason": "task_changed",
+                                       "retry_after_seconds": 60, "error": "missing remote receipt"}
+                with mock.patch.object(manager, "recovery_status", return_value=allowed):
+                    receipt, code = manager.recover(machine, request)
+                self.assertEqual((code, receipt), (409, {"ok": False, "error": "missing remote receipt"}))
 
     def test_origin_identity_busy_and_success_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

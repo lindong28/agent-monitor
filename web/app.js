@@ -322,17 +322,7 @@
   async function previewUpstream(targets, payload = {}, signal = new AbortController().signal) {
     const version = document.querySelector?.('meta[name="asset-version"]')?.content;
     const module = await import("/web/account-egress.js" + (version ? `?v=${version}` : ""));
-    const request = async (action, body) => {
-      const response = await fetch(new URL("/api/codex-accounts/" + action, window.location.origin), {
-        method: "POST",
-        headers: { "X-Agent-Monitor": "codex-accounts", "Content-Type": "application/json" },
-        body: JSON.stringify(body), signal,
-      });
-      const value = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(value.error || `出口预览失败（HTTP ${response.status}）`);
-      return value;
-    };
-    return module.previewEgress(request, targets, signal, payload);
+    return module.previewUpstream(targets, payload, signal);
   }
 
   async function api(path, query, signal) {
@@ -988,7 +978,7 @@
         body: action ? JSON.stringify(payload) : undefined,
       });
       const value = await response.json();
-      if (!response.ok) throw new Error(value.error || '账号操作请求失败。');
+      if (!response.ok) throw new Error(value.error || '账号操作请求失败。', {cause: value});
       return value;
     };
     const snapshot = await request('');

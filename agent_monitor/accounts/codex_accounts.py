@@ -585,11 +585,9 @@ def send_quota_pending(record, pause):
     return pre_send_quota_pending(record, pause) or post_send_quota_pending(record, pause)
 
 
-def recoverable_quota_operation(record, pause, *, allow_post_send):
-    op = record.get("operation") or {}
-    return ((op.get("refresh_only") and not op.get("login_only")
-             and op.get("stage") in {"failed", "interrupted"} and op.get("message_status") == "not_sent")
-            or (allow_post_send and send_quota_pending(record, pause)))
+def recoverable_quota_operation(record, state, *, allow_post_send):
+    return (codex_quota.matches_quota_operation(record, state)
+            or (allow_post_send and send_quota_pending(record, state.get("pause"))))
 
 
 def quota_admission(record):
@@ -1051,6 +1049,9 @@ class Manager:
             return (codex_quota.saved_login_binding(record, state, self.controls.current("codex"),
                 self.directory(record["id"]) / "codex/auth.json") if pause_scope == "account" else None)
         binding = codex_quota.reauthorization_context(record, state)
+        if binding and pause_scope == "account" and codex_quota.managed_quota_replacement(
+                record, state, self.directory(record["id"]) / "codex/auth.json"):
+            return None
         if not binding and pause_scope == "account" and (record.get("operation") or {}).get("login_only"):
             shared = self.controls.current("codex")
             path = self.directory(record["id"]) / "codex/auth.json"
@@ -1059,11 +1060,14 @@ class Manager:
         return binding
 
     def matches_recovery_task(self, record, state, operation_id, *, mode=None, pause_scope=None):
+        if pause_scope == "account" and mode in {"renew_auth", "reauthorize"} and codex_quota.managed_quota_replacement(
+                record, state, self.directory(record["id"]) / "codex/auth.json"):
+            return False
         if mode in {"reauthorize", "verify_login"} and (record.get("operation") or {}).get("login_only"):
             binding = self.reauthorization_binding(record, state, pause_scope=pause_scope, verify_saved=mode == "verify_login")
             return bool(binding and binding["operation_id"] == operation_id)
         return ((record.get("operation") or {}).get("id") == operation_id
-                and recoverable_quota_operation(record, state.get("pause"), allow_post_send=not mode and not pause_scope))
+                and recoverable_quota_operation(record, state, allow_post_send=not mode and not pause_scope))
 
     def bind_recovery_network(self, profile_id, operation_id, pause_id, expected, route, *, pause_scope=None, mode=None):
         """CAS the previewed task context; no credentials or capability is stored."""
@@ -1076,11 +1080,12 @@ class Manager:
                 controls = (account_holds.controls(self.root.parent, record.get("account_id"), record["email"])
                             if pause_scope == "account" else self.controls)
                 state = controls.read("codex")
+                if state.get("active") or (state.get("pause") or {}).get("probe_attempt"):
+                    raise ActionError("已有操作占用，请更新状态核对。", 409, "operation_busy")
                 if (current != expected or not self.matches_recovery_task(record, state, operation_id,
                         mode=mode, pause_scope=pause_scope)
-                        or state.get("active") or (state.get("pause") or {}).get("id") != pause_id
-                        or (state.get("pause") or {}).get("probe_attempt")):
-                    raise ActionError("原配额任务、暂停或网络选择已变化，请更新状态后重新确认。", 409)
+                        or (state.get("pause") or {}).get("id") != pause_id):
+                    raise ActionError("原配额任务、暂停或网络选择已变化，请更新状态后重新确认。", 409, "task_changed")
                 route.require()
                 if pre_send_quota_pending(record, state.get("pause")) and not same_send_device(current.get("device"), route):
                     raise ActionError("请连接原批次的出站设备并重新确认出口。", 409)
@@ -2019,7 +2024,7 @@ class Manager:
                     state = selected_controls.read("codex")
                     if (state.get("pause") or {}).get("id") != pause_id or state.get("active"):
                         raise ActionError("恢复暂停已变化；未更新原操作。", 409)
-                    if not recoverable_quota_operation(record, state["pause"], allow_post_send=pause_scope is None):
+                    if not recoverable_quota_operation(record, state, allow_post_send=pause_scope is None):
                         raise ActionError("恢复目标操作已变化；暂停保留，请重新核对。", 409)
                     post_send = post_send_quota_pending(record, state["pause"])
                     if not post_send or (record.get("last_failure") or {}).get("id") != operation_id:
@@ -2298,6 +2303,13 @@ class Manager:
             except (Paused, Busy, client_network.NetworkError) as exc:
                 if job["cancelled"].is_set():
                     raise Cancelled("操作已取消。") from None
+                if job.get("login_recovery") and lease is None:
+                    prior = (recovery.get("previous_recovery") or {}).get("request") or {}
+                    refused = client_network.admission_refusal("login_admission",
+                        {"machine": prior.get("machine"), "operation_id": recovery.get("operation_id"),
+                         "pause_id": recovery.get("pause_id")}, exc,
+                        reason="operation_busy" if isinstance(exc, Busy) else None)
+                    job["admission_refusal"] = {key: refused[key] for key in ("reason", "retry_after_seconds")}
                 raise ActionError(str(exc), 409, "locallyPaused") from None
             job.pop("staged_record", None)
             job.pop("browser_staging", None)
@@ -2595,6 +2607,7 @@ class Manager:
                 original = job["original_record"]
                 refusal = {"operation_id": original["operation"]["id"],
                            "pause_id": job["login_recovery"]["pause_id"], "observed_at": now(),
+                           **job.get("admission_refusal", {}),
                            "detail": diagnostic_evidence.safe_upstream_detail(str(exc)),
                            **({"request_id": job["login_recovery"]["request_id"]} if job["login_recovery"].get("request_id") else {})}
                 write_record(directory / "profile.json", {**original, "last_recovery_refusal": refusal})

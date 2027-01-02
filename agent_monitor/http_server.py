@@ -68,6 +68,7 @@ QUOTA_REFRESH.on_complete = QUOTA_VIEW.remember_published
 COLLECTION = CollectionCoordinator(QUOTA_REFRESH, QUOTA_VIEW.remember_published, SERVER_INSTANCE_ID)
 UPSTREAM_APPROVALS = client_network.ApprovalStore()
 
+
 # Host/port this process is serving on, stashed by main() so /api/restart can
 # re-exec with identical arguments.
 _BIND_HOST = "127.0.0.1"
@@ -630,7 +631,9 @@ class Handler(BaseHTTPRequestHandler):
                     result["observation_error"] = "暂未读到其他机器的额度。"
             self._send_json({**result, **extra}, send_body=send_body)
         except (codex_accounts.ActionError, client_network.NetworkError) as exc:
-            self._send_json({"error": str(exc)}, status=getattr(exc, "status", 409), send_body=send_body)
+            failure = (client_network.admission_refusal("client_preview", None, exc) if path.endswith("/egress-preview")
+                       else {"error": str(exc)})
+            self._send_json(failure, status=getattr(exc, "status", 409), send_body=send_body)
         except Exception as exc:
             logger.error("Client account operation unavailable: %s", type(exc).__name__)
             self._send_json({"error": "账号回执暂不可用。先核对原机记录，再决定是否继续。"},
@@ -639,6 +642,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_codex_accounts(self, path, post=False, send_body=True):
         if not post and not self._check_browser_boundary("codex-accounts", send_body=send_body):
             return
+        recovery_request = None
         try:
             manager = codex_accounts.manager
             if not post and path == "/api/codex-accounts/receipts":
@@ -688,7 +692,7 @@ class Handler(BaseHTTPRequestHandler):
                     scope = quota_recovery.approval_scope(value)
                     if (approval_action != quota_recovery.approval_action(value) or payload.get("approval_scope") != scope
                             or payload.get("approval_expected") != value["pause_id"]):
-                        raise codex_accounts.ActionError("恢复预览与原任务不一致，请更新状态。", 409)
+                        raise codex_accounts.ActionError("恢复预览与原任务不一致，请更新状态。", 409, "task_changed")
                     context = quota_recovery.managed_network_context(value, recovery_request.get("network_context"))
                     route = client_network.hub.browser_route(payload.get("connection"))
                     result = account_egress.preview(route)
@@ -926,7 +930,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise codex_accounts.ActionError("未找到此接口。", 404)
             self._send_json(result)
         except (codex_accounts.ActionError, client_network.NetworkError) as exc:
-            self._send_json({"error": str(exc)}, status=exc.status, send_body=send_body)
+            failure = (client_network.admission_refusal("preview", recovery_request, exc) if path.endswith("/egress-preview")
+                       else {"error": str(exc)})
+            self._send_json(failure, status=exc.status, send_body=send_body)
         except Exception as exc:
             failure_id = diagnostics.monitor.record_failure("account_api", exc)
             self._send_json({"error": "账号操作失败，请检查服务主机的诊断事件；诊断标识：" + failure_id},
@@ -973,7 +979,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "设置回执未取得；请更新状态核对，勿重复提交。"}, status=503, send_body=send_body)
 
     def _handle_quota_recovery(self):
-        from agent_monitor.quota import quota_recovery
+        from agent_monitor.quota import quota_recovery, quota_refresh
+        value = None
+
+        def refuse(error, status=409, reason=None):
+            self._send_json(client_network.admission_refusal("recovery", value, error, reason=reason), status=status)
+
         try:
             length = int(self.headers.get("Content-Length", ""))
             if not 0 < length <= 4096 or self.headers.get_content_type() != "application/json":
@@ -1013,18 +1024,15 @@ class Handler(BaseHTTPRequestHandler):
                     expected = [expected, scope, device.id, ticket]
                     device_confirmation = (device, ticket)
                 UPSTREAM_APPROVALS.consume(token, quota_recovery.approval_action(value), scope, expected)
-        except codex_accounts.ActionError as exc:
-            self._send_json({"ok": False, "error": str(exc)}, status=exc.status)
+        except (codex_accounts.ActionError, client_network.NetworkError) as exc:
+            refuse(exc, exc.status)
             return
         except (ValueError, UnicodeDecodeError):
-            self._send_json({"ok": False, "error": "恢复目标或请求格式无效。"}, status=400)
-            return
-        except client_network.NetworkError as exc:
-            self._send_json({"ok": False, "error": str(exc)}, status=exc.status)
+            refuse("恢复目标或请求格式无效。", 400, "request_invalid")
             return
         with QUOTA_REFRESH.recovery_scope() as available:
             if not available:
-                self._send_json({"ok": False, "error": "已有配额操作，请等待结束后再核对暂停状态。"}, status=409)
+                refuse("已有配额操作，请等待结束后再核对暂停状态。", reason="operation_busy")
                 return
             submitted = False
             try:
@@ -1034,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
                 if value.get("mode") in {"reauthorize", "verify_login"}:
                     verify_saved = value["mode"] == "verify_login"
                     if not machine.is_self or not hub.is_hub():
-                        self._send_json({"ok": False, "error": "此异步重新授权入口只支持账号所在 Hub 本机。"}, status=409)
+                        refuse("此异步重新授权入口只支持账号所在 Hub 本机。", reason="source_unavailable")
                         return
                     current = QUOTA_REFRESH.recovery_status(machine, **({"profile": value["profile"], "pause_scope": "account"}
                         if value.get("pause_scope") == "account" else {}))
@@ -1046,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
                         binding["pause_scope"] = "account"
                     if ((current.get("account") or {}).get("credential_recovery" if verify_saved else "login_recovery") != binding
                             or (current.get("account") or {}).get("quota_profile") != value["profile"]):
-                        raise codex_accounts.ActionError("重新授权的当前来源或账号绑定已变化。", 409)
+                        raise codex_accounts.ActionError("重新授权的当前来源或账号绑定已变化。", 409, "task_changed")
                     def publication(block):
                         return QUOTA_REFRESH.managed_recovery_publication(machine, value["profile"], block,
                             expected_source=current["source_host_identity"])
@@ -1059,10 +1067,15 @@ class Handler(BaseHTTPRequestHandler):
                 submitted = True
                 receipt, status = QUOTA_REFRESH.recover(machine, value, **({"network_route": route} if route else {}),
                                                         **({"device_confirmation": device_confirmation} if device_confirmation else {}))
+                if receipt.get("started") is False:
+                    refuse(receipt["error"], status, receipt["reason"])
+                    return
                 self._send_json(receipt, status=status)
+            except quota_refresh.AdmissionRefused as exc:
+                refuse(exc, exc.status)
             except (codex_accounts.ActionError, client_network.NetworkError, ValueError) as exc:
                 if not submitted or isinstance(exc, codex_accounts.RecoveryNotStarted):
-                    self._send_json({"ok": False, "error": str(exc)}, status=getattr(exc, "status", 409))
+                    refuse(exc, getattr(exc, "status", 409), "worker_not_started" if submitted else None)
                 elif isinstance(exc, codex_accounts.ActionError):
                     self._send_json({"error": str(exc)}, status=exc.status)
                 else:
@@ -1071,7 +1084,7 @@ class Handler(BaseHTTPRequestHandler):
                 if submitted:
                     self._send_json({"error": "恢复回执未能确认或保存，请核对目标机器状态；不要重复探测。"}, status=500)
                 else:
-                    self._send_json({"ok": False, "error": "本机未能完成恢复准备，未启动上游请求。"}, status=500)
+                    refuse("本机未能完成恢复准备，未启动上游请求。", 500)
 
 
     def _handle_account_memory_remove(self):
