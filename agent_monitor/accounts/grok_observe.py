@@ -39,7 +39,10 @@ def slot(p):
 
 
 def subject(value):
-    seen = grok_metrics.display(value)
+    return _key(grok_metrics.display(value))
+
+
+def _key(seen):
     if seen and seen.get("email"):
         return seen["account_id"], seen["workspace"], seen["email"].casefold()
 
@@ -95,22 +98,53 @@ def reading(value):
     return dict(source=SOURCE, observed_identity=seen, observed_at=observed, windows=rows)
 
 
+def registered_identity(p):
+    """An accepted plan or its restored directory entry. Never infer this from a live terminal."""
+    registered = None
+    if "restored_grok" in p:
+        registered = grok_metrics.identity_fields(p["restored_grok"])
+        if not _key(registered) or registered != p["restored_grok"]:
+            raise ValueError
+    # A successful native check writes the plan and its epoch together.
+    # Never let a lost plan replace the last identifiable backup with a name.
+    if "native_plan" in p or ("native_epoch" in p and not registered):
+        saved = reading(p.get("native_plan"))
+        if not saved or (registered and subject(saved["observed_identity"]) != _key(registered)):
+            raise ValueError
+        return grok_metrics.identity_fields(saved["observed_identity"])
+    return registered
+
+
+def require_new_observation(p, previous=None):
+    """A later failed read must not lower the cutoff for surviving records."""
+    after = datetime.now(timezone.utc)
+    for value in (p.get("native_reconnect_after"), (previous or {}).get("observed_at")):
+        if normalized := timestamp(value):
+            after = max(after, datetime.fromisoformat(normalized))
+    p["native_reconnect_after"] = after.isoformat()
+
+
+def matches_registration(p, value):
+    seen = grok_metrics.display(value)
+    if not seen:
+        return False
+    if "native_reconnect_after" in p:
+        after = timestamp(p["native_reconnect_after"])
+        if not after or datetime.fromisoformat(seen["observed_at"]) <= datetime.fromisoformat(after):
+            return False
+    try:
+        registered = registered_identity(p)
+    except ValueError:
+        return False
+    return not registered or _key(registered) == _key(seen)
+
+
 def expected(store, p):
     if not slot(p):
         return None
     value, error = grok_terminal.observation(store)
-    expected_subject = subject(value)
-    if error or not expected_subject:
-        return None
-    if "native_reconnect_after" in p:
-        after = timestamp(p["native_reconnect_after"])
-        if not after or datetime.fromisoformat(value["observed_at"]) <= datetime.fromisoformat(after):
-            return None
-    if p.get("native_plan") is not None:
-        plan = reading(p["native_plan"])
-        if not plan or subject(plan["observed_identity"]) != expected_subject:
-            return None
-    return expected_subject
+    if not error and matches_registration(p, value):
+        return subject(value)
 
 
 def complete_profile(p):
@@ -140,18 +174,22 @@ def commit_check(store, p, runtime, action, result):
                     or runtime.shared_login != expected(store, p)
                     or subject(incoming["observed_identity"]) != runtime.shared_login):
                 return mismatch()
-        elif p.get("native_plan"):
-            saved = reading(p["native_plan"])
-            if not saved or subject(saved["observed_identity"]) != subject(result.get("observation")):
-                return mismatch()
+        elif not slot(p) or not matches_registration(p, result.get("observation")):
+            return mismatch()
     return result
 
 
 def facts(store, p):
     """Pair the old balance only with its original subject, even on rollback."""
     seen, notice = grok_terminal.observation(store)
+    try:
+        registered_identity(p)
+    except ValueError:
+        return {}, MISMATCH
     saved = reading(p.get("native_plan"))
     if not saved:
+        if seen and not matches_registration(p, seen):
+            return {}, MISMATCH
         return ({"observed_identity": seen} if seen else {}), notice
     row = dict(observed_identity=saved["observed_identity"], quota=saved, native_query_at=saved["observed_at"])
     if not current(store, p):

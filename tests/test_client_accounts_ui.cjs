@@ -401,6 +401,21 @@ test('passive account details retain a historical quota warning exactly once', (
   }
 });
 
+test('restored native account can be found by expected team without claiming a current login', async () => {
+  const row = account('native', {identity:null, managed:false, name:'原生默认', bound:false,
+    expected_identity:'first@example.org · user-A · team-A', can_observe:true});
+  const f = fixture(snapshot('grok',[row]));
+  await f.ui.load();
+  const search = f.provider('grok').querySelector('input');
+  for (const [term,hidden] of [['team-B',true],['user-A',false],['first@example.org',false],['team-A',false]]) {
+    search.value = term;
+    await search.emit('input');
+    assert.equal(card(f,'native').hidden, hidden);
+  }
+  assert.match(card(f,'native').textContent, /first@example.org · user-A · team-A · 登录身份未核实/);
+  f.dispose();
+});
+
 test('Grok native account observation gets its own confirmation and cannot send or enroll', async () => {
   const row = account('native', {identity:null, managed:false, name:'原生默认', unregistered:true,
     can_observe:true, setup_only:true, launch:'grok', observe_launch:'agent-monitor client grok native'});

@@ -508,7 +508,7 @@ export function createAccountController({root, document, window, fetcher, curren
   }
   function matches(view, account) {
     const term = view.search.value.trim().toLowerCase();
-    if (term && ![account.name, account.id, ...Object.values(account.identity || {}),
+    if (term && ![account.name, account.id, account.expected_identity, ...Object.values(account.identity || {}),
         account.observed_identity?.email, account.observed_identity?.account_id, account.observed_identity?.workspace,
         account.quota?.observed_email].join(" ").toLowerCase().includes(term)) return false;
     const filters = {all: true, enabled: !account.disabled, disabled: account.disabled, picked: view.selected.has(account.id),

@@ -121,6 +121,8 @@ Choose the last verified batch for a replacement machine, or a batch from before
 
 Open **账号管理** on the target and select its local owner. Verify the registration and sign in again through the official client when supported. Check **刷新额度** for a new reading. A native entry still uses that machine's login. Review restrictions and verify the identity before re-enabling an account. No old send or recovery authorization is imported.
 
+For native Grok, update the source, backup host and recovery installation first. Older copies may contain only a name. Older versions can omit the account or ignore its team on restore. After a successful personal plan check, inspect the new copy for the email, account ID and team ID. A terminal observation alone cannot supply them. On the new machine, search **账号管理** for any of these values. Check the expected team in the account details, then choose **读取当前账号** and **刷新额度**. If the account or team differs, return to the registered login in Grok before checking again. Enable automatic updates separately.
+
 To transfer backup duties, first disable the old writer or revoke its access. If you cannot establish that, use read-only retrieval. After restoring the original machine roles, checking the latest batch and verifying the owner set, run `agent-monitor account-backup attach BATCH --secrets-file PRIVATE_FILE --previous-writer-stopped` on the replacement. This connects the existing series to the new installation without uploading, rotating or enabling scheduled writes. Recheck the recovered accounts before the next manual save. A stale writer stops when its last batch no longer matches the cloud directory.
 
 ## Configuration and retained data

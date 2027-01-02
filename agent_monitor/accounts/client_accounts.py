@@ -115,6 +115,7 @@ class Manager:
                 row["quota_notice"] = notice
             row.pop("native_epoch", None)
             row.pop("native_plan", None)
+            row.pop("restored_grok", None)
             row.pop("native_reconnect_after", None)
             row.pop("verification", None)
             if "launch" in row["unavailable"]:
@@ -123,6 +124,13 @@ class Manager:
                 if p.get("restore_source"):
                     expected = policy.identity(p.get("identity")) or {}
                     row["expected_identity"] = expected.get("email") or expected.get("account_id") or p.get("restored_email")
+                    if client.id == "grok" and p["id"] == "native" and "restored_grok" in p:
+                        try:
+                            who = grok_observe.registered_identity(p)
+                        except ValueError:
+                            row["quota_notice"] = grok_observe.MISMATCH
+                        else:
+                            row["expected_identity"] = " · ".join(who[k] for k in ("email", "account_id", "workspace"))
                 row["identity"] = None
                 if client.id == "agy" and p["id"] == "native" and not row["conflict"]:
                     facts, notice = agy_native.facts(store, p)
@@ -499,7 +507,7 @@ class Manager:
                     pass
             if result.get("revoke"):
                 grok_observe.revoke(p, grok_observe.MISMATCH)
-                p["native_reconnect_after"] = now()
+                grok_observe.require_new_observation(p)
             elif saved:
                 result = dict(status="completed", scope="none", reason="已读取本次 Grok 账号。")
             elif cancelled.is_set():

@@ -8,7 +8,7 @@ Someone choosing a client and account in Monitor should be able to launch that s
 
 ### Recover only the intended registrations
 
-Use [account directory recovery](public-usage.md#account-directory-recovery) to get back a selected account on a replacement machine or after an accidental deletion. Judge recovery by the registration on the target, a fresh official login and a new quota reading where supported. Verify the latest retained batch and a previous batch from an independent installation. Keep later changes and intentional deletions. See the [recovery decision](adr/20261229-b987-account-directory-recovery.md). Never recover a pending send from a directory copy.
+Use [account directory recovery](public-usage.md#account-directory-recovery) to get back a selected account on a replacement machine or after an accidental deletion. Judge recovery by the registration on the target, a fresh official login and a new quota reading where supported. Verify the latest retained batch and a previous batch from an independent installation. Keep later changes and intentional deletions. See the [recovery decision](adr/20261229-b987-account-directory-recovery.md). Never recover a pending send from a directory copy. For native Grok, verify that a recovered account can be found by email, account ID or team before sign-in. Require a new matching observation and a personal plan check. Recheck the [recovery boundary](adr/20261229-b987-account-directory-recovery.md#native-grok-registration) when a client changes how it identifies a team.
 
 ### Resume quota recovery on the original account
 

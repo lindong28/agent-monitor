@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import select
 import subprocess
@@ -276,6 +276,114 @@ if not memory.upsert({"codex":{"accounts":[data]}}, expected_delete_epoch=0):
         self.assertEqual(profile["restored_email"], "original@example.org")
         self.assertTrue(agy_terminal.save(target, a))
         self.assertEqual(agy_native.expected(target, profile), "original@example.org")
+
+    def grok_registration(self):
+        from agent_monitor.accounts import grok_observe, grok_metrics
+        source = self.client(self.old, "grok")
+        person = dict(email="A@example.org", account_id="user-A", workspace="team-A")
+        seen = dict(person, source=grok_metrics.LOGIN, observed_at=NOW.isoformat(), extra="excluded")
+        plan = dict(source=grok_observe.SOURCE, observed_identity=seen, observed_at=seen["observed_at"],
+                    windows=[dict(label="每周套餐额度", unit="percent", remaining=68,
+                                  reset_at=(NOW + timedelta(days=1)).isoformat())])
+        with source.edit() as state:
+            native = state["profiles"]["native"]
+            native["name"] = "Registered"
+            op = dict(action="quota", status="running")
+            client_policy.finish(state, native, op, dict(status="completed", scope="none",
+                                                       native_quota=plan, native_epoch="epoch-A"), "grok")
+            self.assertEqual(op["status"], "completed")
+            native["automatic"] = True
+        return source, person
+
+    def test_grok_backup_keeps_only_the_confirmed_account_team_and_email(self):
+        from agent_monitor.accounts import grok_observe, grok_terminal, grok_metrics
+        from agent_monitor.cli.account_backup import _label
+        source, person = self.grok_registration()
+        target = self.client(self.new, "grok")
+        other = dict(person, workspace="team-B", observed_at=NOW.isoformat(), source=grok_metrics.SOURCE)
+        before = grok_terminal.generation(source)
+        self.assertFalse(grok_terminal.save(source, other, source.read()["revision"]))
+        self.assertNotEqual(grok_terminal.generation(source), before)
+        snapshot = self.capture()
+        plan = self.plan(snapshot, "grok")
+        self.assertEqual(plan.row["identity"], person)
+        for part in person.values():
+            self.assertIn(part, _label(plan.source, "grok", plan.row))
+        for excluded in ("team-B", "windows", "observed_at", "automatic", "excluded"):
+            self.assertNotIn(excluded, json.dumps(plan.row))
+        self.assertEqual(self.apply(plan), "native")
+        p = target.read()["profiles"]["native"]
+        self.assertEqual(p["restored_grok"], person)
+        self.assertFalse(p["automatic"] or p["bound"] or p["identity"] or p["quota"] or p["last"])
+        self.assertNotIn("native_plan", p)
+        self.assertIsNone(grok_observe.expected(target, p))
+        self.assertEqual(grok_observe.facts(target, p)[0], {})
+        copy = meta.local_source("computer", root=self.new, catalog=[])
+        self.assertEqual(copy["clients"]["grok"], [plan.row])
+        self.assertEqual(plan.preview()[0], "keep")
+
+    def test_grok_unqueried_directory_and_lost_plan_are_distinct(self):
+        source = self.client(self.old, "grok")
+        with source.edit() as state:
+            state["profiles"]["native"]["name"] = "Registered"
+        self.assertIsNone(self.plan(self.capture(), "grok").row["identity"])
+        self.grok_registration()
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                with source.edit() as state:
+                    native = state["profiles"]["native"]
+                    self.assertIn("native_epoch", native)
+                    if missing:
+                        del native["native_plan"]
+                    else:
+                        native["native_plan"] = None
+                with self.assertRaises(meta.BackupError):
+                    self.capture()
+
+    def test_grok_registration_damage_or_conflict_stops_new_backup(self):
+        source, person = self.grok_registration()
+        for bad in (dict(person, workspace="team-B"), dict(person, email="broken"), {}, None):
+            with source.edit() as state:
+                state["profiles"]["native"]["restored_grok"] = bad
+            with self.assertRaises(meta.BackupError):
+                self.capture()
+        with source.edit() as state:
+            native = state["profiles"]["native"]
+            native.pop("restored_grok")
+            native["native_plan"]["windows"] = []
+        with self.assertRaises(meta.BackupError):
+            self.capture()
+
+    def test_grok_rebuild_requires_new_evidence_even_for_the_same_login(self):
+        from agent_monitor.accounts import grok_observe, grok_terminal, grok_metrics
+        _, person = self.grok_registration()
+        target = self.client(self.new, "grok")
+        seen = dict(person, observed_at=(datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
+                    source=grok_metrics.SOURCE)
+        self.assertTrue(grok_terminal.save(target, seen, "initial"))
+        plan = self.plan(self.capture(), "grok")
+        self.assertEqual(plan.preview()[0], "keep")
+        (target.folder / "history").mkdir(exist_ok=True)
+        self.assertEqual(plan.preview()[0], "rebuild")
+        self.assertEqual(self.apply(plan, rebuild=True), "native")
+        p = target.read()["profiles"]["native"]
+        self.assertTrue(p["disabled"])
+        self.assertEqual(grok_terminal.observation(target)[0], seen)
+        grok_observe.require_new_observation(p)
+        self.assertIsNone(grok_observe.expected(target, p))
+        self.assertEqual(grok_observe.facts(target, p)[0], {})
+
+    def test_grok_old_api_identity_cannot_become_a_native_registration(self):
+        source, target = self.client(self.old, "grok"), self.client(self.new, "grok")
+        legacy = dict(account_id="user-A", service="grok", workspace="team-A")
+        with source.edit() as state:
+            state["profiles"]["native"]["identity"] = legacy
+        plan = self.plan(self.capture(), "grok")
+        self.assertEqual(plan.row["identity"], legacy)
+        self.assertEqual(self.apply(plan), "native")
+        p = target.read()["profiles"]["native"]
+        self.assertNotIn("restored_grok", p)
+        self.assertFalse(p["identity"] or p["automatic"] or p["bound"])
 
     def test_existing_grok_report_survives_empty_restore_and_add(self):
         from agent_monitor.accounts import grok_terminal, grok_metrics

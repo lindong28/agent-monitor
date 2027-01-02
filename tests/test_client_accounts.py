@@ -148,6 +148,12 @@ class ManagedAccounts(unittest.TestCase):
         return self.do("start", confirmation=preview["confirmation"], **data)
 
     def test_grok_login_team_allowance_enrollment_and_hub_are_one_scope(self):
+        self._exercise_grok_scope(restored=False)
+
+    def test_restored_grok_rechecks_the_registered_team_before_first_use_and_after_switch(self):
+        self._exercise_grok_scope(restored=True)
+
+    def _exercise_grok_scope(self, *, restored):
         from datetime import datetime, timedelta, timezone
         from agent_monitor.accounts import grok_observe as native, grok_terminal, grok_metrics
 
@@ -168,6 +174,12 @@ class ManagedAccounts(unittest.TestCase):
             self.addCleanup(ctx.stop)
         store = Store(self.root, client_registry.CLIENTS["grok"], self.owner)
         expected_login = ("user-A", "team-A", "first@example.org")
+        if restored:
+            with store.edit() as state:
+                state["profiles"]["native"].update(
+                    restore_source=["old", "native"],
+                    restored_grok=dict(account_id="user-A", workspace="team-A", email="First@example.org"),
+                    native_reconnect_after="2020-01-01T00:00:00+00:00")
         reads = []
 
         def observation(team="team-A"):
@@ -193,6 +205,23 @@ class ManagedAccounts(unittest.TestCase):
                 state["profiles"]["native"]["last"]["quota"]["updated_at"] = "2020-01-01T00:00:00+00:00"
 
         with patch.object(native, "query", side_effect=official) as endpoint:
+            if restored:
+                for change in ({"workspace": "team-B"}, {"account_id": "user-B"}, {"email": "other@example.org"}):
+                    with store.acquire():
+                        self.assertTrue(grok_terminal.save_current(store, dict(observation(), **change)))
+                    row = self.view()["accounts"][0]
+                    self.assertNotIn("restored_grok", row)
+                    self.assertEqual(row["expected_identity"], "First@example.org · user-A · team-A")
+                    self.assertNotIn("observed_identity", row)
+                    self.assertIn("quota", row["unavailable"])
+                    self.assertEqual(client_quota.attach({}, self.root), {})
+                    with self.assertRaises(ActionError):
+                        self.do("egress-preview", action="quota", profile_ids=["native"], allow_shared_read=True)
+                endpoint.side_effect = lambda *a, **kw: dict(status="completed", observation=observation("team-B"))
+                self.start("observe", ["native"])
+                self.assertIn("quota", self.wait()["accounts"][0]["unavailable"])
+                self.assertNotEqual(grok_terminal.observation(store)[0]["workspace"], "team-B")
+                endpoint.side_effect = official
             self.start("observe", ["native"])
             first = self.wait()["accounts"][0]
             self.assertIsNone(first["quota"])

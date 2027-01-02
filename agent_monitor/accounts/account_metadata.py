@@ -7,6 +7,7 @@ import re
 
 from agent_monitor import client_registry as registry, hub_config
 from agent_monitor.accounts import agy_native, agy_terminal, client_policy as policy, codex_accounts as codex
+from agent_monitor.accounts import grok_observe
 from agent_monitor.accounts.client_store import Store
 from agent_monitor.paths import PROJECT_ROOT
 from agent_monitor.quota.account_memory import AccountMemory
@@ -50,6 +51,8 @@ def _validate_client(agent, rows):
         if identity is not None:
             require(policy.identity(identity) == identity)
             require(not region or region == identity.get("region"))
+            if agent == "grok" and pid == "native" and "service" not in identity:
+                _grok_registration({"restored_grok": identity})
         if row["observed_email"] is not None:
             require(agent == "agy" and pid == "native" and policy.printable(row["observed_email"], 254)
                     and "@" in row["observed_email"])
@@ -92,6 +95,13 @@ def validate_snapshot(value):
     return value
 
 
+def _grok_registration(profile):
+    try:
+        return grok_observe.registered_identity(profile)
+    except ValueError:
+        raise BackupError("无法核实 Grok 账号与团队。请核对原机登记和套餐记录。") from None
+
+
 def _clients(state, owner):
     out = {}
     for agent, client in registry.CLIENTS.items():
@@ -114,6 +124,11 @@ def _clients(state, owner):
             require(profile["identity"] is None or identity is not None)
             require(profile["managed"] is (pid != "native"))
             observed = None
+            if agent == "grok" and pid == "native":
+                registered = _grok_registration(profile)
+                # Older generic identities include a service and confer no native login.
+                require(not identity or ("service" in identity and not registered))
+                identity = registered or identity
             if agent == "agy" and pid == "native":
                 observation, notice = agy_terminal.observation(store)
                 require(not notice, "原机的 agy 观察记录无法核实，未更新清单。")

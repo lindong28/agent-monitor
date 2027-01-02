@@ -68,6 +68,8 @@ def observation(store):
 
 
 def save(store, value, revision):
+    from agent_monitor.accounts import grok_observe
+
     observation = grok_metrics.display(value)
     if not observation:
         return False
@@ -75,7 +77,10 @@ def save(store, value, revision):
         state = store.read()
         if not eligible(state) or state["revision"] != revision:
             return False
-        return save_current(store, observation)
+        # Record a switch even if it disqualifies this observation. A later
+        # return to the same team must not restore an earlier opt-in.
+        return (save_current(store, observation)
+                and grok_observe.matches_registration(state["profiles"]["native"], observation))
 
 
 def save_current(store, value):

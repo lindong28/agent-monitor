@@ -19,22 +19,29 @@ _RESOURCE = {"service.name": "grok-cli", "app.entrypoint": "tui", "grok_code.sch
 _FIELDS = {"session.id", "user.id", "team.id", "user.email", "deployment.id", "organization.id"}
 
 
-def display(value):
-    """Re-project even owner-provided metadata. Never return a binding or session ID."""
-    if not isinstance(value, dict) or value.get("source") not in (SOURCE, LOGIN):
+def identity_fields(value):
+    """Only account and team identifiers and an optional display email."""
+    if not isinstance(value, dict):
         return None
     uid = grok_client._safe_id(value.get("account_id"))
     team = grok_client._safe_id(value.get("workspace"))
-    email, at = value.get("email"), timestamp(value.get("observed_at"))
-    if not uid or not team or not at:
+    email = value.get("email")
+    if not uid or not team:
         return None
-    result = {"account_id": uid, "workspace": team, "observed_at": at, "source": value["source"]}
+    result = {"account_id": uid, "workspace": team}
     if email is not None:
         if (not client_policy.printable(email, 254) or any(c.isspace() or c in "<>" for c in email)
                 or email.count("@") != 1 or not all(email.split("@"))):
             return None
         result["email"] = email
     return result
+
+
+def display(value):
+    """Re-project even owner-provided metadata. Never return a binding or session ID."""
+    fields = identity_fields(value)
+    if fields and value.get("source") in (SOURCE, LOGIN) and (at := timestamp(value.get("observed_at"))):
+        return dict(fields, observed_at=at, source=value["source"])
 
 
 def _attributes(items, keys):

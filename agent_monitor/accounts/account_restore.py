@@ -6,6 +6,7 @@ import uuid
 
 from agent_monitor import client_registry as registry, hub_config
 from agent_monitor.accounts import agy_terminal, client_policy as policy, codex_accounts as codex, grok_terminal
+from agent_monitor.accounts import grok_observe
 from agent_monitor.accounts.account_metadata import BackupError, codex_records, require, validate_snapshot
 from agent_monitor.accounts.client_store import Store, new_profile
 from agent_monitor.paths import PROJECT_ROOT
@@ -165,6 +166,14 @@ class Restore:
                 p["disabled"] = row["disabled"] or row["restricted"] or bool(state.get("restored_missing"))
                 if pid != "native":
                     p["identity"] = row["identity"]
+                elif self.agent == "grok":
+                    # Rebuilding a lost index can leave terminal observations on
+                    # disk. Keep those files but require a newer observation.
+                    previous, notice = grok_terminal.observation(self.store)
+                    require(not notice, "请先在原机核对 Grok 终端记录，未更改账号。")
+                    grok_observe.require_new_observation(p, previous)
+                    if row["identity"] and "service" not in row["identity"]:
+                        p["restored_grok"] = row["identity"]
                 if row["observed_email"]:
                     p["restored_email"] = row["observed_email"]
                 p["restore_source"] = [self.source["owner"], row["id"]]
